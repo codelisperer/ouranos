@@ -70,6 +70,8 @@
    #:invalid-extra-body #:invalid-extra-body-source #:invalid-extra-body-reason
    #:invalid-provider-setting #:invalid-provider-setting-setting #:invalid-provider-setting-reason
    #:extra-body-unsupported #:extra-body-unsupported-provider #:extra-body-unsupported-fields
+   #:image-part-invalid #:image-part-invalid-limit
+   #:image-input-unsupported #:image-input-unsupported-provider #:image-input-unsupported-model
    #:missing-provenance #:missing-provenance-operation #:missing-provenance-subject
    #:embedding-dimension-mismatch #:embedding-dimension-mismatch-provider
    #:embedding-dimension-mismatch-expected #:embedding-dimension-mismatch-actual
@@ -188,8 +190,11 @@
    ;; neutral messages + content parts
    #:msg #:role #:content
    #:text-part #:tool-use-part #:tool-result-part
+   #:image-part #:image-part-p #:image-part-description
+   #:*max-image-part-bytes* #:*image-part-tokens*
    ;; neutral tools + completions
    #:tool-choice #:supports-tool-choice-p #:honours-tool-choice-none-p #:check-tool-choice
+   #:supports-image-input-p #:check-image-input
    #:supports-response-format-p #:complete-with-schema
    #:anthropic-request-body #:openai-request-body #:responses-request-body
    #:generate-structured #:validate-arguments #:validate-against-schema
