@@ -351,8 +351,11 @@ identifier, not a value from a provider or a user.")
                            (type-of p) (tool-spec-name spec)))))
 
 (defun check-tool-choice (provider tool-choice)
-  "Signal unless PROVIDER can honour TOOL-CHOICE. Returns the choice."
+  "Signal unless PROVIDER can honour TOOL-CHOICE. Returns the choice. :NONE is allowed when
+HONOURS-TOOL-CHOICE-NONE-P is true, even where a forced choice is not: Anthropic's newest models
+take :NONE and refuse a forced call (#1370)."
   (unless (or (null tool-choice) (eq tool-choice :auto)
+              (and (eq tool-choice :none) (honours-tool-choice-none-p provider))
               (supports-tool-choice-p provider))
     (error 'praxeon/conditions:tool-choice-unsupported
            :provider (string (type-of provider))
@@ -885,6 +888,31 @@ property that makes every existing agent provably unaffected."
        ht))
     (t (error (%unknown-tool-choice tool-choice)))))
 
+(defparameter +anthropic-no-forced-tool-choice-models+
+  '("claude-opus-5-5" "claude-sonnet-5-5" "claude-fable-5-1" "claude-fable-5-2"
+    "claude-mythos-5-1" "claude-mythos-5-2")
+  "The Anthropic model ids, matched as prefixes, that refuse a forced tool choice: tool_choice
+{\"type\": \"tool\"} or {\"type\": \"any\"} gets HTTP 400 (\"tool_choice: type \"tool\" and
+\"any\" are not supported for this model.\"), on count_tokens and Batches too. {\"type\":
+\"auto\"} and {\"type\": \"none\"} are still accepted (#1370).
+
+From Anthropic's tool-use documentation and its model migration notes for Claude Opus 5.5,
+Claude Sonnet 5.5, Claude Fable 5.1 and 5.2, and Claude Mythos 5.1 and 5.2, read on
+2026-11-28. Those notes say Claude Fable 5 and Claude Opus 5 still accept a forced choice, and do
+not list Claude Haiku 5.5. Matched by prefix, so an id with a suffix (a dated snapshot, -fast)
+counts. Not measured: no request was sent to these models.")
+
+(defun %refuses-forced-tool-choice-p (model)
+  "True when MODEL, an Anthropic model id, is one of +ANTHROPIC-NO-FORCED-TOOL-CHOICE-MODELS+."
+  (and (stringp model)
+       (some (lambda (prefix) (uiop:string-prefix-p prefix model))
+             +anthropic-no-forced-tool-choice-models+)
+       t))
+
+(defvar *anthropic-output-format* nil
+  "The TOOL-SPEC whose schema ANTHROPIC-REQUEST-BODY sends as output_config.format, or NIL.
+Bound by COMPLETE-WITH-SCHEMA for the Anthropic backend (#1370).")
+
 (defparameter +anthropic-built-fields+
   '("model" "max_tokens" "messages" "system" "tools" "temperature" "tool_choice" "stream")
   "The request fields ANTHROPIC-REQUEST-BODY and the streaming path build, which extra fields may
@@ -920,9 +948,199 @@ translation happened."
       (setf (gethash "temperature" body) temperature))
     (let ((choice (%anthropic-tool-choice-json tool-choice)))
       (when choice (setf (gethash "tool_choice" body) choice)))
-    (%add-extra-body body p +anthropic-built-fields+)))
+    (%add-extra-body body p +anthropic-built-fields+)
+    (when *anthropic-output-format*
+      (%add-output-format body *anthropic-output-format*))
+    body))
 
-(defmethod supports-tool-choice-p ((p anthropic)) t)
+(defun %add-output-format (body spec)
+  "Put SPEC's schema into BODY's output_config as format, {\"type\": \"json_schema\", \"schema\":
+...}, keeping any other field an app put in output_config through its extra fields, such as
+effort. output_config is copied, not changed in place, because the extra fields' table belongs
+to the provider and is used again. An output_config from the extra fields that already has a
+format signals INVALID-EXTRA-BODY: two formats for one request is a mistake, and either choice
+would drop one without saying so."
+  (let* ((given (gethash "output_config" body))
+         (config (make-hash-table :test #'equal))
+         (format (make-hash-table :test #'equal)))
+    (when (hash-table-p given)
+      (when (nth-value 1 (gethash "format" given))
+        (%invalid-extra-body "the extra fields" "~S names a format, which this provider builds itself for a structured reply"
+                             "output_config"))
+      (maphash (lambda (k v) (setf (gethash k config) v)) given))
+    (setf (gethash "type" format) "json_schema"
+          (gethash "schema" format) (%anthropic-wire-schema (tool-spec-schema spec))
+          (gethash "format" config) format
+          (gethash "output_config" body) config)
+    body))
+
+;;; --- the schema Anthropic's structured outputs are sent (#1370) ------------------------
+;;;
+;;; SCHEMA-RECURSION is praxeon/structured's, loaded after this file.
+;;;
+;;; From Anthropic's structured-outputs documentation, "JSON Schema limitations" and "How SDK
+;;; transformation works" (https://platform.claude.com/docs/en/build-with-claude/structured-outputs,
+;;; read 2026-11-28). Every object must have additionalProperties set to false; minimum, maximum,
+;;; multipleOf, minLength, maxLength and array constraints other than minItems 0 or 1 get HTTP
+;;; 400; so do recursive schemas, oneOf, not and an external $ref. Anthropic's SDKs send a copy
+;;; with the unsupported constraints removed and written into the field's description, and
+;;; additionalProperties false added. %ANTHROPIC-WIRE-SCHEMA does the same.
+;;;
+;;; Removing the constraints keeps the guarantee praxeon has on the forced-tool path, where
+;;; Anthropic does not enforce those keywords on a tool's input_schema either: what checks them
+;;; is the spec's own validators, as before. CHECK-SCHEMA-ENFORCEABLE requires a spec declaring
+;;; them to have at least one validator; it does not check that the validators cover each one.
+
+(declaim (ftype function schema-recursion))
+
+(defparameter +anthropic-removed-schema-keys+
+  '("minimum" "maximum" "exclusiveMinimum" "exclusiveMaximum" "multipleOf"
+    "minLength" "maxLength" "maxItems" "uniqueItems")
+  "Schema keywords Anthropic's structured outputs refuse, which %ANTHROPIC-WIRE-SCHEMA removes from
+the copy it sends and writes into the field's description. minItems is removed too when it is
+above 1.")
+
+(defun %schema-object-p (node)
+  "True when NODE, a schema, describes an object: its type is or includes \"object\", or it has
+properties."
+  (let ((type (gethash "type" node)))
+    (or (equal type "object")
+        (and (vectorp type) (not (stringp type)) (find "object" type :test #'equal))
+        (nth-value 1 (gethash "properties" node)))))
+
+(defun %map-subschemas (fn node)
+  "Call FN on each subschema of NODE with the path step that reaches it: the schemas in
+properties, $defs and definitions, items, and anyOf and allOf."
+  (dolist (key '("properties" "$defs" "definitions"))
+    (let ((table (gethash key node)))
+      (when (hash-table-p table)
+        (maphash (lambda (name sub) (when (hash-table-p sub) (funcall fn sub (format nil "~A.~A" key name))))
+                 table))))
+  (let ((items (gethash "items" node)))
+    (cond ((hash-table-p items) (funcall fn items "items"))
+          ((and (vectorp items) (not (stringp items)))
+           (loop for sub across items for i from 0
+                 when (hash-table-p sub) do (funcall fn sub (format nil "items[~D]" i))))))
+  (dolist (key '("anyOf" "allOf"))
+    (let ((subs (gethash key node)))
+      (when (and (vectorp subs) (not (stringp subs)))
+        (loop for sub across subs for i from 0
+              when (hash-table-p sub) do (funcall fn sub (format nil "~A[~D]" key i)))))))
+
+(defun %anthropic-schema-node-problem (node path)
+  "Why NODE, at PATH in a schema, cannot be sent to Anthropic, or NIL."
+  (multiple-value-bind (additional present) (gethash "additionalProperties" node)
+    (cond
+      ((nth-value 1 (gethash "oneOf" node))
+       (format nil "~A uses oneOf, which Anthropic's structured outputs refuse (anyOf is accepted)" path))
+      ((nth-value 1 (gethash "not" node))
+       (format nil "~A uses not, which Anthropic's structured outputs refuse" path))
+      ((let ((ref (gethash "$ref" node))) (and (stringp ref) (not (uiop:string-prefix-p "#" ref))))
+       (format nil "~A refers to a schema outside it ($ref ~S), which Anthropic's structured outputs refuse"
+               path (gethash "$ref" node)))
+      ((nth-value 1 (gethash "patternProperties" node))
+       (format nil "~A uses patternProperties; Anthropic's structured outputs require every object to list its keys" path))
+      ((and present additional)
+       (format nil "~A sets additionalProperties to something other than false, which Anthropic's structured outputs refuse" path))
+      ((and (%schema-object-p node) (not (nth-value 1 (gethash "properties" node))))
+       (format nil "~A is an object with no properties; Anthropic's structured outputs would return only {} for it" path)))))
+
+(defun %anthropic-schema-problem (schema)
+  "Why SCHEMA cannot be sent to Anthropic's structured outputs, even after %ANTHROPIC-WIRE-SCHEMA,
+or NIL."
+  (let ((chain (and (hash-table-p schema) (schema-recursion schema))))
+    (if chain
+        (format nil "it is recursive (~{~A~^ -> ~} leads back to a schema already on the way), and Anthropic's structured outputs refuse a recursive schema"
+                chain)
+        (labels ((walk (node path)
+                   (or (%anthropic-schema-node-problem node path)
+                       (block sub
+                         (%map-subschemas (lambda (child step)
+                                            (a:when-let ((problem (walk child (format nil "~A.~A" path step))))
+                                              (return-from sub problem)))
+                                          node)
+                         nil))))
+          (and (hash-table-p schema) (walk schema "the schema"))))))
+
+(defun %constraint-note (pairs)
+  "The removed constraints PAIRS, (key . value) in order, as the note added to a description:
+{minimum: 1, maxItems: 40}."
+  (format nil "{~{~A~^, ~}}"
+          (mapcar (lambda (pair) (format nil "~A: ~A" (car pair) (jzon:stringify (cdr pair)))) pairs)))
+
+(defun %anthropic-wire-schema (schema)
+  "A copy of SCHEMA in the form Anthropic's structured outputs take. In each subschema, the
+keywords in +ANTHROPIC-REMOVED-SCHEMA-KEYS+, and minItems above 1, are removed and written at the
+end of its description as {key: value, ...}; an object with properties and no
+additionalProperties gets additionalProperties false. SCHEMA itself is not changed. A schema
+%ANTHROPIC-SCHEMA-PROBLEM refuses is not made sendable by this."
+  (labels ((copy (node)
+             (let ((out (make-hash-table :test #'equal))
+                   (removed '()))
+               (maphash (lambda (key value)
+                          (cond ((member key +anthropic-removed-schema-keys+ :test #'string=)
+                                 (push (cons key value) removed))
+                                ((and (string= key "minItems") (integerp value) (> value 1))
+                                 (push (cons key value) removed))
+                                (t (setf (gethash key out) (copy-value key value)))))
+                        node)
+               (when removed
+                 (let ((note (%constraint-note (sort removed #'< :key (lambda (pair) (%removed-rank (car pair))))))
+                       (description (gethash "description" node)))
+                   (setf (gethash "description" out)
+                         (if (and (stringp description) (plusp (length description)))
+                             (format nil "~A ~A" description note)
+                             note))))
+               (when (and (nth-value 1 (gethash "properties" node))
+                          (not (nth-value 1 (gethash "additionalProperties" node))))
+                 (setf (gethash "additionalProperties" out) nil))
+               out))
+           (copy-map (table)
+             (let ((out (make-hash-table :test #'equal)))
+               (maphash (lambda (k v) (setf (gethash k out) (if (hash-table-p v) (copy v) v))) table)
+               out))
+           (copy-value (key value)
+             (cond ((and (member key '("properties" "$defs" "definitions") :test #'string=)
+                         (hash-table-p value))
+                    (copy-map value))
+                   ((and (member key '("items" "anyOf" "allOf") :test #'string=) (hash-table-p value))
+                    (copy value))
+                   ((and (member key '("items" "anyOf" "allOf") :test #'string=)
+                         (vectorp value) (not (stringp value)))
+                    (map 'vector (lambda (v) (if (hash-table-p v) (copy v) v)) value))
+                   (t value))))
+    (if (hash-table-p schema) (copy schema) schema)))
+
+(defun %removed-rank (key)
+  "KEY's place in the note: the order of +ANTHROPIC-REMOVED-SCHEMA-KEYS+, minItems last."
+  (or (position key +anthropic-removed-schema-keys+ :test #'string=)
+      (length +anthropic-removed-schema-keys+)))
+
+(defmethod response-format-schema-problem ((p anthropic) schema)
+  (%anthropic-schema-problem schema))
+
+(defmethod supports-tool-choice-p ((p anthropic))
+  "False for a model that refuses a forced tool choice (#1370)."
+  (not (%refuses-forced-tool-choice-p (anthropic-model p))))
+
+(defmethod honours-tool-choice-none-p ((p anthropic))
+  "True for every Anthropic model: {\"type\": \"none\"} is accepted by the models that refuse a
+forced choice too, and the actor's wrap-up step (#1318) relies on it. Defined here because the
+default is SUPPORTS-TOOL-CHOICE-P, which is NIL for those models (#1370)."
+  t)
+
+(defmethod supports-response-format-p ((p anthropic))
+  "True: Anthropic takes a schema as output_config.format, its structured outputs (#1370).
+GENERATE-STRUCTURED uses it only where SUPPORTS-TOOL-CHOICE-P is NIL, so older models keep the
+forced tool call."
+  t)
+
+(defmethod complete-with-schema ((p anthropic) messages spec
+                                 &key system (max-tokens *default-max-tokens*) temperature)
+  "COMPLETE with SPEC's schema sent as output_config.format and no tools. The reply's text is
+the JSON object (#1370)."
+  (let ((*anthropic-output-format* spec))
+    (complete p messages :system system :max-tokens max-tokens :temperature temperature)))
 
 (defmethod complete ((p anthropic) messages
                      &key system tools (max-tokens *default-max-tokens*) temperature
