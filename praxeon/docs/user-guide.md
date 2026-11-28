@@ -633,6 +633,29 @@ comes back without it. praxeon keeps a tool call's `extra_content` as the server
 part, and sends it back unchanged with that call on every later request (#1368). An app that
 stores an agent's history and reads it back has to keep the `:extra-content` key on those parts.
 
+### OpenAI's reasoning effort (`:reasoning-effort`)
+
+`openai-compatible` sends `reasoning_effort` when it is given one, and only then (#1373):
+
+```lisp
+(make-instance 'praxeon/llm:openai-compatible :impl "openai" :model "gpt-5.6-sol"
+                                              :reasoning-effort "none")
+```
+
+or, for a provider made from the environment, `PRAXEON_OPENAI_REASONING_EFFORT=none`, read like
+the other settings (`PRAXEON_<ROLE>_REASONING_EFFORT`, then `PRAXEON_<IMPL>_REASONING_EFFORT`,
+then `PRAXEON_LLM_REASONING_EFFORT` for the shared backend).
+
+- The value is a string, sent as it is. praxeon does not check it against a list, because the
+  values a model accepts differ per model; the service's 400 says which it takes. A value that is
+  not a string signals `praxeon/conditions:invalid-provider-setting` when the provider is made.
+- Without it, the request is the one sent before.
+- `reasoning_effort` is a field praxeon builds, so `:extra-body` cannot set it.
+- On OpenAI's Chat Completions, some reasoning models refuse function tools unless
+  `reasoning_effort` is `"none"`, and the GPT-6 models refuse `"none"` as well. This is a
+  consuming app's measurement of 2026-11-28, not praxeon's. Those models need OpenAI's Responses
+  API for tools, which is the second half of #1373.
+
 ### The output limit (`:max-tokens`)
 
 Each model call of a turn may generate at most a set number of output tokens. The text, the

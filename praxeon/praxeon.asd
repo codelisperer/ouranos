@@ -447,7 +447,10 @@
                              (:file "extra-body-tests")
                              ;; #1368: a tool call's extra_content, after stream-tests, whose
                              ;; stub-server helpers it uses
-                             (:file "extra-content-tests"))))
+                             (:file "extra-content-tests")
+                             ;; #1373: openai-compatible's :reasoning-effort, after stream-tests,
+                             ;; whose stub server and replies it uses
+                             (:file "reasoning-effort-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 

@@ -29,6 +29,16 @@ its tag.
   length alone. The service's message stays off the log line; the praxeon user guide shows how to
   read it from `provider-request-failed-body`.
 
+- **praxeon/llm: `openai-compatible` takes `:reasoning-effort`, sent as `reasoning_effort`**
+  (part of #1373). Set it with `:reasoning-effort "none"` or with
+  `PRAXEON_<IMPL>_REASONING_EFFORT`; a provider without it sends the request it sent before. The
+  value is not checked against a list, because it differs per model; a value that is not a string
+  signals the new `praxeon/conditions:invalid-provider-setting` when the provider is made.
+  `reasoning_effort` is now a field praxeon builds, so an app that set it through `:extra-body`
+  gets `invalid-extra-body` and sets it with `:reasoning-effort` instead. This lets OpenAI's
+  gpt-5.6-sol use function tools on Chat Completions with `"none"`, which a consuming app measured
+  on 2026-11-28; the GPT-6 models refuse that value and need the Responses API.
+
 - **hyperion/desktop: `run-app` places the window and honours `:placement-file` on Linux**
   (#485). Before, Linux left the window where the window manager put it and ignored
   `:placement-file`. hyperion-view now opens the window centred in its monitor's work area,
