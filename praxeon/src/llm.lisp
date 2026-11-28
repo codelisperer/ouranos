@@ -112,15 +112,17 @@ prefix -- see `cache-boundary-p' and the commentary below."
   "True when PART marks the end of a cacheable prefix (pre-publication issue 401)."
   (and (getf part :cache) t))
 
-(defun tool-use-part (id name input &optional extra-content)
+(defun tool-use-part (id name input &optional extra-content provider-items)
   "A neutral part recording that the assistant invoked NAME (call id ID) with
 INPUT, the structured arguments. EXTRA-CONTENT, when given, is the call's extra_content as the
 server sent it (TOOL-CALL-EXTRA-CONTENT), kept as :EXTRA-CONTENT so the OpenAI-compatible
 adapter can send it back (#1368). An app that stores a history and reads it back must keep that
 key, or the next request to such a server goes without it."
-  (if extra-content
-      (list :type :tool-use :id id :name name :input input :extra-content extra-content)
-      (list :type :tool-use :id id :name name :input input)))
+  (append (list :type :tool-use :id id :name name :input input)
+          (when extra-content (list :extra-content extra-content))
+          ;; #1373: OPENAI-RESPONSES's raw output items for the call, kept as
+          ;; :PROVIDER-ITEMS and sent back unchanged.
+          (when provider-items (list :provider-items provider-items))))
 
 (defun tool-result-part (tool-use-id content &optional is-error)
   "A neutral part carrying the RESULT of the call TOOL-USE-ID back to the model.
@@ -157,11 +159,15 @@ value (a jzon-serializable hash-table, or NIL) describing its arguments."
 parsed ARGUMENTS. EXTRA-CONTENT is the call's extra_content object, as parsed JSON, when an
 OpenAI-compatible server sent one, and NIL otherwise. praxeon does not read it; it is sent back
 unchanged with the call on every later request, because a server can require that. Google's
-endpoint puts the model's thought signature there and answers 400 to a call without it (#1368)."
+endpoint puts the model's thought signature there and answers 400 to a call without it (#1368).
+PROVIDER-ITEMS is, for OPENAI-RESPONSES, the raw output items this call came with: the reasoning
+items before it and its function_call item, sent back unchanged in place of the call (#1373)."
   (id "" :type string)
   (name "" :type string)
   (arguments nil)
-  (extra-content nil))
+  (extra-content nil)
+  ;; #1373: the Responses API's raw output items for this call, sent back unchanged.
+  (provider-items nil))
 
 (defstruct (completion (:constructor make-completion))
   "The neutral result of a completion: any TEXT the model emitted, the
@@ -882,7 +888,7 @@ PRAXEON_ANTHROPIC_EXTRA_BODY when not passed (#1172). See *EXTRA-BODY*."))
   (parse-endpoint (anthropic-endpoint p)))
 
 (defun %extra-body-source (impl)
-  (format nil ":EXTRA-BODY or PRAXEON_~:@(~A~)_EXTRA_BODY" impl))
+  (format nil ":EXTRA-BODY or PRAXEON_~A_EXTRA_BODY" (%env-name impl)))
 
 (defmethod initialize-instance :after ((p anthropic) &key)
   (setf (slot-value p 'extra-body)
@@ -1442,7 +1448,8 @@ PARSED is the jzon hash-table form of the JSON body."
   "The backends OPENAI-COMPATIBLE serves, each with its default base URL.")
 
 (defparameter +openai-compatible-default-models+
-  '(("meta" . "muse-wonder-1.0"))
+  '(("meta" . "muse-wonder-1.0")
+    ("openai-responses" . "gpt-6.2-astra"))
   "The default model of each backend that has one of its own. Any other backend defaults to
 qwen2.5. Meta's Model API serves only Meta's models, so qwen2.5 cannot be its default (#678).")
 
@@ -1503,8 +1510,8 @@ PRAXEON_LLM_IMPL names one this class serves, otherwise \"openai\"."
   (let ((shared (%shared-impl)))
     (if (assoc shared +openai-compatible-impls+ :test #'string=) shared "openai")))
 
-(defclass openai-compatible (provider)
-  ((impl :initarg :impl :initform (%default-oai-impl) :reader oai-impl)
+(defclass openai-connection (provider)
+  ((impl :initarg :impl :reader oai-impl)
    (model :initarg :model :reader oai-model)
    (base-url :initarg :base-url :reader oai-base-url)
    (api-key :initarg :api-key :reader oai-api-key)
@@ -1513,6 +1520,15 @@ PRAXEON_LLM_IMPL names one this class serves, otherwise \"openai\"."
    (extra-body :initarg :extra-body :reader provider-extra-body)
    ;; #1373: a string or NIL.
    (reasoning-effort :initarg :reasoning-effort :reader oai-reasoning-effort))
+  (:documentation "What the two OpenAI providers share (#1373): the backend IMPL whose settings
+they read, the MODEL, BASE-URL, API-KEY (sent as a Bearer token), STAY-LOCAL, EXTRA-BODY and
+REASONING-EFFORT, read from the environment as OPENAI-COMPATIBLE's documentation says. The HTTP
+request, its headers and the failure it signals (%REQUEST-FAILURE) are shared too. It is not a
+provider on its own; OPENAI-COMPATIBLE (Chat Completions) and OPENAI-RESPONSES (the Responses
+API) are."))
+
+(defclass openai-compatible (openai-connection)
+  ((impl :initform (%default-oai-impl)))
   (:documentation "Any OpenAI-compatible chat endpoint as a Praxeon provider.
 BASE-URL selects the target (Ollama http://localhost:11434/v1, OpenRouter
 https://openrouter.ai/api/v1, ...); API-KEY is sent as a Bearer token when set
@@ -1536,15 +1552,19 @@ the values a model accepts differ per model (OpenAI's gpt-5.6-sol takes \"none\"
 gpt-6.2-sol refuses), and the service's 400 says which. A value that is not a string signals
 PRAXEON/CONDITIONS:INVALID-PROVIDER-SETTING when the provider is made."))
 
-(defmethod initialize-instance :after ((p openai-compatible) &key)
+(defgeneric %default-base-url (provider impl)
+  (:documentation "The base URL PROVIDER uses for backend IMPL when none is configured.")
+  (:method ((p openai-connection) impl)
+    (or (cdr (assoc impl +openai-compatible-impls+ :test #'string=))
+        "http://localhost:11434/v1")))
+
+(defmethod initialize-instance :after ((p openai-connection) &key)
   (let ((impl (oai-impl p)))
     (unless (slot-boundp p 'model)
       (setf (slot-value p 'model) (or (%env-for impl "MODEL") (%oai-default-model impl))))
     (unless (slot-boundp p 'base-url)
       (setf (slot-value p 'base-url)
-            (or (%env-for impl "BASE_URL")
-                (cdr (assoc impl +openai-compatible-impls+ :test #'string=))
-                "http://localhost:11434/v1")))
+            (or (%env-for impl "BASE_URL") (%default-base-url p impl))))
     (unless (slot-boundp p 'api-key)
       (setf (slot-value p 'api-key) (%env-for impl "API_KEY")))
     (setf (slot-value p 'extra-body)
@@ -1560,16 +1580,32 @@ PRAXEON/CONDITIONS:INVALID-PROVIDER-SETTING when the provider is made."))
   "Signal INVALID-PROVIDER-SETTING unless VALUE, a reasoning effort, is a string or NIL (#1373)."
   (unless (or (null value) (stringp value))
     (error 'praxeon/conditions:invalid-provider-setting
-           :setting (format nil ":REASONING-EFFORT or PRAXEON_~:@(~A~)_REASONING_EFFORT" impl)
+           :setting (format nil ":REASONING-EFFORT or PRAXEON_~A_REASONING_EFFORT" (%env-name impl))
            :reason (format nil "it is ~A, and must be a string such as \"low\""
                            (praxeon/conditions:value-shape value)))))
 
-(defmethod supports-extra-body-p ((p openai-compatible)) t)
+(defmethod supports-extra-body-p ((p openai-connection)) t)
+
+(defun %oai-headers (p)
+  "The headers of a request from P: JSON, and the key as a Bearer token when there is one."
+  (append '(("content-type" . "application/json"))
+          (when (oai-api-key p)
+            (list (cons "authorization" (format nil "Bearer ~A" (oai-api-key p)))))))
+
+(defun %oai-post (p url body label)
+  "POST BODY, a request body, as JSON to URL for P, and return the response parsed. A failed
+request signals PROVIDER-REQUEST-FAILED through %REQUEST-FAILURE with a report starting with
+LABEL; a STAY-LOCAL refusal is signalled as itself (#1293)."
+  (let ((response (handler-case (%post-json url (%oai-headers p) (jzon:stringify body)
+                                            :stay-local (provider-stay-local p))
+                    (http:stay-local-refused (e) (error e))
+                    (error (e) (error (%request-failure label e))))))
+    (jzon:parse response)))
 
 (defun %oai-chat-url (p)
   (concatenate 'string (oai-base-url p) "/chat/completions"))
 
-(defmethod provider-endpoint ((p openai-compatible))
+(defmethod provider-endpoint ((p openai-connection))
   (parse-endpoint (oai-base-url p)))
 
 (defun %oai-tool-choice-json (tool-choice)
@@ -1681,24 +1717,286 @@ through response_format (#680)."
                                               :temperature temperature
                                               :tool-choice tool-choice
                                               :response-format *oai-response-format*)))
-    (let* ((payload (jzon:stringify body))
-           (url (%oai-chat-url p))
-           (headers (append '(("content-type" . "application/json"))
-                            (when (oai-api-key p)
-                              (list (cons "authorization"
-                                          (format nil "Bearer ~A" (oai-api-key p)))))))
+    (let* ((url (%oai-chat-url p))
            (label (format nil "OpenAI-compatible request to ~A failed" url)))
       (if (%streaming-p p)
-          (%openai-stream body url headers label :stay-local (provider-stay-local p))
-          (let ((response (handler-case (%post-json url headers payload
-                                                    :stay-local (provider-stay-local p))
-                            ;; A STAY-LOCAL refusal is signalled as itself,
-                            ;; not as a provider failure (#1293).
-                            (http:stay-local-refused (e) (error e))
-                            (error (e) (error (%request-failure label e))))))
-            (%parse-openai (jzon:parse response)))))))
+          (%openai-stream body url (%oai-headers p) label :stay-local (provider-stay-local p))
+          (%parse-openai (%oai-post p url body label))))))
 
 (defmethod supports-streaming-p ((p openai-compatible)) t)
+
+;;; --------------------------------------------------------------------------
+;;; OpenAI's Responses API (#1373)
+;;;
+;;; POST /v1/responses. OpenAI's GPT-6 models refuse function tools on Chat Completions, and the
+;;; Responses API is the only way to use tools with them (a consuming app's measurement of
+;;; 2026-11-28, on #1373). The wire format is from OpenAI's API reference and its function-calling,
+;;; reasoning and structured-outputs guides on developers.openai.com, and, for the streaming
+;;; events, from the openai-python types; read 2026-11-28, and recorded on #1373.
+;;;
+;;; praxeon owns the history, so every request sends store: false and the whole conversation,
+;;; and previous_response_id is never used: it would keep the conversation on OpenAI's servers.
+;;; With store false, a reasoning model's reasoning items are returned with their
+;;; encrypted_content (include: ["reasoning.encrypted_content"]), and they have to be sent back,
+;;; in their positions, on the requests that follow within a tool loop. They travel on the tool
+;;; call they came before, as TOOL-CALL-PROVIDER-ITEMS, the way #1368 carries extra_content: the
+;;; raw output items, the reasoning items and the function_call item itself, sent back unchanged.
+;;; A reasoning item before a final text answer has no later tool call to travel on, and is not
+;;; sent back; OpenAI's reasoning guide says reasoning from earlier turns is not needed.
+;;; --------------------------------------------------------------------------
+(defclass openai-responses (openai-connection)
+  ((impl :initform "openai-responses"))
+  (:documentation "OpenAI's Responses API as a Praxeon provider (#1373). It shares OPENAI-CONNECTION
+with OPENAI-COMPATIBLE: its settings are read for the backend \"openai-responses\", that is
+PRAXEON_OPENAI_RESPONSES_{MODEL,API_KEY,BASE_URL,EXTRA_BODY,REASONING_EFFORT}, and PRAXEON_LLM_*
+when PRAXEON_LLM_IMPL is openai-responses. PRAXEON_OPENAI_* is not read: an app using both of
+OpenAI's APIs sets the key under both names. The base URL defaults to https://api.openai.com/v1.
+
+REASONING-EFFORT is sent as reasoning: {\"effort\": ...}, only when set, and not checked. Each
+request sends store: false and include: [\"reasoning.encrypted_content\"]. Structured output
+(COMPLETE-WITH-SCHEMA) is the Responses API's text.format with a JSON schema."))
+
+(defmethod %default-base-url ((p openai-responses) impl)
+  (declare (ignore impl))
+  "https://api.openai.com/v1")
+
+(defun %responses-url (p)
+  (concatenate 'string (oai-base-url p) "/responses"))
+
+(defparameter +responses-built-fields+
+  '("model" "input" "instructions" "max_output_tokens" "tools" "temperature" "tool_choice"
+    "store" "include" "reasoning" "text" "stream" "previous_response_id")
+  "The request fields RESPONSES-REQUEST-BODY builds, which extra fields may not name.
+previous_response_id is among them although it is never sent, so that :EXTRA-BODY cannot move the
+conversation onto OpenAI's servers.")
+
+(defvar *responses-text-format* nil
+  "The TOOL-SPEC whose schema the next OPENAI-RESPONSES request asks for as text.format, or NIL.
+Bound by COMPLETE-WITH-SCHEMA.")
+
+(defun %responses-tool-choice-json (tool-choice)
+  "The Responses API's tool_choice for a neutral TOOL-CHOICE, or NIL to send nothing (:AUTO): a
+bare \"none\", or {\"type\": \"function\", \"name\": ...} to force one call."
+  (cond
+    ((or (null tool-choice) (eq tool-choice :auto)) nil)
+    ((eq tool-choice :none) "none")
+    ((and (consp tool-choice) (eq (first tool-choice) :tool))
+     (let ((ht (make-hash-table :test #'equal)))
+       (setf (gethash "type" ht) "function"
+             (gethash "name" ht) (second tool-choice))
+       ht))
+    (t (error (%unknown-tool-choice tool-choice)))))
+
+(defun %responses-tool-spec (spec)
+  "A function tool as the Responses API takes it: flat, with no function wrapper. strict is not
+sent, as on the chat path."
+  (let ((ht (make-hash-table :test #'equal)))
+    (setf (gethash "type" ht) "function"
+          (gethash "name" ht) (tool-spec-name spec)
+          (gethash "description" ht) (tool-spec-description spec)
+          (gethash "parameters" ht) (or (tool-spec-schema spec) (%empty-object-schema)))
+    ht))
+
+(defun %responses-text-format-json (spec)
+  "{\"format\": {\"type\": \"json_schema\", \"name\": ..., \"schema\": ...}} for SPEC. strict is not
+sent: it would add OpenAI's strict-mode rules about the schema, and GENERATE-STRUCTURED validates
+the reply itself."
+  (let ((text (make-hash-table :test #'equal))
+        (format (make-hash-table :test #'equal)))
+    (setf (gethash "type" format) "json_schema"
+          (gethash "name" format) (tool-spec-name spec)
+          (gethash "schema" format) (or (tool-spec-schema spec) (%empty-object-schema)))
+    (when (plusp (length (tool-spec-description spec)))
+      (setf (gethash "description" format) (tool-spec-description spec)))
+    (setf (gethash "format" text) format)
+    text))
+
+(defun %responses-function-call (part)
+  "The function_call input item for PART, a neutral tool-use part that carries no provider items."
+  (let ((ht (make-hash-table :test #'equal)))
+    (setf (gethash "type" ht) "function_call"
+          (gethash "call_id" ht) (getf part :id)
+          (gethash "name" ht) (getf part :name)
+          (gethash "arguments" ht) (jzon:stringify (or (getf part :input)
+                                                       (make-hash-table :test #'equal))))
+    ht))
+
+(defun %responses-function-output (part)
+  "The function_call_output input item for PART, a neutral tool-result part. A failed call says so
+in its output, as on the chat path, because the item has no field for it."
+  (let ((ht (make-hash-table :test #'equal)))
+    (setf (gethash "type" ht) "function_call_output"
+          (gethash "call_id" ht) (getf part :tool-use-id)
+          (gethash "output" ht) (if (getf part :is-error)
+                                    (concatenate 'string "Error: " (getf part :content))
+                                    (getf part :content)))
+    ht))
+
+(defun %message->responses-items (m)
+  "The input items for one neutral message M. A string content is one message item. Otherwise the
+text parts make one message item, each tool-use part its provider items unchanged when it has
+them and else a function_call item, and each tool-result part a function_call_output item."
+  (let ((role (role m)) (content (content m)))
+    (if (stringp content)
+        (let ((ht (make-hash-table :test #'equal)))
+          (setf (gethash "role" ht) role (gethash "content" ht) content)
+          (list ht))
+        (let ((texts '()) (items '()))
+          (dolist (part content)
+            (ecase (getf part :type)
+              (:text (push (getf part :text) texts))
+              (:tool-use
+               (let ((carried (getf part :provider-items)))
+                 (if carried
+                     (dolist (item carried) (push item items))
+                     (push (%responses-function-call part) items))))
+              (:tool-result (push (%responses-function-output part) items))))
+          (append (when texts
+                    (let ((ht (make-hash-table :test #'equal)))
+                      (setf (gethash "role" ht) role
+                            (gethash "content" ht) (format nil "~{~A~}" (nreverse texts)))
+                      (list ht)))
+                  (nreverse items))))))
+
+(defun responses-request-body (p messages &key system tools (max-tokens *default-max-tokens*)
+                                              temperature tool-choice text-format)
+  "The body OPENAI-RESPONSES sends, as a hash-table, separate from the POST so a test can read
+it. TEXT-FORMAT, a TOOL-SPEC, asks for a reply in its schema through text.format."
+  (let ((body (make-hash-table :test #'equal)))
+    (setf (gethash "model" body) (oai-model p)
+          (gethash "input" body) (coerce (loop for m in messages
+                                               append (%message->responses-items m))
+                                         'vector)
+          (gethash "max_output_tokens" body) max-tokens
+          (gethash "store" body) nil
+          (gethash "include" body) (vector "reasoning.encrypted_content"))
+    (when (and system (plusp (length system)))
+      (setf (gethash "instructions" body) (%system-text system)))
+    (when tools
+      (setf (gethash "tools" body) (coerce (mapcar #'%responses-tool-spec tools) 'vector)))
+    (when temperature
+      (setf (gethash "temperature" body) temperature))
+    (a:when-let ((choice (%responses-tool-choice-json tool-choice)))
+      (setf (gethash "tool_choice" body) choice))
+    (a:when-let ((effort (oai-reasoning-effort p)))
+      (let ((reasoning (make-hash-table :test #'equal)))
+        (setf (gethash "effort" reasoning) effort
+              (gethash "reasoning" body) reasoning)))
+    (when text-format
+      (setf (gethash "text" body) (%responses-text-format-json text-format)))
+    (%add-extra-body body p +responses-built-fields+)))
+
+(defun %responses-stop-reason (parsed calls)
+  "The neutral stop reason of the Responses API response PARSED, which asked for CALLS."
+  (let ((status (gethash "status" parsed))
+        (details (gethash "incomplete_details" parsed)))
+    (cond ((equal status "incomplete")
+           (let ((reason (and (hash-table-p details) (gethash "reason" details))))
+             (cond ((equal reason "max_output_tokens") :max-tokens)
+                   ((equal reason "content_filter") :refusal)
+                   (t :other))))
+          (calls :tool-use)
+          ((equal status "completed") :end)
+          (t :other))))
+
+(defun %parse-responses (parsed)
+  "The neutral completion of PARSED, a Responses API response. The text is the output_text of the
+message items, in order. Each function_call item is a tool call, carrying as its provider items
+the reasoning items since the previous call and the function_call item itself, unchanged."
+  (let ((text (make-string-output-stream))
+        (calls '())
+        (pending '())
+        (refused nil))
+    (let ((output (gethash "output" parsed)))
+      (when (and (vectorp output) (not (stringp output)))
+        (loop for item across output
+              for type = (and (hash-table-p item) (gethash "type" item))
+              do (cond
+                   ((equal type "reasoning") (push item pending))
+                   ((equal type "message")
+                    (let ((content (gethash "content" item)))
+                      (when (vectorp content)
+                        (loop for c across content
+                              do (cond ((equal (gethash "type" c) "output_text")
+                                        (write-string (or (gethash "text" c) "") text))
+                                       ((equal (gethash "type" c) "refusal")
+                                        (setf refused t)))))))
+                   ((equal type "function_call")
+                    (push (make-tool-call
+                           :id (or (gethash "call_id" item) "")
+                           :name (or (gethash "name" item) "")
+                           :arguments (%parse-json-args (gethash "arguments" item))
+                           :provider-items (reverse (cons item pending)))
+                          calls)
+                    (setf pending '()))))))
+    (let* ((usage (gethash "usage" parsed))
+           (details (and (hash-table-p usage) (gethash "input_tokens_details" usage)))
+           (calls (nreverse calls)))
+      (make-completion :text (get-output-stream-string text)
+                       :tool-calls calls
+                       :stop-reason (if refused :refusal (%responses-stop-reason parsed calls))
+                       :input-tokens (and (hash-table-p usage) (gethash "input_tokens" usage))
+                       :output-tokens (and (hash-table-p usage) (gethash "output_tokens" usage))
+                       :cache-read-tokens (and (hash-table-p details) (gethash "cached_tokens" details))
+                       :cache-write-tokens nil))))
+
+(defun %responses-stream (p body url label)
+  "COMPLETE for P with BODY sent as a stream. The events are typed by their data's type field,
+so a stream with or without event: lines reads the same, and a data: [DONE] line is skipped.
+Text deltas go to *ON-TEXT*. The response comes whole in response.completed, or
+response.incomplete, and is parsed as an unstreamed one is. A response.failed or an error event
+signals PROVIDER-REQUEST-FAILED; a stream that ends without response.completed or
+response.incomplete was cut off, and signals too, as on the chat path."
+  (setf (gethash "stream" body) t)
+  (let ((tally (%make-tally))
+        (final nil))
+    (%stream-events
+     url (%oai-headers p) (jzon:stringify body) label tally (provider-stay-local p)
+     (lambda (data event)
+       (declare (ignore event))
+       (unless (equal data "[DONE]")
+         (let* ((ev (%event-json label data))
+                (type (and (hash-table-p ev) (gethash "type" ev))))
+           (cond
+             ((equal type "response.output_text.delta") (%take-text tally (gethash "delta" ev)))
+             ((equal type "response.function_call_arguments.delta")
+              (%count-output tally (gethash "delta" ev)))
+             ((member type '("response.completed" "response.incomplete") :test #'equal)
+              (setf final (gethash "response" ev)))
+             ((equal type "response.failed")
+              (let* ((response (gethash "response" ev))
+                     (err (and (hash-table-p response) (gethash "error" response))))
+                (error (%error-event label (if (hash-table-p err)
+                                               (let ((wrapped (make-hash-table :test #'equal)))
+                                                 (setf (gethash "error" wrapped) err)
+                                                 (jzon:stringify wrapped))
+                                               data)))))
+             ((equal type "error") (error (%error-event label data))))))))
+    (unless (hash-table-p final) (error (%ended-early label tally)))
+    (%parse-responses final)))
+
+(defmethod complete ((p openai-responses) messages
+                     &key system tools (max-tokens *default-max-tokens*) temperature tool-choice)
+  (check-tool-choice p tool-choice)
+  (let* ((body (responses-request-body p messages :system system :tools tools
+                                                  :max-tokens max-tokens :temperature temperature
+                                                  :tool-choice tool-choice
+                                                  :text-format *responses-text-format*))
+         (url (%responses-url p))
+         (label (format nil "OpenAI Responses request to ~A failed" url)))
+    (if (%streaming-p p)
+        (%responses-stream p body url label)
+        (%parse-responses (%oai-post p url body label)))))
+
+(defmethod supports-streaming-p ((p openai-responses)) t)
+(defmethod supports-tool-choice-p ((p openai-responses)) t)
+(defmethod supports-response-format-p ((p openai-responses)) t)
+
+(defmethod complete-with-schema ((p openai-responses) messages spec
+                                 &key system (max-tokens *default-max-tokens*) temperature)
+  "COMPLETE with SPEC's schema sent as text.format and no tools; the reply's text is the object."
+  (let ((*responses-text-format* spec))
+    (complete p messages :system system :max-tokens max-tokens :temperature temperature)))
 
 (defun %openai-stream (body url headers label &key stay-local)
   "COMPLETE for an OpenAI-compatible server with BODY sent as a stream (#984). Each chunk's
@@ -1973,6 +2271,12 @@ string does not make an empty model name or key."
   "The lowercased name of the backend PRAXEON_LLM_IMPL selects, \"anthropic\" when unset."
   (string-downcase (or (%getenv "PRAXEON_LLM_IMPL") "anthropic")))
 
+(defun %env-name (impl)
+  "IMPL, a backend's name, as it appears in a PRAXEON_<IMPL>_ variable: upper case, with each hyphen
+an underscore, because a shell variable cannot contain a hyphen. \"openai-responses\" becomes
+OPENAI_RESPONSES (#1373); the names without a hyphen are as before."
+  (substitute #\_ #\- (string-upcase impl)))
+
 (defun %env-for (impl suffix)
   "The chat setting SUFFIX for backend IMPL, most specific first (#290):
 PRAXEON_<ROLE>_<SUFFIX> when a role is being resolved, then PRAXEON_<IMPL>_<SUFFIX>, then
@@ -1980,7 +2284,7 @@ the shared PRAXEON_LLM_<SUFFIX>. The shared level applies only when IMPL is the 
 PRAXEON_LLM_IMPL names, because the shared settings were configured for that backend."
   (or (and *provider-role*
            (%getenv (format nil "PRAXEON_~:@(~A~)_~A" *provider-role* suffix)))
-      (%getenv (format nil "PRAXEON_~:@(~A~)_~A" impl suffix))
+      (%getenv (format nil "PRAXEON_~A_~A" (%env-name impl) suffix))
       (and (string-equal impl (%shared-impl))
            (%getenv (format nil "PRAXEON_LLM_~A" suffix)))))
 
@@ -2003,7 +2307,7 @@ For the shared backend a missing key is left to the request, as before."
                  :variables (append
                              (and *provider-role*
                                   (list (format nil "PRAXEON_~:@(~A~)_API_KEY" *provider-role*)))
-                             (list (format nil "PRAXEON_~:@(~A~)_API_KEY" impl)))))))
+                             (list (format nil "PRAXEON_~A_API_KEY" (%env-name impl))))))))
 
 (defun make-openai-from-env (impl &optional default-base-url key-required)
   "An OPENAI-COMPATIBLE provider configured for IMPL (a name like \"openrouter\").
@@ -2084,6 +2388,11 @@ API_KEY}, and the shared PRAXEON_LLM_* when anthropic is the shared backend."
 ;; required. Its default model is muse-wonder-1.0, and it accepts no forced tool choice.
 (register-provider-impl "meta"
                         (lambda () (make-openai-from-env "meta" "https://api.meta.ai/v1" t)))
+;; OpenAI's Responses API (#1373). Its own settings, PRAXEON_OPENAI_RESPONSES_*, and a key is
+;; required, as for any hosted backend.
+(register-provider-impl "openai-responses"
+                        (lambda () (make-instance 'openai-responses
+                                                  :api-key (%required-key "openai-responses"))))
 
 ;;; --------------------------------------------------------------------------
 ;;; Introspection (provider-neutral)
@@ -2093,4 +2402,4 @@ API_KEY}, and the shared PRAXEON_LLM_* when anthropic is the shared backend."
 if it does not advertise one."))
 (defmethod model-of ((p provider)) nil)   ; graceful fallback for any provider
 (defmethod model-of ((p anthropic)) (anthropic-model p))
-(defmethod model-of ((p openai-compatible)) (oai-model p))
+(defmethod model-of ((p openai-connection)) (oai-model p))

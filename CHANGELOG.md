@@ -14,6 +14,23 @@ its tag.
 
 ### An app may have to act
 
+- **praxeon/llm: a provider for OpenAI's Responses API, `openai-responses`** (part of #1373).
+  OpenAI's GPT-6 models refuse function tools on Chat Completions, so `openai-compatible` cannot
+  run an agent with tools on them. A consuming app measured this on 2026-11-28; praxeon did not.
+  - The new class `praxeon/llm:openai-responses` is selected with `PRAXEON_LLM_IMPL=openai-responses`.
+  - Its settings are `PRAXEON_OPENAI_RESPONSES_{API_KEY,MODEL,BASE_URL,EXTRA_BODY,REASONING_EFFORT}`,
+    and the key is required. `PRAXEON_OPENAI_*` is not read.
+  - It supports tool calls, tool choice, streaming, usage, structured output through `text.format`,
+    and `provider-request-failed` with the body.
+  - It sends `store: false` and never `previous_response_id`.
+  - It returns reasoning items with each tool call as `tool-call-provider-items`, kept on the
+    tool-use part as `:provider-items` (`tool-use-part` takes it as an optional fifth argument), and
+    sends them back unchanged. An app that stores an agent's history and reads it back has to keep
+    `:provider-items`.
+  - `openai-compatible` and `openai-responses` now share a base class, `openai-connection`. Nothing
+    changes for an app using `openai-compatible`.
+  - A backend name with a hyphen maps to an underscore in its `PRAXEON_<IMPL>_` variables.
+
 - **praxeon/llm: tool calls to Gemini's OpenAI-compatible endpoint keep their thought signature**
   (#1368). An agent with tools, using `llm:openai-compatible` with `:impl "openai"` against
   `https://generativelanguage.googleapis.com/v1beta/openai`, failed with HTTP 400 on the step after
