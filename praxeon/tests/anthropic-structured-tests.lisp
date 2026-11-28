@@ -180,6 +180,30 @@ properties.")
                                                      :schema (jzon:parse "{\"type\":\"object\",\"properties\":{\"m\":{\"type\":\"object\"}}}")))))
     (is (null (car seen)) "refused before a request was sent")))
 
+(test a-schema-under-a-keyword-the-copy-does-not-walk-is-refused-by-name
+  "prefixItems, if/then/else, dependentSchemas, contains and the like hold subschemas the copy does
+not visit, so a maxLength inside one would reach Anthropic unchanged. Each is refused, named, before
+anything is sent."
+  (flet ((problem (text) (llm:response-format-schema-problem
+                          (make-instance 'llm:anthropic :api-key "k" :model "claude-opus-5-5")
+                          (jzon:parse text))))
+    (dolist (case '(("prefixItems" . "{\"type\":\"object\",\"properties\":{\"pair\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\",\"maxLength\":3}]}}}")
+                    ("if" . "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"if\":{\"properties\":{\"a\":{\"const\":\"x\"}}},\"then\":{\"required\":[\"a\"]}}")
+                    ("dependentSchemas" . "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"dependentSchemas\":{\"a\":{\"required\":[\"a\"]}}}")
+                    ("contains" . "{\"type\":\"object\",\"properties\":{\"xs\":{\"type\":\"array\",\"contains\":{\"type\":\"string\"}}}}")))
+      (let ((found (problem (cdr case))))
+        (is (and found (search (car case) found)) "~A is refused by name: ~S" (car case) found))))
+  (multiple-value-bind (handler seen) (%provider-server +anthropic-json-reply+ '())
+    (aion/test-http:with-server (s handler)
+      (signals llm:unsendable-schema
+        (llm:generate-structured (%anthropic-model-at s "claude-opus-5-5") (list (llm:msg "user" "hi"))
+                                 ;; With a validator, so CHECK-SCHEMA-ENFORCEABLE lets it through
+                                 ;; and the refusal tested is Anthropic's.
+                                 (llm:make-tool-spec :name "pair" :description "pair"
+                                                     :schema (jzon:parse "{\"type\":\"object\",\"properties\":{\"pair\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}]}}}")
+                                                     :validators (list (constantly nil))))))
+    (is (null (car seen)) "refused before a request was sent")))
+
 (test praxeon-s-own-structured-schemas-are-accepted
   "The specs praxeon itself sends through GENERATE-STRUCTURED: memory condensing, the support check
 and the reflector. The claude-code hook's is tested in its own suite."

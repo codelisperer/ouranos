@@ -1027,10 +1027,21 @@ properties, $defs and definitions, items, and anyOf and allOf."
         (loop for sub across subs for i from 0
               when (hash-table-p sub) do (funcall fn sub (format nil "~A[~D]" key i)))))))
 
+(defparameter +anthropic-unwalked-schema-keys+
+  '("prefixItems" "additionalItems" "contains" "if" "then" "else" "dependentSchemas"
+    "dependencies" "propertyNames" "unevaluatedProperties" "unevaluatedItems")
+  "Keywords that hold subschemas %MAP-SUBSCHEMAS does not walk. A schema under one of them would
+reach Anthropic without being checked or transformed, so a maxLength in it would come back as a
+400; a schema that uses one is refused instead. None of praxeon's own schemas does (#1370).")
+
 (defun %anthropic-schema-node-problem (node path)
   "Why NODE, at PATH in a schema, cannot be sent to Anthropic, or NIL."
   (multiple-value-bind (additional present) (gethash "additionalProperties" node)
     (cond
+      ((find-if (lambda (key) (nth-value 1 (gethash key node))) +anthropic-unwalked-schema-keys+)
+       (format nil "~A uses ~A, which praxeon does not prepare for Anthropic's structured outputs"
+               path (find-if (lambda (key) (nth-value 1 (gethash key node)))
+                             +anthropic-unwalked-schema-keys+)))
       ((nth-value 1 (gethash "oneOf" node))
        (format nil "~A uses oneOf, which Anthropic's structured outputs refuse (anyOf is accepted)" path))
       ((nth-value 1 (gethash "not" node))
