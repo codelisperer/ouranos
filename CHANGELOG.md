@@ -29,7 +29,11 @@ its tag.
     `:provider-items`.
   - `openai-compatible` and `openai-responses` now share a base class, `openai-connection`. Nothing
     changes for an app using `openai-compatible`.
-  - A backend name with a hyphen maps to an underscore in its `PRAXEON_<IMPL>_` variables.
+  - A backend name with a hyphen maps to an underscore in its `PRAXEON_<IMPL>_` variables. No
+    other backend's name has a hyphen (`anthropic`, `meta`, `ollama`, `openai`, `openrouter`), so
+    no existing variable name changes.
+  - `generate-structured` forces a tool call on `openai-responses`, as on `openai-compatible`.
+    Whether the GPT-6 models accept a forced function on the Responses API has not been checked.
 
 - **praxeon/llm: tool calls to Gemini's OpenAI-compatible endpoint keep their thought signature**
   (#1368). An agent with tools, using `llm:openai-compatible` with `:impl "openai"` against

@@ -706,8 +706,10 @@ as `openai-compatible` (`:model`, `:api-key`, `:base-url`, `:extra-body`, `:reas
 - **Tools and tool choice** work as on the chat path, as do streaming and the usage counts. A
   refused request signals `provider-request-failed` with the body on the condition. A stream that
   ends without its `response.completed` event signals too.
-- **Structured output:** `complete-with-schema` sends the schema as `text.format`.
-  `generate-structured` forces a tool call, as it does on every provider that can force one.
+- **Structured output:** `generate-structured` forces a tool call, as on `openai-compatible`,
+  and `complete-with-schema` sends the schema as `text.format`. Nobody has checked whether the
+  GPT-6 models accept a forced function on the Responses API. If they refuse it, the failure is an
+  HTTP 400 on the first structured call.
 
 The wire format comes from OpenAI's API reference and guides, read on 2026-11-28. No request was
 sent to OpenAI to check it. Two things are assumed, because the documentation read did not show
