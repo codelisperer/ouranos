@@ -1254,7 +1254,9 @@ PRAXEON_LLM_IMPL names one this class serves, otherwise \"openai\"."
    (api-key :initarg :api-key :reader oai-api-key)
    (stay-local :initarg :stay-local :initform nil :reader provider-stay-local)
    ;; #1172: a JSON string or a hash-table when given, an EQUAL hash-table or NIL once made.
-   (extra-body :initarg :extra-body :reader provider-extra-body))
+   (extra-body :initarg :extra-body :reader provider-extra-body)
+   ;; #1373: a string or NIL.
+   (reasoning-effort :initarg :reasoning-effort :reader oai-reasoning-effort))
   (:documentation "Any OpenAI-compatible chat endpoint as a Praxeon provider.
 BASE-URL selects the target (Ollama http://localhost:11434/v1, OpenRouter
 https://openrouter.ai/api/v1, ...); API-KEY is sent as a Bearer token when set
@@ -1269,7 +1271,14 @@ the shared PRAXEON_LLM_* settings and OpenRouter's URL, as it did before #291.
 EXTRA-BODY is fields added to every request body, a string of JSON or a hash-table (#1172). When
 not passed it is read from PRAXEON_<IMPL>_EXTRA_BODY as %ENV-FOR reads a setting, so for
 OpenRouter, PRAXEON_OPENROUTER_EXTRA_BODY='{\"provider\": {\"data_collection\": \"deny\"}}'
-routes every request only to providers that do not collect data. See *EXTRA-BODY*."))
+routes every request only to providers that do not collect data. See *EXTRA-BODY*.
+
+REASONING-EFFORT, a string, is sent as reasoning_effort, and only when set, so a request without
+it is the request sent before #1373. When not passed it is read from
+PRAXEON_<IMPL>_REASONING_EFFORT as %ENV-FOR reads a setting. praxeon does not check the value:
+the values a model accepts differ per model (OpenAI's gpt-5.6-sol takes \"none\", which its
+gpt-6.2-sol refuses), and the service's 400 says which. A value that is not a string signals
+PRAXEON/CONDITIONS:INVALID-PROVIDER-SETTING when the provider is made."))
 
 (defmethod initialize-instance :after ((p openai-compatible) &key)
   (let ((impl (oai-impl p)))
@@ -1286,7 +1295,18 @@ routes every request only to providers that do not collect data. See *EXTRA-BODY
           (%extra-body-table (if (slot-boundp p 'extra-body)
                                  (slot-value p 'extra-body)
                                  (%env-for impl "EXTRA_BODY"))
-                             (%extra-body-source impl)))))
+                             (%extra-body-source impl)))
+    (unless (slot-boundp p 'reasoning-effort)
+      (setf (slot-value p 'reasoning-effort) (%env-for impl "REASONING_EFFORT")))
+    (%check-reasoning-effort (slot-value p 'reasoning-effort) impl)))
+
+(defun %check-reasoning-effort (value impl)
+  "Signal INVALID-PROVIDER-SETTING unless VALUE, a reasoning effort, is a string or NIL (#1373)."
+  (unless (or (null value) (stringp value))
+    (error 'praxeon/conditions:invalid-provider-setting
+           :setting (format nil ":REASONING-EFFORT or PRAXEON_~:@(~A~)_REASONING_EFFORT" impl)
+           :reason (format nil "it is ~A, and must be a string such as \"low\""
+                           (praxeon/conditions:value-shape value)))))
 
 (defmethod supports-extra-body-p ((p openai-compatible)) t)
 
@@ -1339,7 +1359,7 @@ true would add rules of its own about the schema (https://dev.meta.ai/docs/struc
 
 (defparameter +openai-built-fields+
   '("model" "max_tokens" "messages" "tools" "temperature" "tool_choice" "response_format"
-    "stream" "stream_options")
+    "stream" "stream_options" "reasoning_effort")
   "The request fields OPENAI-REQUEST-BODY and the streaming path build, which extra fields may not
 name (#1172).")
 
@@ -1362,6 +1382,9 @@ through response_format (#680)."
       (when choice (setf (gethash "tool_choice" body) choice)))
     (when response-format
       (setf (gethash "response_format" body) (%oai-response-format-json response-format)))
+    ;; Only when set, so a request without it is byte-identical to the one sent before #1373.
+    (a:when-let ((effort (oai-reasoning-effort p)))
+      (setf (gethash "reasoning_effort" body) effort))
     (%add-extra-body body p +openai-built-fields+)))
 
 (defmethod supports-tool-choice-p ((p openai-compatible))
@@ -1734,7 +1757,8 @@ usually needs none."
                                "http://localhost:11434/v1")
                  :api-key (if key-required
                               (%required-key impl)
-                              (%env-for impl "API_KEY"))))
+                              (%env-for impl "API_KEY"))
+                 :reasoning-effort (%env-for impl "REASONING_EFFORT")))
 
 ;;; --------------------------------------------------------------------------
 ;;; Provider selection from the environment

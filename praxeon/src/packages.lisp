@@ -68,6 +68,7 @@
    #:tool-choice-unsupported #:tool-choice-unsupported-provider
    #:tool-choice-unsupported-requested
    #:invalid-extra-body #:invalid-extra-body-source #:invalid-extra-body-reason
+   #:invalid-provider-setting #:invalid-provider-setting-setting #:invalid-provider-setting-reason
    #:extra-body-unsupported #:extra-body-unsupported-provider #:extra-body-unsupported-fields
    #:missing-provenance #:missing-provenance-operation #:missing-provenance-subject
    #:embedding-dimension-mismatch #:embedding-dimension-mismatch-provider
