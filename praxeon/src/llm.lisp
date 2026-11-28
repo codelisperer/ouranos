@@ -112,10 +112,15 @@ prefix -- see `cache-boundary-p' and the commentary below."
   "True when PART marks the end of a cacheable prefix (pre-publication issue 401)."
   (and (getf part :cache) t))
 
-(defun tool-use-part (id name input)
+(defun tool-use-part (id name input &optional extra-content)
   "A neutral part recording that the assistant invoked NAME (call id ID) with
-INPUT, the structured arguments."
-  (list :type :tool-use :id id :name name :input input))
+INPUT, the structured arguments. EXTRA-CONTENT, when given, is the call's extra_content as the
+server sent it (TOOL-CALL-EXTRA-CONTENT), kept as :EXTRA-CONTENT so the OpenAI-compatible
+adapter can send it back (#1368). An app that stores a history and reads it back must keep that
+key, or the next request to such a server goes without it."
+  (if extra-content
+      (list :type :tool-use :id id :name name :input input :extra-content extra-content)
+      (list :type :tool-use :id id :name name :input input)))
 
 (defun tool-result-part (tool-use-id content &optional is-error)
   "A neutral part carrying the RESULT of the call TOOL-USE-ID back to the model.
@@ -149,10 +154,14 @@ value (a jzon-serializable hash-table, or NIL) describing its arguments."
 
 (defstruct (tool-call (:constructor make-tool-call))
   "A tool invocation the model requested: a call ID, the tool NAME, and the
-parsed ARGUMENTS."
+parsed ARGUMENTS. EXTRA-CONTENT is the call's extra_content object, as parsed JSON, when an
+OpenAI-compatible server sent one, and NIL otherwise. praxeon does not read it; it is sent back
+unchanged with the call on every later request, because a server can require that. Google's
+endpoint puts the model's thought signature there and answers 400 to a call without it (#1368)."
   (id "" :type string)
   (name "" :type string)
-  (arguments nil))
+  (arguments nil)
+  (extra-content nil))
 
 (defstruct (completion (:constructor make-completion))
   "The neutral result of a completion: any TEXT the model emitted, the
@@ -564,13 +573,21 @@ line logs, gives VALUE's kind and length; a forced tool's name can come from a p
 (defun %provider-error-fields (body)
   "The error type and code in BODY, a service's error JSON, as two values, each NIL when absent.
 Anthropic sends {\"type\":\"error\",\"error\":{\"type\":..,\"message\":..}}, with no code;
-OpenAI-compatible servers send {\"error\":{\"type\":..,\"code\":..,\"message\":..}}. A body
-that is not JSON, or not of either shape, gives NIL and NIL."
+OpenAI-compatible servers send {\"error\":{\"type\":..,\"code\":..,\"message\":..}}.
+Google's OpenAI-compatible endpoint sends a one-element array,
+[{\"error\":{\"code\":400,\"message\":..,\"status\":\"INVALID_ARGUMENT\"}}], with no type;
+there the status is taken as the type (#1368; the shape was read from the endpoint's own 400 on
+2026-11-28). A body that is not JSON, or not of these shapes, gives NIL and NIL. The message is
+never read: it can quote the request, and these two values are logged (#719)."
   (let* ((parsed (and (stringp body)
                       (handler-case (jzon:parse body) (error () nil))))
-         (err (and (hash-table-p parsed) (gethash "error" parsed))))
+         (envelope (if (and (vectorp parsed) (not (stringp parsed)) (= 1 (length parsed)))
+                       (aref parsed 0)
+                       parsed))
+         (err (and (hash-table-p envelope) (gethash "error" envelope))))
     (if (hash-table-p err)
-        (values (%short-string (gethash "type" err)) (%short-string (gethash "code" err)))
+        (values (%short-string (or (gethash "type" err) (gethash "status" err)))
+                (%short-string (gethash "code" err)))
         (values nil nil))))
 
 (defun %request-failure (label e)
@@ -580,7 +597,17 @@ Reads AION/HTTP-CLIENT:HTTP-ERROR rather than decoding dexador conditions direct
 issue 202). The response body goes on the condition, where an app reads the service's
 explanation of a 400. The detail, which the report prints and praxeon/llm logs, has the status,
 the error type and code, and the body's length, never the body (#719): docs/logging.md keeps
-payloads out of log lines, and a response body can repeat the request."
+payloads out of log lines, and a response body can repeat the request. The service's own message
+is left out of the detail for the same reason, since it can quote the request (#1368).
+
+An app reads the explanation from the condition, as PROVIDER-REQUEST-FAILED-BODY:
+
+  (handler-case (llm:complete provider messages)
+    (praxeon/conditions:provider-request-failed (c)
+      (let ((body (praxeon/conditions:provider-request-failed-body c)))
+        ;; BODY is the response text, or NIL when no response came. Show it to the
+        ;; developer; do not log it.
+        ...)))"
   (if (and (typep e 'http:http-error) (http:http-error-status e))
       (let ((status (http:http-error-status e))
             (body (http:http-error-body e)))
@@ -1438,7 +1465,7 @@ servers close the connection after it; the usage chunk may then be missing."
           (gethash "stream" body) t
           (gethash "stream_options" body) options))
   (let ((tally (%make-tally))
-        (calls '())                     ; (index id name arguments-stream)
+        (calls '())                     ; (index id name arguments-stream extra-content)
         (finish nil)
         (done nil)
         (usage nil))
@@ -1463,10 +1490,13 @@ servers close the connection after it; the usage chunk may then be missing."
                          for index = (or (gethash "index" tc) 0)
                          for fn = (gethash "function" tc)
                          for call = (or (find index calls :key #'first)
-                                        (let ((new (list index nil nil (make-string-output-stream))))
+                                        (let ((new (list index nil nil (make-string-output-stream) nil)))
                                           (push new calls)
                                           new))
                          do (a:when-let ((id (gethash "id" tc))) (setf (second call) id))
+                            ;; Kept as sent, from whichever piece of the call carries it (#1368).
+                            (a:when-let ((extra (gethash "extra_content" tc)))
+                              (setf (fifth call) extra))
                             (when (hash-table-p fn)
                               (a:when-let ((name (gethash "name" fn)))
                                 (setf (third call) name)
@@ -1492,13 +1522,14 @@ servers close the connection after it; the usage chunk may then be missing."
       (setf (gethash "content" message) (get-output-stream-string (%tally-text tally)))
       (when calls
         (setf (gethash "tool_calls" message)
-              (coerce (loop for (nil id name args) in (sort (copy-list calls) #'< :key #'first)
+              (coerce (loop for (nil id name args extra) in (sort (copy-list calls) #'< :key #'first)
                             collect (let ((tc (make-hash-table :test #'equal))
                                           (fn (make-hash-table :test #'equal)))
                                       (setf (gethash "name" fn) name
                                             (gethash "arguments" fn) (get-output-stream-string args)
                                             (gethash "id" tc) id
                                             (gethash "function" tc) fn)
+                                      (when extra (setf (gethash "extra_content" tc) extra))
                                       tc))
                       'vector)))
       (setf (gethash "message" choice) message
@@ -1524,8 +1555,9 @@ block into it would put vendor shapes in front of a model that did not ask for t
     (setf (gethash "role" ht) role (gethash "content" ht) content)
     ht))
 
-(defun %oai-tool-call (id name input)
-  "An assistant tool_calls entry. OpenAI carries arguments as a JSON *string*."
+(defun %oai-tool-call (id name input &optional extra-content)
+  "An assistant tool_calls entry. OpenAI carries arguments as a JSON *string*. EXTRA-CONTENT,
+the extra_content the server sent with the call, goes back as it came (#1368)."
   (let ((ht (make-hash-table :test #'equal))
         (fn (make-hash-table :test #'equal)))
     (setf (gethash "name" fn) name
@@ -1534,6 +1566,7 @@ block into it would put vendor shapes in front of a model that did not ask for t
     (setf (gethash "id" ht) id
           (gethash "type" ht) "function"
           (gethash "function" ht) fn)
+    (when extra-content (setf (gethash "extra_content" ht) extra-content))
     ht))
 
 (defun %oai-tool-result (tool-call-id content &optional is-error)
@@ -1558,7 +1591,7 @@ expand into one role:\"tool\" message each)."
               (:text (push (getf part :text) texts))
               (:tool-use
                (push (%oai-tool-call (getf part :id) (getf part :name)
-                                     (getf part :input))
+                                     (getf part :input) (getf part :extra-content))
                      tool-calls))
               (:tool-result
                (push (%oai-tool-result (getf part :tool-use-id)
@@ -1633,7 +1666,8 @@ nothing, where an Anthropic reply cut off the same way signals."
                (push (make-tool-call
                       :id (or (gethash "id" tc) "")
                       :name (gethash "name" fn)
-                      :arguments (%parse-json-args (gethash "arguments" fn)))
+                      :arguments (%parse-json-args (gethash "arguments" fn))
+                      :extra-content (gethash "extra_content" tc))
                      calls)))
            tool-calls))
     (let ((usage (gethash "usage" parsed)))
