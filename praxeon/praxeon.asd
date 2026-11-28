@@ -450,7 +450,10 @@
                              (:file "extra-content-tests")
                              ;; #1373: openai-compatible's :reasoning-effort, after stream-tests,
                              ;; whose stub server and replies it uses
-                             (:file "reasoning-effort-tests"))))
+                             (:file "reasoning-effort-tests")
+                             ;; #1370: structured output on Anthropic models that refuse a
+                             ;; forced tool choice, after stream-tests, whose stub server it uses
+                             (:file "anthropic-structured-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 

@@ -90,6 +90,29 @@ Notes:
   as the tool-call path. On `meta`, a recursive schema is refused with
   `praxeon/llm:unsendable-schema` before anything is sent, because Meta returns HTTP 400 for one. Its models reason before they
   answer, and the reasoning counts against `max_tokens`.
+- On `anthropic`, Claude Opus 5.5, Claude Sonnet 5.5, Claude Fable 5.1 and 5.2 and Claude Mythos
+  5.1 and 5.2 refuse a forced tool choice with HTTP 400, as Anthropic documents (#1370). For
+  these models, the ids in `praxeon/llm::+anthropic-no-forced-tool-choice-models+`, matched by
+  prefix:
+  - `supports-tool-choice-p` is false, so a forced choice passed to `complete` signals
+    `praxeon/conditions:tool-choice-unsupported` before anything is sent.
+  - `honours-tool-choice-none-p` stays true, because `:none` is still accepted.
+  - `generate-structured` sends the spec's schema as `output_config.format`, Anthropic's
+    structured outputs, and reads the JSON object in the reply's text. Validation, conditions
+    and restarts are the same as on the tool-call path.
+  - Anthropic refuses some schema keywords there, so the schema sent is a copy:
+    `minimum`, `maximum`, `multipleOf`, `minLength`, `maxLength`, `maxItems`, `uniqueItems` and
+    a `minItems` above 1 are moved into the field's description, and an object with
+    `properties` gets `additionalProperties: false`. The spec's own validators still check
+    those constraints, as on the tool-call path, where Anthropic does not enforce them either.
+  - A schema that cannot be sent that way is refused with `praxeon/llm:unsendable-schema`
+    before anything is sent: a recursive one, `oneOf`, `not`, a `$ref` outside the schema, an
+    object with no `properties` or with `patternProperties`, or `additionalProperties` other
+    than false.
+
+  Older models, such as Claude Sonnet 5 and Claude Opus 5, keep the forced tool call.
+  An `output_config` the app sends through `:extra-body`, such as `effort`, is kept, and the
+  format is added to it.
 - Every var can be **shared** (`PRAXEON_LLM_MODEL`, `PRAXEON_LLM_API_KEY`, …) or
   **per-provider** (`PRAXEON_<IMPL>_MODEL`, `PRAXEON_<IMPL>_API_KEY`, …). The
   per-provider form wins, so you can keep several providers configured and switch
