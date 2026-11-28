@@ -14,6 +14,21 @@ its tag.
 
 ### An app may have to act
 
+- **praxeon/llm: tool calls to Gemini's OpenAI-compatible endpoint keep their thought signature**
+  (#1368). An agent with tools, using `llm:openai-compatible` with `:impl "openai"` against
+  `https://generativelanguage.googleapis.com/v1beta/openai`, failed with HTTP 400 on the step after
+  its first tool call, because praxeon dropped each tool call's `extra_content`, where Google puts
+  `google.thought_signature`. A tool call's `extra_content` is now kept as
+  `praxeon/llm:tool-call-extra-content`, and on the history's tool-use part as `:extra-content`
+  (`praxeon/llm:tool-use-part` takes it as an optional fourth argument). It is sent back unchanged
+  with that call on every later request, with and without streaming. An app that stores an agent's
+  history and reads it back has to keep `:extra-content`; an app that switched to another provider
+  because of this failure can switch back. Also, `provider-request-failed` now reads the error
+  type and code from Google's error body, a one-element array, taking `status` as the type, so
+  such a failure is logged as `HTTP 400, INVALID_ARGUMENT, code 400` rather than by the body's
+  length alone. The service's message stays off the log line; the praxeon user guide shows how to
+  read it from `provider-request-failed-body`.
+
 - **hyperion/desktop: `run-app` places the window and honours `:placement-file` on Linux**
   (#485). Before, Linux left the window where the window manager put it and ignored
   `:placement-file`. hyperion-view now opens the window centred in its monitor's work area,

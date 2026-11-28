@@ -202,7 +202,7 @@
    #:tool-spec #:make-tool-spec #:tool-spec-validators
    #:tool-spec-name #:tool-spec-description #:tool-spec-schema #:tool-spec-cache
    #:tool-call #:make-tool-call
-   #:tool-call-id #:tool-call-name #:tool-call-arguments
+   #:tool-call-id #:tool-call-name #:tool-call-arguments #:tool-call-extra-content
    #:completion #:make-completion
    #:completion-text #:completion-tool-calls #:completion-stop-reason
    #:completion-input-tokens #:completion-output-tokens

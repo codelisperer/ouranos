@@ -600,6 +600,39 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
   does, with `praxeon/conditions:provider-request-failed`, whose status, error code and body say
   why. praxeon has no separate condition for that case.
 
+### When a provider refuses a request (`provider-request-failed-body`)
+
+A request the service refuses, such as a 400, signals `praxeon/conditions:provider-request-failed`.
+Its report, which praxeon also logs, gives the HTTP status, the service's error type and code, and
+the length of the response body, for example `HTTP 400, INVALID_ARGUMENT, code 400, a response
+body of 132 characters`. It never includes the body or the service's message, because either can
+quote the request, and the request can hold the conversation (#719). The service's explanation is
+on the condition, as `provider-request-failed-body`:
+
+```lisp
+(handler-case (praxeon/llm:complete provider messages)
+  (praxeon/conditions:provider-request-failed (c)
+    (format *error-output* "~&The provider refused the request: ~A~%"
+            (praxeon/conditions:provider-request-failed-body c))))
+```
+
+The body is the response text as the service sent it, or NIL when no response came, as when the
+connection failed. Show it to a developer; do not write it to a log. The error type and code are
+also on the condition, as `provider-request-failed-error-type` and
+`provider-request-failed-error-code`. They are read from Anthropic's and OpenAI's error objects,
+and from the array that Google's OpenAI-compatible endpoint sends, where the type is Google's
+`status`, such as `INVALID_ARGUMENT`.
+
+### Tool calls that carry `extra_content` (Gemini)
+
+Google's OpenAI-compatible endpoint (`:impl "openai"` with
+`https://generativelanguage.googleapis.com/v1beta/openai` as the base URL) puts the model's thought
+signature in each tool call's `extra_content`. It answers 400 to the next request when a tool call
+comes back without it. praxeon keeps a tool call's `extra_content` as the server sent it, as
+`praxeon/llm:tool-call-extra-content` on the call and `:extra-content` on the history's tool-use
+part, and sends it back unchanged with that call on every later request (#1368). An app that
+stores an agent's history and reads it back has to keep the `:extra-content` key on those parts.
+
 ### The output limit (`:max-tokens`)
 
 Each model call of a turn may generate at most a set number of output tokens. The text, the

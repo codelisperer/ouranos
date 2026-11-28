@@ -444,7 +444,10 @@
                              (:file "stay-local-tests")
                              ;; #1172: vendor-specific request fields, after stream-tests,
                              ;; whose stub servers it uses
-                             (:file "extra-body-tests"))))
+                             (:file "extra-body-tests")
+                             ;; #1368: a tool call's extra_content, after stream-tests, whose
+                             ;; stub-server helpers it uses
+                             (:file "extra-content-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
