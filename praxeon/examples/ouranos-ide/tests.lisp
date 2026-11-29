@@ -1375,6 +1375,119 @@ elsewhere."
       (is (equal "(defun a () 3)" (%read-file file)))
       (is (equal '("a.lisp") (%folder-names folder)) "a successful write leaves no temporary file"))))
 
+(defun %open-buffer (project relative)
+  "A buffer for RELATIVE in PROJECT, read from disk, in a new set of tabs."
+  (multiple-value-bind (text stamp line-ending) (proj:read-buffer project relative)
+    (nth-value 1 (proj:tabs-open (proj:make-tabs) project relative text stamp line-ending))))
+
+(defun %crlf (&rest lines)
+  "LINES, each ended with CR LF."
+  (format nil "~{~A~C~C~}" (loop for l in lines append (list l #\Return #\Linefeed))))
+
+(test a-file-with-no-extension-saves-to-itself
+  "#1242 review: on Windows, RENAME-FILE merged the file's name with the temporary file's, so
+saving Makefile wrote Makefile.tmp and left Makefile as it was, and the save was reported as
+done. Every other save test uses a name with an extension."
+  (%with-project (project top)
+    (let ((folder (merge-pathnames "project/" top)))
+      (%write-file (merge-pathnames "Makefile" folder) "all:")
+      (%write-file (merge-pathnames ".gitignore" folder) "*.fasl")
+      (dolist (name '("Makefile" ".gitignore"))
+        (let ((buffer (%open-buffer project name)))
+          (is (eq :saved (proj:save-buffer buffer (format nil "~A saved" name))) "~A" name)
+          (is (equal (format nil "~A saved" name) (%read-file (merge-pathnames name folder)))
+              "~A has the saved text" name)))
+      (is (equal '(".gitignore" "Makefile") (%folder-names folder))
+          "no other file was written"))))
+
+(test line-endings-are-classified-and-converted
+  (is (eq :lf (proj:line-ending-of "")))
+  (is (eq :lf (proj:line-ending-of (format nil "a~%b~%"))))
+  (is (eq :crlf (proj:line-ending-of (%crlf "a" "b"))))
+  (is (eq :mixed (proj:line-ending-of (concatenate 'string (%crlf "a") (format nil "b~%")))))
+  (is (eq :mixed (proj:line-ending-of (format nil "a~Cb" #\Return))) "a CR alone")
+  (is (equal (format nil "a~%b~%") (proj:lf-text (%crlf "a" "b"))))
+  (is (equal (format nil "a~%b") (proj:lf-text (format nil "a~Cb" #\Return))))
+  (is (equal (%crlf "a" "b") (proj:with-line-ending (format nil "a~%b~%") :crlf)))
+  (is (equal (format nil "a~%") (proj:with-line-ending (format nil "a~%") :lf))))
+
+(test a-crlf-file-is-saved-with-crlf-and-is-not-modified-by-its-line-endings
+  "#1242 review: the page's HTML parser turns CRLF into LF, so the text the page sent back never
+equalled a buffer that held CRs. Closing an unchanged CRLF file asked about unsaved changes,
+and saving one wrote it with LF."
+  (%with-project (project top)
+    (let ((file (merge-pathnames "project/setup.ps1" top)))
+      (%write-file file (%crlf "Write-Host one" "Write-Host two"))
+      (let* ((buffer (%open-buffer project "setup.ps1"))
+             (as-the-page-sends-it (format nil "Write-Host one~%Write-Host two~%")))
+        (is (eq :crlf (proj:buffer-line-ending buffer)))
+        (is (equal as-the-page-sends-it (proj:buffer-text buffer)) "the buffer holds LF text")
+        (is-false (proj:buffer-modified-p buffer as-the-page-sends-it))
+        (is-false (proj:buffer-modified-p buffer (%crlf "Write-Host one" "Write-Host two")))
+        (is (eq :close (proj:close-decision buffer as-the-page-sends-it nil))
+            "closing the unchanged file does not ask")
+        (multiple-value-bind (outcome stamp text)
+            (proj:save-buffer buffer (format nil "Write-Host one~%Write-Host three~%"))
+          (is (eq :saved outcome))
+          (is (equal (format nil "Write-Host one~%Write-Host three~%") text))
+          (is (equalp stamp (%file-octets file))))
+        (is (equal (%crlf "Write-Host one" "Write-Host three") (%read-file file))
+            "the file is still CRLF")))))
+
+(test a-file-with-mixed-line-endings-is-not-opened
+  (%with-project (project top)
+    (%write-file (merge-pathnames "project/mixed.txt" top)
+                 (concatenate 'string (%crlf "a") (format nil "b~%")))
+    (%write-file (merge-pathnames "project/cr.txt" top) (format nil "a~Cb" #\Return))
+    (is (%refused-p (lambda () (proj:read-buffer project "mixed.txt"))))
+    (is (%refused-p (lambda () (proj:read-buffer project "cr.txt"))) "a CR alone")))
+
+(test a-save-keeps-the-files-permission-bits
+  "#1242 review: the temporary file was made with the default mode and renamed over the
+original, so a 0600 file became 0644 and a script lost its execute bit."
+  #+win32 (skip "Windows does not keep a file's mode as permission bits.")
+  #-win32
+  (%with-project (project top)
+    (let ((file (merge-pathnames "project/src/a.lisp" top)))
+      (flet ((mode () (logand #o7777 (sb-posix:stat-mode (sb-posix:stat (uiop:native-namestring file))))))
+        (dolist (mode '(#o600 #o755))
+          (sb-posix:chmod (uiop:native-namestring file) mode)
+          (is (eq :saved (proj:save-buffer (%open-buffer project "src/a.lisp")
+                                           (format nil "(defun a () ~O)" mode))))
+          (is (= mode (mode)) "a ~O file is ~O after the save" mode (mode)))))))
+
+(defun %set-read-only (pathname read-only)
+  "Make the file PATHNAME read-only, or writable again."
+  #-win32 (sb-posix:chmod (uiop:native-namestring pathname) (if read-only #o444 #o644))
+  #+win32 (uiop:run-program (list "attrib" (if read-only "+R" "-R") (uiop:native-namestring pathname))))
+
+(test a-read-only-file-is-not-saved
+  "#1242 review: a rename needs write permission only on the folder, so a read-only file was
+replaced without asking. The save now refuses, even when the user agreed to overwrite."
+  (%with-project (project top)
+    (let ((file (merge-pathnames "project/src/a.lisp" top)))
+      (let ((buffer (%open-buffer project "src/a.lisp")))
+        (%set-read-only file t)
+        (unwind-protect
+             (progn
+               (is (%refused-p (lambda () (proj:save-buffer buffer "(defun a () 2)"))))
+               (is (%refused-p (lambda () (proj:save-buffer buffer "(defun a () 2)" :overwrite t))))
+               (is (equal "(defun a () 1)" (%read-file file)) "the file is as it was"))
+          (%set-read-only file nil))))))
+
+(test a-temporary-name-that-is-already-taken-is-left-alone
+  "#1242 review: when the temporary file's name was taken, the open failed, and the cleanup then
+deleted the file that had the name, which the save had not made."
+  (%with-project (project top)
+    (let* ((file (merge-pathnames "project/src/a.lisp" top))
+           (taken (let ((proj::*temporary-count* 1000)) (proj::%temporary-sibling file))))
+      (%write-file taken "someone else's file")
+      (let ((proj::*temporary-count* 1000))
+        (signals file-error
+          (proj:atomic-write-file file (lambda (out) (write-string "(defun a () 2)" out)))))
+      (is (equal "someone else's file" (%read-file taken)) "the file with that name is kept")
+      (is (equal "(defun a () 1)" (%read-file file)) "the file is as it was"))))
+
 (test a-save-asks-when-the-file-changed-on-disk-since-it-was-opened
   (%with-project (project top)
     (let ((file (merge-pathnames "project/src/a.lisp" top)))

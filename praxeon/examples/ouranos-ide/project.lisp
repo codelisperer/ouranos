@@ -15,6 +15,13 @@
 ;;;;     listing a folder, reading a file into a buffer, saving one, and making a file or a
 ;;;;     folder. A save writes a temporary file in the same folder and renames it over the
 ;;;;     original, so a write that fails leaves the original as it was and no partial file.
+;;;;     On Linux and macOS the temporary file gets the original's permission bits before the
+;;;;     rename. A read-only file is not saved at all.
+;;;;
+;;;; LINE ENDINGS. The page's HTML parser turns CRLF and a lone CR into LF, and the editor joins
+;;;; lines with LF, so a buffer holds its text with LF line endings and remembers the file's
+;;;; own (:LF or :CRLF). A save writes the file's own line ending back. A file that mixes them,
+;;;; or has a CR alone, is not opened, because a save could not write it back as it was.
 ;;;;
 ;;;; WINDOWS. SBCL's TRUENAME follows a symbolic link on Linux and macOS but does not see a
 ;;;; Windows junction (aion/fs, delete-tree.lisp). On Windows a path is therefore resolved
@@ -36,7 +43,8 @@
    #:relative-parts #:inside-root-p #:hidden-entry-p #:visible-entries
    #:*ignored-directory-names* #:*ignored-file-types*
    #:buffer #:buffer-id #:buffer-project #:buffer-path #:buffer-text #:buffer-stamp
-   #:buffer-generation #:buffer-modified-p
+   #:buffer-generation #:buffer-line-ending #:buffer-modified-p
+   #:line-ending-of #:lf-text #:with-line-ending
    #:tabs #:make-tabs #:tabs-buffers #:tabs-active #:tabs-next-id
    #:tabs-find #:tabs-find-path #:tabs-open #:tabs-close #:tabs-activate #:tabs-replace
    #:save-decision #:close-decision
@@ -138,10 +146,51 @@ names are left out unless SHOW-HIDDEN is true. A new list; ENTRIES is not change
                      (string-lessp (car a) (car b))
                      (eq (cdr a) :directory)))))
 
+;;; --- line endings ---------------------------------------------------------------------------
+
+(defun line-ending-of (text)
+  "The line ending TEXT uses: :LF when it has no CR, :CRLF when every LF in it comes after a CR
+and every CR comes before an LF, and :MIXED otherwise, which includes a CR alone. Text with no
+line break at all is :LF."
+  (let ((crlf 0) (lf 0) (cr 0) (n (length text)))
+    (dotimes (i n)
+      (let ((c (char text i)))
+        (cond ((char= c #\Return)
+               (if (and (< (1+ i) n) (char= (char text (1+ i)) #\Linefeed))
+                   (incf crlf)
+                   (incf cr)))
+              ((char= c #\Linefeed)
+               (unless (and (plusp i) (char= (char text (1- i)) #\Return))
+                 (incf lf))))))
+    (cond ((and (zerop crlf) (zerop cr)) :lf)
+          ((and (zerop lf) (zerop cr)) :crlf)
+          (t :mixed))))
+
+(defun lf-text (text)
+  "TEXT with each CRLF and each CR alone turned into LF, as the page's HTML parser turns them."
+  (with-output-to-string (out)
+    (let ((n (length text)))
+      (dotimes (i n)
+        (let ((c (char text i)))
+          (cond ((char/= c #\Return) (write-char c out))
+                ((and (< (1+ i) n) (char= (char text (1+ i)) #\Linefeed)))
+                (t (write-char #\Linefeed out))))))))
+
+(defun with-line-ending (text line-ending)
+  "TEXT, whose line breaks are LF, with LINE-ENDING's: each LF turned into CRLF for :CRLF, and
+TEXT as it is for :LF."
+  (ecase line-ending
+    (:lf text)
+    (:crlf (with-output-to-string (out)
+             (loop for c across text
+                   do (when (char= c #\Linefeed) (write-char #\Return out))
+                      (write-char c out))))))
+
 ;;; --- buffers and tabs ---------------------------------------------------------------------
 ;;;
 ;;; A buffer is the editor's copy of one file. Its TEXT is the file's text as it was last
-;;; read or saved, and its STAMP the file's bytes at that moment, which a save compares with
+;;; read or saved, with LF line endings, its LINE-ENDING the file's own, and its STAMP the
+;;; file's bytes at that moment, which a save compares with
 ;;; the bytes on disk to find a change made by someone else. What the user has typed since is
 ;;; in the page, not here: the page sends it with a save or a close.
 ;;;
@@ -154,18 +203,21 @@ names are left out unless SHOW-HIDDEN is true. A new list; ENTRIES is not change
   (path "" :type string :read-only t)
   (text "" :type string :read-only t)
   (stamp nil :read-only t)
+  (line-ending :lf :type (member :lf :crlf) :read-only t)
   (generation 0 :type integer :read-only t))
 
 (setf (documentation 'buffer 'type)
       "One open file. ID numbers it among the tabs. PROJECT is the project it belongs to and
 PATH its path relative to that project's root, with / between parts. TEXT is the file's text
-when it was last read or saved, STAMP the file's bytes then, and GENERATION counts the times it
-was read again from disk, so the page builds a new editor for it when it changes.")
+when it was last read or saved, with LF line endings; LINE-ENDING is the file's own, :LF or
+:CRLF, which a save writes back. STAMP is the file's bytes then, and GENERATION counts the
+times it was read again from disk, so the page builds a new editor for it when it changes.")
 
 (defun buffer-modified-p (buffer content)
   "True when CONTENT, the text the page holds for BUFFER, differs from what was last read or
-saved."
-  (string/= content (buffer-text buffer)))
+saved. The line endings of CONTENT do not count: it is compared as LF-TEXT, so a CRLF file the
+page has not changed is not modified."
+  (string/= (lf-text content) (buffer-text buffer)))
 
 (defstruct (tabs (:constructor %make-tabs))
   (buffers '() :type list :read-only t)
@@ -190,14 +242,15 @@ buffer opened is given.")
   (find-if (lambda (b) (and (eq project (buffer-project b)) (string= path (buffer-path b))))
            (tabs-buffers tabs)))
 
-(defun tabs-open (tabs project path text stamp)
-  "TABS with PATH of PROJECT open and active, and the buffer. A file that already has a tab is
+(defun tabs-open (tabs project path text stamp &optional (line-ending :lf))
+  "TABS with PATH of PROJECT open and active, and the buffer. TEXT has LF line endings, and
+LINE-ENDING is the file's own (READ-BUFFER's third value). A file that already has a tab is
 not opened twice: its tab is made active, and its buffer is returned as it is."
   (let ((existing (tabs-find-path tabs project path)))
     (if existing
         (values (tabs-activate tabs (buffer-id existing)) existing)
         (let ((buffer (%make-buffer :id (tabs-next-id tabs) :project project :path path
-                                    :text text :stamp stamp)))
+                                    :text text :stamp stamp :line-ending line-ending)))
           (values (%make-tabs :buffers (append (tabs-buffers tabs) (list buffer))
                               :active (buffer-id buffer)
                               :next-id (1+ (tabs-next-id tabs)))
@@ -224,13 +277,15 @@ or the one before it when it was the last, or the scratch buffer when no tab is 
                            (tabs-active tabs))))
           (%make-tabs :buffers rest :active active :next-id (tabs-next-id tabs))))))
 
-(defun tabs-replace (tabs buffer &key text stamp reloaded)
-  "TABS with BUFFER's TEXT and STAMP replaced, after a save or a reload. RELOADED true adds one
-to its generation, so the page builds a new editor with the text read from disk."
+(defun tabs-replace (tabs buffer &key text stamp line-ending reloaded)
+  "TABS with BUFFER's TEXT, STAMP and LINE-ENDING replaced, after a save or a reload; each one
+not given is kept. RELOADED true adds one to its generation, so the page builds a new editor
+with the text read from disk."
   (let ((new (%make-buffer :id (buffer-id buffer) :project (buffer-project buffer)
                            :path (buffer-path buffer)
                            :text (or text (buffer-text buffer))
                            :stamp (or stamp (buffer-stamp buffer))
+                           :line-ending (or line-ending (buffer-line-ending buffer))
                            :generation (+ (buffer-generation buffer) (if reloaded 1 0)))))
     (values (%make-tabs :buffers (substitute new buffer (tabs-buffers tabs))
                         :active (tabs-active tabs) :next-id (tabs-next-id tabs))
@@ -405,9 +460,10 @@ with a buffer's stamp by SAVE-DECISION."
         :missing)))
 
 (defun read-buffer (project relative)
-  "Read the file RELATIVE in PROJECT for the editor. Returns its text, decoded as UTF-8, and its
-stamp. Signals PATH-REFUSED when it is not a file inside the project, is larger than
-*FILE-SIZE-LIMIT*, or is not UTF-8 text."
+  "Read the file RELATIVE in PROJECT for the editor. Returns three values: its text, decoded as
+UTF-8 and with LF line endings; its stamp; and its line ending, :LF or :CRLF (LINE-ENDING-OF).
+Signals PATH-REFUSED when it is not a file inside the project, is larger than
+*FILE-SIZE-LIMIT*, is not UTF-8 text, or mixes line endings."
   (let ((pathname (resolve project relative)))
     (when (uiop:directory-pathname-p pathname)
       (%refuse relative "it is a folder"))
@@ -417,8 +473,11 @@ stamp. Signals PATH-REFUSED when it is not a file inside the project, is larger 
                  size *file-size-limit*)))
     (let* ((octets (%read-octets pathname))
            (text (handler-case (sb-ext:octets-to-string octets :external-format :utf-8)
-                   (error () (%refuse relative "the file is not UTF-8 text")))))
-      (values text octets))))
+                   (error () (%refuse relative "the file is not UTF-8 text"))))
+           (line-ending (line-ending-of text)))
+      (when (eq line-ending :mixed)
+        (%refuse relative "the file mixes line endings, or has a CR alone, and a save would change them all"))
+      (values (if (eq line-ending :crlf) (lf-text text) text) octets line-ending))))
 
 (defvar *temporary-count* 0
   "How many temporary file names ATOMIC-WRITE-FILE has tried in this process.")
@@ -439,12 +498,46 @@ pick the same name."
              #-win32 (sb-unix:unix-getpid)
              n))))
 
+#+win32
+(defun %move-file-replacing (from to)
+  "MoveFileExW from the native name FROM to the native name TO, replacing TO, with the names
+passed as UTF-16. Signals an error naming the Windows error code when it fails."
+  (when (zerop (sb-alien:alien-funcall
+                (sb-alien:extern-alien "MoveFileExW"
+                                       (function sb-alien:int
+                                                 (sb-alien:c-string :external-format :utf-16le)
+                                                 (sb-alien:c-string :external-format :utf-16le)
+                                                 (sb-alien:unsigned 32)))
+                from to
+                ;; MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+                (logior #x1 #x8)))
+    (let ((code (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "GetLastError" (function (sb-alien:unsigned 32))))))
+      (error "Could not replace ~A with ~A (Windows error ~D)." to from code))))
+
 (defun %rename-over (from to)
   "Rename the file FROM to TO, replacing TO. On Linux and macOS this is rename(2), which
-replaces TO in one step. On Windows it is SBCL's RENAME-FILE, which replaces an existing file
-with MoveFileEx."
+replaces TO in one step. On Windows it is MoveFileExW with MOVEFILE_REPLACE_EXISTING, called
+with the two native names. Not RENAME-FILE: it merges TO with FROM, so a TO with no type took
+FROM's, and saving `Makefile' wrote `Makefile.tmp' and left `Makefile' as it was."
   #-win32 (sb-posix:rename (uiop:native-namestring from) (uiop:native-namestring to))
-  #+win32 (rename-file from to))
+  #+win32 (%move-file-replacing (uiop:native-namestring from) (uiop:native-namestring to)))
+
+(defun %read-only-p (pathname)
+  "True when the existing file PATHNAME may not be written: on Windows its read-only attribute
+is set, and elsewhere this process lacks write permission on it."
+  #+win32 (and (member :read-only (fs:file-attributes (uiop:native-namestring pathname))) t)
+  #-win32 (handler-case (progn (sb-posix:access (uiop:native-namestring pathname) sb-posix:w-ok)
+                               nil)
+            (sb-posix:syscall-error () t)))
+
+(defun %copy-permissions (from to)
+  "On Linux and macOS, give the file TO the permission bits of the file FROM. Nothing on
+Windows, where a file's mode is not kept this way."
+  #-win32 (sb-posix:chmod (uiop:native-namestring to)
+                          (logand #o7777 (sb-posix:stat-mode
+                                          (sb-posix:stat (uiop:native-namestring from)))))
+  #+win32 (declare (ignore from to)))
 
 (defun atomic-write-file (pathname writer)
   "Replace the file PATHNAME with what WRITER writes, so that it is never seen half written.
@@ -452,38 +545,58 @@ WRITER is called with an output stream of UTF-8 characters, open on a new tempor
 PATHNAME's folder. When WRITER returns, the stream is finished and closed and the temporary
 file is renamed over PATHNAME. When WRITER, or the close, or the rename signals an error, the
 temporary file is deleted and the error is passed on, and PATHNAME is left as it was. Returns
-PATHNAME."
+PATHNAME.
+
+When PATHNAME exists, the temporary file is given its permission bits before the rename (on
+Linux and macOS; see %COPY-PERMISSIONS), so a 0600 file stays 0600 and a script keeps its
+execute bit. Its owner is not copied. A file that already has the temporary file's name is
+left alone: the open fails, and only a file this call created is deleted."
   (let ((temporary (%temporary-sibling pathname))
+        (created nil)
         (done nil))
     (unwind-protect
          (progn
            (with-open-file (out temporary :direction :output :if-exists :error
                                           :if-does-not-exist :create :external-format :utf-8)
+             (setf created t)
              (funcall writer out)
              (finish-output out))
+           (when (probe-file pathname)
+             (%copy-permissions pathname temporary))
            (%rename-over temporary pathname)
            (setf done t)
            pathname)
-      (unless done
+      (when (and created (not done))
         (ignore-errors (delete-file temporary))))))
 
 (defun save-buffer (buffer content &key overwrite)
   "Save CONTENT, the text the page holds for BUFFER, to BUFFER's file, through
-ATOMIC-WRITE-FILE. Returns :SAVED and the new stamp. When the file on disk changed since BUFFER
-was read or last saved, nothing is written and :CONFLICT is returned instead, unless OVERWRITE
-is true (SAVE-DECISION). The path is resolved again at the save, so a link put in its way since
-the file was opened is refused with PATH-REFUSED."
+ATOMIC-WRITE-FILE. Returns :SAVED, the new stamp, and the text saved with LF line endings,
+which is the buffer's new text. The file is written with BUFFER's line ending
+(WITH-LINE-ENDING), whatever line endings CONTENT arrived with, so a CRLF file stays CRLF.
+
+When the file on disk changed since BUFFER was read or last saved, nothing is written and
+:CONFLICT is returned instead, unless OVERWRITE is true (SAVE-DECISION). A file that is
+read-only (%READ-ONLY-P) is refused with PATH-REFUSED and nothing is written, even with
+OVERWRITE: the rename would replace it, because replacing a file needs write permission only on
+its folder, so the save refuses rather than replace a file its owner marked as not to be
+written. The path is resolved again at the save, so a link put in its way since the file was
+opened is refused with PATH-REFUSED."
   (let* ((project (buffer-project buffer))
          (relative (buffer-path buffer))
-         (pathname (resolve project relative :must-exist nil)))
+         (pathname (resolve project relative :must-exist nil))
+         (text (lf-text content)))
+    (when (and (probe-file pathname) (%read-only-p pathname))
+      (%refuse relative "the file is read-only, and the IDE does not replace a read-only file"))
     (ecase (save-decision buffer (file-stamp project relative) overwrite)
       (:conflict :conflict)
       (:write
-       (atomic-write-file pathname (lambda (out) (write-string content out)))
-       (values :saved (%read-octets pathname))))))
+       (let ((written (with-line-ending text (buffer-line-ending buffer))))
+         (atomic-write-file pathname (lambda (out) (write-string written out))))
+       (values :saved (%read-octets pathname) text)))))
 
 (defun reload-buffer (buffer)
-  "Read BUFFER's file again. Returns its text and stamp, as READ-BUFFER does."
+  "Read BUFFER's file again. Returns its text, stamp and line ending, as READ-BUFFER does."
   (read-buffer (buffer-project buffer) (buffer-path buffer)))
 
 (defun %check-new-name (relative)

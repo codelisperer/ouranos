@@ -88,7 +88,9 @@ to the project it was opened from."
               (ui:window-datum window :expanded) '(""))
         (ui:window-changed window)
         (%message-html (format nil "Opened ~A." (proj:project-name project))))
-    (proj:path-refused (c) (%refusal-html c))))
+    ;; ERROR and not only PATH-REFUSED, as the other actions catch it: PROBE-FILE can signal a
+    ;; permission error, which would otherwise be answered as a server error.
+    (error (c) (%refusal-html c))))
 
 (defun files-toggle (window parameters)
   "The files window's action `toggle': expand the folder in the form field `path', or collapse
@@ -120,8 +122,8 @@ open already. Returns the buffer. Signals PROJECT:PATH-REFUSED when the file can
       (multiple-value-bind (new buffer)
           (if (proj:tabs-find-path tabs project path)
               (proj:tabs-open tabs project path "" nil)
-              (multiple-value-bind (text stamp) (proj:read-buffer project path)
-                (proj:tabs-open tabs project path text stamp)))
+              (multiple-value-bind (text stamp line-ending) (proj:read-buffer project path)
+                (proj:tabs-open tabs project path text stamp line-ending)))
         (setf (ui:window-datum editor :tabs) new)
         (ui:window-changed editor)
         buffer))))
@@ -323,14 +325,14 @@ disk, nothing is written and the answer asks what to do."
                (%no-tab-html)))
           (t
            (handler-case
-              (multiple-value-bind (outcome stamp)
+              (multiple-value-bind (outcome stamp text)
                   (proj:save-buffer buffer content
                                     :overwrite (equal "1" (%field parameters "overwrite")))
                 (ecase outcome
                   (:conflict (%conflict-html window buffer))
                   (:saved
                    (setf (ui:window-datum window :tabs)
-                         (proj:tabs-replace (%editor-tabs window) buffer :text content :stamp stamp))
+                         (proj:tabs-replace (%editor-tabs window) buffer :text text :stamp stamp))
                    (spin:with-html-string
                      (:span :class "ide-type" :data-ou-saved (%host-id window buffer)
                             (format nil "Saved ~A." (proj:buffer-path buffer)))))))
@@ -344,10 +346,11 @@ in its editor, and give it a new editor holding what was read."
       (if (null buffer)
           (%no-tab-html)
           (handler-case
-              (multiple-value-bind (text stamp) (proj:reload-buffer buffer)
+              (multiple-value-bind (text stamp line-ending) (proj:reload-buffer buffer)
                 (setf (ui:window-datum window :tabs)
                       (proj:tabs-replace (%editor-tabs window) buffer
-                                         :text text :stamp stamp :reloaded t))
+                                         :text text :stamp stamp :line-ending line-ending
+                                         :reloaded t))
                 (ui:window-changed window)
                 (%message-html (format nil "Reloaded ~A from disk." (proj:buffer-path buffer))))
             (error (c) (%refusal-html c)))))))
@@ -355,7 +358,13 @@ in its editor, and give it a new editor holding what was read."
 (defun editor-close (window parameters)
   "The editor window's action `close'. The form field `tab' is the buffer's id and `content'
 the text the page holds for it. When that text has changes that were not saved and the field
-`confirm' is not 1, the tab stays open and the answer asks whether to discard them."
+`confirm' is not 1, the tab stays open and the answer asks whether to discard them. The tabs
+are read and replaced under *IDE-LOCK*, as EDITOR-SAVE and EDITOR-RELOAD do."
+  (sb-thread:with-mutex (*ide-lock*)
+    (%editor-close window parameters)))
+
+(defun %editor-close (window parameters)
+  "EDITOR-CLOSE's work, called with *IDE-LOCK* held."
   (let ((buffer (%buffer-of window parameters)))
     (if (null buffer)
         (%no-tab-html)
@@ -379,9 +388,8 @@ the text the page holds for it. When that text has changes that were not saved a
                         :hx-target target :hx-swap "innerHTML"
                         "Keep it open"))))
           (:close
-           (sb-thread:with-mutex (*ide-lock*)
-             (setf (ui:window-datum window :tabs)
-                   (proj:tabs-close (%editor-tabs window) (proj:buffer-id buffer))))
+           (setf (ui:window-datum window :tabs)
+                 (proj:tabs-close (%editor-tabs window) (proj:buffer-id buffer)))
            (ui:window-changed window)
            "")))))
 
