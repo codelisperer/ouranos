@@ -2218,8 +2218,9 @@ its tag.
   handler runs.
 - **`praxeon/examples/ouranos-ide`: an example IDE on `hyperion/desktop-ui`, with a REPL, an
   agent and a code editor evaluated by Coalton's `mine/runtime`** (#1218). `build-desktop`
-  builds a desktop of six windows: `repl`, `clock`, `chart`, `agent`, an inspector looking at
-  the clock, and `editor`, so `inspect-desktop` lists six windows. `start` serves it on
+  builds a desktop of seven windows: `repl`, `clock`, `chart`, `agent`, an inspector looking at
+  the clock, `editor`, and `files` (#1228, in the next entry), so `inspect-desktop` lists seven
+  windows. `start` serves it on
   127.0.0.1 and `native-window` shows it in a native window; `stop` calls `stop-desktop`, ends
   the event streams before it stops the server, so each stream finishes as a complete response,
   deletes the chart's database file, and then calls the new `stop-editor`.
@@ -2266,6 +2267,28 @@ its tag.
   leave every other request waiting. `start` passes `:log nil` to `hyperion/server:start` and
   wraps the app in `hyperion/logging:wrap` with every path treated as a quiet path, so a
   successful request logs at `:trace` and a failed one is still logged.
+- **The Ouranos IDE example opens a project folder, shows its file tree, and edits and saves its
+  files in tabs** (#1228), in `praxeon/examples/ouranos-ide`. The `files` window
+  (`render-files`, with the action `open-project`: `files-open-project`) opens a folder as the
+  project, shows its tree with folders that expand and collapse, and leaves out names
+  starting with a dot (`.git`), `node_modules` and compiled Lisp files until "Show hidden" is
+  pressed. A file clicked in the tree opens in a tab of the `editor` window, which gains the
+  actions `save`, `close`, `switch`, `reload` and `dismiss` (`editor-save`, `editor-close`,
+  `editor-switch`, `editor-reload`, `editor-dismiss`); the scratch buffer stays as the first
+  tab. Save (the button, or Mod-S) writes a temporary file in the same folder and renames it
+  over the file; on Linux and macOS the temporary file first gets the file's permission bits.
+  A file keeps its line endings: the editor holds the text with LF, and a CRLF file is written
+  back with CRLF. A file that mixes line endings, or has a CR alone, is not opened, and a
+  read-only file is not saved (`path-refused`). When the file changed on disk since it was
+  opened or last saved, nothing is written and the window asks whether to overwrite it, reload
+  it or keep editing. Closing a tab
+  with unsaved changes asks first. New file and New folder make entries inside the project. The
+  new package `praxeon/examples/ouranos-ide/project` holds the file access: every path is
+  relative to the project's folder and is refused (`path-refused`) when it resolves outside it
+  through `..` or a symbolic link, checked on the resolved path; on Windows a path through any
+  link is refused, because SBCL's `truename` does not follow a junction. The committed editor
+  bundle includes the tabs (same npm packages). The system depends on `aion/fs` and, on Unix,
+  `sb-posix`.
 - **dokimasia: `cons acceptance` runs an app's suite in a headless browser from the command line**
   (#1028). `dokimasia/cons.lisp` is new, with the targets `build`, `test`, `repl` and
   `acceptance`. `cons acceptance SYSTEM=<system> SUITE=<suite>` loads the system, runs the suite and
