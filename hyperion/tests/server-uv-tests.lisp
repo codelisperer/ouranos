@@ -1908,9 +1908,37 @@ socket-level answer to :SHORT is %CLOSE-AFTER, the same close an aborted chunked
                       (aion/boundary:boundary-type-error (e) e))))
              (is (typep e 'aion/boundary:boundary-type-error) "%write-response did not signal")
              (is (eql 1 (and e (aion/boundary:boundary-type-error-index e))))
-             (is (eq 'hyperion/http1:encode-head-flat
+             ;; HEAD-PARTS-FLAT since #1238: the response head is built as parts, which the
+             ;; shell copies into octets once, and that function now receives the list.
+             (is (eq 'hyperion/http1:head-parts-flat
                      (and e (aion/boundary:boundary-type-error-function e))))))
       (setf (fdefinition 'hyperion/server-uv::%ring-headers-flat) real))))
+
+;;; --- the response head written as parts (#1238) -------------------------------------------
+
+(test the-head-written-as-octets-is-the-head-encode-head-flat-builds
+  "#1238: %ENCODE-RESPONSE writes the head from H1:HEAD-PARTS-FLAT, copied once into octets. The
+octets must be exactly what encoding H1:ENCODE-HEAD-FLAT's string as ISO-8859-1 gave before, over
+the cases that differ: framing headers dropped, a 204 with no Content-Length, Connection: close,
+and a value with a non-ASCII ISO-8859-1 character."
+  (dolist (case (list (list 200 (list "Content-Type" "text/plain") 5 t)
+                      (list 200 (list "Content-Length" "999" "X-A" "1" "Transfer-Encoding" "chunked"
+                                      "connection" "upgrade" "X-B" "2")
+                            12 nil)
+                      (list 204 (list "X-Empty" "") 0 t)
+                      (list 404 (list "X-Name" (coerce (list #\a (code-char 233) #\b) 'string)) 3 t)))
+    (destructuring-bind (status flat length keep-alive) case
+      (let ((parts (hyperion/http1:head-parts-flat status flat length keep-alive))
+            (text (hyperion/http1:encode-head-flat status flat length keep-alive)))
+        (is-true (hyperion/http1:head-parts-ok? parts) "~S" case)
+        (is (equalp (sb-ext:string-to-octets (hyperion/http1:encode-text text) :external-format :latin-1)
+                    (hyperion/server-uv::%latin1-parts (hyperion/http1:head-parts-list parts)))
+            "the same octets for ~S" case))))
+  (is (equal (hyperion/http1:encode-reason (hyperion/http1:encode-head-flat 200 (list "X-A") 0 t))
+             (hyperion/http1:head-parts-reason (hyperion/http1:head-parts-flat 200 (list "X-A") 0 t)))
+      "and the same refusal for an odd list")
+  (signals error (hyperion/server-uv::%latin1-parts (list "X-A: " (string (code-char 8364))))
+           "a character with no ISO-8859-1 octet still signals, as the ISO-8859-1 conversion did"))
 
 ;;; --- a finished connection releases its handle (#262) --------------------------------
 ;;;

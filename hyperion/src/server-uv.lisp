@@ -340,8 +340,31 @@ Content-Length, Transfer-Encoding and Connection need no special case here: the 
 drops them from HEADERS and writes them from the arguments, so the framing on the wire
 cannot disagree with the bytes that follow."
   (loop for (name value) on headers by #'cddr
-        collect (if (stringp name) name (string-capitalize (symbol-name name)))
+        collect (if (stringp name) name (%header-name name))
         collect (if (stringp value) value (princ-to-string value))))
+
+(sb-ext:defglobal **header-names** (make-hash-table :test #'eq)
+  "Each keyword header name already written, mapped to its string, Capitalized-Like-This.
+Never changed once published: a new name makes a new table (see %HEADER-NAME).")
+
+(sb-ext:defglobal **header-names-lock** (sb-thread:make-mutex :name "server-uv header names"))
+
+(defun %header-name (name)
+  "NAME, a header-name symbol, as the string written on the wire, computed once per name
+(#1238: the profile had STRING-CAPITALIZE at 2% of CPU, run again on every header of every
+response). Read without a lock: the table is never written after it is published, and a new
+name is added to a copy that replaces it, under a lock only writers take. Header names are a
+small fixed set in practice, so the copies stop after the first requests."
+  (or (gethash name **header-names**)
+      (sb-thread:with-mutex (**header-names-lock**)
+        (or (gethash name **header-names**)
+            (let ((string (string-capitalize (symbol-name name)))
+                  (copy (make-hash-table :test #'eq
+                                         :size (1+ (hash-table-count **header-names**)))))
+              (maphash (lambda (k v) (setf (gethash k copy) v)) **header-names**)
+              (setf (gethash name copy) string
+                    **header-names** copy)
+              string)))))
 
 (defun %head-strings (headers encoder)
   "HEADERS as the flat list of strings ENCODER takes, checked element by element.
@@ -359,12 +382,29 @@ fault."
 reason, when a header is one we refuse to send. BODY is an octet vector or a list of them (see
 %BODY-PIECES). Pure: it may run on a worker thread (see %PREPARE)."
   (let* ((pieces (if (listp body) body (list body)))
-         (encoded (h1:encode-head-flat status (%head-strings headers 'h1:encode-head-flat)
-                                       (loop for piece in pieces sum (length piece))
-                                       keep-alive)))
-    (if (h1:encode-ok? encoded)
-        (cons (%latin1 (h1:encode-text encoded)) pieces)
-        (values nil (h1:encode-reason encoded)))))
+         (head (h1:head-parts-flat status (%head-strings headers 'h1:head-parts-flat)
+                                   (loop for piece in pieces sum (length piece))
+                                   keep-alive)))
+    (if (h1:head-parts-ok? head)
+        (cons (%latin1-parts (h1:head-parts-list head)) pieces)
+        (values nil (h1:head-parts-reason head)))))
+
+(defun %latin1-parts (parts)
+  "PARTS, a list of strings, as one octet vector, one character to one octet, as %LATIN1 does for
+one string: the head's parts are copied once, into the vector that is written (#1238). A
+character above U+00FF has no ISO-8859-1 octet, and signals as SB-EXT:STRING-TO-OCTETS did."
+  (let ((out (make-array (loop for part in parts sum (length part))
+                         :element-type '(unsigned-byte 8)))
+        (i 0))
+    (declare (type fixnum i))
+    (dolist (part parts out)
+      (loop for c across (the string part)
+            for code = (char-code c)
+            do (when (> code 255)
+                 (error "hyperion/server-uv: the character U+~4,'0X in a response header has no ISO-8859-1 octet"
+                        code))
+               (setf (aref out i) code)
+               (incf i)))))
 
 (defun %write-response (conn status headers body keep-alive)
   "Encode the head, refuse it if it is dangerous, and write head and body in one write. BODY

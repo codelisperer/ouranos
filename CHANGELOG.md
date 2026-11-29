@@ -1859,6 +1859,19 @@ its tag.
 
 ### Fixed
 
+- **mnemosyne/conn: on SQLite, text with more than one statement no longer leaves the connection
+  unable to close, and the error says why** (#1170). An app may rely on `exec`, `query` and
+  `map-query` refusing text with more than one statement on both backends, as they already did:
+  on Postgres the server refuses it (SQLSTATE 42601), because cl-postgres sends every statement
+  through the extended protocol, with or without parameters and for DDL too. On SQLite, cl-sqlite
+  refused it too, but left a prepared statement open, so closing the connection later failed with
+  `SQLITE_BUSY`, and the error read `DB Error: NIL (Code: NIL)`. mnemosyne now refuses it before
+  the driver, with `db-error` saying "SQL string contains more than one SQL statement", and leaves
+  nothing open. What runs is the same on both backends: one statement, with or without a
+  semicolon after it, followed by nothing but whitespace and SQL comments (`--` to the end of a
+  line, `/* */`). Before, SQLite refused one statement followed by a newline or a comment. The test
+  `a-string-with-two-statements-is-refused-and-neither-runs` pins both backends.
+
 - **praxeon/llm: `endpoint-loopback-p` no longer reports a 6to4 or NAT64 address as this
   machine** (#1211). `http://[2002:7f00:1::]/` and `http://[64:ff9b::7f00:1]/` carry 127.0.0.1,
   but their traffic goes through a 6to4 relay or a NAT64 gateway and leaves the machine, and
@@ -2063,6 +2076,25 @@ its tag.
     literal `<br/>` into the attribute before.
 
 ### Added
+
+- **praxeon/image: `gpt-image-2.6-sunburst` and `gpt-image-2.6-flare` have rows in
+  `praxeon/image:*openai-image-prices*`** (part of #1374). A request to either model now gets an
+  estimated `:cost` on `:image-usage`, and `praxeon/image:openai-image-cost` prices it; before,
+  neither model was in the table, so both gave no cost. The rates are text input $5, image input
+  $8 and image output $30 per million tokens, read from OpenAI's pricing page on 2026-11-29.
+  `upstream.sexp` records that date in "OpenAI image prices: gpt-image-2.6-sunburst" and "OpenAI
+  image prices: gpt-image-2.6-flare". The default model, `praxeon/image:*openai-image-model*`,
+  is still `gpt-image-2.5-flare`.
+
+- **hyperion/server-uv: the response head is written straight into octets, allocating less than
+  half as much per request** (part of #1238). `hyperion/http1:head-parts-flat` returns a head as
+  the strings that make it up (`head-parts-ok?`, `head-parts-list`, `head-parts-reason`). server-uv
+  copies them once into the octet vector it writes, where the head was built by nested string
+  concatenation and then encoded again. `encode-head-flat` returns the same `String` as before,
+  joined from the same parts, so the two cannot disagree, and the checks and refusals are
+  unchanged. Header names given as keywords are capitalised once per name, not once per response.
+  Measured on an 8-CPU Linux host against the commit before: 5.7 KB allocated per `/ping` request
+  instead of 14.0 KB, and CPU per request down 6 to 12%.
 
 - **`aion/sexp:read-data` can read keywords from outside without creating new ones, or with a
   limit on how many it creates** (#1166). With `:intern-keywords t`, every keyword in the input
