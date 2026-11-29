@@ -79,7 +79,15 @@ PRAXEON_OPENROUTER_API_KEY=sk-or-...
 
 Notes:
 
-- Impls: `anthropic`, `openai`, `ollama`, `openrouter`, `meta`.
+- Impls: `anthropic`, `openai`, `ollama`, `openrouter`, `meta`, `openai-responses`.
+- `openai-responses` is OpenAI's Responses API (`/v1/responses`), as the class
+  `praxeon/llm:openai-responses` (#1373). OpenAI's GPT-6 models refuse function tools on Chat
+  Completions, which `openai` uses, so an agent with tools on those models needs this one. Its
+  variables are `PRAXEON_OPENAI_RESPONSES_API_KEY` (required), `PRAXEON_OPENAI_RESPONSES_MODEL`
+  (default `gpt-6.2-astra`), `PRAXEON_OPENAI_RESPONSES_BASE_URL` (default
+  `https://api.openai.com/v1`), `PRAXEON_OPENAI_RESPONSES_EXTRA_BODY` and
+  `PRAXEON_OPENAI_RESPONSES_REASONING_EFFORT`. `PRAXEON_OPENAI_*` is not read, so an app that
+  uses both of OpenAI's APIs sets the key under both prefixes. See "OpenAI's Responses API" in §8.
 - `meta` is Meta's Model API (Muse Wonder). Its variables are `PRAXEON_META_API_KEY`
   (required), `PRAXEON_META_MODEL` (default `muse-wonder-1.0`) and `PRAXEON_META_BASE_URL`
   (default `https://api.meta.ai/v1`). Meta's API accepts only `tool_choice: "auto"`, so on
@@ -678,6 +686,35 @@ then `PRAXEON_LLM_REASONING_EFFORT` for the shared backend).
   `reasoning_effort` is `"none"`, and the GPT-6 models refuse `"none"` as well. This is a
   consuming app's measurement of 2026-11-28, not praxeon's. Those models need OpenAI's Responses
   API for tools, which is the second half of #1373.
+### OpenAI's Responses API (`openai-responses`)
+
+`praxeon/llm:openai-responses` speaks OpenAI's Responses API (#1373). It takes the same settings
+as `openai-compatible` (`:model`, `:api-key`, `:base-url`, `:extra-body`, `:reasoning-effort`,
+`:stay-local`), read under `PRAXEON_OPENAI_RESPONSES_*`.
+
+- **The history stays in praxeon.** Every request sends `store: false` and the whole conversation,
+  and never `previous_response_id`, which would keep the conversation on OpenAI's servers.
+  `:extra-body` cannot set `store`, `include`, `reasoning` or `previous_response_id`.
+- **Reasoning items go back.** A reasoning model returns reasoning items with their
+  `encrypted_content`, and they have to be sent back in their places on the requests that follow
+  within a tool loop. praxeon keeps them with the tool call they came before, as
+  `praxeon/llm:tool-call-provider-items` and `:provider-items` on the history's tool-use part,
+  together with the `function_call` item itself, and sends them back unchanged. An app that stores
+  an agent's history and reads it back has to keep `:provider-items`. A reasoning item before a
+  final text answer is not sent back.
+- **`:reasoning-effort`** is sent as `reasoning: {"effort": ...}`, only when set.
+- **Tools and tool choice** work as on the chat path, as do streaming and the usage counts. A
+  refused request signals `provider-request-failed` with the body on the condition. A stream that
+  ends without its `response.completed` event signals too.
+- **Structured output:** `generate-structured` forces a tool call, as on `openai-compatible`,
+  and `complete-with-schema` sends the schema as `text.format`. Nobody has checked whether the
+  GPT-6 models accept a forced function on the Responses API. If they refuse it, the failure is an
+  HTTP 400 on the first structured call.
+
+The wire format comes from OpenAI's API reference and guides, read on 2026-11-28. No request was
+sent to OpenAI to check it. Two things are assumed, because the documentation read did not show
+them: whether a stream sends `event:` lines and ends with `data: [DONE]` (both forms are read),
+and the exact body of a 400.
 
 ### The output limit (`:max-tokens`)
 
