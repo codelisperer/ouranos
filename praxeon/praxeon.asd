@@ -519,7 +519,16 @@
                              (:file "stay-local-tests")
                              ;; #1172: vendor-specific request fields, after stream-tests,
                              ;; whose stub servers it uses
-                             (:file "extra-body-tests"))))
+                             (:file "extra-body-tests")
+                             ;; #1368: a tool call's extra_content, after stream-tests, whose
+                             ;; stub-server helpers it uses
+                             (:file "extra-content-tests")
+                             ;; #1373: openai-compatible's :reasoning-effort, after stream-tests,
+                             ;; whose stub server and replies it uses
+                             (:file "reasoning-effort-tests")
+                             ;; #1370: structured output on Anthropic models that refuse a
+                             ;; forced tool choice, after stream-tests, whose stub server it uses
+                             (:file "anthropic-structured-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
@@ -541,11 +550,14 @@
                "hyperion/assets/tests" "hyperion/test-ports"  ; the embed test's headless browser
                "aion/cdp"                    ; FIND-BROWSER names that browser (#1028)
                "clack-handler-hunchentoot" "fiveam" "aion/test-threads" "aion/log"
-               "aion/signature" "com.inuoe.jzon")  ; the #67 tests mint grants and read JSON
+               "aion/signature" "com.inuoe.jzon"  ; the #67 tests mint grants and read JSON
+               "aion/test-http" "aion/http-client")  ; the #1339 tests: a stub provider, a request
   :serial t
   :components ((:module "tests"
                 :serial t
-                :components ((:file "web-tests"))))
+                :components ((:file "web-tests")
+                             (:file "web-stream-tests")
+                             (:file "web-service-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run!
                                (uiop:find-symbol* :praxeon-web :praxeon/web/tests))))
