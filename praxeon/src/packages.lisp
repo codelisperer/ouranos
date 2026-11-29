@@ -68,6 +68,7 @@
    #:tool-choice-unsupported #:tool-choice-unsupported-provider
    #:tool-choice-unsupported-requested
    #:invalid-extra-body #:invalid-extra-body-source #:invalid-extra-body-reason
+   #:invalid-provider-setting #:invalid-provider-setting-setting #:invalid-provider-setting-reason
    #:extra-body-unsupported #:extra-body-unsupported-provider #:extra-body-unsupported-fields
    #:missing-provenance #:missing-provenance-operation #:missing-provenance-subject
    #:embedding-dimension-mismatch #:embedding-dimension-mismatch-provider
@@ -183,7 +184,7 @@
    ;; neutral tools + completions
    #:tool-choice #:supports-tool-choice-p #:honours-tool-choice-none-p #:check-tool-choice
    #:supports-response-format-p #:complete-with-schema
-   #:anthropic-request-body #:openai-request-body
+   #:anthropic-request-body #:openai-request-body #:responses-request-body
    #:generate-structured #:validate-arguments #:validate-against-schema
    #:unenforced-declarations #:check-schema-enforceable
    #:unenforceable-schema #:unenforceable-schema-tool
@@ -202,7 +203,7 @@
    #:tool-spec #:make-tool-spec #:tool-spec-validators
    #:tool-spec-name #:tool-spec-description #:tool-spec-schema #:tool-spec-cache
    #:tool-call #:make-tool-call
-   #:tool-call-id #:tool-call-name #:tool-call-arguments
+   #:tool-call-id #:tool-call-name #:tool-call-arguments #:tool-call-extra-content #:tool-call-provider-items
    #:completion #:make-completion
    #:completion-text #:completion-tool-calls #:completion-stop-reason
    #:completion-input-tokens #:completion-output-tokens
@@ -210,7 +211,7 @@
    #:cache-boundary-p
    ;; providers
    #:anthropic #:anthropic-model #:anthropic-api-key
-   #:openai-compatible #:model-of
+   #:openai-compatible #:openai-responses #:openai-connection #:model-of
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection

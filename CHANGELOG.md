@@ -14,6 +14,150 @@ its tag.
 
 ### An app may have to act
 
+- **praxeon/llm: a provider for OpenAI's Responses API, `openai-responses`** (part of #1373).
+  OpenAI's GPT-6 models refuse function tools on Chat Completions, so `openai-compatible` cannot
+  run an agent with tools on them. A consuming app measured this on 2026-11-28; praxeon did not.
+  - The new class `praxeon/llm:openai-responses` is selected with `PRAXEON_LLM_IMPL=openai-responses`.
+  - Its settings are `PRAXEON_OPENAI_RESPONSES_{API_KEY,MODEL,BASE_URL,EXTRA_BODY,REASONING_EFFORT}`,
+    and the key is required. `PRAXEON_OPENAI_*` is not read.
+  - It supports tool calls, tool choice, streaming, usage, structured output through `text.format`,
+    and `provider-request-failed` with the body.
+  - It sends `store: false` and never `previous_response_id`.
+  - It returns reasoning items with each tool call as `tool-call-provider-items`, kept on the
+    tool-use part as `:provider-items` (`tool-use-part` takes it as an optional fifth argument), and
+    sends them back unchanged. An app that stores an agent's history and reads it back has to keep
+    `:provider-items`.
+  - `openai-compatible` and `openai-responses` now share a base class, `openai-connection`. Nothing
+    changes for an app using `openai-compatible`.
+  - A backend name with a hyphen maps to an underscore in its `PRAXEON_<IMPL>_` variables. No
+    other backend's name has a hyphen (`anthropic`, `meta`, `ollama`, `openai`, `openrouter`), so
+    no existing variable name changes.
+  - `generate-structured` forces a tool call on `openai-responses`, as on `openai-compatible`.
+    Whether the GPT-6 models accept a forced function on the Responses API has not been checked.
+
+- **praxeon/llm: tool calls to Gemini's OpenAI-compatible endpoint keep their thought signature**
+  (#1368). An agent with tools, using `llm:openai-compatible` with `:impl "openai"` against
+  `https://generativelanguage.googleapis.com/v1beta/openai`, failed with HTTP 400 on the step after
+  its first tool call, because praxeon dropped each tool call's `extra_content`, where Google puts
+  `google.thought_signature`. A tool call's `extra_content` is now kept as
+  `praxeon/llm:tool-call-extra-content`, and on the history's tool-use part as `:extra-content`
+  (`praxeon/llm:tool-use-part` takes it as an optional fourth argument). It is sent back unchanged
+  with that call on every later request, with and without streaming. An app that stores an agent's
+  history and reads it back has to keep `:extra-content`; an app that switched to another provider
+  because of this failure can switch back. Also, `provider-request-failed` now reads the error
+  type and code from Google's error body, a one-element array, taking `status` as the type, so
+  such a failure is logged as `HTTP 400, INVALID_ARGUMENT, code 400` rather than by the body's
+  length alone. The service's message stays off the log line; the praxeon user guide shows how to
+  read it from `provider-request-failed-body`.
+
+- **praxeon/llm: `openai-compatible` takes `:reasoning-effort`, sent as `reasoning_effort`**
+  (part of #1373). Set it with `:reasoning-effort "none"` or with
+  `PRAXEON_<IMPL>_REASONING_EFFORT`; a provider without it sends the request it sent before. The
+  value is not checked against a list, because it differs per model; a value that is not a string
+  signals the new `praxeon/conditions:invalid-provider-setting` when the provider is made.
+  `reasoning_effort` is now a field praxeon builds, so an app that set it through `:extra-body`
+  gets `invalid-extra-body` and sets it with `:reasoning-effort` instead. This lets OpenAI's
+  gpt-5.6-sol use function tools on Chat Completions with `"none"`, which a consuming app measured
+  on 2026-11-28; the GPT-6 models refuse that value and need the Responses API.
+
+- **praxeon/llm: `generate-structured` works on Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2
+  and Mythos 5.1 and 5.2** (#1370). Those models answer HTTP 400 to a forced tool choice, which
+  `generate-structured` used on every Anthropic model, so memory condensing (`praxeon/distil`),
+  the observer's support check and reflector, the eval judge and the claude-code hook failed on
+  them. Anthropic documents the 400; it was not measured here.
+  - `praxeon/llm::+anthropic-no-forced-tool-choice-models+` lists their ids, matched by prefix.
+  - For those models, `supports-tool-choice-p` is now false, and `supports-response-format-p` is
+    true for `anthropic`. So `generate-structured` sends the schema as `output_config.format`
+    and no tools.
+  - `honours-tool-choice-none-p` is true for every Anthropic model, so the actor's wrap-up step
+    still sends `:none`.
+  - `check-tool-choice` now allows `:none` wherever `honours-tool-choice-none-p` is true. A forced
+    choice passed to `complete` for one of these models signals `tool-choice-unsupported` before
+    anything is sent.
+  - The schema sent is a copy, with `minimum`, `maxLength`, `maxItems` and the other keywords
+    Anthropic refuses moved into the field's description, and `additionalProperties: false`
+    added to objects with `properties`.
+  - A schema that cannot be sent is refused with `unsendable-schema` before the first request;
+    the praxeon user guide lists which. An app whose schemas have an object with no `properties`
+    must give it some before using these models.
+  - An app that sends `output_config` through `:extra-body` keeps it; a `format` in it is refused
+    on a structured request.
+  - Older models, such as Claude Sonnet 5, keep the forced tool call.
+
+- **hyperion/desktop: `run-app` places the window and honours `:placement-file` on Linux**
+  (#485). Before, Linux left the window where the window manager put it and ignored
+  `:placement-file`. hyperion-view now opens the window centred in its monitor's work area,
+  shrunk to fit when it is larger, and `:placement-file PATH` keeps the window's position, size
+  and maximised state in PATH and restores them the next time, moved into the monitor the saved
+  rectangle overlaps most, as on macOS. A window that was maximised reopens maximised, and
+  unmaximising it goes back to the size it had before. Under a Wayland session the window is
+  shrunk to fit and keeps its saved size and maximised state, but the compositor decides where it
+  opens, because Wayland does not let an application position its window; X11 and XWayland get
+  the position too. `hyperion-view --report-placement` and `--exercise-placement` now work on
+  Linux, and the report names the backend (`x11` or `wayland`). Rebuild `hyperion-view` to get
+  this. A GTK 4 build of the launcher still places nothing.
+
+- **praxeon/chat-ui: the composer clears the message only after its post succeeds** (#1335).
+  `praxeon/chat-ui:composer` no longer resets the form on submit; it resets on
+  `htmx:afterRequest` when the request succeeded and came from the form itself. A message the host
+  refuses, with a 4xx or 5xx response, stays in the box. An app that relied on the box being
+  cleared after a refused post clears it itself.
+
+- **praxeon/web and praxeon/chat-ui: the agent's replies render no images and no links by
+  default** (#1119, the maintainer's ruling of 2026-11-14). An image in a reply now shows as its
+  alt text and is not fetched, and a link shows as its text with no `href`, because a browser
+  fetches an image as soon as it is shown and a reply can repeat text from elsewhere.
+  `praxeon/chat-ui:assistant-bubble` takes `:images` and `:links`, passed to
+  `hyperion/markdown:render`, and defaults to `:images nil :links :text`; the error bubble of a
+  failed turn uses the same default. To keep the earlier rendering, pass `:trusted-replies t` to
+  `praxeon/web:start`, `serve-forever` or `make-app`, or `:images t :links t` to
+  `assistant-bubble`. `praxeon/chat-ui:user-bubble` takes the same two keys and still renders
+  images and links by default. A Content-Security-Policy for `hyperion/desktop` webviews is not
+  part of this change.
+
+- **hyperion/appearance: a link text token, which Bulma's links now use** (#1281). The token
+  table has `:link-text`, written as `--hy-link-text`: `#2942ff` (light, Bulma's own light link
+  colour), `#8f9cff` (dark), `#0015b8` (light, high contrast) and `#a8b2ff` (dark, high contrast).
+  `appearance-css` sets Bulma's `--bulma-link-text`, `--bulma-link-text-hover` and
+  `--bulma-link-text-active` to it on `html:root` (`*bulma-link-properties*`), and gives
+  `.has-text-link` its colour with `!important`, in every theme, contrast and look. Bulma's own
+  dark link colour, `#7585ff`, is 4.25:1 on hyperion's dark header gradient, below WCAG AA, and
+  `.has-text-link`'s fixed `#4258ff` fails on hyperion's surfaces in every scheme. A page that
+  serves `appearance-css` shows its links in the new colour in the dark and high-contrast
+  schemes; a breadcrumb's links no longer change colour on hover or when pressed.
+  `appearance-contrast-failures` checks `:link-text` at 4.5:1 against `:surface`,
+  `:surface-raised` and `:header` (`*link-text-backgrounds*`), so an app's own table whose
+  surfaces do not pass with hyperion's link value gets new failures in its own contrast test; it
+  gives `:link-text` in that scheme's plist to `make-appearance-table`. The token must be a colour,
+  not a gradient.
+- **hyperion/appearance: a plain link is underlined on hover and while pressed** (#1363).
+  `appearance-css` adds `:root a:is(:hover, :active):not(...) { text-decoration: underline; }`.
+  Since #1281 a link keeps `--hy-link-text` in those states, and Bulma gives a plain link no
+  other hover change, so the underline is what shows them. It covers breadcrumb links and
+  `.has-text-link`. It leaves out the Bulma components whose element is an `a` but which show
+  hover their own way: `.button`, `.tag`, `.delete`, `.dropdown-item`, `.navbar-item`,
+  `.navbar-link`, the pagination links, `.panel-block`, `.card-footer-item`, and links inside
+  `.navbar`, `.tabs`, `.panel-tabs` and `.menu-list` (`*link-underline-exclusions*`). No colour
+  changes, so contrast is unaffected. An app that styles its own link-like `a` elements with
+  another class and does not want the underline sets `text-decoration: none` on them.
+- **hyperion/appearance: a muted text token, which Bulma's grey text classes now use** (#1281).
+  The token table has `:muted-text`, written as `--hy-muted-text`: `#5c6370` (light), `#9aa3b5`
+  (dark), `#454b59` (light, high contrast) and `#bfc5cf` (dark, high contrast). Bulma gives its
+  grey text classes fixed colours with `!important`, the same in both themes, and each fails WCAG
+  AA in at least one theme. `appearance-css` now gives a class the muted colour, with
+  `!important`, in both looks and at both contrasts, in the themes where Bulma's grey fails on
+  hyperion's surfaces, and leaves Bulma's grey elsewhere (`*muted-text-targets*`):
+  `.has-text-grey` in the light and dark themes; `.has-text-grey-dark` and
+  `.has-text-grey-darker` in the dark theme only; `.has-text-grey-light` and
+  `.has-text-grey-lighter` in the light theme only. The theme is matched whether it is set on
+  `<html>` (`data-theme`) or left to `prefers-color-scheme`. A page that serves `appearance-css`
+  shows that grey text in the new colour. `appearance-contrast-failures` checks `:muted-text` at 4.5:1 against
+  `:surface`, `:surface-raised` and `:header` (`*muted-text-backgrounds*`), so an app's own table
+  whose surfaces do not pass with hyperion's muted value gets new failures in its own contrast
+  test; it gives `:muted-text` in that scheme's plist to `make-appearance-table`. The token must
+  be a colour, not a gradient. `hyperion/examples/active-search` now serves `appearance-css`, and
+  dokimasia's dark-scheme audit of it runs instead of being skipped.
+
 - **No system in the tree declares Woo, Hunchentoot or their Clack handlers any more** (#373,
   step 5; ADR-0020 point 5). These systems stopped loading `clack-handler-hunchentoot`, and now
   declare `hyperion/server-uv` where they serve requests: `praxeon/elise`,
@@ -1735,6 +1879,21 @@ its tag.
 
 ### Fixed
 
+- **praxeon/llm: `endpoint-loopback-p` no longer reports a 6to4 or NAT64 address as this
+  machine** (#1211). `http://[2002:7f00:1::]/` and `http://[64:ff9b::7f00:1]/` carry 127.0.0.1,
+  but their traffic goes through a 6to4 relay or a NAT64 gateway and leaves the machine, and
+  `endpoint-loopback-p` answered T for both. It now uses `aion/http-client:loopback-host-p`, the
+  rule a request made with `:stay-local` is held to, so it answers NIL for 6to4 (`2002::/16`) and
+  NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`) addresses, and for a dotted quad with a leading
+  zero such as `0127.0.0.1`. `localhost`, 127.0.0.0/8, `::1` and `::ffff:127.0.0.1` are still
+  true. An app that worked around this by checking for those prefixes itself can drop the check.
+
+- **praxeon/web: `start` and `serve-forever` called without `:responder` run their turns**
+  (#1339). Their default responder was `praxeon/actor:run-turn`, which the app calls with the
+  locale as a third argument; `run-turn` read that as a keyword with no value, so every turn
+  ended with "odd number of &KEY arguments". Both now default to the same responder as
+  `make-app`. An app that passed its own `:responder` was not affected.
+
 - **praxeon: with `:cache-messages t`, an app that replaces `agent-history` with another
   conversation has all of it sent again when it fits** (#1317, follow-up to #1321). The trim
   point was kept as an index into the history, so a replacement of the same length or longer
@@ -1924,6 +2083,109 @@ its tag.
     literal `<br/>` into the attribute before.
 
 ### Added
+
+- **`aion/sexp:read-data` can read keywords from outside without creating new ones, or with a
+  limit on how many it creates** (#1166). With `:intern-keywords t`, every keyword in the input
+  was interned before the caller could look at it, and an interned keyword is never freed, so a
+  server reading user input could grow its memory without bound. `:intern-keywords :existing`
+  reads a keyword that already exists as the keyword, and a new one as an
+  `aion/sexp:unknown-keyword`, whose `unknown-keyword-name` is the name upper-cased (`:foo` reads
+  as one named `"FOO"`). It interns nothing, and it is neither a string nor a symbol, so the
+  caller can tell it from the string `"FOO"` and decides what to accept. `write-data` refuses it
+  as `:unwritable`.
+  Under `:intern-keywords t`, the new `:max-new-keywords` argument (default
+  `aion/sexp:*max-new-keywords*`, `nil`, meaning no limit) is the most keywords one call
+  creates: the next new keyword is refused with `unsafe-data` reason `:too-many-new-keywords`
+  before it is interned. `:intern-keywords` now accepts only `nil`, `t` and `:existing`, where
+  any true value used to mean `t`. A keyword argument `read-data` or `write-data` does not accept
+  (`:intern-keywords`, `:max-new-keywords`, `:comments`, `:symbols`) now signals the new
+  `aion/sexp:argument-error`, with `argument-error-argument` and `argument-error-value`, instead
+  of a plain `simple-error`.
+- **praxeon/web: the chat can run as a JSON service with no page** (#1338, part of #67).
+  `praxeon/web:make-app`, `start` and `serve-forever` take `:surface`: `:ui` (the default, the
+  page as before), `:service` or `:both`. Under `:service` and `:both` the app serves
+  `POST /api/conversations`, `POST /api/conversations/:id/messages`, which starts a turn and
+  answers 202 with a cursor, and `GET /api/conversations/:id/events`, which answers the items
+  after `?after=N` as JSON, or without it streams them as Server-Sent Events under
+  `:transport :sse`. Under `:service` there is no page, poll, asset route or embed panel;
+  `POST /api/message` and `POST /api/cancel` remain on every surface, and grants work the same
+  way, with the `Session` header or a stream ticket. `:surface :service` with `:embed-origins`
+  is an error. `serve-forever` reads `--service` and `--server` from the command line unless
+  given `:surface`; `praxeon/web:surface-from-arguments` is the function it uses. An app that
+  passes neither flag keeps `:ui`. An app whose own command line already uses `--service` or
+  `--server` for something else should pass `:surface` to `serve-forever` explicitly, or the flag
+  changes what it serves.
+
+- **praxeon/web: an app can draw the chat's bubbles itself** (#1340, part of #67).
+  `praxeon/web:make-app`, `start` and `serve-forever` take `:render-item`, a function of the
+  agent's name and a copy of a transcript item (a plist with `:kind` `:user`, `:assistant` or
+  `:turn-ended`, `:turn`, and `:text`, or `:outcome` and `:message`). It returns the item's HTML
+  as a string, or `nil` for the default bubble. The page, the poll and the event stream all use
+  it. Its output goes into the page as it is, so a renderer that writes a message's text into its
+  own HTML escapes it; `:trusted-replies` applies only to the default bubbles. With no
+  `:render-item`, the items are the same bytes as before.
+
+- **praxeon/chat-ui: `composer` takes the options a host needs to use it as its own message
+  form** (#1335). `:label` shows a visible `<label>` tied to the box, `#msg`; `:placeholder`
+  (`nil` for none), `:autofocus` (true unless `:disabled`) and `:maxlength` set the box;
+  `:hidden-fields`, a list of `(name . value)` strings, are sent as hidden inputs with each
+  message, and the name `"message"` is refused; `:hx-target`, `:hx-swap` (`"none"` by default)
+  and `:hx-include` set the form's htmx attributes. With none of them, the form is the one it
+  rendered before.
+
+- **praxeon/web: the chat page shows the agent's reply while the model writes it, and a Stop
+  button ends the turn** (#1339). While a model call streams, each page update carries the text
+  so far in the agent's bubble, as a `#px-draft` element at the end of `#chat`; the finished reply
+  replaces it. `praxeon/web:make-app`, `start` and `serve-forever` take `:stream-text`: `:auto`,
+  the default, shows the draft only when the app gives no `:responder`, because a responder such
+  as a guardrail or a translator can change the reply after the model wrote it; `t` shows it for
+  any responder, and `nil` never. The new route `POST /api/cancel` stops the turn that is running
+  through `praxeon/actor:*turn-cancel*`, which closes the provider's connection; the turn ends
+  with a `:turn-ended` item whose outcome is `:cancelled`, the page shows "Stopped." and no reply
+  is published. A JSON client gets `{"cancelled": true}` or `false`. With grants, the route needs
+  the same session as `POST /api/message`. `praxeon/chat-ui:composer` takes `:cancel-action`,
+  which adds the button, and `praxeon/chat-ui:stop-button` is exported; the embed panel's script
+  enables the button with the composer. An app that renders its own page and wants the button
+  passes `:cancel-action "/api/cancel"` to `composer`.
+
+- **`scripts/setup.sh` can provision SBCL without downloading it** (part of #1216), for a machine
+  where SourceForge refuses SBCL downloads.
+  - `--sbcl-tarball=FILE` installs SBCL from a binary tarball you already have. setup checks FILE
+    against `SBCL_SHA256_X86_64_LINUX` in `scripts/versions.env` before unpacking it. On a
+    mismatch it stops, prints both checksums and leaves the file where it is. This path makes no
+    request to SourceForge. It is for Linux x86-64, the only Linux binary with a pinned checksum.
+  - `--use-installed-sbcl` never downloads or installs SBCL. setup uses the installed one only
+    when its `--version` is exactly `SBCL_VERSION`, and otherwise stops with the pinned and the
+    found version; with `--check`, a different version is reported as missing.
+
+  Without either option setup behaves as before. `scripts/setup.ps1` does not have these options
+  yet.
+
+- **`cons outdated` reports whether an app is current, and every new app records the Ouranos
+  release it was made from in `ouranos.pin`** (#716). Run from an app's directory, `cons outdated`
+  prints three sections:
+  - **framework:** the release in `ouranos.pin` against the newest `v*` release, the CHANGELOG's
+    "An app may have to act" entries in between, and whether the framework checkout is at the
+    pinned commit;
+  - **toolchain:** the running SBCL, the Coalton that loads and the Quicklisp dist, each against
+    the framework's `scripts/versions.env` and `coalton.pin`;
+  - **app pins:** the app's own `upstream.sexp`, checked as Ouranos checks its own.
+
+  It is offline unless given `--online`, which asks the framework's remote for its newest
+  release and each `upstream.sexp` entry's upstream for its latest version. It exits 0 whatever it
+  finds; with `--strict` it exits 1 on any gap, for an app's CI.
+
+  `ouranos.pin` has two fields, in the style of the tree's other `.pin` files:
+  ```
+  release v0.1.7
+  commit  9e2915f1…
+  ```
+  `release` is the newest `v*` tag at or before the framework commit the app was made from, and
+  `commit` is that commit in full. `cons init` writes it. `cons conform` writes it into an existing
+  app that has none, and never overwrites one, not even with `--force`. An app without the file
+  still works: `cons outdated` reports its release as unknown and says to run `cons conform`.
+  **An existing app can add the file with `cons conform`.** New apps also get an `upstream.sexp`
+  that lists nothing yet, with its format described in its header.
 
 - **dokimasia: `cons acceptance` runs an app's suite in a headless browser from the command line**
   (#1028). `dokimasia/cons.lisp` is new, with the targets `build`, `test`, `repl` and

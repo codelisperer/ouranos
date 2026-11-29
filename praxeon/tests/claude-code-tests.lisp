@@ -765,3 +765,17 @@ answer in time, the child is gone: the whole process group is killed."
         (is (equal "selected" (gethash "method" line)))
         (is-false (search "handle-request" (uiop:read-file-string (merge-pathnames "hook.log" dir)))
                   "no text of the output or the replacement")))))
+
+;;; #1370: the selector's schema goes to an Anthropic model that refuses a forced tool choice as
+;;; output_config.format. Its maxItems and minimum are refused by Anthropic's structured outputs,
+;;; so they are moved into the descriptions of the copy that is sent, not refused.
+
+(test the-selection-schema-can-be-sent-to-a-model-without-forced-tool-choice
+  (let ((p (make-instance 'praxeon/llm:anthropic :api-key "k" :model "claude-opus-5-5"))
+        (schema (praxeon/llm:tool-spec-schema (praxeon/claude-code/hook::selection-spec))))
+    (is (null (praxeon/llm:response-format-schema-problem p schema))
+        "+SELECTION-SCHEMA+ is accepted")
+    (let ((sent (com.inuoe.jzon:stringify (praxeon/llm::%anthropic-wire-schema schema))))
+      (is (null (search "\"maxItems\"" sent)) "~A" sent)
+      (is (null (search "\"minimum\"" sent)) "~A" sent)
+      (is (search "{maxItems: 40}" sent) "the limit is in the description: ~A" sent))))
