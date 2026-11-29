@@ -1531,8 +1531,9 @@ part per requested call."
       (push (llm:tool-use-part (llm:tool-call-id call)
                                (llm:tool-call-name call)
                                (llm:tool-call-arguments call)
-                               ;; Sent back with the call on later steps (#1368).
-                               (llm:tool-call-extra-content call))
+                               ;; Sent back with the call on later steps (#1368, #1373).
+                               (llm:tool-call-extra-content call)
+                               (llm:tool-call-provider-items call))
             parts))
     (llm:msg "assistant" (nreverse parts))))
 

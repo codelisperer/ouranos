@@ -453,7 +453,10 @@
                              (:file "reasoning-effort-tests")
                              ;; #1370: structured output on Anthropic models that refuse a
                              ;; forced tool choice, after stream-tests, whose stub server it uses
-                             (:file "anthropic-structured-tests"))))
+                             (:file "anthropic-structured-tests")
+                             ;; #1373: OpenAI's Responses API, after stream-tests and
+                             ;; praxeon-tests, whose stub server and fixtures it uses
+                             (:file "responses-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
