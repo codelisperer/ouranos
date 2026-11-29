@@ -175,6 +175,25 @@ seconds for the reply instead of signalling RUNTIME-TIMEOUT."
       (is (typep c 'rt:runtime-timeout) "the evaluation was not timed out: ~S" c)
       (is (< seconds 5) "it was timed out after ~,2F seconds, not about 1" seconds))))
 
+(test a-timed-out-request-that-later-fails-does-not-block-the-next-request
+  "#1220 review: a request this client stopped waiting for keeps running in the child. When it
+then signals an error, the child sends a :debug frame for that request's id and waits in its
+debugger. The next request must abort that debugger, or the server, which answers a
+connection's requests in order, never answers it. The evaluation sleeps 3 seconds and then
+fails; the timeout is 1 second."
+  (%with-runtime (runtime)
+    (signals rt:runtime-timeout
+      (rt:runtime-eval runtime "(progn (sleep 3) (error \"failed after its timeout\"))"
+                       :package "CL-USER" :coalton nil :timeout 1))
+    ;; The ping is sent while the first request still sleeps, and is answered after it fails.
+    (is-true (ignore-errors (rt:runtime-ping runtime :timeout 15)))
+    (let ((reply (ignore-errors (rt:runtime-eval runtime "(+ 1 2)" :package "CL-USER"
+                                                                   :coalton nil :timeout 15))))
+      (is-true reply)
+      (when reply
+        (is (eq :ok (rt:reply-status reply)))
+        (is (search "3" (rt:reply-value reply)))))))
+
 ;;; --- the child process -------------------------------------------------------------------
 
 (test stopping-leaves-no-child-process

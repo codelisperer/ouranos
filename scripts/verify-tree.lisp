@@ -373,9 +373,9 @@ decision someone made, not an accident -- which is the difference that matters."
     :aion/schedule/uv
     ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
     :aion/folder-watch
-    ;; The Ouranos IDE example (#1218). It moved here from +SYSTEMS+ when it changed from
-    ;; Hunchentoot to hyperion/server-uv, which it depends on, so it cannot load without libuv.
-    ;; hyperion/desktop-ui, which it is built on, declares no server and stays in +SYSTEMS+.
+    ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
+    ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
+    ;; built on, declares no server and is in +SYSTEMS+.
     :praxeon/examples/ouranos-ide)
   "The libuv-backed systems. Absent from +SYSTEMS+ because they need
 scripts/build-libuv.lisp to have run first, so on a machine without it their absence is
@@ -387,10 +387,10 @@ not evidence of anything.")
     :hyperion/server-uv/websocket/tests
     :aion/schedule/uv/tests
     :aion/folder-watch/tests
-    ;; The Ouranos IDE example's suite (#1218), moved from +TEST-SYSTEMS+ with the example: it
-    ;; starts the IDE on server-uv. It makes its own SQLite file and needs no Postgres. The
-    ;; runtime client's suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and
-    ;; stays there.
+    ;; The Ouranos IDE example's suite (#1218), here with the example because it starts the IDE
+    ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
+    ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in
+    ;; +TEST-SYSTEMS+.
     :praxeon/examples/ouranos-ide/tests)
   "Their suites -- real checks over a real libuv, verified by nothing automatic until CI.")
 

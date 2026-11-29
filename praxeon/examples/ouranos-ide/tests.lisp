@@ -1017,6 +1017,44 @@ request's answer. The first evaluation starts the runtime, so the wait is long."
         (is-false (rt:runtime-alive-p runtime) "STOP-RUNTIME ended the child")
         (is-false (ide:runtime-ready-p))))))
 
+(test stopping-the-editor-while-its-runtime-starts-keeps-no-runtime
+  "#1220 review: STOP-EDITOR, which STOP calls, during a runtime start returns without waiting
+for the start, and the start then kills the runtime it made instead of storing it, so no child
+outlives the IDE. An evaluation requested before a stop does not start a runtime at all."
+  (ide:stop-runtime)
+  (let ((stale (ide::%runtime-generation)))
+    (ide:stop-runtime)
+    (signals ide::runtime-stopped (ide::%ensure-runtime stale))
+    (is (null ide::*runtime*) "an evaluation requested before the stop started no runtime"))
+  (let* ((generation (ide::%runtime-generation))
+         (outcome nil)
+         ;; INTERRUPTS: a test thread, started from the test body, which has no interrupt deferred.
+         ;; THREAD-LIFETIME: scoped -- the test joins it below.
+         (thread (sb-thread:make-thread
+                  (lambda ()
+                    (setf outcome (handler-case (progn (ide::%ensure-runtime generation) :kept)
+                                    (ide::runtime-stopped () :stopped)
+                                    (error (e) e))))
+                  :name "ouranos-ide test: start the editor's runtime")))
+    (unwind-protect
+         (progn
+           ;; The thread holds the start lock once it has passed the generation check.
+           (loop repeat 200
+                 until (eq thread (sb-thread:mutex-owner ide::*runtime-lock*))
+                 do (sleep 0.01))
+           (sleep 0.2)
+           (is-false (ide:runtime-ready-p) "the start had not finished when the stop was made")
+           (let ((start (get-internal-real-time)))
+             (ide:stop-editor)
+             (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 5)
+                 "STOP-EDITOR waited for the start"))
+           (sb-thread:join-thread thread :default nil :timeout (+ ide:*runtime-start-limit* 30))
+           (is (eq :stopped outcome) "the start ended with ~S" outcome)
+           (is (null ide::*runtime*) "no runtime was stored after the stop"))
+      (when (sb-thread:thread-alive-p thread)
+        (ignore-errors (sb-thread:terminate-thread thread)))
+      (ide:stop-runtime))))
+
 (test coalton-text-is-split-into-runs-of-definitions-and-of-other-forms
   (flet ((runs (text)
            (mapcar (lambda (run) (list (first run) (subseq text (second run) (third run))))

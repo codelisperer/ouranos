@@ -42,8 +42,9 @@
 (define-condition runtime-start-failed (error)
   ((reason :initarg :reason :reader start-failure-reason)
    (output :initarg :output :reader start-failure-output)
-   ;; The pid the child had, or NIL when no process was created. The child is dead by the
-   ;; time the condition is signalled.
+   ;; The pid the child had, or NIL when no process was created. A handler that runs while
+   ;; the condition is signalled sees the child still running: START-RUNTIME kills it as the
+   ;; condition leaves that function, so the child is dead once a HANDLER-CASE has caught it.
    (pid :initarg :pid :initform nil :accessor start-failure-pid))
   (:report (lambda (c stream)
              (format stream "The Coalton runtime child did not start: ~A~@[~%Its last output:~%~A~]"
@@ -174,12 +175,23 @@ is the package the server reports after an evaluation."
 
 (defun %collect (stream id request-name)
   "Read frames from STREAM until the reply to request ID, and return a REPLY. Notifications
-are gathered into it. When the server enters its debugger for ID, answer with :debug-abort,
-because nothing here can choose a restart; the reply then arrives as an error."
+are gathered into it. When the server enters its debugger, answer with :debug-abort, because
+nothing here can choose a restart; for ID the reply then arrives as an error.
+
+A :debug frame for another id is aborted too. It comes from an earlier request that this client
+stopped waiting for when it timed out, and that later signalled an error. The server answers a
+connection's requests in order and waits in that debugger, so leaving the frame unanswered
+would leave every later request on the connection without a reply. The earlier request's
+:return frame that follows is skipped, as any :return for another id is.
+
+The second value is true when such a frame was aborted. A request that arrives while the
+server waits in that debugger is answered at once with an error (+STALE-DEBUGGER-ERROR+), so
+%REQUEST sends it again."
   (let ((output (make-string-output-stream))
         (diagnostics '())
         (condition nil)
-        (package nil))
+        (package nil)
+        (aborted-other nil))
     (loop
       (let ((message (%read-frame stream)))
         (unless (consp message)
@@ -188,14 +200,16 @@ because nothing here can choose a restart; the reply then arrives as an error."
           (:return
             (when (eql (second message) id)
               (destructuring-bind (status &optional value) (third message)
-                (return (make-reply :status status :value value
-                                    :output (get-output-stream-string output)
-                                    :diagnostics (nreverse diagnostics)
-                                    :condition condition :package package)))))
+                (return (values (make-reply :status status :value value
+                                            :output (get-output-stream-string output)
+                                            :diagnostics (nreverse diagnostics)
+                                            :condition condition :package package)
+                                aborted-other)))))
           (:debug
-           (when (eql (second message) id)
-             (setf condition (third message))
-             (%write-frame stream (list :debug-abort id))))
+           (if (eql (second message) id)
+               (setf condition (third message))
+               (setf aborted-other t))
+           (%write-frame stream (list :debug-abort (second message))))
           (:io-request
            ;; The evaluated code read from standard input. There is nobody to type.
            (%write-frame stream (list :io-abort (second message))))
@@ -207,11 +221,22 @@ because nothing here can choose a restart; the reply then arrives as an error."
                (:diagnostic (push (rest note) diagnostics))
                (:package (setf package (third note)))))))))))
 
+(defparameter +stale-debugger-error+ "Runtime is waiting for the debugger."
+  "The error text the server answers a request with while it waits in the debugger of an
+earlier request. Measured on Coalton a07305a5 for #1220's review.")
+
+(defun %stale-debugger-reply-p (reply)
+  (and (eq :error (reply-status reply))
+       (equal +stale-debugger-error+ (reply-value reply))))
+
 (defun %request (runtime name arguments timeout)
   "Send (NAME id . ARGUMENTS) on RUNTIME's main connection and return the REPLY. One request
 at a time: the server answers a connection's requests in order. TIMEOUT is kept with
 SB-EXT:WITH-TIMEOUT, as in %READ-PORT, because on Windows a deadline does not interrupt a read
-blocked on the socket (#1220)."
+blocked on the socket (#1220).
+
+When the server answered with +STALE-DEBUGGER-ERROR+ and this read aborted that debugger (see
+%COLLECT), the request is sent once more, under a new id, within the same TIMEOUT."
   (sb-thread:with-mutex ((runtime-lock runtime))
     (let ((stream (runtime-stream runtime))
           (id (%next-id runtime)))
@@ -222,7 +247,13 @@ blocked on the socket (#1220)."
            (handler-case
                (sb-ext:with-timeout timeout
                  (%write-frame stream (list* name id arguments))
-                 (%collect stream id name))
+                 (multiple-value-bind (reply aborted-other) (%collect stream id name)
+                   (if (and aborted-other (%stale-debugger-reply-p reply))
+                       (let ((again (%next-id runtime)))
+                         (setf (runtime-active-id runtime) again)
+                         (%write-frame stream (list* name again arguments))
+                         (values (%collect stream again name)))
+                       reply)))
              (sb-ext:timeout ()
                (error 'runtime-timeout :request name :seconds timeout))
              (stream-error ()
@@ -274,9 +305,11 @@ child."
 
 (defun runtime-eval (runtime form &key (package "COALTON-USER") (coalton t) (timeout 60))
   "Evaluate the text FORM in PACKAGE in the child, and return the REPLY. Its value is the
-printed result. An evaluation that runs longer than TIMEOUT signals RUNTIME-TIMEOUT and
-leaves the main connection waiting; interrupt it with RUNTIME-INTERRUPT from another thread
-before the timeout, or stop the runtime."
+printed result. An evaluation that runs longer than TIMEOUT signals RUNTIME-TIMEOUT; the child
+keeps running it, and the next request on the connection is answered after it ends. If it ends
+in an error, the next request aborts the debugger it entered (see %COLLECT). To end it sooner,
+interrupt it with RUNTIME-INTERRUPT from another thread before the timeout, or stop the
+runtime."
   (%request runtime :eval (list form package (and coalton t)) timeout))
 
 (defun runtime-interrupt (runtime &key (timeout 5))
