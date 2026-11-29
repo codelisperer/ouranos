@@ -2086,6 +2086,16 @@ its tag.
   image prices: gpt-image-2.6-flare". The default model, `praxeon/image:*openai-image-model*`,
   is still `gpt-image-2.5-flare`.
 
+- **hyperion/server-uv: the response head is written straight into octets, allocating less than
+  half as much per request** (part of #1238). `hyperion/http1:head-parts-flat` returns a head as
+  the strings that make it up (`head-parts-ok?`, `head-parts-list`, `head-parts-reason`). server-uv
+  copies them once into the octet vector it writes, where the head was built by nested string
+  concatenation and then encoded again. `encode-head-flat` returns the same `String` as before,
+  joined from the same parts, so the two cannot disagree, and the checks and refusals are
+  unchanged. Header names given as keywords are capitalised once per name, not once per response.
+  Measured on an 8-CPU Linux host against the commit before: 5.7 KB allocated per `/ping` request
+  instead of 14.0 KB, and CPU per request down 6 to 12%.
+
 - **`aion/sexp:read-data` can read keywords from outside without creating new ones, or with a
   limit on how many it creates** (#1166). With `:intern-keywords t`, every keyword in the input
   was interned before the caller could look at it, and an interned keyword is never freed, so a
