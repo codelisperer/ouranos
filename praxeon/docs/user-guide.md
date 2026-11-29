@@ -90,6 +90,29 @@ Notes:
   as the tool-call path. On `meta`, a recursive schema is refused with
   `praxeon/llm:unsendable-schema` before anything is sent, because Meta returns HTTP 400 for one. Its models reason before they
   answer, and the reasoning counts against `max_tokens`.
+- On `anthropic`, Claude Opus 5.5, Claude Sonnet 5.5, Claude Fable 5.1 and 5.2 and Claude Mythos
+  5.1 and 5.2 refuse a forced tool choice with HTTP 400, as Anthropic documents (#1370). For
+  these models, the ids in `praxeon/llm::+anthropic-no-forced-tool-choice-models+`, matched by
+  prefix:
+  - `supports-tool-choice-p` is false, so a forced choice passed to `complete` signals
+    `praxeon/conditions:tool-choice-unsupported` before anything is sent.
+  - `honours-tool-choice-none-p` stays true, because `:none` is still accepted.
+  - `generate-structured` sends the spec's schema as `output_config.format`, Anthropic's
+    structured outputs, and reads the JSON object in the reply's text. Validation, conditions
+    and restarts are the same as on the tool-call path.
+  - Anthropic refuses some schema keywords there, so the schema sent is a copy:
+    `minimum`, `maximum`, `multipleOf`, `minLength`, `maxLength`, `maxItems`, `uniqueItems` and
+    a `minItems` above 1 are moved into the field's description, and an object with
+    `properties` gets `additionalProperties: false`. The spec's own validators still check
+    those constraints, as on the tool-call path, where Anthropic does not enforce them either.
+  - A schema that cannot be sent that way is refused with `praxeon/llm:unsendable-schema`
+    before anything is sent: a recursive one, `oneOf`, `not`, a `$ref` outside the schema, an
+    object with no `properties` or with `patternProperties`, or `additionalProperties` other
+    than false.
+
+  Older models, such as Claude Sonnet 5 and Claude Opus 5, keep the forced tool call.
+  An `output_config` the app sends through `:extra-body`, such as `effort`, is kept, and the
+  format is added to it.
 - Every var can be **shared** (`PRAXEON_LLM_MODEL`, `PRAXEON_LLM_API_KEY`, …) or
   **per-provider** (`PRAXEON_<IMPL>_MODEL`, `PRAXEON_<IMPL>_API_KEY`, …). The
   per-provider form wins, so you can keep several providers configured and switch
@@ -599,6 +622,62 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
   upstream provider that meets a routing restriction, the request fails as any refused request
   does, with `praxeon/conditions:provider-request-failed`, whose status, error code and body say
   why. praxeon has no separate condition for that case.
+
+### When a provider refuses a request (`provider-request-failed-body`)
+
+A request the service refuses, such as a 400, signals `praxeon/conditions:provider-request-failed`.
+Its report, which praxeon also logs, gives the HTTP status, the service's error type and code, and
+the length of the response body, for example `HTTP 400, INVALID_ARGUMENT, code 400, a response
+body of 132 characters`. It never includes the body or the service's message, because either can
+quote the request, and the request can hold the conversation (#719). The service's explanation is
+on the condition, as `provider-request-failed-body`:
+
+```lisp
+(handler-case (praxeon/llm:complete provider messages)
+  (praxeon/conditions:provider-request-failed (c)
+    (format *error-output* "~&The provider refused the request: ~A~%"
+            (praxeon/conditions:provider-request-failed-body c))))
+```
+
+The body is the response text as the service sent it, or NIL when no response came, as when the
+connection failed. Show it to a developer; do not write it to a log. The error type and code are
+also on the condition, as `provider-request-failed-error-type` and
+`provider-request-failed-error-code`. They are read from Anthropic's and OpenAI's error objects,
+and from the array that Google's OpenAI-compatible endpoint sends, where the type is Google's
+`status`, such as `INVALID_ARGUMENT`.
+
+### Tool calls that carry `extra_content` (Gemini)
+
+Google's OpenAI-compatible endpoint (`:impl "openai"` with
+`https://generativelanguage.googleapis.com/v1beta/openai` as the base URL) puts the model's thought
+signature in each tool call's `extra_content`. It answers 400 to the next request when a tool call
+comes back without it. praxeon keeps a tool call's `extra_content` as the server sent it, as
+`praxeon/llm:tool-call-extra-content` on the call and `:extra-content` on the history's tool-use
+part, and sends it back unchanged with that call on every later request (#1368). An app that
+stores an agent's history and reads it back has to keep the `:extra-content` key on those parts.
+
+### OpenAI's reasoning effort (`:reasoning-effort`)
+
+`openai-compatible` sends `reasoning_effort` when it is given one, and only then (#1373):
+
+```lisp
+(make-instance 'praxeon/llm:openai-compatible :impl "openai" :model "gpt-5.6-sol"
+                                              :reasoning-effort "none")
+```
+
+or, for a provider made from the environment, `PRAXEON_OPENAI_REASONING_EFFORT=none`, read like
+the other settings (`PRAXEON_<ROLE>_REASONING_EFFORT`, then `PRAXEON_<IMPL>_REASONING_EFFORT`,
+then `PRAXEON_LLM_REASONING_EFFORT` for the shared backend).
+
+- The value is a string, sent as it is. praxeon does not check it against a list, because the
+  values a model accepts differ per model; the service's 400 says which it takes. A value that is
+  not a string signals `praxeon/conditions:invalid-provider-setting` when the provider is made.
+- Without it, the request is the one sent before.
+- `reasoning_effort` is a field praxeon builds, so `:extra-body` cannot set it.
+- On OpenAI's Chat Completions, some reasoning models refuse function tools unless
+  `reasoning_effort` is `"none"`, and the GPT-6 models refuse `"none"` as well. This is a
+  consuming app's measurement of 2026-11-28, not praxeon's. Those models need OpenAI's Responses
+  API for tools, which is the second half of #1373.
 
 ### The output limit (`:max-tokens`)
 

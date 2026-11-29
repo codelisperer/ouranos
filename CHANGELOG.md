@@ -14,6 +14,55 @@ its tag.
 
 ### An app may have to act
 
+- **praxeon/llm: tool calls to Gemini's OpenAI-compatible endpoint keep their thought signature**
+  (#1368). An agent with tools, using `llm:openai-compatible` with `:impl "openai"` against
+  `https://generativelanguage.googleapis.com/v1beta/openai`, failed with HTTP 400 on the step after
+  its first tool call, because praxeon dropped each tool call's `extra_content`, where Google puts
+  `google.thought_signature`. A tool call's `extra_content` is now kept as
+  `praxeon/llm:tool-call-extra-content`, and on the history's tool-use part as `:extra-content`
+  (`praxeon/llm:tool-use-part` takes it as an optional fourth argument). It is sent back unchanged
+  with that call on every later request, with and without streaming. An app that stores an agent's
+  history and reads it back has to keep `:extra-content`; an app that switched to another provider
+  because of this failure can switch back. Also, `provider-request-failed` now reads the error
+  type and code from Google's error body, a one-element array, taking `status` as the type, so
+  such a failure is logged as `HTTP 400, INVALID_ARGUMENT, code 400` rather than by the body's
+  length alone. The service's message stays off the log line; the praxeon user guide shows how to
+  read it from `provider-request-failed-body`.
+
+- **praxeon/llm: `openai-compatible` takes `:reasoning-effort`, sent as `reasoning_effort`**
+  (part of #1373). Set it with `:reasoning-effort "none"` or with
+  `PRAXEON_<IMPL>_REASONING_EFFORT`; a provider without it sends the request it sent before. The
+  value is not checked against a list, because it differs per model; a value that is not a string
+  signals the new `praxeon/conditions:invalid-provider-setting` when the provider is made.
+  `reasoning_effort` is now a field praxeon builds, so an app that set it through `:extra-body`
+  gets `invalid-extra-body` and sets it with `:reasoning-effort` instead. This lets OpenAI's
+  gpt-5.6-sol use function tools on Chat Completions with `"none"`, which a consuming app measured
+  on 2026-11-28; the GPT-6 models refuse that value and need the Responses API.
+
+- **praxeon/llm: `generate-structured` works on Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2
+  and Mythos 5.1 and 5.2** (#1370). Those models answer HTTP 400 to a forced tool choice, which
+  `generate-structured` used on every Anthropic model, so memory condensing (`praxeon/distil`),
+  the observer's support check and reflector, the eval judge and the claude-code hook failed on
+  them. Anthropic documents the 400; it was not measured here.
+  - `praxeon/llm::+anthropic-no-forced-tool-choice-models+` lists their ids, matched by prefix.
+  - For those models, `supports-tool-choice-p` is now false, and `supports-response-format-p` is
+    true for `anthropic`. So `generate-structured` sends the schema as `output_config.format`
+    and no tools.
+  - `honours-tool-choice-none-p` is true for every Anthropic model, so the actor's wrap-up step
+    still sends `:none`.
+  - `check-tool-choice` now allows `:none` wherever `honours-tool-choice-none-p` is true. A forced
+    choice passed to `complete` for one of these models signals `tool-choice-unsupported` before
+    anything is sent.
+  - The schema sent is a copy, with `minimum`, `maxLength`, `maxItems` and the other keywords
+    Anthropic refuses moved into the field's description, and `additionalProperties: false`
+    added to objects with `properties`.
+  - A schema that cannot be sent is refused with `unsendable-schema` before the first request;
+    the praxeon user guide lists which. An app whose schemas have an object with no `properties`
+    must give it some before using these models.
+  - An app that sends `output_config` through `:extra-body` keeps it; a `format` in it is refused
+    on a structured request.
+  - Older models, such as Claude Sonnet 5, keep the forced tool call.
+
 - **hyperion/desktop: `run-app` places the window and honours `:placement-file` on Linux**
   (#485). Before, Linux left the window where the window manager put it and ignored
   `:placement-file`. hyperion-view now opens the window centred in its monitor's work area,

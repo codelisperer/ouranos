@@ -287,6 +287,16 @@ or a PRAXEON_<IMPL>_EXTRA_BODY variable) are not a JSON object with string keys,
 the provider builds itself (#1172). SOURCE says where they came from. REASON names the field and
 the problem; neither carries a field's value."))
 
+(define-condition invalid-provider-setting (praxeon-error)
+  ((setting :initarg :setting :reader invalid-provider-setting-setting)
+   (reason :initarg :reason :reader invalid-provider-setting-reason))
+  (:report (lambda (c s)
+             (format s "The provider setting ~A cannot be used: ~A"
+                     (invalid-provider-setting-setting c) (invalid-provider-setting-reason c))))
+  (:documentation "Signalled when a provider is made with a setting of the wrong kind, such as a
+:REASONING-EFFORT that is not a string (#1373). SETTING names it, as an initarg and its
+environment variable. REASON says what kind of value was given, never the value."))
+
 (define-condition extra-body-unsupported (praxeon-error)
   ((provider :initarg :provider :reader extra-body-unsupported-provider)
    (fields :initarg :fields :reader extra-body-unsupported-fields))

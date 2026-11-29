@@ -68,6 +68,7 @@
    #:tool-choice-unsupported #:tool-choice-unsupported-provider
    #:tool-choice-unsupported-requested
    #:invalid-extra-body #:invalid-extra-body-source #:invalid-extra-body-reason
+   #:invalid-provider-setting #:invalid-provider-setting-setting #:invalid-provider-setting-reason
    #:extra-body-unsupported #:extra-body-unsupported-provider #:extra-body-unsupported-fields
    #:missing-provenance #:missing-provenance-operation #:missing-provenance-subject
    #:embedding-dimension-mismatch #:embedding-dimension-mismatch-provider
@@ -202,7 +203,7 @@
    #:tool-spec #:make-tool-spec #:tool-spec-validators
    #:tool-spec-name #:tool-spec-description #:tool-spec-schema #:tool-spec-cache
    #:tool-call #:make-tool-call
-   #:tool-call-id #:tool-call-name #:tool-call-arguments
+   #:tool-call-id #:tool-call-name #:tool-call-arguments #:tool-call-extra-content
    #:completion #:make-completion
    #:completion-text #:completion-tool-calls #:completion-stop-reason
    #:completion-input-tokens #:completion-output-tokens
