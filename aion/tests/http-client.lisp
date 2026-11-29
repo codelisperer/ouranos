@@ -1517,10 +1517,11 @@ aion/tls is not loaded (Linux, where the pinned path uses cl+ssl) there is no su
                                                       :detail "transport error (mbedTLS error -0x7280)"))
                     "control: an error with an HTTP status is not a handshake")))))
 
-(defun %with-stubbed-fetch-public (results thunk)
-  "Call THUNK with HTTP:FETCH-PUBLIC replaced by a stub that, on its Nth call, signals the Nth of
-RESULTS when it is a condition and returns it otherwise. Returns THUNK's value or condition, and
-the number of calls made."
+(defun %with-stubbed-fetch-public (results)
+  "Call %FETCH-PUBLIC-RETRYING-ONCE on a fixed URL, with HTTP:FETCH-PUBLIC replaced by a stub that,
+on its Nth call, signals the Nth of RESULTS when it is a condition and returns it otherwise.
+Returns the value or the condition %FETCH-PUBLIC-RETRYING-ONCE ended with, and the number of calls
+made to the stub."
   (let ((real (fdefinition 'http:fetch-public))
         (calls 0))
     (unwind-protect
@@ -1546,13 +1547,13 @@ retried."
                                 :detail (format nil "transport error: mbedtls_ssl_handshake failed: the peer closed the connection during the handshake ~A"
                                                 +handshake-closed-text+)))
         (other (make-condition 'http:http-error :detail "transport error: something else")))
-    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list closed :answered) (constantly nil))
+    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list closed :answered))
       (is (eq :answered result) "the retry's answer is the result: ~S" result)
       (is (= 2 calls)))
-    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list closed closed) (constantly nil))
+    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list closed closed))
       (is (eq closed result) "a second close is signalled: ~S" result)
       (is (= 2 calls) "after exactly one retry"))
-    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list other :answered) (constantly nil))
+    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list other :answered))
       (is (eq other result) "control: another error is signalled: ~S" result)
       (is (= 1 calls) "and not retried"))))
 
