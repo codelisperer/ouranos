@@ -1510,6 +1510,129 @@ PRAXEON_LLM_IMPL names one this class serves, otherwise \"openai\"."
   (let ((shared (%shared-impl)))
     (if (assoc shared +openai-compatible-impls+ :test #'string=) shared "openai")))
 
+;;; --------------------------------------------------------------------------
+;;; Where an Ollama model runs (#1171)
+;;;
+;;; A local Ollama server also serves cloud models through the same API, so a loopback base URL
+;;; does not mean a model runs on this machine. Ollama reports it: from v0.12.0 (commit 8b894933,
+;;; "engine: add remote proxy", 2025-09-17) /api/show and each /api/tags entry carry remote_host
+;;; and remote_model, set from the model's config and left out (omitempty) for a local model
+;;; (api/types.go; server/routes.go, GetModelInfo; server/model_list.go, describeModelFromManifest).
+;;; A cloud model's host is https://ollama.com:443; the hosts a server accepts come from
+;;; OLLAMA_REMOTES, "ollama.com" by default (envconfig/config.go). Read from Ollama's source; no
+;;; server was measured.
+;;; --------------------------------------------------------------------------
+
+(defparameter +ollama-remote-fields-since+ '(0 12 0)
+  "The first Ollama release whose /api/show and /api/tags report remote_host: v0.12.0 (#1171).")
+
+(defun %ollama-api-root (base-url)
+  "BASE-URL, an OpenAI-compatible base such as http://localhost:11434/v1, as the root Ollama's own
+API (/api/...) is under: without a trailing /v1."
+  (let ((url (string-right-trim "/" base-url)))
+    (if (and (>= (length url) 3) (string-equal "/v1" (subseq url (- (length url) 3))))
+        (subseq url 0 (- (length url) 3))
+        url)))
+
+(defun %version-at-least-p (version minimum)
+  "True when VERSION, a string like \"0.12.3\" or \"0.12.0-rc1\", is MINIMUM, a list of three
+integers, or later. NIL for anything that does not start with three numbers."
+  (let* ((parts (uiop:split-string (subseq version 0 (or (position #\- version) (length version)))
+                                   :separator "."))
+         (numbers (ignore-errors (mapcar #'parse-integer parts))))
+    (and (= 3 (length numbers))
+         (loop for got in numbers for want in minimum
+               do (cond ((> got want) (return t)) ((< got want) (return nil)))
+               finally (return t)))))
+
+(defun %ollama-tag-name (model)
+  "MODEL as /api/tags names it: with \":latest\" added when it has no tag."
+  (if (find #\: model) model (concatenate 'string model ":latest")))
+
+(defun %cloud-name-p (model)
+  "True when MODEL's tag ends in \"-cloud\" or is \"cloud\", the names Ollama gives its cloud models
+in its examples (gpt-oss:120b-cloud). A convention, not a documented rule."
+  (let* ((colon (position #\: model :from-end t))
+         (tag (and colon (subseq model (1+ colon)))))
+    (and tag (or (string-equal tag "cloud")
+                 (and (>= (length tag) 6) (string-equal "-cloud" (subseq tag (- (length tag) 6)))))
+         t)))
+
+(defun %ollama-json (p method url &optional body)
+  "The parsed JSON Ollama answers at URL for P. Signals on a failed request or a non-2xx."
+  (jzon:parse
+   (http:response-body
+    (http:send-request
+     (http:make-request :method method :url url :headers (%oai-headers p)
+                        :content (and body (jzon:stringify body))
+                        :connect-timeout *connect-timeout* :read-timeout *read-timeout*
+                        :stay-local (provider-stay-local p))
+     (list (http:ensure-2xx url))))))
+
+(defun %remote-host (entry)
+  "ENTRY's remote_host, a string, or NIL when it has none."
+  (let ((host (and (hash-table-p entry) (gethash "remote_host" entry))))
+    (and (stringp host) (plusp (length host)) host)))
+
+(defun ollama-model-location (provider &optional (model (oai-model provider)))
+  "Where MODEL runs, for PROVIDER, an OPENAI-COMPATIBLE or OPENAI-RESPONSES talking to Ollama, as
+three values: :LOCAL, :REMOTE or :UNKNOWN; the remote host, or NIL; and a short reason (#1171).
+
+:LOCAL only when all four hold, and UNKNOWN IS NEVER REPORTED AS LOCAL:
+  - the server reports a version of v0.12.0 or later (GET /api/version), the first that
+    reports remote_host, so that its absence means something;
+  - POST /api/show for MODEL succeeds and has no remote_host;
+  - GET /api/tags lists MODEL with no remote_host. /api/tags lists only what is on disk, so this
+    excludes a cloud reference the server answers by passing /api/show on to ollama.com;
+  - PROVIDER's base URL is on this machine (ENDPOINT-LOOPBACK-P). A model local to a server
+    elsewhere still runs elsewhere.
+:REMOTE when /api/show or /api/tags gives a remote_host, which is the second value, such as
+\"https://ollama.com:443\". Also when MODEL's name ends in -cloud and nothing else answered: that
+answer comes from the name, not from the server, and the host is NIL.
+:UNKNOWN for everything else, with the reason: a server older than v0.12.0 or one reporting no
+version, a request that failed or did not return JSON, a model the server does not know or does
+not list, or a base URL not on this machine.
+
+THE ANSWER IS ABOUT THE MOMENT IT WAS ASKED. A model can be pulled again, as a cloud reference,
+under the same name, so ask again before relying on it later. Nothing is signalled: a failure is
+an :UNKNOWN."
+  (let* ((root (%ollama-api-root (oai-base-url provider)))
+         (on-this-machine (endpoint-loopback-p (provider-endpoint provider)))
+         (from-name (lambda (why)
+                      (if (%cloud-name-p model)
+                          (values :remote nil "the model's name ends in -cloud (from the name, not the server)")
+                          (values :unknown nil why)))))
+    (handler-case
+        (let ((version (gethash "version" (%ollama-json provider :get (concatenate 'string root "/api/version")))))
+          (unless (and (stringp version) (%version-at-least-p version +ollama-remote-fields-since+))
+            (return-from ollama-model-location
+              (funcall from-name (format nil "the server reports version ~A, and remote_host is reported from v0.12.0"
+                                         (if (stringp version) version "none")))))
+          (let* ((show (%ollama-json provider :post (concatenate 'string root "/api/show")
+                                     (let ((h (make-hash-table :test #'equal)))
+                                       (setf (gethash "model" h) model)
+                                       h)))
+                 (shown-host (%remote-host show)))
+            (when shown-host
+              (return-from ollama-model-location (values :remote shown-host "/api/show reports remote_host")))
+            (let* ((tags (%ollama-json provider :get (concatenate 'string root "/api/tags")))
+                   (models (and (hash-table-p tags) (gethash "models" tags)))
+                   (wanted (%ollama-tag-name model))
+                   (entry (and (vectorp models)
+                               (find-if (lambda (m)
+                                          (and (hash-table-p m)
+                                               (or (equal wanted (gethash "name" m))
+                                                   (equal wanted (gethash "model" m)))))
+                                        models)))
+                   (listed-host (%remote-host entry)))
+              (cond (listed-host (values :remote listed-host "/api/tags reports remote_host"))
+                    ((null entry) (funcall from-name "/api/tags does not list the model, so it is not on the server's disk"))
+                    ((%cloud-name-p model) (funcall from-name ""))
+                    ((not on-this-machine) (values :unknown nil "the model is local to a server that is not on this machine"))
+                    (t (values :local nil "the server lists the model on its disk with no remote_host"))))))
+      (error (e)
+        (funcall from-name (format nil "the server could not be asked: ~A" (type-of e)))))))
+
 (defclass openai-connection (provider)
   ((impl :initarg :impl :reader oai-impl)
    (model :initarg :model :reader oai-model)

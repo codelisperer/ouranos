@@ -456,7 +456,9 @@
                              (:file "anthropic-structured-tests")
                              ;; #1373: OpenAI's Responses API, after stream-tests and
                              ;; praxeon-tests, whose stub server and fixtures it uses
-                             (:file "responses-tests"))))
+                             (:file "responses-tests")
+                             ;; #1171: where an Ollama model runs
+                             (:file "ollama-location-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
