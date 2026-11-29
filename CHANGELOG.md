@@ -2043,6 +2043,15 @@ its tag.
 
 ### Added
 
+- **praxeon/image: `gpt-image-2.6-sunburst` and `gpt-image-2.6-flare` have rows in
+  `praxeon/image:*openai-image-prices*`** (part of #1374). A request to either model now gets an
+  estimated `:cost` on `:image-usage`, and `praxeon/image:openai-image-cost` prices it; before,
+  neither model was in the table, so both gave no cost. The rates are text input $5, image input
+  $8 and image output $30 per million tokens, read from OpenAI's pricing page on 2026-11-29.
+  `upstream.sexp` records that date in "OpenAI image prices: gpt-image-2.6-sunburst" and "OpenAI
+  image prices: gpt-image-2.6-flare". The default model, `praxeon/image:*openai-image-model*`,
+  is still `gpt-image-2.5-flare`.
+
 - **`aion/sexp:read-data` can read keywords from outside without creating new ones, or with a
   limit on how many it creates** (#1166). With `:intern-keywords t`, every keyword in the input
   was interned before the caller could look at it, and an interned keyword is never freed, so a
