@@ -59,6 +59,38 @@ DB-STATEMENT-TIMEOUT, a subtype."
          (error (if (%statement-timeout-cause-p ,e) 'db-statement-timeout 'db-error)
                 :message (format nil "~A: ~A" ,context ,e) :cause ,e)))))
 
+(defun %refuse-sqlite-multiple-statements (connection sql context)
+  "Signal DB-ERROR, before anything is sent, when SQL holds more than one statement and
+CONNECTION is SQLite (#1170).
+
+cl-sqlite refuses such text itself, but in a way that does two kinds of damage. It prepares
+the first statement, finds text after it, and signals WITHOUT FINALIZING what it prepared, so
+the connection keeps an open statement and closing it later fails with SQLITE_BUSY (\"unable to
+close due to unfinalized statements\"). And its reason, \"SQL string contains more than one SQL
+statement\", is in the condition's report and not in the field cl-dbi copies, so the error reads
+\"DB Error: NIL (Code: NIL)\". So the same test is made here first, by the same rule (any text
+at all after the first statement), with a statement that is always finalized.
+
+Only text with a semicolon is tested: two statements cannot be written without one. A
+semicolon inside a string literal makes the test run and find nothing after the statement.
+Text SQLite cannot prepare is left to the driver, which reports its own error."
+  (when (and (find #\; sql)
+             (eq (dbi:connection-driver-type connection) :sqlite3))
+    (let ((db (slot-value (dbi:connection-handle connection) 'sqlite::handle))
+          (more nil))
+      (cffi:with-foreign-string (text sql)
+        (cffi:with-foreign-objects ((statement :pointer) (tail :pointer))
+          (setf (cffi:mem-ref statement :pointer) (cffi:null-pointer))
+          (let ((code (sqlite-ffi:sqlite3-prepare db text -1 statement tail)))
+            (unwind-protect
+                 (when (eq code :ok)
+                   (setf more (not (zerop (cffi:mem-ref (cffi:mem-ref tail :pointer) :uchar)))))
+              (unless (cffi:null-pointer-p (cffi:mem-ref statement :pointer))
+                (sqlite-ffi:sqlite3-finalize (cffi:mem-ref statement :pointer)))))))
+      (when more
+        (error 'db-error
+               :message (format nil "~A: SQL string contains more than one SQL statement, and SQLite runs one statement per call" context))))))
+
 (defun %ms-since (start)
   "Milliseconds since START (an internal-real-time reading), rounded."
   (round (* 1000 (- (get-internal-real-time) start)) internal-time-units-per-second))
@@ -409,8 +441,17 @@ BODY and takes it back afterwards; see CALL-WITH-CONNECTION for what happens to 
 (defun exec (connection sql &rest params)
   "Execute a statement SQL (DDL/DML) with positional PARAMS (\"?\" placeholders); return
 the driver's result (typically the affected-row count). (CL-DBI takes the bind params as
-a single list.)"
+a single list.)
+
+SQL is one statement. Text holding more than one, separated by semicolons, is refused before
+any of it runs, with or without PARAMS and for DDL too, and signals DB-ERROR. On Postgres the
+server refuses it (SQLSTATE 42601), because cl-postgres sends every statement through the
+extended protocol, which takes one statement per message; on SQLite mnemosyne refuses it before
+the driver does, because the driver leaves a statement open when it does
+(%REFUSE-SQLITE-MULTIPLE-STATEMENTS). An app may rely on this (#1170); the test
+a-string-with-two-statements-is-refused-and-neither-runs pins it on both backends."
   (%wrapping-db-errors "exec"
+    (%refuse-sqlite-multiple-statements connection sql "exec")
     (let ((start (get-internal-real-time))
           ;; pre-publication issue 165: what NIL, :TRUE and :FALSE mean is mnemosyne's decision, not the
           ;; driver's -- the drivers disagreed, and one of them corrupted data silently.
@@ -426,6 +467,7 @@ a single list.)"
   "Run a SELECT SQL with positional PARAMS and return every row as a plist
 (column-keyword -> value)."
   (%wrapping-db-errors "query"
+    (%refuse-sqlite-multiple-statements connection sql "query")
     (let ((start (get-internal-real-time))
           ;; pre-publication issue 165: normalised on the way out here too -- a WHERE clause binds values the
           ;; same way an INSERT does, so `(:= :col nil)` must mean the same thing in both.
@@ -456,6 +498,7 @@ SQLite driver catches the error from sqlite3_step and finalizes the statement, a
 sqlite3_finalize returns the same error, which cl-sqlite signals. The test
 a-query-that-fails-part-way-signals-and-does-not-return-the-rows-before pins that."
   (%wrapping-db-errors "map-query"
+    (%refuse-sqlite-multiple-statements connection sql "map-query")
     (let* ((start (get-internal-real-time))
            (driver (dbi:connection-driver-type connection))
            (params (param:to-driver-params params driver))

@@ -14,6 +14,17 @@ its tag.
 
 ### An app may have to act
 
+- **mnemosyne/conn: `exec`, `query` and `map-query` refuse text with more than one statement, on
+  both backends, and an app may rely on it** (#1170). Nothing new is needed for this: on Postgres,
+  cl-postgres sends every statement through the extended protocol, with or without parameters and
+  for DDL too, and the server refuses a second statement with SQLSTATE 42601. What changes is on
+  SQLite: cl-sqlite also refused such text, but left a prepared statement open on the connection,
+  so closing it later failed with `SQLITE_BUSY`, and the error read `DB Error: NIL (Code: NIL)`.
+  mnemosyne now refuses it first, with `db-error` saying "SQL string contains more than one SQL
+  statement", and leaves nothing open. A single statement ending in a semicolon, or a semicolon
+  inside a string literal, still runs. The test
+  `a-string-with-two-statements-is-refused-and-neither-runs` pins both backends.
+
 - **praxeon/llm: tool calls to Gemini's OpenAI-compatible endpoint keep their thought signature**
   (#1368). An agent with tools, using `llm:openai-compatible` with `:impl "openai"` against
   `https://generativelanguage.googleapis.com/v1beta/openai`, failed with HTTP 400 on the step after
