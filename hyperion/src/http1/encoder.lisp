@@ -27,6 +27,25 @@
 (cl:in-package #:hyperion/http1)
 (named-readtables:in-readtable coalton:coalton)
 
+;;; CL helpers the encoder calls through `lisp' (#1238). Each takes and returns only the
+;;; representations Coalton promises, a String and a List of Strings (coalton-patterns.md section 7),
+;;; and allocates its result once: the head used to be built by nesting <>, which copies every
+;;; part again at each level, and the profile put that, with the tuples it was built from, at
+;;; most of the allocation of a request.
+
+(cl:defun %framing-header-name-p (name)
+  "Is NAME one of the headers the encoder writes from its arguments and drops from a caller's
+list: Content-Length, Transfer-Encoding or Connection, in any case. The one place these names
+are listed; FRAMING-HEADER? asks this too."
+  (cl:and (cl:member name '("content-length" "transfer-encoding" "connection")
+                     :test #'cl:string-equal)
+          cl:t))
+
+(cl:defun %join-strings (strings)
+  "STRINGS, a list of strings, as one string."
+  (cl:with-output-to-string (out)
+    (cl:dolist (s strings) (cl:write-string s out))))
+
 (coalton-toplevel
 
   ;; NUL, built from its code point. Not #\Nul: Common Lisp reads that name, but Coalton
@@ -158,38 +177,68 @@ three that turn a value into a forged header."
     "Is NAME a header this layer computes for itself? A caller-supplied one is DROPPED, not
 merged and not honoured -- see the file header on why a supplied Content-Length is the
 dangerous case."
-    (or (== name "content-length")
-        (or (== name "transfer-encoding")
-            (== name "connection"))))
+    (lisp (-> Boolean) (name)
+      (%framing-header-name-p name)))
+
+  (declare flatten-pairs ((List (Tuple String String)) -> (List String)))
+  (define (flatten-pairs headers)
+    "HEADERS as a flat (name value name value ...) list, the form the checks and the renderer
+work on (#1238)."
+    (match headers
+      ((Nil) Nil)
+      ((Cons h rest)
+       (match h
+         ((Tuple name value) (Cons name (Cons value (flatten-pairs rest))))))))
+
+  (declare check-flat ((List String) -> (Optional String)))
+  (define (check-flat flat)
+    "The reason the first unsafe header in FLAT, a flat name/value list, is unsafe, or None.
+Checked BEFORE anything is rendered, so a refusal never leaves a half-written head. A trailing
+name with no value is a reason too."
+    (match flat
+      ((Nil) None)
+      ((Cons name (Cons value rest))
+       (if (not (token? name))
+           (Some (<> "header name is not a token: " name))
+           (if (not (header-value-safe? value))
+               (Some (<> "CR, LF or NUL in the value of header " name))
+               (check-flat rest))))
+      ((Cons _ _) (Some "header list has an odd number of elements"))))
 
   (declare check-headers ((List (Tuple String String)) -> (Optional String)))
   (define (check-headers headers)
-    "The reason the first unsafe header is unsafe, or None. Checked BEFORE anything is
-rendered, so a refusal never leaves a half-written head."
-    (match headers
-      ((Nil) None)
-      ((Cons h rest)
-       (match h
-         ((Tuple name value)
-          (if (not (token? name))
-              (Some (<> "header name is not a token: " name))
-              (if (not (header-value-safe? value))
-                  (Some (<> "CR, LF or NUL in the value of header " name))
-                  (check-headers rest))))))))
+    "The reason the first unsafe header is unsafe, or None: CHECK-FLAT on the pairs."
+    (check-flat (flatten-pairs headers)))
 
   ;;; --- rendering ------------------------------------------------------------
 
+  (declare flat-lines ((List String) -> (List String)))
+  (define (flat-lines flat)
+    "The header lines of FLAT, a checked flat name/value list, as the parts that make them up:
+name, \": \", value and CRLF for each header, leaving out the ones FRAMING-HEADER? names. The
+parts are FLAT's own strings, so nothing is copied (#1238). The one renderer: RENDER-FLAT and
+HEAD-PARTS-FLAT both use it."
+    (match flat
+      ((Cons name (Cons value rest))
+       (if (framing-header? name)
+           (flat-lines rest)
+           (Cons name (Cons ": " (Cons value (Cons crlf (flat-lines rest)))))))
+      (_ Nil)))
+
+  (declare join-parts ((List String) -> String))
+  (define (join-parts parts)
+    "PARTS as one string, allocated once."
+    (lisp (-> String) (parts)
+      (%join-strings parts)))
+
+  (declare render-flat ((List String) -> String))
+  (define (render-flat flat)
+    "The header lines of FLAT in one string."
+    (join-parts (flat-lines flat)))
+
   (declare render-headers ((List (Tuple String String)) -> String))
   (define (render-headers headers)
-    (match headers
-      ((Nil) "")
-      ((Cons h rest)
-       (match h
-         ((Tuple name value)
-          (if (framing-header? (str:downcase name))
-              (render-headers rest)
-              (<> (<> name (<> ": " (<> value crlf)))
-                  (render-headers rest))))))))
+    (render-flat (flatten-pairs headers)))
 
   (declare encode-head (UFix * (List (Tuple String String)) * UFix * Boolean -> Encode-Result))
   (define (encode-head status headers body-length keep-alive)
@@ -205,20 +254,14 @@ whatever BODY-LENGTH says. RFC 9110 forbids Content-Length on 1xx and 204, and a
 304 only as the length the full response would have had, which this encoder does not know;
 `Content-Length: 0' on a 304 says the resource is empty (#373, found by Clack's handler
 suite). The caller writes no body after such a head: server-uv drops one a handler supplied."
-    (if (not (status-ok? status))
-        (Refused (<> "status is not a three-digit HTTP status: " (the String (into status))))
-        (match (check-headers headers)
-          ((Some why) (Refused why))
-          ((None)
-           (Encoded
-            (<> (status-line status)
-                (<> (render-headers headers)
-                    (<> (if (body-forbidden? status)
-                            ""
-                            (<> "Content-Length: " (<> (the String (into body-length)) crlf)))
-                        (<> (<> "Connection: "
-                                (<> (if keep-alive "keep-alive" "close") crlf))
-                            crlf)))))))))
+    (encode-head-from-flat status (flatten-pairs headers) body-length keep-alive))
+
+  (declare encode-head-from-flat (UFix * (List String) * UFix * Boolean -> Encode-Result))
+  (define (encode-head-from-flat status flat body-length keep-alive)
+    "ENCODE-HEAD on a flat name/value list FLAT: HEAD-PARTS-FLAT, joined once."
+    (match (head-parts-flat status flat body-length keep-alive)
+      ((HeadParts parts) (Encoded (join-parts parts)))
+      ((HeadRefused why) (Refused why))))
 
   (declare encode-interim (UFix -> Encode-Result))
   (define (encode-interim status)
@@ -452,6 +495,47 @@ in the stream is unknown, so reusing the connection would be guessing."
   ;;;
   ;;; The shell passes headers as a FLAT list of strings, never as Tuples -- the same
   ;;; convention HEAD-HEADERS-FLAT uses in the other direction, and for the same reason: a
+  (define-type Head-Parts
+    "A response head as the strings that make it up, in order, or the reason it will not be
+written (#1238). The CL shell copies the parts into one octet vector, so the head is never
+built as a string first; ENCODE-HEAD-FLAT joins them into the String it has always returned."
+    (HeadParts (List String))
+    (HeadRefused String))
+
+  (declare head-parts-flat (UFix * (List String) * UFix * Boolean -> Head-Parts))
+  (define (head-parts-flat status flat body-length keep-alive)
+    "The head ENCODE-HEAD-FLAT writes for STATUS, the flat name/value list FLAT and a body of
+BODY-LENGTH octets, as its parts, with the same checks in the same order: a list of odd length,
+then the status, then each header."
+    (if (odd? (list:length flat))
+        (HeadRefused "header list has an odd number of elements")
+        (if (not (status-ok? status))
+            (HeadRefused (<> "status is not a three-digit HTTP status: " (the String (into status))))
+            (match (check-flat flat)
+              ((Some why) (HeadRefused why))
+              ((None)
+               (HeadParts
+                (Cons (status-line status)
+                      (list:append (flat-lines flat)
+                                   (if (body-forbidden? status)
+                                       (make-list "Connection: " (if keep-alive "keep-alive" "close") crlf crlf)
+                                       (make-list "Content-Length: " (the String (into body-length)) crlf
+                                                  "Connection: " (if keep-alive "keep-alive" "close") crlf crlf))))))))))
+
+  (declare head-parts-ok? (Head-Parts -> Boolean))
+  (define (head-parts-ok? h)
+    (match h ((HeadParts _) True) ((HeadRefused _) False)))
+
+  (declare head-parts-list (Head-Parts -> (List String)))
+  (define (head-parts-list h)
+    "The parts to write, or Nil when the head was refused."
+    (match h ((HeadParts parts) parts) ((HeadRefused _) Nil)))
+
+  (declare head-parts-reason (Head-Parts -> String))
+  (define (head-parts-reason h)
+    "Why the head was refused, or \"\" when it was not."
+    (match h ((HeadParts _) "") ((HeadRefused why) why)))
+
   ;;; Coalton Tuple is not a CL cons, so CL code that builds one by hand gets a pattern-match
   ;;; failure at runtime rather than a type error at compile time. (Found exactly that way:
   ;;; the first encoder suite passed `(cons name value)' and every refusal test died on
@@ -469,10 +553,10 @@ trailing name would send a response missing the header the caller believed it se
 
   (declare encode-head-flat (UFix * (List String) * UFix * Boolean -> Encode-Result))
   (define (encode-head-flat status flat body-length keep-alive)
-    "ENCODE-HEAD taking headers as a flat (\"name\" \"value\" \"name\" \"value\") list."
-    (match (pairs-from-flat flat Nil)
-      ((None) (Refused "header list has an odd number of elements"))
-      ((Some pairs) (encode-head status pairs body-length keep-alive))))
+    "ENCODE-HEAD taking headers as a flat (\"name\" \"value\" \"name\" \"value\") list, with no
+pairs built from it (#1238). A list of odd length is refused before the status is looked at, as
+it was."
+    (encode-head-from-flat status flat body-length keep-alive))
 
 
   (declare encode-switching-protocols-flat ((List String) -> Encode-Result))

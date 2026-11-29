@@ -133,6 +133,7 @@
                              (:file "entity")
                              (:file "url")
                              (:file "param")
+                             (:file "one-statement") ; exec refuses two statements (#1170)
                              (:file "sqlite-busy")
                              (:file "sqlite-rewrite")  ; map-query and the in-place re-encode (#425)
                              (:file "pool")         ; uses sqlite-busy's helpers (#325)
