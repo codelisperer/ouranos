@@ -1419,6 +1419,46 @@ or one the client raised itself before sending, has no phase and does not count.
       (typep condition '(or http:fetch-deadline-exceeded usocket:socket-condition
                          usocket:ns-condition sb-sys:io-timeout))))
 
+(defparameter +handshake-closed-text+ "(mbedTLS error -0x7280)"
+  "How an HTTP-ERROR's detail says the peer closed the connection during the TLS handshake:
+aion/tls's TLS-ERROR report for its +ERR-CONN-EOF+ code, -0x7280, which the
+client wraps as \"transport error: <report>\". The client keeps only that text, not the condition,
+so the text is what can be matched; the-handshake-closed-text-is-what-aion-tls-reports pins it to
+the report (#1382).")
+
+(defun %handshake-closed-by-peer-p (condition)
+  "Whether CONDITION is the peer closing the connection during the TLS handshake (#1382)."
+  (and (typep condition 'http:http-error)
+       (null (http:http-error-status condition))
+       (stringp (http:http-error-detail condition))
+       (search +handshake-closed-text+ (http:http-error-detail condition))
+       t))
+
+(defvar *handshake-retries* 0
+  "How many times %FETCH-PUBLIC-RETRYING-ONCE retried, for the test's report.")
+
+(defvar *handshake-retry-pause* 2
+  "Seconds %FETCH-PUBLIC-RETRYING-ONCE waits before its retry. A test of the retry binds it to 0.")
+
+(defun %fetch-public-retrying-once (url)
+  "HTTP:FETCH-PUBLIC on URL. When the peer closes the connection during the TLS handshake, wait
+two seconds and fetch once more; whatever the second fetch does is the result (#1382).
+
+ONE RETRY, AND ONLY FOR THIS. A server that hangs up mid-handshake now and then is the far end's
+doing, and a second attempt tells it apart. But a defect in this client's own TLS -- a bad
+ClientHello, a cipher list the server refuses, a mistake in SNI -- looks exactly the same, every
+time, so it is not made a skip: it fails on the retry, as it failed before. A retry is printed, so
+a host that keeps needing one is visible in the log."
+  (flet ((fetch () (http:fetch-public url :read-timeout 30 :deadline 60)))
+    (handler-case (fetch)
+      (http:http-error (e)
+        (unless (%handshake-closed-by-peer-p e) (error e))
+        (incf *handshake-retries*)
+        (format t "~&    note: ~A closed the connection during the TLS handshake; retrying once~%"
+                url)
+        (sleep *handshake-retry-pause*)
+        (fetch)))))
+
 (test public-https-through-the-pinned-path
   "Against servers on the internet: a public https page is fetched through FETCH-PUBLIC's pinned
 connection, and on Windows an expired certificate is refused as CERTIFICATE-EXPIRED by Windows'
@@ -1433,7 +1473,11 @@ requiring 200 failed a run whose change could not have caused it (#931).
 A FAILURE OF THE RUNNER'S NETWORK IS A SKIP, with the condition as its reason: a host that does
 not resolve, a connection that fails or times out, or the deadline passing
 (%RUNNER-NETWORK-FAILURE-P). Those are not this client's doing. Every other condition fails the
-test."
+test.
+
+A PEER THAT CLOSES THE CONNECTION DURING THE HANDSHAKE GETS ONE RETRY, not a skip
+(%FETCH-PUBLIC-RETRYING-ONCE, #1382): a defect in this client's TLS looks the same, and would
+fail the retry too."
   (if (not (uiop:getenvp "GITHUB_ACTIONS"))
       (skip "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it uses the network")
       (block network
@@ -1441,12 +1485,77 @@ test."
                                 (when (%runner-network-failure-p e)
                                   (skip "~A" (format nil "the runner's network failed: ~A" e))
                                   (return-from network)))))
-          (let* ((r (http:fetch-public "https://example.com/" :read-timeout 30 :deadline 60))
+          (let* ((r (%fetch-public-retrying-once "https://example.com/"))
                  (status (http:response-status r)))
             (is (and (integerp status) (<= 100 status 599)) "the status was ~S" status))
           #+(or os-windows os-macosx)
           (signals http:certificate-expired
-            (http:fetch-public "https://expired.badssl.com/" :read-timeout 30 :deadline 60))))))
+            (%fetch-public-retrying-once "https://expired.badssl.com/"))))))
+
+(test the-handshake-closed-text-is-what-aion-tls-reports
+  "#1382: the retry matches +HANDSHAKE-CLOSED-TEXT+ in an HTTP-ERROR's detail, because the client
+keeps only the text of the TLS-ERROR it wraps. If aion/tls changes how it reports the peer closing
+the connection during the handshake, this fails, instead of the retry quietly stopping. Where
+aion/tls is not loaded (Linux, where the pinned path uses cl+ssl) there is no such text to pin."
+  (let ((tls (find-package "AION/TLS")))
+    (if (null tls)
+        (skip "aion/tls is not loaded here; the pinned path uses cl+ssl")
+        (let* ((code (symbol-value (find-symbol "+ERR-CONN-EOF+" tls)))
+               (report (princ-to-string
+                        (make-condition (find-symbol "TLS-ERROR" tls)
+                                        :code code :operation "mbedtls_ssl_handshake"
+                                        :description "the peer closed the connection during the handshake")))
+               (wrapped (make-condition 'http:http-error
+                                        :detail (format nil "transport error: ~A" report))))
+          (is (search +handshake-closed-text+ report) "~A" report)
+          (is-true (%handshake-closed-by-peer-p wrapped))
+          (is-false (%handshake-closed-by-peer-p
+                     (make-condition 'http:http-error :detail "transport error: something else"))
+                    "control: another transport error is not retried")
+          (is-false (%handshake-closed-by-peer-p
+                     (make-condition 'http:http-error :status 500
+                                                      :detail "transport error (mbedTLS error -0x7280)"))
+                    "control: an error with an HTTP status is not a handshake")))))
+
+(defun %with-stubbed-fetch-public (results)
+  "Call %FETCH-PUBLIC-RETRYING-ONCE on a fixed URL, with HTTP:FETCH-PUBLIC replaced by a stub that,
+on its Nth call, signals the Nth of RESULTS when it is a condition and returns it otherwise.
+Returns the value or the condition %FETCH-PUBLIC-RETRYING-ONCE ended with, and the number of calls
+made to the stub."
+  (let ((real (fdefinition 'http:fetch-public))
+        (calls 0))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'http:fetch-public)
+                 (lambda (&rest args)
+                   (declare (ignore args))
+                   (let ((r (nth (min calls (1- (length results))) results)))
+                     (incf calls)
+                     (if (typep r 'condition) (error r) r))))
+           (values (handler-case (let ((*handshake-retry-pause* 0)
+                                       (*standard-output* (make-broadcast-stream)))
+                                   (%fetch-public-retrying-once "https://x.test/"))
+                     (error (e) e))
+                   calls))
+      (setf (fdefinition 'http:fetch-public) real))))
+
+(test the-handshake-retry-happens-once-and-only-for-a-closed-handshake
+  "#1382, with FETCH-PUBLIC stubbed: a handshake the peer closes is retried once, and the retry's
+result is the result; a second close is signalled after that one retry; any other error is not
+retried."
+  (let ((closed (make-condition 'http:http-error
+                                :detail (format nil "transport error: mbedtls_ssl_handshake failed: the peer closed the connection during the handshake ~A"
+                                                +handshake-closed-text+)))
+        (other (make-condition 'http:http-error :detail "transport error: something else")))
+    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list closed :answered))
+      (is (eq :answered result) "the retry's answer is the result: ~S" result)
+      (is (= 2 calls)))
+    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list closed closed))
+      (is (eq closed result) "a second close is signalled: ~S" result)
+      (is (= 2 calls) "after exactly one retry"))
+    (multiple-value-bind (result calls) (%with-stubbed-fetch-public (list other :answered))
+      (is (eq other result) "control: another error is signalled: ~S" result)
+      (is (= 1 calls) "and not retried"))))
 
 (test the-runner-network-failures-are-told-apart-from-this-clients
   "#931: what PUBLIC-HTTPS-THROUGH-THE-PINNED-PATH skips and what it fails on. A host that does
