@@ -118,3 +118,28 @@ machine is ENDPOINT-LOOPBACK-P's, tested where it is defined."
   (is-true (praxeon/llm::%cloud-name-p "gpt-oss:120b-cloud"))
   (is-true (praxeon/llm::%cloud-name-p "glm-4.6:cloud"))
   (is-false (praxeon/llm::%cloud-name-p "cloud-model:7b")))
+
+(test no-model-and-unreadable-settings-are-unknown-and-nothing-is-signalled
+  "OLLAMA-MODEL-LOCATION never signals: a provider with no model, an empty model name, and a base
+URL that cannot be read are each :UNKNOWN."
+  (let ((p (make-instance 'llm:openai-compatible :impl "ollama" :base-url "http://127.0.0.1:1/v1")))
+    (setf (slot-value p 'llm::model) nil)
+    (destructuring-bind (where host why)
+        (handler-case (multiple-value-list (llm:ollama-model-location p))
+          (error (e) (list :signalled nil (type-of e))))
+      (is (eq :unknown where) "no model: ~S ~S" where why)
+      (is (null host))
+      (is (equal "no model was given" why))))
+  (is (eq :unknown (first (multiple-value-list
+                           (llm:ollama-model-location
+                            (make-instance 'llm:openai-compatible :impl "ollama" :model ""
+                                                                  :base-url "http://127.0.0.1:1/v1")))))
+      "an empty model name")
+  (let ((p (make-instance 'llm:openai-compatible :impl "ollama" :model "llama3.2"
+                                                 :base-url "http://127.0.0.1:1/v1")))
+    (setf (slot-value p 'llm::base-url) 42)
+    (destructuring-bind (where host why)
+        (handler-case (multiple-value-list (llm:ollama-model-location p))
+          (error (e) (list :signalled nil (type-of e))))
+      (is (eq :unknown where) "a base URL that is not a string: ~S ~S" where why)
+      (is (null host)))))

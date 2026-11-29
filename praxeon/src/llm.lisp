@@ -1594,16 +1594,21 @@ version, a request that failed or did not return JSON, a model the server does n
 not list, or a base URL not on this machine.
 
 THE ANSWER IS ABOUT THE MOMENT IT WAS ASKED. A model can be pulled again, as a cloud reference,
-under the same name, so ask again before relying on it later. Nothing is signalled: a failure is
-an :UNKNOWN."
-  (let* ((root (%ollama-api-root (oai-base-url provider)))
-         (on-this-machine (endpoint-loopback-p (provider-endpoint provider)))
-         (from-name (lambda (why)
+under the same name, so ask again before relying on it later.
+
+Nothing is signalled. When MODEL is not a non-empty string, the answer is :UNKNOWN with the reason
+\"no model was given\", and any error while reading PROVIDER's settings or asking the server is an
+:UNKNOWN with the error's type as the reason."
+  (unless (and (stringp model) (plusp (length model)))
+    (return-from ollama-model-location (values :unknown nil "no model was given")))
+  (let* ((from-name (lambda (why)
                       (if (%cloud-name-p model)
                           (values :remote nil "the model's name ends in -cloud (from the name, not the server)")
                           (values :unknown nil why)))))
     (handler-case
-        (let ((version (gethash "version" (%ollama-json provider :get (concatenate 'string root "/api/version")))))
+        (let* ((root (%ollama-api-root (oai-base-url provider)))
+               (on-this-machine (endpoint-loopback-p (provider-endpoint provider)))
+               (version (gethash "version" (%ollama-json provider :get (concatenate 'string root "/api/version")))))
           (unless (and (stringp version) (%version-at-least-p version +ollama-remote-fields-since+))
             (return-from ollama-model-location
               (funcall from-name (format nil "the server reports version ~A, and remote_host is reported from v0.12.0"
