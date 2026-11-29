@@ -147,10 +147,16 @@ anywhere in their OTLP JSON. NIL when there is none."
         (is (equal "t2" (trace:span-attribute lookup trace:+tool-call-id+)))
         (is (equal "ok" (trace:span-attribute add trace:+tool-outcome+)))
         (is (integerp (trace:span-attribute add trace:+tool-duration-ms+)))
-        (is (>= (trace:span-attribute add trace:+tool-duration-ms+) 15)
-            "add sleeps 20 ms: ~S" (trace:span-attribute add trace:+tool-duration-ms+))
-        (is (>= (trace:span-duration-ns add) 15000000)
-            "the add span lasts at least the means' 20 ms: ~S ns" (trace:span-duration-ns add))
+        ;; Each message prints both numbers. duration_ms times the means alone, with
+        ;; get-internal-real-time in the actor; the span runs from the :tool-call event to the
+        ;; :tool-result event, on get-time-of-day, so it contains the means. A failure with one
+        ;; number left the other unknown (#1383).
+        (let ((ms (trace:span-attribute add trace:+tool-duration-ms+))
+              (ns (trace:span-duration-ns add)))
+          (is (>= ms 15)
+              "add sleeps 20 ms: duration_ms ~S, span ~S ns" ms ns)
+          (is (>= ns 15000000)
+              "the add span lasts at least the means' 20 ms: span ~S ns, duration_ms ~S" ns ms))
         ;; the calls come after the first model call and before the second
         (is (<= (trace:span-end (first chats)) (trace:span-start add)))
         (is (<= (trace:span-end lookup) (trace:span-start (second chats))))))
