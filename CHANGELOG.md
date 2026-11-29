@@ -2167,6 +2167,105 @@ its tag.
   **An existing app can add the file with `cons conform`.** New apps also get an `upstream.sexp`
   that lists nothing yet, with its format described in its header.
 
+- **`hyperion/desktop-ui`: a desktop of floating windows served as one page, as a proof of
+  concept** (#1218). A new aux system; hyperion's core does not load it. It depends on
+  `aion/dynamic`. `make-desktop` and `open-window` build a desktop of `window` objects, each with
+  a render function, named actions and its own data; `make-app` serves it, with routes under
+  `/window/:id`; the page moves, resizes, raises and closes windows by posting events to
+  `POST /window/:id/event`, which answers 204 for a close and an open. The window's state and the
+  events are Coalton types in `hyperion/desktop-ui/state`, changed only by `apply-event`.
+  `inspect-window`, `inspect-event` and `inspect-desktop` return property lists, and
+  `open-inspector` adds a window that shows them. A window names its render function by symbol,
+  so redefining the function changes the window's next render, and `render-window-body` shows a
+  `serious-condition` signalled by a render function in the window. Nothing is saved between
+  runs. This is experimental and its names may change.
+
+  The page learns of every change over `GET /events`, a Server-Sent Events stream over one
+  `hyperion/feed` per desktop, written through `hyperion/sse`, which the page opens once with
+  `EventSource`; it does not poll. `open-window`, `remove-window`, `dispatch-event` and
+  `window-changed` publish on the feed, so a window opened from a REPL with `open-window` appears
+  on a connected page without a reload, and `window-changed` sends the window's body, its
+  position and the record of any inspector looking at it. Each event carries the HTML, rendered
+  when the event is written, and `event-data` documents the event format. A window's `:refresh`
+  interval, which may be a fraction of a second, is served by a timer thread on the server,
+  named `desktop-ui timer: TITLE`, which runs only while a page is connected. `stop-desktop`
+  ends the streams and the timer, and an app calls it when its server stops;
+  `desktop-subscribers` counts the open streams. `GET /events` stays open, so the server must
+  run each request on its own thread or on a pool.
+
+  When an event replaces a window's body, the page keeps every element that has an id and
+  `data-ou-preserve`: the old node is put back in place of the new element with the same id, so
+  its value stays, and when the focus was on it, or on an element inside it such as a code
+  editor's editable element, the focus comes back with the same selection. Text being typed
+  into an input is therefore not lost when a job's output pushes the window's body.
+  `*page-scripts*` is a list of script URLs, empty by default; `render-page` adds a deferred
+  `<script src>` for each, after htmx, in order. An app binds it around a request, as it binds
+  `*css*`, and serves the scripts itself.
+- **`hyperion/desktop-ui/jobs`: background jobs for a desktop's windows, with cancel, a time
+  limit and captured output** (#1218). A new package in the `hyperion/desktop-ui` system.
+  `start-job` runs a function on a thread of its own and returns at once. In that thread
+  `*standard-output*` appends to the job's output, and `hyperion/desktop-ui:window-changed` is
+  called for the job's window when it writes (at most once every `*change-interval*` seconds) and
+  when it ends. `cancel-job` records `:cancelled` and interrupts the thread; `:time-limit`
+  records `:timed-out`; a function that signals any `serious-condition`, including running out
+  of stack, ends as `:failed`. `:bindings` passes special bindings such as `*package*` into the
+  thread, and `:on-stop` with `:stop-grace` stops work the function gave to another thread.
+  `job-status`, `job-output`, `job-result`, `job-error-text`, `wait-job`, `inspect-job`,
+  `find-job`, `window-jobs`, `desktop-jobs` and `all-jobs` read jobs; `*output-limit*` and
+  `*job-history*` bound what is kept. The status is the Coalton type `Job-Status` in
+  `hyperion/desktop-ui/job-status`, changed only by `next-status`. Under `sbcl --script` or
+  `--lose-on-corruption`, SBCL ends the process when a thread runs out of stack, and neither
+  handler runs.
+- **`praxeon/examples/ouranos-ide`: an example IDE on `hyperion/desktop-ui`, with a REPL, an
+  agent and a code editor evaluated by Coalton's `mine/runtime`** (#1218). `build-desktop`
+  builds a desktop of six windows: `repl`, `clock`, `chart`, `agent`, an inspector looking at
+  the clock, and `editor`, so `inspect-desktop` lists six windows. `start` serves it on
+  127.0.0.1 and `native-window` shows it in a native window; `stop` calls `stop-desktop`, ends
+  the event streams before it stops the server, so each stream finishes as a complete response,
+  deletes the chart's database file, and then calls the new `stop-editor`.
+
+  REPL input and agent turns run as background jobs. `repl-eval` and `agent-say` answer at once
+  with a running entry that has a Cancel button. The REPL and agent windows each have an action
+  `cancel` (`repl-cancel`, `agent-cancel`), which cancels the job whose id is in the form field
+  `cancel`; the Cancel button posts to it, and `repl-eval` and `agent-say` do not read that
+  field. REPL input, Coalton or Lisp, has the time limit `*eval-time-limit*` (20 seconds), and an
+  agent's turn has `*turn-time-limit*` (300). A second input to a REPL window whose last input is
+  still running is refused, and so is a second turn for an agent whose last turn is still
+  running. `repl-entry` is a class, and `inspect-repl-entry` and `inspect-agent-turn` describe an
+  entry, with `:number`, `:output`, `:job` and the kinds `:running`, `:cancelled` and
+  `:timed-out`. A window's transcript is kept newest first and cut to `*transcript-limit*`
+  (200). Element ids start with the window's own (`win-repl-transcript`, `win-agent-chat`), so
+  two REPL windows do not write into each other, and the input fields carry an id and
+  `data-ou-preserve`.
+
+  The `editor` window (`render-editor`, with the actions `eval` and `cancel`: `editor-eval`,
+  `editor-cancel`) holds a CodeMirror 6 editor with Lisp highlighting and bracket matching, from
+  the committed bundle `praxeon/examples/ouranos-ide/editor/ouranos-editor.min.js`, which
+  `make-app` serves at `+editor-url+` (`/ide/editor/ouranos-editor.min.js`) and adds to the page
+  through `*page-scripts*`. Running the IDE needs no Node; `editor/build.sh` rebuilds the bundle
+  with npm and esbuild. The Evaluate button, or Mod-Enter, sends the selection, or the whole
+  buffer, to a child SBCL running `mine/runtime`, through the runtime client in
+  `praxeon/examples/ouranos-ide/runtime`, as a job with a Cancel button and the time limit
+  `*editor-time-limit*` (60 seconds, plus `*runtime-start-limit*`, 300, while the first
+  evaluation starts the runtime). In Coalton mode a run of definitions is compiled together and
+  other forms are evaluated (`coalton-runs`); Lisp mode evaluates in the child's `CL-USER`. One
+  evaluation runs at a time across all editor windows. `inspect-editor-entry` describes an
+  evaluation. `stop-runtime` kills the child, and `runtime-ready-p` says whether it runs.
+  `stop-editor` cancels a running evaluation and kills the child; when it runs while an
+  evaluation is starting the runtime, the start kills the child it made instead of keeping it.
+  The runtime client's `runtime-busy-p` says whether a request is waiting for its reply. A
+  request that the client stopped waiting for, and that later fails in the child, does not hold
+  up the requests after it: the client leaves the debugger it entered.
+
+  The example depends on `hyperion/server-uv`, so loading it needs libuv: run `sbcl --script
+  scripts/build-libuv.lisp` once from the root of the tree, or install libuv on the system.
+  `start` and `native-window` take a `:server` keyword whose default is
+  `hyperion/server:default-server`, so `HYPERION_SERVER` chooses the backend, and a `:workers`
+  keyword whose default is `*workers*`, 16. Each open page holds one handler thread for its
+  `GET /events` stream, and with hyperion/server's default of 2 for `:uv`, two open pages would
+  leave every other request waiting. `start` passes `:log nil` to `hyperion/server:start` and
+  wraps the app in `hyperion/logging:wrap` with every path treated as a quiet path, so a
+  successful request logs at `:trace` and a failed one is still logged.
 - **dokimasia: `cons acceptance` runs an app's suite in a headless browser from the command line**
   (#1028). `dokimasia/cons.lisp` is new, with the targets `build`, `test`, `repl` and
   `acceptance`. `cons acceptance SYSTEM=<system> SUITE=<suite>` loads the system, runs the suite and
