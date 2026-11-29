@@ -1835,13 +1835,21 @@ in its output, as on the chat path, because the item has no field for it."
 (defun %message->responses-items (m)
   "The input items for one neutral message M. A string content is one message item. Otherwise the
 text parts make one message item, each tool-use part its provider items unchanged when it has
-them and else a function_call item, and each tool-result part a function_call_output item."
+them and else a function_call item, and each tool-result part a function_call_output item. The
+text is left out when a tool-use part's provider items include the message item it came from."
   (let ((role (role m)) (content (content m)))
     (if (stringp content)
         (let ((ht (make-hash-table :test #'equal)))
           (setf (gethash "role" ht) role (gethash "content" ht) content)
           (list ht))
-        (let ((texts '()) (items '()))
+        (let ((texts '()) (items '())
+              ;; When a call carries a message item, that item is the text, in its place among
+              ;; the carried items; sending the text again as its own message would send it twice.
+              (text-carried (some (lambda (part)
+                                    (and (eq (getf part :type) :tool-use)
+                                         (some (lambda (item) (equal (gethash "type" item) "message"))
+                                               (getf part :provider-items))))
+                                  content)))
           (dolist (part content)
             (ecase (getf part :type)
               (:text (push (getf part :text) texts))
@@ -1851,7 +1859,7 @@ them and else a function_call item, and each tool-result part a function_call_ou
                      (dolist (item carried) (push item items))
                      (push (%responses-function-call part) items))))
               (:tool-result (push (%responses-function-output part) items))))
-          (append (when texts
+          (append (when (and texts (not text-carried))
                     (let ((ht (make-hash-table :test #'equal)))
                       (setf (gethash "role" ht) role
                             (gethash "content" ht) (format nil "~{~A~}" (nreverse texts)))
@@ -1902,7 +1910,9 @@ it. TEXT-FORMAT, a TOOL-SPEC, asks for a reply in its schema through text.format
 (defun %parse-responses (parsed)
   "The neutral completion of PARSED, a Responses API response. The text is the output_text of the
 message items, in order. Each function_call item is a tool call, carrying as its provider items
-the reasoning items since the previous call and the function_call item itself, unchanged."
+the output items since the previous call, reasoning and message items alike, and the
+function_call item itself, all unchanged and in their order. Items after the last call are not
+carried: they are a final answer, which no later request needs."
   (let ((text (make-string-output-stream))
         (calls '())
         (pending '())
@@ -1914,6 +1924,10 @@ the reasoning items since the previous call and the function_call item itself, u
               do (cond
                    ((equal type "reasoning") (push item pending))
                    ((equal type "message")
+                    ;; Kept in PENDING too, so a call's provider items are the raw output in
+                    ;; order since the previous call: a reasoning item is followed by the item
+                    ;; it was produced with (#1377 review).
+                    (push item pending)
                     (let ((content (gethash "content" item)))
                       (when (vectorp content)
                         (loop for c across content
