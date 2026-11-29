@@ -1859,6 +1859,19 @@ its tag.
 
 ### Fixed
 
+- **mnemosyne/conn: on SQLite, text with more than one statement no longer leaves the connection
+  unable to close, and the error says why** (#1170). An app may rely on `exec`, `query` and
+  `map-query` refusing text with more than one statement on both backends, as they already did:
+  on Postgres the server refuses it (SQLSTATE 42601), because cl-postgres sends every statement
+  through the extended protocol, with or without parameters and for DDL too. On SQLite, cl-sqlite
+  refused it too, but left a prepared statement open, so closing the connection later failed with
+  `SQLITE_BUSY`, and the error read `DB Error: NIL (Code: NIL)`. mnemosyne now refuses it before
+  the driver, with `db-error` saying "SQL string contains more than one SQL statement", and leaves
+  nothing open. What runs is the same on both backends: one statement, with or without a
+  semicolon after it, followed by nothing but whitespace and SQL comments (`--` to the end of a
+  line, `/* */`). Before, SQLite refused one statement followed by a newline or a comment. The test
+  `a-string-with-two-statements-is-refused-and-neither-runs` pins both backends.
+
 - **praxeon/llm: `endpoint-loopback-p` no longer reports a 6to4 or NAT64 address as this
   machine** (#1211). `http://[2002:7f00:1::]/` and `http://[64:ff9b::7f00:1]/` carry 127.0.0.1,
   but their traffic goes through a 6to4 relay or a NAT64 gateway and leaves the machine, and
