@@ -1911,8 +1911,9 @@ it. TEXT-FORMAT, a TOOL-SPEC, asks for a reply in its schema through text.format
   "The neutral completion of PARSED, a Responses API response. The text is the output_text of the
 message items, in order. Each function_call item is a tool call, carrying as its provider items
 the output items since the previous call, reasoning and message items alike, and the
-function_call item itself, all unchanged and in their order. Items after the last call are not
-carried: they are a final answer, which no later request needs."
+function_call item itself, all unchanged and in their order. The items after the last call go
+with the last call, after its function_call item, so a response with calls is carried whole. A
+response with no call carries nothing: it is a final answer."
   (let ((text (make-string-output-stream))
         (calls '())
         (pending '())
@@ -1943,6 +1944,12 @@ carried: they are a final answer, which no later request needs."
                            :provider-items (reverse (cons item pending)))
                           calls)
                     (setf pending '()))))))
+    ;; What came after the last call, such as text, goes with that call, after its function_call
+    ;; item, so the carried items are the whole output and nothing is lost when the text part is
+    ;; left out for being carried (#1377 review). A response with no call carries nothing.
+    (when (and calls pending)
+      (setf (tool-call-provider-items (first calls))
+            (append (tool-call-provider-items (first calls)) (reverse pending))))
     (let* ((usage (gethash "usage" parsed))
            (details (and (hash-table-p usage) (gethash "input_tokens_details" usage)))
            (calls (nreverse calls)))

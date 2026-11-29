@@ -234,6 +234,36 @@ is not sent a second time."
           (is (= 1 (count-if (lambda (i) (search "Let me draft it." (jzon:stringify i))) input))
               "the text is sent once"))))))
 
+(defparameter +message-after-call-text+
+  "{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Drafting now.\",\"annotations\":[]}]}")
+
+(test text-after-the-call-goes-back-too
+  "#1377 review: with the output reasoning, message A, function_call, message B, the next request's
+input has those four items in that order, with A and B once each, then the function_call_output.
+B is not lost."
+  (let ((reply (format nil "{\"status\":\"completed\",\"output\":[~A,~A,~A,~A]}"
+                       +reasoning-item-text+ +message-item-text+ +function-call-item-text+
+                       +message-after-call-text+)))
+    (multiple-value-bind (handler seen) (%two-step-responses-server reply '())
+      (aion/test-http:with-server (s handler)
+        (let ((ag (actor:make-agent :name "copy" :provider (%responses-at s))))
+          (actor:register-means ag "draft_copy" "Draft copy." (lambda (in) (declare (ignore in)) "drafted"))
+          (actor:run-turn ag "write a spring headline")))
+      (let* ((bodies (mapcar #'jzon:parse (reverse (car seen))))
+             (input (and (= 2 (length bodies)) (coerce (gethash "input" (second bodies)) 'list))))
+        (is (= 6 (length input)) "user, four carried items, the output: ~S" input)
+        (when (= 6 (length input))
+          (is (equal (mapcar #'%canon-json
+                             (mapcar #'jzon:parse (list +reasoning-item-text+ +message-item-text+
+                                                        +function-call-item-text+
+                                                        +message-after-call-text+)))
+                     (mapcar #'%canon-json (subseq input 1 5)))
+              "the four items, unchanged and in order")
+          (is (equal "function_call_output" (gethash "type" (sixth input))))
+          (dolist (text '("Let me draft it." "Drafting now."))
+            (is (= 1 (count-if (lambda (i) (search text (jzon:stringify i))) input))
+                "~S is sent once" text)))))))
+
 (test a-reasoning-item-is-carried-back-unchanged
   (%check-items-go-back nil))
 
