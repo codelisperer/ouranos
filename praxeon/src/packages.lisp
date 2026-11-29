@@ -212,6 +212,7 @@
    ;; providers
    #:anthropic #:anthropic-model #:anthropic-api-key
    #:openai-compatible #:openai-responses #:openai-connection #:model-of
+   #:ollama-model-location
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection

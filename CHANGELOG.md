@@ -2096,6 +2096,20 @@ its tag.
   Measured on an 8-CPU Linux host against the commit before: 5.7 KB allocated per `/ping` request
   instead of 14.0 KB, and CPU per request down 6 to 12%.
 
+- **praxeon/llm: `ollama-model-location` tells whether an Ollama model runs on this machine**
+  (#1171). A local Ollama server also serves cloud models through the same API, so a loopback base
+  URL does not mean a model runs locally. `(ollama-model-location provider &optional model)`
+  returns `:local`, `:remote` or `:unknown`, the remote host or NIL, and a reason. Unknown is never
+  reported as local.
+  - `:local` only when the server is Ollama v0.12.0 or later, `/api/show` and `/api/tags` report no
+    `remote_host` and `/api/tags` lists the model, and the base URL is on this machine.
+  - `:remote` carries the host, such as `https://ollama.com:443`. A model whose name ends in
+    `-cloud` is also `:remote`, with the host NIL, as an answer from the name and not the server.
+  - The answer is about the moment it was asked: a model can be pulled again, as a cloud
+    reference, under the same name.
+
+  The fields come from Ollama's source (v0.12.0 added them); no server was measured.
+
 - **`aion/sexp:read-data` can read keywords from outside without creating new ones, or with a
   limit on how many it creates** (#1166). With `:intern-keywords t`, every keyword in the input
   was interned before the caller could look at it, and an interned keyword is never freed, so a
