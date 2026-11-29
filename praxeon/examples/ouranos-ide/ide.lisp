@@ -66,7 +66,7 @@
            #:*eval-time-limit* #:*turn-time-limit* #:*transcript-limit*
            #:render-editor #:editor-eval #:editor-cancel #:inspect-editor-entry
            #:editor-directory #:editor-bundle-path #:+editor-bundle+ #:+editor-url+
-           #:runtime-ready-p #:stop-runtime #:coalton-runs
+           #:runtime-ready-p #:stop-runtime #:stop-editor #:coalton-runs
            #:*editor-time-limit* #:*runtime-start-limit*
            #:render-files #:open-file #:files-open-project #:files-toggle #:files-open
            #:files-new-file #:files-new-folder #:files-show-hidden
@@ -661,7 +661,8 @@ Requests that succeed are not printed in the terminal; see %LOGGED-QUIETLY."
 
 (defun stop ()
   "End the pages' event streams and the desktop's timer, stop the server START started,
-delete the chart's database file, and kill the editor's runtime.
+delete the chart's database file, cancel the editor's evaluation if one is running, and kill
+the editor's runtime (STOP-EDITOR).
 
 The streams are ended first, so each one finishes as a complete response and gives its
 handler thread back before the server stops. Stopping the server first closed their
@@ -672,7 +673,7 @@ error."
     (srv:stop *handler*)
     (setf *handler* nil))
   (delete-database)
-  (stop-runtime)
+  (stop-editor)
   t)
 
 (defun native-window (&key provider (server (srv:default-server)) (workers *workers*))
@@ -685,4 +686,4 @@ this, because it opens a window."
                                 :server server :workers (%workers-for server workers))
     (ui:stop-desktop *desktop*)
     (delete-database)
-    (stop-runtime)))
+    (stop-editor)))

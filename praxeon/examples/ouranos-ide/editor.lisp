@@ -59,6 +59,23 @@ is picked up."
 (defvar *runtime-lock* (sb-thread:make-mutex :name "ouranos-ide-editor-runtime")
   "Held while the runtime is started, so two evaluations cannot both start one.")
 
+(defvar *runtime-store-lock* (sb-thread:make-mutex :name "ouranos-ide-editor-runtime-store")
+  "Held for the moment *RUNTIME* or *RUNTIME-GENERATION* is read and changed together. Unlike
+*RUNTIME-LOCK*, it is never held while a runtime starts, so STOP-RUNTIME never waits for one.")
+
+(defvar *runtime-generation* 0
+  "How many times STOP-RUNTIME has run. An evaluation notes it when it is requested, and the
+runtime that evaluation starts is kept only when it has not changed since; see
+%ENSURE-RUNTIME.")
+
+(defun %runtime-generation ()
+  (sb-thread:with-mutex (*runtime-store-lock*) *runtime-generation*))
+
+(define-condition runtime-stopped (error) ()
+  (:report "The editor's runtime was stopped after this evaluation was requested, so the evaluation did not run.")
+  (:documentation "Signalled by %ENSURE-RUNTIME for an evaluation requested before STOP-RUNTIME
+ran. A runtime it was starting then is killed rather than kept."))
+
 (defparameter *runtime-start-limit* 300
   "Seconds the runtime may take to start. The first start after a Coalton or SBCL change
 compiles mine/runtime in the child, which is the slow case.")
@@ -72,40 +89,63 @@ stopped. NIL for no limit. Read when the evaluation is sent.")
   (let ((runtime *runtime*))
     (and runtime (rt:runtime-alive-p runtime))))
 
-(defun %ensure-runtime ()
+(defun %ensure-runtime (&optional (generation (%runtime-generation)))
   "The editor's runtime, started first when there is none or its child has exited. Called on
-an evaluation's job thread, so what it prints is shown in the entry."
+an evaluation's job thread, so what it prints is shown in the entry.
+
+GENERATION is *RUNTIME-GENERATION* when the evaluation was requested. When STOP-RUNTIME has run
+since, this signals RUNTIME-STOPPED instead of returning a runtime. That holds for a start in
+progress too: the new runtime is stored only if STOP-RUNTIME has not run in the meantime, and is
+killed otherwise. Without this, (STOP) during a start returned while the start went on, and the
+child it stored afterwards ran until the IDE's process exited."
   (sb-thread:with-mutex (*runtime-lock*)
-    (if (runtime-ready-p)
-        *runtime*
-        (let ((old *runtime*))
-          (setf *runtime* nil)
-          (when old (ignore-errors (rt:runtime-stop old)))
-          (format t "Starting the Coalton runtime, a second SBCL that loads mine/runtime. The first start after Coalton or SBCL changed compiles it, which takes a few minutes.~%")
-          (let ((runtime (rt:start-runtime :timeout *runtime-start-limit*)))
-            (format t "The runtime started in ~,1F seconds.~%" (rt:runtime-start-seconds runtime))
-            (setf *runtime* runtime))))))
+    (let ((old (sb-thread:with-mutex (*runtime-store-lock*)
+                 (unless (= generation *runtime-generation*)
+                   (error 'runtime-stopped))
+                 (if (runtime-ready-p)
+                     (return-from %ensure-runtime *runtime*)
+                     (shiftf *runtime* nil)))))
+      (when old (ignore-errors (rt:runtime-stop old)))
+      (format t "Starting the Coalton runtime, a second SBCL that loads mine/runtime. The first start after Coalton or SBCL changed compiles it, which takes a few minutes.~%")
+      (let ((runtime (rt:start-runtime :timeout *runtime-start-limit*)))
+        (unless (sb-thread:with-mutex (*runtime-store-lock*)
+                  (when (= generation *runtime-generation*)
+                    (setf *runtime* runtime)))
+          (ignore-errors (rt:runtime-stop runtime))
+          (error 'runtime-stopped))
+        (format t "The runtime started in ~,1F seconds.~%" (rt:runtime-start-seconds runtime))
+        runtime))))
 
 (defun stop-runtime ()
   "Kill the editor's runtime, if one is running. Definitions made in it are lost; the next
-evaluation starts a new one. The lock is not taken, so this does not wait for a start in
-progress."
-  (let ((runtime *runtime*))
-    (setf *runtime* nil)
+evaluation starts a new one. It does not wait for a start in progress: that start kills the
+runtime it made instead of keeping it, and its evaluation fails with RUNTIME-STOPPED (see
+%ENSURE-RUNTIME)."
+  (let ((runtime (sb-thread:with-mutex (*runtime-store-lock*)
+                   (incf *runtime-generation*)
+                   (shiftf *runtime* nil))))
     (when runtime (ignore-errors (rt:runtime-stop runtime)))
     t))
 
+(defparameter *interrupt-attempt-seconds* 1/2
+  "How long %INTERRUPT-RUNTIME waits for the runtime to answer one interrupt request.")
+
 (defun %interrupt-runtime ()
-  "Stop the evaluation the runtime is running. This is an editor job's :ON-STOP. The runtime
-refuses an interrupt for a request it has not started yet, so this tries for up to a second.
-If the runtime is still busy after that, it is killed, and the next evaluation starts a new
-one. When the job is stopped while the runtime is starting, there is no request: the job's
-thread is then interrupted, and START-RUNTIME kills the child it was starting."
-  (let ((runtime *runtime*))
+  "Stop the evaluation the runtime is running. This is an editor job's :ON-STOP, so it runs on
+the thread that handles Cancel. The runtime refuses an interrupt for a request it has not
+started yet, so this tries again until a second has passed. Each try waits at most
+*INTERRUPT-ATTEMPT-SECONDS* for the runtime's answer, so the whole wait is at most about a
+second and a half. If the runtime is still busy after that, it is killed, and the next
+evaluation starts a new one. When the job is stopped while the runtime is starting, there is no
+request: the job's thread is then interrupted, and START-RUNTIME kills the child it was
+starting."
+  (let ((runtime *runtime*)
+        (deadline (+ (get-internal-real-time) internal-time-units-per-second)))
     (when (and runtime (rt:runtime-alive-p runtime))
-      (unless (loop repeat 20
-                    thereis (ignore-errors (rt:runtime-interrupt runtime :timeout 2))
-                    while (rt:runtime-busy-p runtime)
+      (unless (loop thereis (ignore-errors
+                             (rt:runtime-interrupt runtime :timeout *interrupt-attempt-seconds*))
+                    while (and (rt:runtime-busy-p runtime)
+                               (< (get-internal-real-time) deadline))
                     do (sleep 0.05))
         (when (rt:runtime-busy-p runtime)
           (stop-runtime))))))
@@ -252,7 +292,7 @@ from the start of the whole text that was sent and not of one run of it."
                     :end (shift (rt:diagnostic-end d)))))
           (rt:reply-diagnostics reply)))
 
-(defun %runtime-evaluation (input language timeout)
+(defun %runtime-evaluation (input language timeout &optional (generation (%runtime-generation)))
   "Evaluate INPUT in the runtime, starting the runtime first if needed, and describe the
 outcome as a property list. This is the function of an editor entry's job.
 
@@ -260,8 +300,9 @@ LANGUAGE :LISP evaluates the whole of INPUT in CL-USER as Common Lisp. :COALTON 
 into runs (COALTON-RUNS) and sends them in order, in COALTON-USER: a run of definitions is
 compiled together, and a run of other forms is evaluated, each form wrapped for Coalton. The
 first run that fails ends the evaluation. The values are those of the last run evaluated;
-:KIND is :DEFINITION when the last run was definitions. TIMEOUT bounds the wait for each reply."
-  (let ((runtime (%ensure-runtime))
+:KIND is :DEFINITION when the last run was definitions. TIMEOUT bounds the wait for each reply.
+GENERATION is passed to %ENSURE-RUNTIME."
+  (let ((runtime (%ensure-runtime generation))
         (printed (make-string-output-stream))
         (diagnostics '())
         (result-values nil)
@@ -314,6 +355,14 @@ first run that fails ends the evaluation. The values are those of the last run e
 (defvar *editor-job* nil
   "The job of the latest editor evaluation, in any editor window, or NIL.")
 
+(defun stop-editor ()
+  "Cancel the editor evaluation that is running, if any, and kill the editor's runtime. STOP and
+NATIVE-WINDOW call this when the IDE stops, because stopping the desktop does not cancel jobs."
+  (let ((job *editor-job*))
+    (when (and job (jobs:job-running-p job))
+      (jobs:cancel-job job)))
+  (stop-runtime))
+
 (defun inspect-editor-entry (entry)
   "ENTRY as a property list. :KIND is :RUNNING while the job runs, then :VALUE, :DEFINITION
 (the last run of Coalton definitions compiled; see %RUNTIME-EVALUATION) or :ERROR from the
@@ -347,7 +396,10 @@ not running yet, because the job starts it first."
   (let* ((limit (and *editor-time-limit*
                      (+ *editor-time-limit* (if (runtime-ready-p) 0 *runtime-start-limit*))))
          (timeout (if limit (+ limit 30) 86400))
-         (job (jobs:start-job (lambda () (%runtime-evaluation input language timeout))
+         ;; Noted here, not on the job's thread, so a STOP-RUNTIME between the request and the
+         ;; thread's start still counts.
+         (generation (%runtime-generation))
+         (job (jobs:start-job (lambda () (%runtime-evaluation input language timeout generation))
                               :window window :name "editor evaluation"
                               :time-limit limit
                               :on-stop '%interrupt-runtime
