@@ -59,37 +59,67 @@ DB-STATEMENT-TIMEOUT, a subtype."
          (error (if (%statement-timeout-cause-p ,e) 'db-statement-timeout 'db-error)
                 :message (format nil "~A: ~A" ,context ,e) :cause ,e)))))
 
-(defun %refuse-sqlite-multiple-statements (connection sql context)
-  "Signal DB-ERROR, before anything is sent, when SQL holds more than one statement and
-CONNECTION is SQLite (#1170).
+(defun %blank-sql-p (text)
+  "True when TEXT holds only whitespace and SQL comments: -- to the end of a line, and /* to */
+(one left open runs to the end, as SQLite reads it)."
+  (let ((i 0) (n (length text)))
+    (loop
+      (cond ((>= i n) (return t))
+            ((member (char text i) '(#\Space #\Tab #\Newline #\Return #\Page)) (incf i))
+            ((and (< (1+ i) n) (char= (char text i) #\-) (char= (char text (1+ i)) #\-))
+             (setf i (or (position #\Newline text :start i) n)))
+            ((and (< (1+ i) n) (char= (char text i) #\/) (char= (char text (1+ i)) #\*))
+             (let ((close (search "*/" text :start2 (+ i 2))))
+               (setf i (if close (+ close 2) n))))
+            (t (return nil))))))
 
-cl-sqlite refuses such text itself, but in a way that does two kinds of damage. It prepares
-the first statement, finds text after it, and signals WITHOUT FINALIZING what it prepared, so
-the connection keeps an open statement and closing it later fails with SQLITE_BUSY (\"unable to
-close due to unfinalized statements\"). And its reason, \"SQL string contains more than one SQL
-statement\", is in the condition's report and not in the field cl-dbi copies, so the error reads
-\"DB Error: NIL (Code: NIL)\". So the same test is made here first, by the same rule (any text
-at all after the first statement), with a statement that is always finalized.
+(defun %sqlite-one-statement (connection sql context)
+  "SQL as it is to be given to the driver on CONNECTION, after checking that it is one statement
+(#1170). On anything but SQLite, and for text with no semicolon, it is SQL unchanged.
 
-Only text with a semicolon is tested: two statements cannot be written without one. A
-semicolon inside a string literal makes the test run and find nothing after the statement.
-Text SQLite cannot prepare is left to the driver, which reports its own error."
-  (when (and (find #\; sql)
-             (eq (dbi:connection-driver-type connection) :sqlite3))
-    (let ((db (slot-value (dbi:connection-handle connection) 'sqlite::handle))
-          (more nil))
-      (cffi:with-foreign-string (text sql)
-        (cffi:with-foreign-objects ((statement :pointer) (tail :pointer))
-          (setf (cffi:mem-ref statement :pointer) (cffi:null-pointer))
-          (let ((code (sqlite-ffi:sqlite3-prepare db text -1 statement tail)))
-            (unwind-protect
-                 (when (eq code :ok)
-                   (setf more (not (zerop (cffi:mem-ref (cffi:mem-ref tail :pointer) :uchar)))))
-              (unless (cffi:null-pointer-p (cffi:mem-ref statement :pointer))
-                (sqlite-ffi:sqlite3-finalize (cffi:mem-ref statement :pointer)))))))
-      (when more
-        (error 'db-error
-               :message (format nil "~A: SQL string contains more than one SQL statement, and SQLite runs one statement per call" context))))))
+On SQLite, SQL is prepared once with sqlite3_prepare_v2, the text after the first statement is
+read, and the statement is always finalized. When that text is only whitespace and comments, as
+in \"x;\" followed by a newline or by \"-- note\", the result is SQL up to the end of the first
+statement, so the driver does not refuse it; Postgres runs such text too. When anything else
+follows, DB-ERROR is signalled before anything is sent, saying the text holds more than one
+statement.
+
+Why here and not in the driver: cl-sqlite refuses any text at all after the first statement, but
+signals without finalizing the statement it prepared, so the connection keeps an open statement
+and closing it later fails with SQLITE_BUSY (\"unable to close due to unfinalized statements\"),
+and its reason is in the condition's report and not in the field cl-dbi copies, so the error
+reads \"DB Error: NIL (Code: NIL)\".
+
+The text is passed to SQLite as its own UTF-8 octets, and sqlite3_prepare_v2 reports where the
+first statement ends as a position in them; it is turned back into a character position by
+decoding those octets, never by assuming one octet per character. Text SQLite cannot prepare is
+left to the driver, which reports its own error."
+  (if (not (and (find #\; sql)
+                (eq (dbi:connection-driver-type connection) :sqlite3)))
+      sql
+      (let* ((db (slot-value (dbi:connection-handle connection) 'sqlite::handle))
+             (octets (sb-ext:string-to-octets sql :external-format :utf-8))
+             (length (length octets))
+             (end nil))
+        (cffi:with-foreign-pointer (text (1+ length))
+          (dotimes (i length) (setf (cffi:mem-aref text :uint8 i) (aref octets i)))
+          (setf (cffi:mem-aref text :uint8 length) 0)
+          (cffi:with-foreign-objects ((statement :pointer) (tail :pointer))
+            (setf (cffi:mem-ref statement :pointer) (cffi:null-pointer))
+            (let ((code (sqlite-ffi:sqlite3-prepare db text -1 statement tail)))
+              (unwind-protect
+                   (when (eq code :ok)
+                     (setf end (- (cffi:pointer-address (cffi:mem-ref tail :pointer))
+                                  (cffi:pointer-address text))))
+                (unless (cffi:null-pointer-p (cffi:mem-ref statement :pointer))
+                  (sqlite-ffi:sqlite3-finalize (cffi:mem-ref statement :pointer)))))))
+        (if (or (null end) (>= end length))
+            sql
+            (let ((rest (sb-ext:octets-to-string octets :external-format :utf-8 :start end)))
+              (if (%blank-sql-p rest)
+                  (sb-ext:octets-to-string octets :external-format :utf-8 :end end)
+                  (error 'db-error
+                         :message (format nil "~A: SQL string contains more than one SQL statement, and SQLite runs one statement per call" context))))))))
 
 (defun %ms-since (start)
   "Milliseconds since START (an internal-real-time reading), rounded."
@@ -448,10 +478,10 @@ any of it runs, with or without PARAMS and for DDL too, and signals DB-ERROR. On
 server refuses it (SQLSTATE 42601), because cl-postgres sends every statement through the
 extended protocol, which takes one statement per message; on SQLite mnemosyne refuses it before
 the driver does, because the driver leaves a statement open when it does
-(%REFUSE-SQLITE-MULTIPLE-STATEMENTS). An app may rely on this (#1170); the test
+(%SQLITE-ONE-STATEMENT). One statement followed only by whitespace or comments runs on both. An app may rely on this (#1170); the test
 a-string-with-two-statements-is-refused-and-neither-runs pins it on both backends."
   (%wrapping-db-errors "exec"
-    (%refuse-sqlite-multiple-statements connection sql "exec")
+    (setf sql (%sqlite-one-statement connection sql "exec"))
     (let ((start (get-internal-real-time))
           ;; pre-publication issue 165: what NIL, :TRUE and :FALSE mean is mnemosyne's decision, not the
           ;; driver's -- the drivers disagreed, and one of them corrupted data silently.
@@ -467,7 +497,7 @@ a-string-with-two-statements-is-refused-and-neither-runs pins it on both backend
   "Run a SELECT SQL with positional PARAMS and return every row as a plist
 (column-keyword -> value)."
   (%wrapping-db-errors "query"
-    (%refuse-sqlite-multiple-statements connection sql "query")
+    (setf sql (%sqlite-one-statement connection sql "query"))
     (let ((start (get-internal-real-time))
           ;; pre-publication issue 165: normalised on the way out here too -- a WHERE clause binds values the
           ;; same way an INSERT does, so `(:= :col nil)` must mean the same thing in both.
@@ -498,7 +528,7 @@ SQLite driver catches the error from sqlite3_step and finalizes the statement, a
 sqlite3_finalize returns the same error, which cl-sqlite signals. The test
 a-query-that-fails-part-way-signals-and-does-not-return-the-rows-before pins that."
   (%wrapping-db-errors "map-query"
-    (%refuse-sqlite-multiple-statements connection sql "map-query")
+    (setf sql (%sqlite-one-statement connection sql "map-query"))
     (let* ((start (get-internal-real-time))
            (driver (dbi:connection-driver-type connection))
            (params (param:to-driver-params params driver))

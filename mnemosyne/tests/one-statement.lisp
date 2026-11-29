@@ -22,7 +22,8 @@
 (test a-string-with-two-statements-is-refused-and-neither-runs
   "Two statements separated by a semicolon are refused, with and without parameters and as DDL,
 and neither runs: no row is added and no table is made. One statement on the same connection
-runs. The error says why. On SQLite the connection still closes afterwards: cl-sqlite's own
+runs, as does one followed only by whitespace or a comment. The error says why. On SQLite the
+connection still closes afterwards: cl-sqlite's own
 refusal left a statement unfinalized, and WITH-EACH-BACKEND's disconnect then failed with
 SQLITE_BUSY."
   (with-each-backend (c)
@@ -56,4 +57,14 @@ SQLITE_BUSY."
          "control: one statement ending in a semicolon runs")
     (is* (equal '((:|s| "a;b")) (mnemosyne/conn:query c "SELECT 'a;b' AS s"))
          "control: a semicolon inside a string literal is not a second statement")
+    ;; #1379 review: whitespace or a comment after the one statement is not a second one, on
+    ;; either backend, and a non-ASCII literal before it must survive the octet arithmetic.
+    (mnemosyne/conn:exec c (format nil "INSERT INTO one_stmt_t VALUES (9);~%"))
+    (mnemosyne/conn:exec c "INSERT INTO one_stmt_t VALUES (10); -- note")
+    (is* (equal '((:|n| 4)) (mnemosyne/conn:query c "SELECT count(*) AS n FROM one_stmt_t"))
+         "control: a trailing newline and a trailing comment run")
+    (is* (equal '((:|s| "ünïcødé ✓")) (mnemosyne/conn:query c (format nil "SELECT 'ünïcødé ✓' AS s;~%")))
+         "control: a non-ASCII literal before the semicolon comes back whole")
+    (is* (typep (%refusal c "SELECT 'ünï' AS s; SELECT 2") 'mnemosyne/conn:db-error)
+         "a non-ASCII literal does not hide a second statement")
     (mnemosyne/conn:exec c "DROP TABLE one_stmt_t")))
