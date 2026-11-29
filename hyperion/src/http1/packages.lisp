@@ -61,6 +61,7 @@
    ;; the head of a 101 that hands the connection to another protocol (#376)
    #:encode-switching-protocols #:encode-switching-protocols-flat
    #:encode-ok? #:encode-text #:encode-reason
+   #:head-parts-flat #:head-parts-ok? #:head-parts-list #:head-parts-reason
    ;; chunked framing, for a streamed body whose length is not known up front (M2)
    #:encode-head-chunked #:encode-head-chunked-flat #:encode-chunk-header #:last-chunk
    #:to-hex #:body-forbidden?

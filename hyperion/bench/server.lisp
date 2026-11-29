@@ -9,8 +9,9 @@
 ;;;;
 ;;;; HYPERION_WORKERS, when set, is the worker count START gives the backend: :worker-num for
 ;;;; Woo, :workers for :uv, and nothing for Hunchentoot, which runs a thread per connection
-;;;; (#413). Request logging is off on every backend, so a comparison measures the servers and
-;;;; not the logger.
+;;;; (#413). Unset, START is given no worker count and uses the backend's shipped default
+;;;; (hyperion/server:default-workers); 0 runs handlers inline (#1238). Request logging is off on
+;;;; every backend, so a comparison measures the servers and not the logger.
 ;;;;
 ;;;; HYPERION_MAX_REQUESTS_PER_CONNECTION, when set, replaces :uv's cap on requests per
 ;;;; kept-alive connection (*MAX-REQUESTS-PER-CONNECTION*, 100 by default). compare.py raises it
@@ -209,9 +210,12 @@ per :uv loop, first to last, and are - on another backend."
 
 (let* ((port (or (ignore-errors (parse-integer (second sb-ext:*posix-argv*))) 8099))
        (backend (srv:default-server))
-       ;; 0 or unset: no worker pool, handlers run where the backend runs them (inline on :uv).
-       (workers (let ((n (ignore-errors (parse-integer (uiop:getenv "HYPERION_WORKERS")))))
-                  (and n (plusp n) n)))
+       ;; HYPERION_WORKERS: unset passes no :WORKERS, so START gives the backend its shipped
+       ;; default (hyperion/server:default-workers, 2 for :uv). 0 is no worker pool, handlers
+       ;; run where the backend runs them (inline on :uv). Before #1238 unset meant 0 as well,
+       ;; so compare.py's "default" row measured inline :uv, not what an app gets.
+       (workers-env (ignore-errors (parse-integer (uiop:getenv "HYPERION_WORKERS"))))
+       (workers (and workers-env (plusp workers-env) workers-env))
        ;; HYPERION_LOOPS and HYPERION_LOOP_SCHEME: how many loops :uv runs and how
        ;; connections reach them (#463). Unset leaves server-uv's defaults.
        (loops (ignore-errors (parse-integer (uiop:getenv "HYPERION_LOOPS"))))
@@ -222,11 +226,13 @@ per :uv loop, first to last, and are - on another backend."
                     (setf (symbol-value (find-symbol "*DEFAULT-SCHEME*" "HYPERION/SERVER-UV"))
                           scheme))
                   (apply #'srv:start #'app :port port :host "127.0.0.1" :server backend
-                                           :workers workers :log nil
-                                           (and loops (list :loops loops))))))
+                                           :log nil
+                                           (append (and workers-env (list :workers workers))
+                                                   (and loops (list :loops loops)))))))
   (setf *handler* handler)
   (format t "~&bench: ~A listening on 127.0.0.1:~D  (tile ~D B, board ~D B, workers ~A, pid ~D)~%"
-          backend port (length *tile*) (length *board*) workers (sb-unix:unix-getpid))
+          backend port (length *tile*) (length *board*)
+          (if workers-env workers "the backend's default") (sb-unix:unix-getpid))
   (finish-output)
   (unwind-protect
        (loop until *stop* do (sleep 0.1))
