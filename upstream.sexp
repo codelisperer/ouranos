@@ -244,6 +244,16 @@
 ;;; date from https://developers.openai.com/api/docs/deprecations, read on 2026-10-20; the row
 ;;; keeps pricing requests made before it, and --online reports it once the date has passed.
 
+(:name "OpenAI image prices: gpt-image-2.6-sunburst" :category :api
+ :where ((:text "praxeon/src/image.lisp" "(\"gpt-image-2.6-sunburst\" " ")"))
+ :upstream (:manual "https://developers.openai.com/api/docs/pricing")
+ :reviewed "2026-11-29")
+
+(:name "OpenAI image prices: gpt-image-2.6-flare" :category :api
+ :where ((:text "praxeon/src/image.lisp" "(\"gpt-image-2.6-flare\" " ")"))
+ :upstream (:manual "https://developers.openai.com/api/docs/pricing")
+ :reviewed "2026-11-29")
+
 (:name "OpenAI image prices: gpt-image-2" :category :api
  :where ((:text "praxeon/src/image.lisp" "(\"gpt-image-2\" " ")"))
  :upstream (:manual "https://developers.openai.com/api/docs/pricing")

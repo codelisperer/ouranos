@@ -693,6 +693,19 @@ hand in its comment, so a wrong rate or a wrong formula disagrees with it."
             "gpt-image-1-mini" '(:input-tokens 100 :output-tokens 0
                                  :input-text-tokens 0 :input-image-tokens 100)))))
 
+(test the-gpt-image-2.6-models-are-priced
+  "gpt-image-2.6-sunburst and gpt-image-2.6-flare are in the table at the rates OpenAI's pricing
+page listed on 2026-11-29 (#1374): text input 5, image input 8, image output 30. Split: 20 text
+x 5 + 100 image x 8 in; 0 text + 1000 image x 30 out. (100 + 800 + 30000) / 10^6 = 30900 / 10^6
+dollars."
+  (dolist (model '("gpt-image-2.6-sunburst" "gpt-image-2.6-flare"))
+    (is (eql 309/10000
+             (praxeon/image:openai-image-cost
+              model '(:input-tokens 120 :output-tokens 1000
+                      :input-text-tokens 20 :input-image-tokens 100
+                      :output-text-tokens 0 :output-image-tokens 1000)))
+        "~A" model)))
+
 (test there-is-no-cost-without-a-price-or-without-counts
   (is (null (praxeon/image:openai-image-cost "an-unpriced-model"
                                              '(:input-tokens 50 :output-tokens 1056))))

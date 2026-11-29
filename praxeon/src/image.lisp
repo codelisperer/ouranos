@@ -804,7 +804,12 @@ base64. LABEL names the provider in the report."
   ;; A price the page does not list is left out of its row, never guessed. A model's shutdown
   ;; date is its upstream.sexp entry's :retires; the row stays, so a request made before that
   ;; date can still be priced.
-  '(("gpt-image-2" :text-input 5 :image-input 8 :image-output 30)
+  ;; The gpt-image-2.6 rows were read on 2026-11-29 (#1374). The page now shows them in the
+  ;; "Images" table under "Multimodal models", Standard tab, as one Image row (input $8, output
+  ;; $30) and one Text row (input $5, no output price), and lists no text output rate for them.
+  '(("gpt-image-2.6-sunburst" :text-input 5 :image-input 8 :image-output 30)
+    ("gpt-image-2.6-flare" :text-input 5 :image-input 8 :image-output 30)
+    ("gpt-image-2" :text-input 5 :image-input 8 :image-output 30)
     ("gpt-image-2.5-flare" :text-input 5 :image-input 8 :image-output 30)
     ("gpt-image-2.5-sunburst" :text-input 5 :image-input 8 :image-output 30)
     ("gpt-image-1.5" :text-input 5 :image-input 8 :text-output 10 :image-output 32)
