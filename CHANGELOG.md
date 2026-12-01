@@ -184,6 +184,9 @@ its tag.
   then Woo, then Hunchentoot, and `HYPERION_SERVER` naming one that is not loaded still signals
   `hyperion/server:no-server-backend`, whose message now lists all three systems an app can add
   and states that order. See `hyperion/docs/user-guide.md`, "Choosing a server".
+  `praxeon/scripts/build-elise.lisp` now copies libuv beside `bin/elise`, with its licence under
+  `bin/LICENSES/`, so `bin/elise --server` runs on a machine without the tree. Distribute `bin/`
+  as a whole.
 
 - **Toolchain: the pinned Coalton is `a07305a5`** (#1326), upstream `main` of 2026-11-22, in
   `coalton.pin`, 55 commits after `024d0a17`. No file in this tree needed a change. On a
