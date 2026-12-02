@@ -507,6 +507,18 @@
     aria-live (assertive for errors, polite otherwise). The region's script shows an htmx 2
     error response there instead of letting htmx drop it. Not stored; see notice.lisp.")
   (:export #:notice #:notice-oob #:notice-region #:notices-script))
+;;; --- The unsaved-changes guard for pages that autosave (#982) --------------
+(cl:defpackage #:hyperion/unsaved
+  (:use #:cl)
+  (:local-nicknames (#:spin #:spinneret)
+                    (#:i18n #:hyperion/i18n))
+  (:documentation
+   "Holds a navigation while an autosaving form's save is waiting, in flight or failed, and asks
+    the user with a Leave without saving / Stay bar when the save fails or takes too long. Keeps
+    data-hyperion-save-state on each autosaving form. Failures are shown in hyperion/notice's
+    region. See unsaved.lisp.")
+  (:export #:autosave-attributes #:unsaved-changes-guard #:guard-script
+           #:save-states #:transition #:transition-table-js))
 ;;; --- Appearance: theme, contrast and look, and the tokens (#981) -----------
 (cl:defpackage #:hyperion/appearance
   (:use #:cl)

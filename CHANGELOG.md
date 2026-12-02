@@ -2077,6 +2077,27 @@ its tag.
 
 ### Added
 
+- **hyperion/unsaved: an unsaved-changes guard for forms that autosave** (#982). A page that
+  writes `hyperion/unsaved:unsaved-changes-guard` holds a link click, a form submit, or an htmx
+  request that would replace the form, while a save made with
+  `hyperion/unsaved:autosave-attributes` is waiting, in flight or failed. The guard sends a
+  waiting save at once and continues the navigation when the save succeeds. When a save fails, or
+  has not been answered after `:hold-timeout` seconds (10 by default), a bar asks the user to
+  "Leave without saving" or "Stay". Closing the tab or reloading gets the browser's own
+  beforeunload dialog.
+  - Each autosaving form carries `data-hyperion-save-state`: `clean`, `pending`, `saving` or
+    `failed`. The guard draws no indicator; an app styles one from this attribute.
+  - Back and forward are not held. The guard sends a waiting save, and if a save that was in
+    flight fails after the page changed, it adds the notice `:guard/lost` to
+    `hyperion/notice:notice-region`. The region must be outside the page's `hx-history-elt`
+    for that notice to be seen.
+  - A failed save is shown by the notice region; where the region's script would not show it
+    (`data-hyperion-notices="off"` or `:htmx-errors nil`), the guard adds its own notice.
+  - The text keys are `:guard/unsaved`, `:guard/failed`, `:guard/lost`, `:guard/leave` and
+    `:guard/stay`. `guard-script` gives the script for an app under a Content-Security-Policy
+    that serves it itself (`:script nil`), and `:nonce` is taken as in `notice-region`.
+  - Documented in `hyperion/docs/user-guide.md`, "Autosave and unsaved changes".
+
 - **praxeon/image: `gpt-image-2.6-sunburst` and `gpt-image-2.6-flare` have rows in
   `praxeon/image:*openai-image-prices*`** (part of #1374). A request to either model now gets an
   estimated `:cost` on `:image-usage`, and `praxeon/image:openai-image-cost` prices it; before,

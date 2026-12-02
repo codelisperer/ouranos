@@ -708,6 +708,79 @@ startup, then call `meta-tags` in the layout's head:
 - `page-meta` returns the tags as a list of `(kind name value)` for a test or a layout that
   writes its own markup.
 
+## Autosave and unsaved changes (`hyperion/unsaved`, #982)
+
+A form that saves itself as the user types can lose a change if the user leaves the page
+while the save is waiting to be sent, still in flight, or failed. The unsaved-changes guard
+holds the navigation until the save is done, and asks the user when it cannot finish.
+
+```lisp
+(defun draft-page (draft)
+  (spin:with-html-string
+    (:html
+      (:head (:script :src (hyperion/assets:url :htmx))
+             (:style (:raw "
+form[data-hyperion-save-state=\"saving\"] .save-status::after { content: \"Saving…\"; }
+form[data-hyperion-save-state=\"failed\"] .save-status::after { content: \"Not saved\"; }")))
+      (:body
+        (hyperion/notice:notice-region)
+        (hyperion/unsaved:unsaved-changes-guard)          ; :hold-timeout 10 by default
+        (:main :hx-history-elt t
+          (:form :attrs (hyperion/unsaved:autosave-attributes) ; :delay 800 (ms) by default
+                 :hx-post "/drafts/save" :hx-swap "none"
+            (:input :name "title" :value (draft-title draft))
+            (:span :class "save-status")))))))
+```
+
+`autosave-attributes` makes htmx send the form 800 ms after the last keystroke, and at once
+when the guard asks for it. The save route answers 2xx when it saved, and an error status
+with a notice as the body when it did not (see `hyperion/notice`).
+
+**The four states.** The guard keeps `data-hyperion-save-state` on each autosaving form, and
+draws no indicator of its own; the page draws one from the attribute, as the CSS above does.
+
+- `clean`: nothing was typed since the page loaded or since the last save that succeeded.
+- `pending`: the user typed, and the save has not been sent yet.
+- `saving`: the save was sent and has not been answered.
+- `failed`: the last save failed: an error response, no response, a timeout or an abort.
+
+**What is held.** While any form is not clean:
+
+- A click on a link, or a submit of a form, that loads a new page is cancelled. The guard
+  sends a pending save at once, and carries out the navigation when every form is clean.
+  Clicks with a modifier key, links that open another tab or download a file, and links to
+  another part of the same page are left alone.
+- An htmx request whose target contains the form, such as a boosted link or a button that
+  replaces the main content, waits in `htmx:confirm` and is issued when the form is clean.
+  The save itself, and requests whose target does not contain the form, are never held.
+- Closing the tab, reloading or typing an address cannot be held. The guard sends a pending
+  save and asks the browser to show its own "leave this page?" dialog.
+
+**When a hold ends.** When every form is clean, the navigation goes ahead. When a save failed,
+or the hold has lasted `:hold-timeout` seconds (10 by default), the guard shows a bar with
+**Leave without saving** and **Stay**. Stay keeps the page and marks a save still in flight
+as failed; Escape is Stay. So a save that never finishes cannot keep the user on the page.
+
+**Back and forward are not held.** htmx restores a page from its history after the address
+has already changed. The guard sends a pending save at once and lets the page change. A save
+already sent is still answered. If it fails, the guard adds the notice "Your last change on
+the previous page was not saved." The change is reported, not retried. For that notice to be
+seen, `notice-region` must be outside the element htmx's history restore replaces: mark the
+main content `hx-history-elt`, as above, and put the region outside it. A form that was
+saving when the user typed again, and then went back, loses the newer change, because htmx
+drops a queued request whose element has left the page; the guard reports it with the same
+notice.
+
+**Failures are shown.** `notice-region`'s script shows a notice for a failed save. Where it
+would not, because the form is inside `data-hyperion-notices="off"` or the region has
+`:htmx-errors nil`, the guard adds its own notice, so a failed save is never silent. The next
+keystroke sends a new save.
+
+**Text and Content-Security-Policy.** The bar's text and the guard's notices are
+`:guard/unsaved`, `:guard/failed`, `:guard/lost`, `:guard/leave` and `:guard/stay`, from
+`:locale` and `:source`, in English when a key is missing. `:nonce` puts a nonce on the
+script; `:script nil` writes none, for an app that serves `guard-script` itself.
+
 ## Static files + HTTP caching (`hyperion/static`)
 
 `file-response` maps a URL path onto a file under a root directory, refusing `..`
