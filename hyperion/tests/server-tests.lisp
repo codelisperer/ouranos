@@ -244,6 +244,23 @@ it is the only direction of this guard that can be made to happen on purpose."
                      "a port with nothing on it must read as free"))
       (ignore-errors (sb-bsd-sockets:socket-close sock)))))
 
+(test port-answering-p-on-a-free-port-returns-within-its-timeout
+  ;; #1265: on Windows a connect to a loopback port with no listener is refused only after about
+  ;; 2.05 s, and SB-SYS:WITH-DEADLINE did not shorten it, so this took 2.05 s with a 0.5 s
+  ;; timeout. Every START asks this about a port that is usually free.
+  (let ((port (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+                (unwind-protect
+                     (progn
+                       (sb-bsd-sockets:socket-bind s (sb-bsd-sockets:make-inet-address "127.0.0.1") 0)
+                       (nth-value 1 (sb-bsd-sockets:socket-name s)))
+                  (sb-bsd-sockets:socket-close s))))
+        (start (get-internal-real-time)))
+    (is-false (hyperion/server:port-answering-p "127.0.0.1" port :timeout 0.5)
+              "a port nothing is bound to reads as free")
+    (let ((elapsed (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+      (is (< elapsed 1.5) "within about the 0.5 s timeout, not Windows' 2.05 s refusal: ~,2F s"
+          elapsed))))
+
 (test start-refuses-a-port-that-is-already-answering
   (let* ((port 8898)
          (sock (%listening-socket port)))
