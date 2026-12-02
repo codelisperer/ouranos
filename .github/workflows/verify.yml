@@ -147,7 +147,7 @@ jobs:
             timeout: 60
             platform: macos-arm64
             fasl: "~/.cache/common-lisp"
-          - os: windows-2022
+          - os: windows-2025
             timeout: 90
             platform: windows-x86-64
             fasl: "~/AppData/Local/cache/common-lisp"
