@@ -1719,7 +1719,7 @@ window.addEventListener('load', function () {
                    (handler (ports:call-with-port
                              (lambda (p)
                                (prog1 (srv:start (%tabs-test-app desktop)
-                                                 :server :hunchentoot :port p :host "127.0.0.1"
+                                                 :port p :host "127.0.0.1"
                                                  :log nil)
                                  (setf port p))))))
               (unwind-protect

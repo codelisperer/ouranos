@@ -285,7 +285,7 @@ default is the same function, read from its lambda list."
   (let ((release (list t)) (closed-at (list nil))
         (port (free-port)))
     (aion/test-http:with-server (s (%waiting-provider-server release closed-at))
-      (let ((handler (web:start :agent (%stub-agent s) :server :hunchentoot :port port
+      (let ((handler (web:start :agent (%stub-agent s) :server :uv :port port
                                 :transport :poll)))
         (unwind-protect
              (let ((r (aion/http-client:send-request
