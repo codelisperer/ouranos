@@ -280,6 +280,77 @@ function Invoke-SbclForm {
   } finally { Remove-Item $f -Force -ErrorAction SilentlyContinue }
 }
 
+# The lines SBCL prints to standard output while it loads FORM from a temp file, for the same
+# quoting reason as Invoke-SbclForm. -UserInit lets SBCL read the developer's own init files,
+# which is what a plain `sbcl` does; without it the run is --no-userinit like every other step.
+# Returns $null when sbcl exits non-zero. ErrorActionPreference is Continue here because, under
+# the script's 'Stop', Windows PowerShell turns anything sbcl writes to stderr into a
+# terminating error even with 2>$null (the same as Resolve-GitCommit, #697).
+function Get-SbclFormOutput {
+  param([Parameter(Mandatory = $true)][string]$Form, [string]$PreLoad, [switch]$UserInit)
+  $ErrorActionPreference = 'Continue'
+  $f = Join-Path $env:TEMP ("ouranos-" + [guid]::NewGuid().ToString('N') + ".lisp")
+  [IO.File]::WriteAllText($f, $Form, (New-Object Text.UTF8Encoding($false)))
+  try {
+    $sbclArgs = @('--non-interactive')
+    if (-not $UserInit) { $sbclArgs += '--no-userinit' }
+    if ($PreLoad) { $sbclArgs += @('--load', $PreLoad) }
+    $sbclArgs += @('--load', $f)
+    $out = & sbcl @sbclArgs 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return @($out | ForEach-Object { [string]$_ })
+  } finally { Remove-Item $f -Force -ErrorAction SilentlyContinue }
+}
+
+# Whether a plain `sbcl`, which reads the developer's own init files, starts with Quicklisp
+# loaded. This asks SBCL rather than searching the init file for a line, because an init file
+# can load Quicklisp in more than one way (#1213).
+function Test-PlainSbclHasQuicklisp {
+  if (-not (Get-Command sbcl -ErrorAction SilentlyContinue)) { return $false }
+  $out = Get-SbclFormOutput -UserInit -Form '(format t "~&QL-LOADED ~A~%" (if (find-package "QL") "yes" "no"))'
+  return [bool]($out | Where-Object { $_ -eq 'QL-LOADED yes' })
+}
+
+# The manual fix, printed by the step below when it fails and by -Check.
+function Write-QuicklispInitFix {
+  $setup = ($QlHome -replace '\\', '/') + '/setup.lisp'
+  Write-Host "       fix: in sbcl, run (load `"$setup`")" -ForegroundColor DarkGray
+  Write-Host '            then (ql:add-to-init-file) and press Enter' -ForegroundColor DarkGray
+}
+
+# Add Quicklisp's loader to the SBCL init file (.sbclrc in the home directory SBCL uses), so
+# that a plain `sbcl` has the QL package. Before #1217 this script never did, and nothing
+# reported it: every step here and the bootstrap load setup.lisp explicitly, and -Check only
+# looked for the Quicklisp directory. setup.sh has done this since #1213.
+#
+# It runs only when this script installed Quicklisp itself, and not with -CI, where nothing
+# reads the init file. When Quicklisp was already installed, setup does not touch the init file
+# (scripts/verify-tree.lisp also treats it as the developer's file). A fresh install can still
+# meet an init file the developer wrote: if it already makes a plain sbcl load Quicklisp,
+# nothing is added; otherwise Quicklisp's block is appended to it.
+#
+# A failure here only warns. The init file is a convenience for the REPL and the build does
+# not read it, so a read-only init file must not stop the Quicklisp dist and Coalton from
+# installing; -Check reports the missing loader on every later run. ql:add-to-init-file waits
+# for Enter before it writes, and ql-util:without-prompting answers that.
+function Register-QuicklispInInitFile {
+  if ($CI) { return }
+  if (Test-PlainSbclHasQuicklisp) {
+    Note 'the SBCL init file already loads Quicklisp; left unchanged'
+    return
+  }
+  $out = Get-SbclFormOutput -PreLoad (Join-Path $QlHome 'setup.lisp') `
+    -Form '(ql-util:without-prompting (format t "~&INIT-FILE ~A~%" (ql:add-to-init-file)))'
+  $line = $out | Where-Object { $_ -like 'INIT-FILE *' } | Select-Object -First 1
+  if ($line) {
+    Note "added Quicklisp to $($line.Substring('INIT-FILE '.Length)), so a plain sbcl loads it"
+  }
+  else {
+    Write-Host '    WARNING: could not add Quicklisp to the SBCL init file; the build does not need it, a plain sbcl REPL does' -ForegroundColor Yellow
+    Write-QuicklispInitFix
+  }
+}
+
 function Install-Quicklisp {
   Info "installing Quicklisp -> $QlHome"
   $tmp = Join-Path $env:TEMP 'quicklisp.lisp'
@@ -308,6 +379,7 @@ function Install-Quicklisp {
   $rc = Invoke-SbclForm -PreLoad $tmp -Form "(quicklisp-quickstart:install :path `"$path`")"
   if ($rc -ne 0) { Die "Quicklisp install failed (sbcl exit $rc)" }
   Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  Register-QuicklispInInitFile
 }
 
 function Get-QlDist {
@@ -779,6 +851,14 @@ if ($Check) {
   elseif ($v) { Write-Host "  WARN    cannot locate sbcl.core -- set SBCL_HOME by hand" -ForegroundColor Yellow }
   if (Test-Path (Join-Path $QlHome 'setup.lisp')) { Pass "Quicklisp at $QlHome (dist $(Get-QlDist))" }
   else { Miss 'Quicklisp' '.\scripts\setup.ps1' }
+  # A WARN, not a MISSING: the build loads Quicklisp itself, and only a plain sbcl REPL needs
+  # the init file. Setup writes it only on a fresh Quicklisp install (#1217), so this line is
+  # what reports an install whose init-file step failed, on every later run. Not with -CI,
+  # where nothing reads the init file.
+  if (-not $CI -and (Test-Path (Join-Path $QlHome 'setup.lisp')) -and -not (Test-PlainSbclHasQuicklisp)) {
+    Write-Host '  WARN    a plain sbcl does not load Quicklisp (the build does not need it; the REPL does)' -ForegroundColor Yellow
+    Write-QuicklispInitFix
+  }
   # Checking the directory EXISTS is not enough: a checkout at the wrong commit is the exact
   # drift coalton.pin exists to catch, and it stays invisible until something behaves oddly.
   if (Test-Path (Join-Path $CoaltonDir '.git')) {
