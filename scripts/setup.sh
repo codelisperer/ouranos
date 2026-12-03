@@ -187,12 +187,29 @@ linux_sbcl_url() {
 # arm64 (#9). This asks the download server rather than keeping a list, so it stays right
 # when a release adds or drops one. Only a 404 counts as "not published"; any other failure
 # is left for the download itself to report, because it is usually a mirror problem that a
-# re-run fixes.
+# re-run fixes. The answer is kept in linux_binary_answer: "missing" (a 404, or an architecture
+# SBCL has no name for), "published", or "unknown" (no answer, or any other status).
 pinned_linux_binary_missing() {
+  linux_binary_answer=missing
   linux_sbcl_url || return 0
   _code=$(curl -sIL -o /dev/null -w '%{http_code}' --retry 3 --retry-delay 2 \
                --connect-timeout 20 --max-time 60 "$url" 2>/dev/null || true)
-  [ "$_code" = "404" ]
+  case "$_code" in
+    404) linux_binary_answer=missing; return 0;;
+    2??) linux_binary_answer=published;;
+    *)   linux_binary_answer=unknown;;
+  esac
+  return 1
+}
+
+# Whether an SBCL of another version is accepted on this Linux machine: when SBCL publishes no
+# binary for it at the pinned version, or, on arm64, when the download server gave no answer.
+# No 2.6.x release up to 2.6.10 has an arm64 Linux binary (#9), so on arm64 an unreachable
+# server leaves the usual case in place instead of failing the check on a network problem
+# (#1402). On x86-64 a binary is always published, so an unknown answer is not enough there.
+linux_other_version_accepted() {
+  if pinned_linux_binary_missing; then return 0; fi
+  [ "$linux_binary_answer" = "unknown" ] && [ "$sbcl_arch" = "arm64" ]
 }
 
 # Explain that there is no binary to install, and what to do instead. The fix is the
@@ -583,10 +600,14 @@ run_doctor() {
   elif [ "$v" != "$SBCL_VERSION" ] && [ "$use_installed_sbcl" -eq 1 ]; then
     # With --use-installed-sbcl a different version is a gap, not a warning, on every OS.
     need "SBCL $SBCL_VERSION (found $v at $(sbcl_bin); --use-installed-sbcl needs the pinned version)" "install SBCL $SBCL_VERSION, or run setup.sh without --use-installed-sbcl"
-  elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" = "Linux" ] && pinned_linux_binary_missing; then
+  elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" = "Linux" ] && linux_other_version_accepted; then
     # The one version difference that is not a failure: SBCL publishes no Linux binary for
     # this machine at the pinned version, and setup told the reader to install their own.
-    printf '  WARN    SBCL %s installed, pin is %s (SBCL publishes no %s Linux binary for %s)\n' "$v" "$SBCL_VERSION" "$SBCL_VERSION" "$arch"
+    if [ "$linux_binary_answer" = "unknown" ]; then
+      printf '  WARN    SBCL %s installed, pin is %s (could not ask downloads.sourceforge.net whether SBCL publishes a %s Linux binary for %s)\n' "$v" "$SBCL_VERSION" "$SBCL_VERSION" "$arch"
+    else
+      printf '  WARN    SBCL %s installed, pin is %s (SBCL publishes no %s Linux binary for %s)\n' "$v" "$SBCL_VERSION" "$SBCL_VERSION" "$arch"
+    fi
   elif [ "$v" != "$SBCL_VERSION" ]; then
     # A different version is a failure, on macOS too (#1398). Until then macOS printed PASS for
     # any version, because Homebrew decides the version there, and the CI leg ran Homebrew's
@@ -700,10 +721,14 @@ elif [ -n "$sbcl_tarball" ]; then
   install_sbcl
 elif [ -z "$v" ]; then
   install_sbcl
-elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" = "Linux" ] && pinned_linux_binary_missing; then
+elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" = "Linux" ] && linux_other_version_accepted; then
   # The SBCL already here is the one the refusal above tells the reader to install, so
   # keep it. The doctor at the end prints the version mismatch as a WARN.
-  note "SBCL $v found, pin is $SBCL_VERSION, and SBCL publishes no $SBCL_VERSION Linux binary for $arch -- keeping $v"
+  if [ "$linux_binary_answer" = "unknown" ]; then
+    note "SBCL $v found, pin is $SBCL_VERSION, and the download server did not answer whether an arm64 binary exists -- keeping $v"
+  else
+    note "SBCL $v found, pin is $SBCL_VERSION, and SBCL publishes no $SBCL_VERSION Linux binary for $arch -- keeping $v"
+  fi
 elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" = "Linux" ]; then
   note "SBCL $v found, pin is $SBCL_VERSION -- installing the pinned build alongside it"
   install_sbcl

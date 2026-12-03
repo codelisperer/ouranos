@@ -171,11 +171,15 @@ Pins live in [`scripts/versions.env`](../scripts/versions.env) and the repo-root
   nothing reporting the mismatch. The leg now builds the version `sbcl.pin` names with
   `scripts/build-sbcl.sh --skip-tests`, caches the package under a key naming `sbcl.pin` and
   the build script, installs it into `~/.local`, and runs `setup.sh --ci --use-installed-sbcl`,
-  which refuses any other version. A cache miss adds about ten minutes, which is why the macOS
-  leg's timeout is 75 minutes. `setup.sh --check` now fails on a version that differs from the
-  pin on Linux and macOS, except arm64 Linux, where SBCL publishes no binary (#9). On Windows,
-  `setup.ps1 -Check` still prints `WARN` for a different version and passes. `macos-26` is
-  arm64, which is precisely why the Linux leg matters.
+  which refuses any other version. Because that check compares against `SBCL_VERSION` in
+  `scripts/versions.env`, a step before the build fails when `sbcl.pin` and `versions.env` name
+  different versions, and says to change them together (#1402). A cache miss added 4 minutes 15
+  seconds on run 47037221161; the macOS leg's timeout is 75 minutes. `setup.sh --check` fails
+  on a version that differs from the pin on Linux and macOS, and `setup.ps1 -Check` does the
+  same on Windows (#1400). The exception is arm64 Linux, where SBCL publishes no binary (#9):
+  there a different version is a warning, also when the download server cannot be reached to
+  confirm that no binary exists (#1402). `macos-26` is arm64, which is precisely why the Linux
+  leg matters.
 - **Windows** — the official MSI at the pinned version.
 
 ## The two caches, and why one has no fallback
