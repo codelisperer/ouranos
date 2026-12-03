@@ -70,6 +70,16 @@
 ;;; It applies to dexador's usocket component only, and only on macOS, where :DEXADOR-NO-SSL is
 ;;; set. A dexador fasl compiled without it is in the fasl cache only if this SBCL version compiled
 ;;; dexador on this machine before this method existed; delete dexador's compiled files then.
+;;;
+;;; THIS METHOD CAN BE REPLACED WITHOUT A WARNING. It is a :BEFORE method on ASDF's own classes,
+;;; COMPILE-OP and CL-SOURCE-FILE. A CLOS generic function holds one method per qualifier and set
+;;; of specializers, so any other .asd file loaded into the same image that defines a :BEFORE
+;;; method on ASDF:PERFORM for those two classes replaces this one, and this one replaces it. No
+;;; .asd file in this tree defines one, nor did any .asd file in the 301 Quicklisp releases
+;;; installed where this was written, on 2026-12-03. If https fails on macOS with "A function with declared result type NIL returned:
+;;; DEXADOR.BACKEND.USOCKET::MAKE-SSL-STREAM", look for such a method in the .asd files the app
+;;; loads, then delete dexador's compiled files and load again. #1407 tracks offering dexador a
+;;; NOTINLINE declaration of its own, after which this method and its helper can be removed.
 #+os-macosx
 (defun %aion-dexador-make-ssl-stream-notinline (file)
   (let ((defpackage
