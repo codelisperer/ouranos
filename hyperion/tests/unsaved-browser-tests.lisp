@@ -210,6 +210,17 @@ own thread while this one answers the dialog."
       (aion/cdp:send page "Page.handleJavaScriptDialog" :params (aion/cdp:json-object "accept" t)))
     (values dialog (sb-thread:join-thread navigation))))
 
+;; htmx pushes /u/page2 before it swaps the form in, and attaches the form's triggers in its settle
+;; step, 20 ms later by default, on a timer. A test that types once the form is in the page can
+;; send its keystrokes, and a Back, before that timer runs, and on a busy runner it did: htmx never
+;; saw the input or the guard's hyperion:save-now, so no save was sent. htmx removes the class
+;; htmx-added from the inserted content in the same step that processes it, so this waits for that.
+(defun %next-page (page)
+  "Click #next and wait up to 3 seconds for the form's page: the address is /u/page2, the form is
+in the page, and htmx has processed it. True when all three hold."
+  (aion/cdp:click page "#next")
+  (%js-true page "location.pathname === '/u/page2' && document.getElementById('draft') !== null && document.getElementById('draft').closest('.htmx-added') === null" 3))
+
 (defun %js-true (page expression &optional (timeout 5))
   "Wait up to TIMEOUT seconds for EXPRESSION to be truthy in PAGE; true when it was, NIL when the
 wait ran out."
@@ -397,8 +408,7 @@ wait ran out."
     ;; Back, ruling (b): a save already sent is answered after the restore, and its failure is shown.
     (%unsaved-reset :slow-fail)
     (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=0" port))
-    (aion/cdp:click page "#next")
-    (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
+    (is (%next-page page) "the form's page loaded, and htmx has processed the form")
     (aion/cdp:type-text page "#title" "back-text")
     (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
     (aion/cdp:evaluate page "history.back()")
@@ -426,8 +436,7 @@ wait ran out."
     (%unsaved-reset :ok)
     ;; The form Forward restored is failed, so leaving it meets Chrome's beforeunload dialog.
     (%navigate-past-beforeunload page (format nil "http://127.0.0.1:~D/u/start?delay=60000" port))
-    (aion/cdp:click page "#next")
-    (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
+    (is (%next-page page) "the form's page loaded, and htmx has processed the form")
     (aion/cdp:type-text page "#title" "flushed-text")
     (is (equal "pending" (%save-state page)))
     (aion/cdp:evaluate page "history.back()")
@@ -441,8 +450,7 @@ wait ran out."
     ;; Back while a save is in flight, the save succeeds, then Forward: the cached form is clean.
     (%unsaved-reset :slow-ok)
     (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=0" port))
-    (aion/cdp:click page "#next")
-    (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
+    (is (%next-page page) "the form's page loaded, and htmx has processed the form")
     (aion/cdp:type-text page "#title" "forward-text")
     (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
     (aion/cdp:evaluate page "history.back()")
@@ -459,8 +467,7 @@ wait ran out."
     ;; A link held while saving, then Back: the hold ends, and the link is not followed later.
     (%unsaved-reset :slow-ok)
     (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=0" port))
-    (aion/cdp:click page "#next")
-    (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
+    (is (%next-page page) "the form's page loaded, and htmx has processed the form")
     (aion/cdp:type-text page "#title" "held-back-text")
     (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
     (aion/cdp:click page "#plain")
