@@ -202,9 +202,17 @@ The reason: a hub that moved to whichever laptop was awake depended on Remote Co
 which drops when the desktop app restarts. On 2026-12-03 that left two sessions, each
 believing it was the hub, with neither able to reach the other.
 
-The cloud hub cannot call GitHub's GraphQL API, dispatch workflows or re-run jobs. The
-workflows in `codelisperer/ouranos-ops` do those things for it when it sends a
-`repository_dispatch` event.
+The cloud hub cannot call GitHub's GraphQL API, dispatch workflows or re-run jobs. Workflows
+in `codelisperer/ouranos-ops` are meant to do those things for it when it sends a
+`repository_dispatch` event, but they are not running yet: they wait on ouranos-ops PR 1 and
+its `OPS_TOKEN` secret. Until they run:
+
+- The hub cannot read or write the board. It takes state from issues and pull requests, and a
+  lane on a machine sets Status and Agent when it starts or finishes an item.
+- When a train needs a dispatched `verify` run for its README rows, or a job never started
+  because no runner was available, the hub asks the maintainer or a running lane to start it
+  (`gh workflow run verify.yml --ref <branch>`, or "Re-run failed jobs" on the run's page). It
+  names the branch or run id. It does not merge until that run is read green.
 
 1. `scripts/board.sh` — read the whole board before touching anything.
 2. **Rule on `Blocked` first.** A lane blocked on a decision is the only thing that cannot
