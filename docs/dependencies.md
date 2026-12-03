@@ -250,7 +250,7 @@ SBCL-optimized. The minimization goal targets the *other* libraries.
 
 Environment:
 
-- **SBCL** `2.6.5-85913ede1`
+- **SBCL** `2.6.11`, as `SBCL_VERSION` in `scripts/versions.env` and `version` in `sbcl.pin` name it (#1405)
 - **Quicklisp dist** `2026-01-01` — **the reproducibility anchor**: pinning this one line
   reproduces every version below. All deps (incl. Coalton) currently resolve from Quicklisp,
   *not* the `~/common-lisp` Coalton checkout the old setup scripts cloned.

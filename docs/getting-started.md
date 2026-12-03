@@ -29,7 +29,7 @@ this by hand:
 refuses SBCL downloads in some locations (#1216). Two options avoid the download:
 
 ```sh
-./scripts/setup.sh --sbcl-tarball=sbcl-2.6.10-x86-64-linux-binary.tar.bz2   # a tarball you have
+./scripts/setup.sh --sbcl-tarball=sbcl-2.6.11-x86-64-linux-binary.tar.bz2   # a tarball you have
 ./scripts/setup.sh --use-installed-sbcl     # the SBCL already installed, if it is the pinned version
 ```
 

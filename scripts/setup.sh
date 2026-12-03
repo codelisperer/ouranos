@@ -183,7 +183,7 @@ linux_sbcl_url() {
 }
 
 # Whether SBCL publishes no Linux binary for this machine at the pinned version. SBCL does
-# not build a Linux binary for every architecture: no 2.6.x release up to 2.6.10 has one for
+# not build a Linux binary for every architecture: no 2.6.x release up to 2.6.11 has one for
 # arm64 (#9). This asks the download server rather than keeping a list, so it stays right
 # when a release adds or drops one. Only a 404 counts as "not published"; any other failure
 # is left for the download itself to report, because it is usually a mirror problem that a
@@ -204,7 +204,7 @@ pinned_linux_binary_missing() {
 
 # Whether an SBCL of another version is accepted on this Linux machine: when SBCL publishes no
 # binary for it at the pinned version, or, on arm64, when the download server gave no answer.
-# No 2.6.x release up to 2.6.10 has an arm64 Linux binary (#9), so on arm64 an unreachable
+# No 2.6.x release up to 2.6.11 has an arm64 Linux binary (#9), so on arm64 an unreachable
 # server leaves the usual case in place instead of failing the check on a network problem
 # (#1402). On x86-64 a binary is always published, so an unknown answer is not enough there.
 linux_other_version_accepted() {

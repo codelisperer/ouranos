@@ -45,7 +45,7 @@ provisioning script installs SBCL from **Homebrew**, which carries only its curr
 When that differs from `SBCL_VERSION`, `setup.sh --check` fails and says how to build the
 pinned version with `scripts/build-sbcl.sh` (#1398); CI's macOS leg builds it that way.
 
-**arm64 Linux has no upstream binary either** (none in 2.6.0 to 2.6.10; #9, #1214). There,
+**arm64 Linux has no upstream binary either** (none in 2.6.0 to 2.6.11; #9, #1214, #1405). There,
 `setup.sh` stops and asks you to install an SBCL yourself, from your distribution's package
 (`sudo apt install sbcl`) or built from source, and on the next run it uses that SBCL and
 warns that its version differs from the pin. It asks SourceForge whether a binary exists; when
