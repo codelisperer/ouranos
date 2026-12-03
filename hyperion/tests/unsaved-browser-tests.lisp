@@ -348,7 +348,10 @@ wait ran out."
     ;; A save that never finishes: the bar after the hold timeout; Stay marks it failed.
     (%unsaved-reset :hang)
     (%open-guard-page page port "delay=0&hold=1")
-    (aion/cdp:type-text page "#title" "hang-text")
+    ;; One keystroke: the save never answers, so a later keystroke's save would wait behind it
+    ;; and the form would stay pending, never saving. How many keystrokes land before htmx sends
+    ;; the first save depends on the machine's speed.
+    (aion/cdp:type-text page "#title" "h")
     (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
     (aion/cdp:click page "#plain")
     (sleep 0.4)
@@ -486,7 +489,10 @@ wait ran out."
     ;; An aborted save is failed, and the guard shows a notice, which #980's script does not.
     (%unsaved-reset :hang)
     (%open-guard-page page port "delay=0")
-    (aion/cdp:type-text page "#title" "abort-text")
+    ;; One keystroke: the save never answers, so a later keystroke's save would wait behind it
+    ;; and the form would stay pending, never saving. How many keystrokes land before htmx sends
+    ;; the first save depends on the machine's speed.
+    (aion/cdp:type-text page "#title" "a")
     (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
     (aion/cdp:evaluate page "htmx.trigger('#draft', 'htmx:abort')")
     (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'failed'" 2)
