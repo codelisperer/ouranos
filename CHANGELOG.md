@@ -14,6 +14,29 @@ its tag.
 
 ### An app may have to act
 
+- **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
+  `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
+  `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
+  `deb779f4`, so the macOS CI leg builds 2.6.11. `scripts/setup.sh --check` reports an
+  installed 2.6.10 as missing. To move a machine to 2.6.11:
+  - Linux x86-64: run `scripts/setup.sh` again; it installs the pinned build alongside the old one.
+  - macOS: setup keeps an SBCL it finds, so follow the fix `scripts/setup.sh --check` prints:
+    build 2.6.11 with `scripts/build-sbcl.sh --skip-tests`, run `install.sh` from its tarball
+    with `INSTALL_ROOT`, and put that prefix's `bin` first on `PATH`.
+  - Windows: `scripts/setup.ps1` also keeps an SBCL it finds, so uninstall SBCL 2.6.10 first,
+    then run `scripts/setup.ps1`.
+  The Linux binary still needs glibc 2.38. SBCL's NEWS for 2.6.11 removes
+  `SB-EXT:READER-PACKAGE-DOES-NOT-EXIST` and unexports `SB-EXT:NAME-CONFLICT-FUNCTION`,
+  `SB-EXT:MAKE-WEAK-VECTOR`, `SB-EXT:WEAK-VECTOR-P` and `SB-SYS:WITH-INTERRUPT-BINDINGS`; this
+  tree uses none of them, and an app that does has to change.
+  - **On macOS, `aion.asd` compiles dexador's `src/backend/usocket.lisp` with
+    `dexador.backend.usocket::make-ssl-stream` declared `notinline`** (#1398). With
+    `:dexador-no-ssl`, SBCL 2.6.11 derives that function's result type as `NIL`, and the call to
+    it in the same file then fails when the function returns, so `aion/http-client`'s
+    replacement in `macos-tls.lisp` failed every https request with "A function with declared
+    result type NIL returned". A dexador compiled on macOS by 2.6.11 before this change is still
+    cached with the failing call: delete dexador's compiled files.
+
 - **praxeon/llm: a provider for OpenAI's Responses API, `openai-responses`** (part of #1373).
   OpenAI's GPT-6 models refuse function tools on Chat Completions, so `openai-compatible` cannot
   run an agent with tools on them. A consuming app measured this on 2026-11-28; praxeon did not.

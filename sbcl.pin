@@ -13,7 +13,7 @@
 #
 # `release' numbers our builds of one SBCL version. The release tag is
 # sbcl-v<version>-ouranos.<release>, and the asset names carry the same string, for example
-# sbcl-2.6.10-ouranos.1-x86-64-linux-binary.tar.bz2. A rebuild of the same version with
+# sbcl-2.6.11-ouranos.1-x86-64-linux-binary.tar.bz2. A rebuild of the same version with
 # different options, or from a different host Lisp, takes the next release number, so that a
 # checksum pinned for one build never names a different file.
 #
@@ -30,15 +30,17 @@
 #   3. run the workflow (its header says how) and read every leg's test and gate results
 #      before publishing.
 
-version 2.6.10
+version 2.6.11
 repo    https://github.com/codelisperer/sbcl
-tag     sbcl-2.6.10
-commit  ee8952af37ab5a2a2408e7bddd966f2a903ffe9d
+tag     sbcl-2.6.11
+commit  deb779f4c2a8997a4d7aae4882e95cb90a718215
 release 1
 
 # The commit is the one both github.com/sbcl/sbcl and codelisperer/sbcl give for the tag
-# sbcl-2.6.10, read with `git ls-remote --tags' on 2026-11-15 by the maintainer (#1251). A
-# git commit identifies its tree, so no separate checksum of the source is pinned.
+# sbcl-2.6.11, read with `git ls-remote --tags' on 2026-12-03 (#1405). The fork had no
+# sbcl-2.6.11 tag that day, so upstream's tag object, a3781fc4b8b4804a970c21bde4f1f0ea04d16a1c,
+# was added to the fork unchanged, and both repositories then gave that tag object and this
+# commit. A git commit identifies its tree, so no separate checksum of the source is pinned.
 
 # zstd, for --with-sb-core-compression. On macOS and Windows the runtime is linked with a
 # libzstd.a that scripts/build-sbcl.sh builds from this release, so a user's machine needs no
@@ -54,9 +56,11 @@ zstd-sha256  eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 #
 # SBCL has no security advisory feed. It lists every change in a release, fixes for security
 # problems included, in the NEWS file at the top of its source tree. REVIEWED is the date
-# someone last read the NEWS entries up to and including this pin's version. On 2026-11-16
-# the 2.6.10 entry listed no security fix; it lists fixes for miscompilations (DPB and
-# (SETF LDB), conversions to UTF-8) and for heap corruption in :weakness :key hash tables.
+# someone last read the NEWS entries up to and including this pin's version. On 2026-12-03
+# the 2.6.11 entry listed no security fix; it lists fixes for miscompilations (among them
+# closures allocated on the stack, bignum multiplication, sub-word array references on ARM64,
+# and constraint propagation after a CHAR-CODE test) and for heap corruption, and removes or
+# unexports five SB-EXT and SB-SYS symbols, none of which this tree uses (#1405).
 
 advisories https://github.com/sbcl/sbcl/blob/master/NEWS
-reviewed   2026-11-16
+reviewed   2026-12-03
