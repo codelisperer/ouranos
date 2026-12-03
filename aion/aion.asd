@@ -54,6 +54,43 @@
                                                                :directory (butlast (pathname-directory fasl) 2)
                                                                :defaults fasl)))))))
 
+;;; DEXADOR'S MAKE-SSL-STREAM IS COMPILED NOTINLINE ON macOS (#1398, #1405). With :DEXADOR-NO-SSL,
+;;; the body of dexador's MAKE-SSL-STREAM (src/backend/usocket.lisp) is a call to ERROR, so SBCL
+;;; derives its result type as NIL, a function that never returns. Its caller is in the same file,
+;;; and from SBCL 2.6.11 a call compiled with that derived type fails if the function returns.
+;;; src/http-client/macos-tls.lisp replaces MAKE-SSL-STREAM with one that returns a TLS stream,
+;;; so on 2.6.11 every https request on macOS failed with "A function with declared result type
+;;; NIL returned: DEXADOR.BACKEND.USOCKET::MAKE-SSL-STREAM". 2.6.10 did not check this.
+;;;
+;;; A NOTINLINE proclamation in force when that file is compiled stops SBCL from using the derived
+;;; type at the call. The proclamation needs the symbol, and the file defines its own package, so
+;;; this method, before compiling that one file, evaluates the file's own DEFPACKAGE form, read
+;;; from the file with the same *FEATURES*, and then proclaims the function NOTINLINE. The file's
+;;; DEFPACKAGE then finds the package exactly as it would define it, so SBCL reports no variance.
+;;; It applies to dexador's usocket component only, and only on macOS, where :DEXADOR-NO-SSL is
+;;; set. A dexador fasl compiled without it is in the fasl cache only if this SBCL version compiled
+;;; dexador on this machine before this method existed; delete dexador's compiled files then.
+#+os-macosx
+(defun %aion-dexador-make-ssl-stream-notinline (file)
+  (let ((defpackage
+          (with-open-file (in file)
+            (uiop:with-safe-io-syntax (:package :cl-user)
+              (loop for form = (read in nil in)
+                    until (eq form in)
+                    when (and (consp form) (eq (first form) 'defpackage)
+                              (string= (string (second form)) "DEXADOR.BACKEND.USOCKET"))
+                      return form)))))
+    (unless defpackage
+      (error "aion.asd: no (defpackage dexador.backend.usocket ...) in ~A. On macOS aion compiles that file with dexador's MAKE-SSL-STREAM declared NOTINLINE (#1398), and finds the symbol through that form. Check what this dexador version changed." file))
+    (eval defpackage)
+    (proclaim (list 'notinline (intern "MAKE-SSL-STREAM" "DEXADOR.BACKEND.USOCKET")))))
+
+#+os-macosx
+(defmethod asdf:perform :before ((o asdf:compile-op) (c asdf:cl-source-file))
+  (when (and (string= (asdf:component-name c) "usocket")
+             (string= (asdf:component-name (asdf:component-system c)) "dexador"))
+    (%aion-dexador-make-ssl-stream-notinline (asdf:component-pathname c))))
+
 (defsystem "aion"
   :description "A Coalton-first functional standard library for Common Lisp."
   :author "Bob <eternal.recursion@proton.me>"
