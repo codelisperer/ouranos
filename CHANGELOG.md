@@ -1889,6 +1889,24 @@ its tag.
 
 ### Fixed
 
+- **`scripts/setup.sh --check` fails when the installed SBCL is not the pinned version, on macOS
+  too** (#1398). On macOS it printed `PASS` for any version, because SBCL comes from Homebrew
+  there and Homebrew installs only its current version. Now a version other than
+  `SBCL_VERSION` in `scripts/versions.env` is reported as `MISSING`, with how to build the
+  pinned one with `scripts/build-sbcl.sh`; the one exception is arm64 Linux, where SBCL
+  publishes no binary (#9). Windows is unchanged: `scripts/setup.ps1 -Check` still prints `WARN`
+  for a different version and passes. A developer whose Homebrew SBCL has moved past the pin
+  sees the check fail until they build the pinned version. CI's macOS leg now builds the
+  pinned SBCL from source instead of using Homebrew's.
+
+
+- **hyperion/server: on Windows, `port-answering-p` and START's readiness probe return within
+  their timeout** (#1265). Before this, a connect on Windows ran to the end whatever the timeout:
+  `port-answering-p` took about 2.05 s for a free loopback port with its 0.5 s default, and about
+  21 s for an address that drops packets. `start` asks this about its port unless it is given
+  `:check-port nil`, and the port is usually free, so each start on Windows waited the 2.05 s.
+  The connect now runs on its own thread, named `hyperion-connect`, and the socket is closed
+  when the timeout passes. Linux and macOS are unchanged.
 - **mnemosyne/conn: on SQLite, text with more than one statement no longer leaves the connection
   unable to close, and the error says why** (#1170). An app may rely on `exec`, `query` and
   `map-query` refusing text with more than one statement on both backends, as they already did:

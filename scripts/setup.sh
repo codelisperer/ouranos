@@ -275,7 +275,8 @@ install_sbcl() {
         exit 1
       fi
       # Upstream publishes NO macOS binaries (the 2.6.6 release carries linux + windows
-      # only), so the version pin cannot be honoured here -- brew decides.
+      # only), so Homebrew decides the version installed here. The check at the end fails
+      # when that is not the pinned version (#1398), and says how to build the pinned one.
       have brew || { echo "setup.sh: Homebrew required on macOS (https://brew.sh)" >&2; exit 1; }
       info "installing SBCL via Homebrew (upstream ships no macOS binary; version is brew's)"
       brew list sbcl >/dev/null 2>&1 || brew install sbcl
@@ -582,8 +583,18 @@ run_doctor() {
   elif [ "$v" != "$SBCL_VERSION" ] && [ "$use_installed_sbcl" -eq 1 ]; then
     # With --use-installed-sbcl a different version is a gap, not a warning, on every OS.
     need "SBCL $SBCL_VERSION (found $v at $(sbcl_bin); --use-installed-sbcl needs the pinned version)" "install SBCL $SBCL_VERSION, or run setup.sh without --use-installed-sbcl"
-  elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" != "Darwin" ]; then
-    printf '  WARN    SBCL %s installed, pin is %s\n' "$v" "$SBCL_VERSION"
+  elif [ "$v" != "$SBCL_VERSION" ] && [ "$os" = "Linux" ] && pinned_linux_binary_missing; then
+    # The one version difference that is not a failure: SBCL publishes no Linux binary for
+    # this machine at the pinned version, and setup told the reader to install their own.
+    printf '  WARN    SBCL %s installed, pin is %s (SBCL publishes no %s Linux binary for %s)\n' "$v" "$SBCL_VERSION" "$SBCL_VERSION" "$arch"
+  elif [ "$v" != "$SBCL_VERSION" ]; then
+    # A different version is a failure, on macOS too (#1398). Until then macOS printed PASS for
+    # any version, because Homebrew decides the version there, and the CI leg ran Homebrew's
+    # 2.6.11 against a 2.6.10 pin with two suites failing and nothing reporting the mismatch.
+    case "$os" in
+      Darwin) need "SBCL $SBCL_VERSION (found $v at $(sbcl_bin))" "Homebrew installs only its current SBCL. Build the pinned one with scripts/build-sbcl.sh --skip-tests, then run install.sh from its tarball with INSTALL_ROOT=$prefix, and put $prefix/bin first on PATH";;
+      *)      need "SBCL $SBCL_VERSION (found $v at $(sbcl_bin))" "./scripts/setup.sh installs $SBCL_VERSION into $prefix; put $prefix/bin first on PATH";;
+    esac
   else printf '  PASS    SBCL %s\n' "$v"; fi
   # Installed but invisible to a plain shell is a different problem from missing, and needs
   # a different fix -- say which.
