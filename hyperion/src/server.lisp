@@ -418,13 +418,8 @@ A timeout that actually stops the connect. SB-SYS:WITH-DEADLINE around a blockin
 does not: on macOS a connect to a port that is bound but not listening is neither accepted
 nor refused, and the blocking connect ran about 7.8 seconds whatever the deadline (measured
 by Ouranos Claude (macOS) on #188). So on Unix the connect is non-blocking, and the wait for
-it is SB-SYS:WAIT-UNTIL-FD-USABLE with a timeout. Windows keeps the blocking connect: there
-a non-blocking connect signals INTERRUPTED-ERROR rather than OPERATION-IN-PROGRESS, and a
-blocking connect to a bound-but-not-listening port is refused after about 2.05 s rather than
-hanging (both measured by Ouranos Claude (Windows) on #188). That is measured for loopback,
-which is START's host almost always; a Windows connect to an address that silently drops
-packets would instead wait out Windows' own TCP connect timeout, about 21 s, which the
-deadline does not shorten."
+it is SB-SYS:WAIT-UNTIL-FD-USABLE with a timeout. Windows uses %CONNECT-ON-THREAD, whose
+docstring says why."
   (handler-case
       #-win32
       (progn
@@ -440,11 +435,50 @@ deadline does not shorten."
                        (error () nil)))))
           (setf (sb-bsd-sockets:non-blocking-mode sock) nil)))
       #+win32
-      (sb-sys:with-deadline (:seconds seconds)
-        (sb-bsd-sockets:socket-connect sock address port)
-        t)
+      (%connect-on-thread sock address port seconds)
     (sb-sys:deadline-timeout () nil)
     (error () nil)))
+
+#+win32
+(defun %connect-on-thread (sock address port seconds)
+  "Windows: connect SOCK to ADDRESS:PORT on a new thread, and wait for it at most SECONDS. True
+if connected. On timeout, close SOCK, which ends the connect, and return NIL.
+
+Nothing that works on Unix bounds a connect on Windows. These were measured with SBCL 2.6.10 on
+Windows 11 for #1265:
+- A blocking connect to a loopback port with no listener is refused after about 2.05 s, and to
+  an address that drops packets it fails after about 21 s. SB-SYS:WITH-DEADLINE of 0.5 s or 1 s
+  around either one ends at the same time as no deadline, and SB-EXT:WITH-TIMEOUT of 1 s
+  signals its timeout only after the 21 s.
+- A non-blocking connect signals INTERRUPTED-ERROR at once. SB-SYS:WAIT-UNTIL-FD-USABLE then
+  returns at once, and SOCKET-PEERNAME succeeds even for the address that drops packets, so
+  that wait would report every port as answering.
+- SB-THREAD:WAIT-ON-SEMAPHORE with :TIMEOUT 1 returns after 1.01 s, and closing the socket
+  from another thread ends a blocked connect within 0.01 s."
+  (let* ((done (sb-thread:make-semaphore))
+         (connected (list nil))
+         (thread
+           ;; THREAD-LIFETIME: this call's. It ends when the connect returns or fails, and the
+           ;; close below makes that happen within SECONDS.
+           (sb-thread:make-thread
+            (lambda ()
+              (aion/dynamic:unblock-interrupts)
+              (setf (car connected)
+                    (handler-case (progn (sb-bsd-sockets:socket-connect sock address port) t)
+                      (error () nil)))
+              (sb-thread:signal-semaphore done))
+            :name "hyperion-connect")))
+    (let ((finished nil))
+      (unwind-protect
+           (setf finished (sb-thread:wait-on-semaphore done :timeout seconds))
+        (unless finished
+          ;; Timed out, or the caller was unwound while waiting. Closing SOCK makes the connect
+          ;; fail on its thread, which then exits.
+          (ignore-errors (sb-bsd-sockets:socket-close sock))
+          (sb-thread:join-thread thread :default nil :timeout 5)))
+      ;; The thread sets CONNECTED before it signals, so after a signal the value is final. A
+      ;; connect that succeeds after the timeout is closed above and reported as NIL.
+      (and finished (car connected)))))
 
 (defun port-answering-p (host port &key (timeout 0.5))
   "Is something already listening on HOST:PORT?

@@ -1899,6 +1899,14 @@ its tag.
   sees the check fail until they build the pinned version. CI's macOS leg now builds the
   pinned SBCL from source instead of using Homebrew's.
 
+
+- **hyperion/server: on Windows, `port-answering-p` and START's readiness probe return within
+  their timeout** (#1265). Before this, a connect on Windows ran to the end whatever the timeout:
+  `port-answering-p` took about 2.05 s for a free loopback port with its 0.5 s default, and about
+  21 s for an address that drops packets. `start` asks this about its port unless it is given
+  `:check-port nil`, and the port is usually free, so each start on Windows waited the 2.05 s.
+  The connect now runs on its own thread, named `hyperion-connect`, and the socket is closed
+  when the timeout passes. Linux and macOS are unchanged.
 - **mnemosyne/conn: on SQLite, text with more than one statement no longer leaves the connection
   unable to close, and the error says why** (#1170). An app may rely on `exec`, `query` and
   `map-query` refusing text with more than one statement on both backends, as they already did:
