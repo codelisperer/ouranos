@@ -18,7 +18,13 @@ its tag.
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
   `deb779f4`, so the macOS CI leg builds 2.6.11. `scripts/setup.sh --check` reports an
-  installed 2.6.10 as missing; run setup again to install 2.6.11.
+  installed 2.6.10 as missing. To move a machine to 2.6.11:
+  - Linux x86-64: run `scripts/setup.sh` again; it installs the pinned build alongside the old one.
+  - macOS: setup keeps an SBCL it finds, so follow the fix `scripts/setup.sh --check` prints:
+    build 2.6.11 with `scripts/build-sbcl.sh --skip-tests`, run `install.sh` from its tarball
+    with `INSTALL_ROOT`, and put that prefix's `bin` first on `PATH`.
+  - Windows: `scripts/setup.ps1` also keeps an SBCL it finds, so uninstall SBCL 2.6.10 first,
+    then run `scripts/setup.ps1`.
   The Linux binary still needs glibc 2.38. SBCL's NEWS for 2.6.11 removes
   `SB-EXT:READER-PACKAGE-DOES-NOT-EXIST` and unexports `SB-EXT:NAME-CONFLICT-FUNCTION`,
   `SB-EXT:MAKE-WEAK-VECTOR`, `SB-EXT:WEAK-VECTOR-P` and `SB-SYS:WITH-INTERRUPT-BINDINGS`; this
