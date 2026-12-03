@@ -62,7 +62,8 @@ SourceForge's.
    machine (#766, #763). Each build records the newest glibc symbol or the minimum macOS it needs.
    Windows builds on `windows-2025` in MSYS2's UCRT64 environment, as SBCL's own Windows CI does.
    The runtime links the Universal C Runtime, which Windows 10 and later include, and the build
-   fails if it imports any DLL that is not in the build machine's `System32` directory.
+   fails if it imports any DLL that is neither in the build machine's `System32` directory nor an
+   API set name (`api-ms-win-…`, which Windows maps to a system DLL; the UCRT is imported that way).
 7. **Publishing.** A tag `sbcl-v<version>-ouranos.<n>`, or a dispatch with `publish=true`, creates
    that release and uploads each platform's tarball with a `.sha256` file and a build record. Only
    the publish job can write to the repository, and it cannot run on a pull request. An asset that

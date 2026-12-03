@@ -231,12 +231,20 @@ if [ "$os" = linux ]; then
 elif [ "$os" = windows ]; then
   needed=$(objdump -p "$src/src/runtime/sbcl.exe" | sed -n 's/.*DLL Name: *//p' | tr -d '\r' | tr '\n' ' ')
   glibc="n/a"
-  # Every DLL the runtime imports must be one Windows itself provides, in its System32
-  # directory. A DLL from MSYS2, such as libzstd-1.dll or libwinpthread-1.dll, is on the build
-  # machine but not on a user's, and SBCL would not start there.
+  # Every DLL the runtime imports must be one Windows itself provides. A DLL from MSYS2, such
+  # as libzstd-1.dll or libwinpthread-1.dll, is on the build machine but not on a user's, and
+  # SBCL would not start there. Two kinds of name pass:
+  # - a DLL in the System32 directory, such as KERNEL32.dll;
+  # - an API set name, beginning api-ms-win- or ext-ms-win-, such as
+  #   api-ms-win-crt-stdio-l1-1-0.dll. These are not files: Windows' loader maps each one to a
+  #   system DLL, and the api-ms-win-crt- names are how a UCRT64 build imports the Universal C
+  #   Runtime, which Windows 10 and later include.
   sys32=$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32
   for dll in $needed; do
-    [ -e "$sys32/$dll" ] || die "the runtime needs $dll, which is not in $sys32, so a Windows machine without MSYS2 could not run it (all it needs: $needed)"
+    case $(printf '%s' "$dll" | tr 'A-Z' 'a-z') in
+      api-ms-win-*|ext-ms-win-*) continue;;
+    esac
+    [ -e "$sys32/$dll" ] || die "the runtime needs $dll, which is neither in $sys32 nor an API set name, so a Windows machine without MSYS2 could not run it (all it needs: $needed)"
   done
 else
   needed=$(otool -L "$src/src/runtime/sbcl" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')
