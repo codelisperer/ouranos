@@ -191,6 +191,21 @@ back before reporting it.** More of the same shape in pre-publication issue 478.
 The lane rules above say what a lane does; this is the counterpart. A pass is bounded — it
 ends, rather than running until something interrupts it.
 
+**The hub is one session, `ouranos-cloud-pm`, which runs in the cloud** (the maintainer,
+2026-12-03, #1392). It runs scheduled passes, at 5:12am and 8:12pm US Eastern every day and
+8:42am on Saturdays, and GitHub events wake it between passes. Only the hub builds trains and
+merges pull requests to `main`. A session on the maintainer's own machines is a lane, even one
+that used to be a hub: `ouranos-pm` is the Mac's lane (Agent `Mac (home)`) and
+`ouranos-products-pm` is the Windows lane (Agent `Windows`). A lane does not take the board
+back when it finds the hub quiet. It reports on the issue and messages `ouranos-cloud-pm`.
+The reason: a hub that moved to whichever laptop was awake depended on Remote Control,
+which drops when the desktop app restarts. On 2026-12-03 that left two sessions, each
+believing it was the hub, with neither able to reach the other.
+
+The cloud hub cannot call GitHub's GraphQL API, dispatch workflows or re-run jobs. The
+workflows in `codelisperer/ouranos-ops` do those things for it when it sends a
+`repository_dispatch` event.
+
 1. `scripts/board.sh` — read the whole board before touching anything.
 2. **Rule on `Blocked` first.** A lane blocked on a decision is the only thing that cannot
    proceed without the hub. Everything else can wait a pass.
@@ -211,8 +226,8 @@ issue — a message is read once by one session, an issue outlives it.
 
 ## One agent, one working tree
 
-- The main checkout is the hub (PM): review, tree-wide verification, docs, ADRs, merges
-  — on the loop above. Never a lane's workspace.
+- On each machine, the main checkout is for review, tree-wide verification, docs and ADRs.
+  It is never a lane's workspace. Merges to `main` are the cloud hub's (the loop above).
 - Every lane works in its own worktree on `work/<track>`. Two agents on one machine still
   need two trees.
 - The ASDF drop-in names one tree. Set `CL_SOURCE_REGISTRY=<worktree>//:` (`//;` on
