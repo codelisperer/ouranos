@@ -464,9 +464,12 @@ jobs:
           (cd incoming && sha256sum -c ./*.sha256)
           tarball=$(ls incoming/sbcl-*-x86-64-windows-binary.tar.bz2)
           version=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
-          mkdir -p "$RUNNER_TEMP/sbcl-unpack"
-          tar -xjf "$tarball" -C "$RUNNER_TEMP/sbcl-unpack"
-          (cd "$RUNNER_TEMP/sbcl-unpack/sbcl-$version-x86-64-windows" && INSTALL_ROOT="$HOME/sbcl" sh install.sh >/dev/null)
+          # Git Bash's tar reads a path with a drive colon, such as D:\a\_temp, as host:path,
+          # so the unpack directory is given in its /d/a/_temp form.
+          unpack=$(cygpath -u "$RUNNER_TEMP")/sbcl-unpack
+          mkdir -p "$unpack"
+          tar -xjf "$tarball" -C "$unpack"
+          (cd "$unpack/sbcl-$version-x86-64-windows" && INSTALL_ROOT="$HOME/sbcl" sh install.sh >/dev/null)
           cygpath -w "$HOME/sbcl/bin" >> "$GITHUB_PATH"
           echo "SBCL_HOME=$(cygpath -w "$HOME/sbcl/lib/sbcl")" >> "$GITHUB_ENV"
           sed -i "s/^SBCL_VERSION=.*/SBCL_VERSION=$version/" scripts/versions.env
@@ -477,8 +480,9 @@ jobs:
         run: |
           set -euo pipefail
           version=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
-          echo "sbcl is $(command -v sbcl)"
-          [ "$(command -v sbcl)" = "$HOME/sbcl/bin/sbcl" ] || { echo "::error::sbcl on PATH is not the build under test"; exit 1; }
+          found=$(command -v sbcl)
+          echo "sbcl is $found"
+          [ "${found%.exe}" = "$HOME/sbcl/bin/sbcl" ] || { echo "::error::sbcl on PATH is $found, not the build under test"; exit 1; }
           said=$(sbcl --version | tr -d '\r')
           [ "$said" = "SBCL $version" ] || { echo "::error::sbcl --version says $said"; exit 1; }
           sbcl --noinform --non-interactive --no-sysinit --no-userinit \
