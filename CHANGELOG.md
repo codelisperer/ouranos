@@ -1909,7 +1909,8 @@ its tag.
   asking SourceForge, and only a 404 kept a different installed version as a `WARN`; no answer,
   or any other status, made it `MISSING`. Now no answer is a `WARN` on arm64, which says the
   server could not be asked, and setup keeps the installed SBCL instead of trying to download
-  one. On x86-64 Linux, a different version is still `MISSING` whatever the server answers.
+  one. On x86-64 Linux, no answer or an unexpected status still makes a different version
+  `MISSING`; a 404 there is still a `WARN`, as before.
 
 
 - **hyperion/server: on Windows, `port-answering-p` and START's readiness probe return within
