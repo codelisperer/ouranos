@@ -10,8 +10,8 @@
 #     commit, builds SBCL twice (the second build compiled by the first), checks what the build
 #     says about itself, runs SBCL's own test suite and packages the result as
 #       sbcl-<version>-ouranos.<release>-<arch>-<os>-binary.tar.bz2 (+ .sha256, + -build.txt)
-#     Linux x86-64 and macOS arm64 so far; Windows x86-64 comes next (#1251).
-#   - gate-linux, gate-macos: each installs its platform's build and runs this tree's gate
+#     Linux x86-64, macOS arm64 and Windows x86-64. Windows builds in an MSYS2 UCRT64 shell.
+#   - gate-linux, gate-macos, gate-windows: each installs its platform's build and runs this tree's gate
 #     against it, the same sequence of scripts as that platform's leg of verify.yml (see the
 #     note on gate-linux).
 #   - publish: attaches every built file to the release sbcl-v<version>-ouranos.<release>.
@@ -73,6 +73,12 @@ jobs:
           # statically from the zstd release in sbcl.pin (ruling on #1251, 2026-11-17).
           - os: macos-15
             platform: arm64-darwin
+          # Built in MSYS2's UCRT64 environment, as SBCL's own Windows CI builds. The runtime
+          # links the Universal C Runtime, which every Windows 10 and later has. libzstd is
+          # linked statically, as on macOS. The host for this first Windows build is Clozure CL,
+          # from the release sbcl.pin pins (maintainer ruling on #1251, 2026-12-03).
+          - os: windows-2025
+            platform: x86-64-windows
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -109,7 +115,55 @@ jobs:
           brew install sbcl >/dev/null
           sbcl --version
 
+      # MSYS2 for the Windows build: gcc, make and the shell tools SBCL's build scripts call.
+      # No libzstd package: build-sbcl.sh builds libzstd.a from the pinned zstd source.
+      - name: Set up MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git make diffutils curl unzip bzip2 tar
+            mingw-w64-ucrt-x86_64-gcc
+
+      # Clozure CL, the host for the first Windows build. The SBCL MSI comes from SourceForge,
+      # and the project does not route around SourceForge's block (#1216), so Clozure, from its
+      # own GitHub releases, is the host (maintainer ruling on #1251, 2026-12-03). The zip is
+      # checked against sbcl.pin's ccl-sha256 before it is unpacked.
+      - name: Download and check the host Lisp, Clozure CL (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          url=$(awk '$1 == "ccl-url" {print $2; exit}' sbcl.pin)
+          want=$(awk '$1 == "ccl-sha256" {print $2; exit}' sbcl.pin)
+          [ -n "$url" ] && [ -n "$want" ] || { echo "::error::sbcl.pin needs ccl-url and ccl-sha256 lines"; exit 1; }
+          tmp=$(cygpath -u "$RUNNER_TEMP")
+          curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 300 -o "$tmp/ccl.zip" "$url"
+          got=$(sha256sum "$tmp/ccl.zip" | cut -d' ' -f1)
+          [ "$got" = "$want" ] || { echo "::error::$url has SHA-256 $got, but sbcl.pin pins $want"; exit 1; }
+          echo "Clozure CL zip: SHA-256 $got, as pinned"
+          mkdir -p "$tmp/ccl-host"
+          unzip -q "$tmp/ccl.zip" -d "$tmp/ccl-host"
+          kernel=$(find "$tmp/ccl-host" -maxdepth 2 -name wx86cl64.exe | head -1)
+          [ -n "$kernel" ] || { echo "::error::the Clozure CL zip has no wx86cl64.exe"; exit 1; }
+          echo "Clozure CL kernel: $kernel"
+          echo "CCL_KERNEL=$kernel" >> "$GITHUB_ENV"
+
+      - name: Build, check, test and package SBCL (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          CC: gcc
+        run: |
+          ./scripts/build-sbcl.sh \
+            --xc-host "$CCL_KERNEL --batch --no-init" \
+            --work "$(cygpath -u "$RUNNER_TEMP")/sbcl-build" \
+            --out dist/sbcl
+
       - name: Build, check, test and package SBCL
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           ./scripts/build-sbcl.sh \
@@ -383,9 +437,189 @@ jobs:
           set -o pipefail
           sbcl --dynamic-space-size 4096 --script scripts/verify-tree.lisp 2>&1 | tee verify.log
 
+  # THE GATE ON WINDOWS, AGAINST THE SBCL JUST BUILT. The Windows leg of verify.yml with its
+  # caches left out, so it builds cold, and with its SBCL taken from the build job instead of
+  # the upstream MSI. setup.ps1 keeps an SBCL it finds on PATH, so the build under test is the
+  # one the gate runs.
+  gate-windows:
+    name: gate on x86-64-windows
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      OURANOS_TEST_REAL_CREDENTIAL_STORE: "1"
+      OURANOS_REQUIRE_BROWSER: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sbcl-x86-64-windows
+          path: incoming
+
+      - name: Install the SBCL that was built
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd incoming && sha256sum -c ./*.sha256)
+          tarball=$(ls incoming/sbcl-*-x86-64-windows-binary.tar.bz2)
+          version=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
+          mkdir -p "$RUNNER_TEMP/sbcl-unpack"
+          tar -xjf "$tarball" -C "$RUNNER_TEMP/sbcl-unpack"
+          (cd "$RUNNER_TEMP/sbcl-unpack/sbcl-$version-x86-64-windows" && INSTALL_ROOT="$HOME/sbcl" sh install.sh >/dev/null)
+          cygpath -w "$HOME/sbcl/bin" >> "$GITHUB_PATH"
+          echo "SBCL_HOME=$(cygpath -w "$HOME/sbcl/lib/sbcl")" >> "$GITHUB_ENV"
+          sed -i "s/^SBCL_VERSION=.*/SBCL_VERSION=$version/" scripts/versions.env
+          grep '^SBCL_VERSION=' scripts/versions.env
+
+      - name: Check that sbcl is the build under test
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
+          echo "sbcl is $(command -v sbcl)"
+          [ "$(command -v sbcl)" = "$HOME/sbcl/bin/sbcl" ] || { echo "::error::sbcl on PATH is not the build under test"; exit 1; }
+          said=$(sbcl --version | tr -d '\r')
+          [ "$said" = "SBCL $version" ] || { echo "::error::sbcl --version says $said"; exit 1; }
+          sbcl --noinform --non-interactive --no-sysinit --no-userinit \
+            --eval '(unless (member :sb-core-compression *features*) (format t "~&no :sb-core-compression: not the build under test~%") (sb-ext:exit :code 1))' \
+            --eval '(format t "~&default heap ~D MB~%" (floor (sb-ext:dynamic-space-size) 1048576))'
+
+      - name: Provision the Lisp toolchain
+        shell: bash
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/setup.ps1 -CI
+
+      - name: Verify the toolchain
+        shell: bash
+        run: |
+          sbcl --version
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/setup.ps1 -Check
+
+      - name: Bootstrap the tree
+        env:
+          OURANOS_NO_WARM: "1"
+        run: sbcl --dynamic-space-size 4096 --script bootstrap.lisp
+
+      - name: Install external dependencies (third-party only)
+        run: sbcl --dynamic-space-size 4096 --script scripts/install-deps.lisp
+
+      - name: Check the Coalton pin
+        run: sbcl --dynamic-space-size 4096 --script scripts/check-coalton.lisp
+
+      - name: Build the pinned libuv
+        run: sbcl --dynamic-space-size 4096 --script scripts/build-libuv.lisp
+
+      - name: Build the pinned mbedTLS
+        run: sbcl --dynamic-space-size 4096 --script scripts/build-mbedtls.lisp
+
+      - name: Build the pinned libgit2
+        run: sbcl --dynamic-space-size 4096 --script scripts/build-libgit2.lisp
+
+      - name: Postgres (Windows) -- the preinstalled service, plus pgvector from a pinned tag
+        shell: pwsh
+        env:
+          PGVECTOR_VERSION: "0.8.7"
+          PGVECTOR_COMMIT: "f37c13f68b57d2c3472b2214fbcff699d6d34876"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The runner image ships PostgreSQL installed but STOPPED, and the major version
+          # moves with the image. Discover it rather than hardcoding a path that will rot.
+          $svc = Get-Service -Name 'postgresql*' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $svc) { throw "no preinstalled PostgreSQL service on this runner image" }
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          $pgbin = (Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin' | Select-Object -First 1).FullName
+          if (-not $pgbin) { throw "PostgreSQL service $($svc.Name) exists but no bin directory was found" }
+          # THE VERSION IN THE LOG (#736): this leg keeps the runner image's PostgreSQL, by the
+          # hub's ruling, so the log is where a later reader finds out which version a run used.
+          & "$pgbin\postgres.exe" --version
+          $env:PATH = "$pgbin;$env:PATH"
+          echo $pgbin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # The image documents this superuser password; it is a throwaway on a throwaway
+          # machine, not a secret.
+          $env:PGPASSWORD = 'root'
+          for ($i = 0; $i -lt 60; $i++) {
+            & "$pgbin\pg_isready.exe" -h 127.0.0.1 -p 5432 | Out-Null
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 59) { throw "postgres did not come up" }
+            Start-Sleep -Seconds 1
+          }
+          & "$pgbin\psql.exe" -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=0 -c "CREATE ROLE ouranos LOGIN SUPERUSER PASSWORD 'ouranos'"
+          & "$pgbin\psql.exe" -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=0 -c "CREATE DATABASE ouranos_test OWNER ouranos"
+          # pgvector. The runner image's Postgres does not ship it, and without it
+          # mnemosyne's vector operator and index tests skip on this leg and
+          # praxeon/memory-db fails. It is built from the pinned tag with the image's
+          # Visual Studio C++ toolset, following pgvector's own Windows instructions
+          # (nmake /F Makefile.win). It is the version the Linux leg's image
+          # (docker-compose.test.yml, pgvector/pgvector:0.8.7-pg18) carries, so the two legs test
+          # the same pgvector; macOS takes Homebrew's (#745). The commit is
+          # checked after the clone, so a tag that has moved stops the build rather than
+          # building something else. Installing into the running server is enough: Postgres
+          # reads extension files when an extension is listed or created, which is what the
+          # probe below checks.
+          $env:PGROOT = Split-Path $pgbin -Parent
+          $src = Join-Path $env:RUNNER_TEMP 'pgvector'
+          git clone --quiet --depth 1 --branch "v$env:PGVECTOR_VERSION" https://github.com/pgvector/pgvector.git $src
+          if ($LASTEXITCODE -ne 0) { throw "could not clone pgvector v$env:PGVECTOR_VERSION" }
+          $got = (git -C $src rev-parse HEAD).Trim()
+          if ($got -ne $env:PGVECTOR_COMMIT) {
+            throw "pgvector v$env:PGVECTOR_VERSION resolves to $got, but the pin is $env:PGVECTOR_COMMIT. Refusing to build a tag that has moved."
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio C++ toolset on this runner image" }
+          # A .cmd file rather than a quoted `cmd /c` string: vcvars64.bat has to run in the
+          # same cmd.exe as nmake, and a command line with nested quotes depends on how
+          # PowerShell and cmd.exe each re-quote it.
+          $bat = Join-Path $env:RUNNER_TEMP 'build-pgvector.cmd'
+          Set-Content -Path $bat -Encoding ascii -Value @(
+            '@echo off',
+            "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+            "cd /d `"$src`" || exit /b 1",
+            'nmake /NOLOGO /F Makefile.win || exit /b 1',
+            'nmake /NOLOGO /F Makefile.win install || exit /b 1'
+          )
+          & cmd.exe /d /c $bat
+          if ($LASTEXITCODE -ne 0) { throw "building or installing pgvector failed" }
+          # Assert the probe, not the install; the macOS step explains why.
+          $n = (& "$pgbin\psql.exe" -h 127.0.0.1 -U postgres -d postgres -tAc "select count(*) from pg_available_extensions where name = 'vector'").Trim()
+          if ($n -ne '1') {
+            throw "pgvector was installed but this server cannot see it (pg_available_extensions returned '$n'). The vector suites would skip, so failing instead."
+          }
+          Write-Host "pgvector $env:PGVECTOR_VERSION is available to this server."
+          "MNEMOSYNE_TEST_PG_URL=postgres://ouranos:ouranos@127.0.0.1:5432/ouranos_test?sslmode=disable" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Show what Postgres we got
+        shell: bash
+        run: |
+          echo "MNEMOSYNE_TEST_PG_URL=${MNEMOSYNE_TEST_PG_URL:-<unset>}"
+          test -n "${MNEMOSYNE_TEST_PG_URL:-}" || { echo "no Postgres URL was exported"; exit 1; }
+
+      # The installer suites in scripts/tests/windows-installer-swap.lisp build NSIS installers.
+      # windows-2022 had NSIS preinstalled, but windows-2025 does not, and without it those
+      # suites skip: the Windows leg ran 56 fewer checks in CHECKERS/TESTS, and one test failed
+      # (#767). So this leg installs the NSIS that desktop-release.yml builds with, at the same
+      # pin in scripts/versions.env.
+      - name: NSIS (Windows) -- the pinned version, for the installer suites
+        shell: bash
+        run: |
+          . scripts/versions.env
+          choco install nsis --version "$NSIS_VERSION" -y --no-progress
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-installer.ps1 -Check
+
+      - name: Verify the tree
+        shell: bash
+        env:
+          OURANOS_WITH_UV: "1"
+          OURANOS_WITH_TLS: "1"
+          OURANOS_WITH_LIBGIT: "1"
+          OURANOS_DOKIMASIA_EXAMPLE_OUT: ${{ runner.temp }}/dokimasia-example
+        run: |
+          set -o pipefail
+          sbcl --dynamic-space-size 4096 --script scripts/verify-tree.lisp 2>&1 | tee verify.log
+
   publish:
     name: publish the release
-    needs: [build, gate-linux, gate-macos]
+    needs: [build, gate-linux, gate-macos, gate-windows]
     if: github.ref_type == 'tag' || inputs.publish
     runs-on: ubuntu-26.04
     # Creating a release and uploading assets with the built-in token needs write access to

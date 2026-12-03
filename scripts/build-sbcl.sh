@@ -14,12 +14,13 @@
 #   --skip-tests  do not run SBCL's own test suite. For trying the script out only: the
 #                 workflow never passes it, and the build record says the tests were skipped.
 #   --static-zstd build libzstd.a from the zstd release sbcl.pin names and link the runtime with
-#                 it, so the machine that runs SBCL needs no libzstd. The default on macOS.
+#                 it, so the machine that runs SBCL needs no libzstd. The default on macOS and
+#                 Windows.
 #   --system-zstd link the build machine's libzstd dynamically. The default on Linux, where
 #                 every Debian and Ubuntu system has libzstd.so.1.
 #
-# .github/workflows/sbcl-build.yml runs this on each platform. It runs on Linux and macOS; the
-# Windows build (MSYS2) is not written yet. It writes, into --out:
+# .github/workflows/sbcl-build.yml runs this on each platform: Linux, macOS, and Windows in an
+# MSYS2 UCRT64 shell, the environment SBCL's own Windows CI builds in. It writes, into --out:
 #   sbcl-<version>-ouranos.<release>-<arch>-<os>-binary.tar.bz2
 #   sbcl-<version>-ouranos.<release>-<arch>-<os>-binary.tar.bz2.sha256   (sha256sum's format)
 #   sbcl-<version>-ouranos.<release>-<arch>-<os>-build.txt               (how it was built)
@@ -92,8 +93,14 @@ done
 case "$(uname -s)" in
   Linux) os=linux;;
   Darwin) os=darwin;;
-  *) die "this script builds on Linux and macOS; the Windows build is not written yet (#1251)";;
+  # An MSYS2 shell: uname -s is MSYS_NT-…, MINGW64_NT-…, UCRT64_NT-… and so on. The name
+  # `windows' is the one SBCL's own Windows release assets use.
+  MSYS_NT*|MINGW*|UCRT*|CLANG*) os=windows;;
+  *) die "this script builds on Linux, macOS and Windows (MSYS2); not on $(uname -s)";;
 esac
+# The runtime's file name. On Windows the linker writes sbcl.exe.
+exe=""
+[ "$os" != windows ] || exe=.exe
 case "$(uname -m)" in
   x86_64|amd64) arch=x86-64;;
   arm64|aarch64) arch=arm64;;
@@ -165,9 +172,9 @@ fi
 info "zstd: $zstd_record"
 
 # The host reads forms from standard input, as make.sh drives it, so its REPL prompt and banner
-# come out too; the marked line is the answer.
+# come out too; the marked line is the answer. SBCL's prompt is `*' and Clozure CL's is `?'.
 host_version=$(echo '(format t "~&HOST-VERSION ~A ~A~%" (lisp-implementation-type) (lisp-implementation-version))' \
-                 | $xc_host 2>/dev/null | sed -n 's/^[* ]*HOST-VERSION //p' | head -1 || true)
+                 | $xc_host 2>/dev/null | tr -d '\r' | sed -n 's/^[*? ]*HOST-VERSION //p' | head -1 || true)
 [ -n "$host_version" ] || die "the host Lisp does not run: $xc_host"
 info "host Lisp for the first build: $xc_host (version $host_version)"
 
@@ -178,7 +185,7 @@ info "first build (log: $log)"
   || { tail -40 "$log" >&2; die "the first build failed; the last 40 lines of $log are above"; }
 stage1="$work/stage1"
 mkdir -p "$stage1"
-cp "$src/src/runtime/sbcl" "$stage1/sbcl"
+cp "$src/src/runtime/sbcl$exe" "$stage1/sbcl$exe"
 cp "$src/output/sbcl.core" "$stage1/sbcl.core"
 
 # --- second build, compiled by the first ------------------------------------------------------
@@ -186,21 +193,21 @@ info "second build, compiled by the first"
 (cd "$src" && sh clean.sh) >>"$log" 2>&1
 # shellcheck disable=SC2086
 (cd "$src" && sh make.sh $options \
-   --xc-host="$stage1/sbcl --core $stage1/sbcl.core --disable-debugger --no-sysinit --no-userinit") \
+   --xc-host="$stage1/sbcl$exe --core $stage1/sbcl.core --disable-debugger --no-sysinit --no-userinit") \
   >>"$log" 2>&1 \
   || { tail -40 "$log" >&2; die "the second build failed; the last 40 lines of $log are above"; }
 
 # --- what the built SBCL says about itself -----------------------------------------------------
 run_sbcl() { (cd "$src" && sh run-sbcl.sh --noinform --non-interactive --no-sysinit --no-userinit "$@"); }
 # --version is a runtime option, so it must come before any Lisp option; run_sbcl adds those.
-said=$( (cd "$src" && sh run-sbcl.sh --version) 2>&1 | head -1)
+said=$( (cd "$src" && sh run-sbcl.sh --version) 2>&1 | head -1 | tr -d '\r')
 [ "$said" = "SBCL $version" ] || die "the built SBCL reports \"$said\", not \"SBCL $version\""
 facts=$(run_sbcl --eval '(progn
   (format t "~&FEATURES~{ ~(~A~)~}~%" (remove-if-not (lambda (f) (member f (list :sb-thread :sb-core-compression :sb-unicode :sb-safepoint))) *features*))
   (format t "HEAP-MB ~D~%" (floor (sb-ext:dynamic-space-size) 1048576)))' 2>&1)
 echo "$facts"
-features=$(echo "$facts" | sed -n 's/^FEATURES //p')
-heap=$(echo "$facts" | sed -n 's/^HEAP-MB //p')
+features=$(echo "$facts" | tr -d '\r' | sed -n 's/^FEATURES //p')
+heap=$(echo "$facts" | tr -d '\r' | sed -n 's/^HEAP-MB //p')
 case " $features " in *" sb-thread "*) ;; *) die "the built SBCL has no :sb-thread";; esac
 case " $features " in *" sb-core-compression "*) ;; *) die "the built SBCL has no :sb-core-compression";; esac
 [ "$heap" = "4096" ] || die "the built SBCL's default heap is ${heap:-unknown} MB, not 4096"
@@ -216,6 +223,16 @@ esac
 if [ "$os" = linux ]; then
   needed=$(readelf -d "$src/src/runtime/sbcl" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ')
   glibc=$(objdump -T "$src/src/runtime/sbcl" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+elif [ "$os" = windows ]; then
+  needed=$(objdump -p "$src/src/runtime/sbcl.exe" | sed -n 's/.*DLL Name: *//p' | tr -d '\r' | tr '\n' ' ')
+  glibc="n/a"
+  # Every DLL the runtime imports must be one Windows itself provides, in its System32
+  # directory. A DLL from MSYS2, such as libzstd-1.dll or libwinpthread-1.dll, is on the build
+  # machine but not on a user's, and SBCL would not start there.
+  sys32=$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32
+  for dll in $needed; do
+    [ -e "$sys32/$dll" ] || die "the runtime needs $dll, which is not in $sys32, so a Windows machine without MSYS2 could not run it (all it needs: $needed)"
+  done
 else
   needed=$(otool -L "$src/src/runtime/sbcl" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')
   glibc="n/a"
@@ -245,6 +262,15 @@ fi
 # --- the package ---------------------------------------------------------------------------------
 info "packaging $name-binary.tar.bz2"
 (cd "$work" && sh "$src/binary-distribution.sh" "$base") >>"$log" 2>&1
+# binary-distribution.sh names the runtime src/runtime/sbcl, and install.sh on Windows copies
+# src/runtime/sbcl.exe. MSYS2 may store sbcl.exe under the shorter name, so the tarball must be
+# checked for the name install.sh reads, and given that file if it lacks it.
+if [ "$os" = windows ]; then
+  tar -tf "$work/$base-binary.tar" | grep -qx "$base/src/runtime/sbcl.exe" \
+    || (cd "$work" && tar -rf "$base-binary.tar" "$base/src/runtime/sbcl.exe")
+  tar -tf "$work/$base-binary.tar" | grep -qx "$base/src/runtime/sbcl.exe" \
+    || die "the tarball has no $base/src/runtime/sbcl.exe, which install.sh needs on Windows"
+fi
 bzip2 -9 -c "$work/$base-binary.tar" > "$out/$name-binary.tar.bz2"
 (cd "$out" && if command -v sha256sum >/dev/null 2>&1; then sha256sum "$name-binary.tar.bz2"
               else shasum -a 256 "$name-binary.tar.bz2"; fi) > "$out/$name-binary.tar.bz2.sha256"
