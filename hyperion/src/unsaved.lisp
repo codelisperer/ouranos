@@ -27,7 +27,9 @@
 ;;;;   any pending save at once (the hyperion:save-now trigger), and follows the link or submits
 ;;;;   the form when every form is clean. Clicks with a modifier key, links with a target other
 ;;;;   than _self, downloads, links to another part of the same page, and links and forms that
-;;;;   htmx handles itself are left alone; the last kind is held as below.
+;;;;   htmx handles itself are left alone; the last kind is held as below. If the replayed submit
+;;;;   is cancelled by another submit listener, or the form no longer passes validation, the page
+;;;;   stays open and the beforeunload warning below stays on.
 ;;;; - An htmx request whose target contains an autosaving form that is not clean, such as a
 ;;;;   boosted link or a button that replaces the main content. The guard cancels it in
 ;;;;   htmx:confirm and issues it when the forms are clean. The autosave request itself is never
@@ -44,6 +46,9 @@
 ;;;; - Stay: closes the bar and keeps the page. A form still saving is marked failed.
 ;;;; Escape is Stay. While the bar is shown, a save that then succeeds still ends the hold, and the
 ;;;; navigation goes ahead. So a save that never finishes cannot keep the user on the page.
+;;;; A save whose swap replaces its own form (hx-swap="outerHTML") counts as answered: the guard
+;;;; reads the element that sent the request from the event's requestConfig, because htmx reports
+;;;; the event on a surviving ancestor once that element has left the page.
 ;;;;
 ;;;; BACK AND FORWARD ARE NOT HELD. htmx restores a page from its history in its own onpopstate
 ;;;; handler, after the address has already changed, and the guard does not wrap it (the hub's
@@ -56,10 +61,17 @@
 ;;;; outside it. One case loses the change: a form that was saving when the user typed again, so
 ;;;; that its next save waited behind the first. htmx drops a waiting request whose element has
 ;;;; left the page, so the guard reports :guard/lost for that form when the first save ends.
+;;;; A navigation the guard was holding when the user went back is dropped, and the bar hidden.
+;;;; Going forward again restores the page from htmx's cache, which htmx wrote when the user went
+;;;; back, while the form still read saving. The guard keeps the outcome of each form's last save,
+;;;; keyed by the form's id, or else its hx-post, hx-put or hx-patch URL, and marks a restored form
+;;;; clean or failed from it; a restored form whose save is still in flight reads saving until the
+;;;; save is answered.
 ;;;;
 ;;;; FAILURES ARE SHOWN. A save that fails puts the form in failed. NOTICE-REGION's script already
-;;;; shows a notice for an htmx error response, a request with no response and a timeout. Where it
-;;;; does not, because the form is inside data-hyperion-notices="off" or the region has
+;;;; shows a notice for an htmx error response, a request with no response and a timeout, but not
+;;;; for an abort (htmx:sendAbort). For an abort, and for any failure where the region would not
+;;;; show one, because the form is inside data-hyperion-notices="off" or the region has
 ;;;; data-htmx-errors="off", the guard adds its own error notice, :guard/failed, so that a failed
 ;;;; save is not silent. The next keystroke in the form sends a new save; the bar has no retry
 ;;;; button.
@@ -157,7 +169,7 @@ var T=")
 (defparameter +script-end+
   ";
 var A='data-hyperion-autosave',S='data-hyperion-save-state';
-var G=window.hyperionUnsaved={table:T,held:null,leaving:false,bypass:false};
+var G=window.hyperionUnsaved={table:T,held:null,leaving:false,bypass:false,outcomes:{}};
 function bar(){return document.getElementById('hyperion-unsaved-bar');}
 function forms(){return Array.prototype.slice.call(document.querySelectorAll('['+A+']'));}
 function state(f){var s=f.getAttribute(S);return T[s]?s:'clean';}
@@ -165,6 +177,21 @@ function autosave(el){return !!(el&&el.nodeType===1&&el.hasAttribute(A));}
 function owner(el){return el&&el.closest?el.closest('['+A+']'):null;}
 function step(f,ev){var to=T[state(f)][ev];f.setAttribute(S,to);if(G.held)check();return to;}
 function saveNow(f){if(window.htmx)window.htmx.trigger(f,'hyperion:save-now');}
+function reqElt(d){return d?(d.requestConfig&&d.requestConfig.elt)||d.elt:null;}
+function key(f){
+  var n=['id','hx-post','hx-put','hx-patch','data-hx-post','data-hx-put','data-hx-patch'];
+  for(var i=0;i<n.length;i++){var v=f.getAttribute(n[i]);if(v)return n[i]+'='+v;}
+  return '';}
+function reconcile(){
+  forms().forEach(function(f){
+    if(!f.hyperionRestored)return;var o=G.outcomes[key(f)];if(!o)return;
+    f.hyperionRestored=false;f.setAttribute(S,o==='success'?'clean':'failed');});
+  if(G.held)check();}
+function finish(f,d){
+  if(f.hyperionXhr===d.xhr)return null;f.hyperionXhr=d.xhr;
+  var ok=d.successful===true;G.outcomes[key(f)]=ok?'success':'failure';
+  var to=step(f,ok?'success':'failure');reconcile();return to;}
+function failedNotice(){var b=bar();addNotice(b&&b.getAttribute('data-failed'),dismissLabel());}
 function dirty(){return forms().some(function(f){return state(f)!=='clean';});}
 function htmxHandles(el){
   var verbs=['get','post','put','patch','delete'];
@@ -205,12 +232,19 @@ function hold(go){
   G.held={go:go,timer:setTimeout(showBar,isNaN(ms)?10000:ms)};
   forms().forEach(function(f){if(state(f)==='pending')saveNow(f);});
   check();}
-document.addEventListener('input',function(e){var f=owner(e.target);if(f)step(f,'input');},true);
-document.addEventListener('htmx:beforeRequest',function(e){var f=e.detail&&e.detail.elt;if(autosave(f))step(f,'request');});
+document.addEventListener('input',function(e){G.leaving=false;var f=owner(e.target);if(f)step(f,'input');},true);
+document.addEventListener('htmx:beforeRequest',function(e){
+  var f=reqElt(e.detail);if(!autosave(f))return;delete G.outcomes[key(f)];step(f,'request');});
 document.addEventListener('htmx:afterRequest',function(e){
-  var f=e.detail&&e.detail.elt;if(!autosave(f))return;
-  if(step(f,e.detail.successful===true?'success':'failure')==='failed'&&!noticesWillShow(f)){
-    var b=bar();addNotice(b&&b.getAttribute('data-failed'),dismissLabel());}});
+  var f=reqElt(e.detail);if(!autosave(f))return;
+  if(finish(f,e.detail)==='failed'&&!noticesWillShow(f))failedNotice();});
+document.addEventListener('htmx:sendAbort',function(e){
+  var f=reqElt(e.detail);if(autosave(f)&&f.isConnected&&noticesWillShow(f))failedNotice();});
+document.addEventListener('htmx:historyRestore',function(e){
+  var h=(e.detail&&e.detail.historyElt)||document.body;
+  Array.prototype.slice.call(h.querySelectorAll('['+A+']')).forEach(function(f){
+    var s=state(f);if(s==='saving'||s==='pending'){f.hyperionRestored=true;f.setAttribute(S,'saving');}});
+  reconcile();});
 document.addEventListener('click',function(e){
   var t=e.target,b=t&&t.closest?t.closest('.hyperion-unsaved-leave,.hyperion-unsaved-stay'):null;
   if(b&&b.closest('#hyperion-unsaved-bar')){
@@ -231,7 +265,12 @@ document.addEventListener('submit',function(e){
   var target=f.getAttribute('target');if(target&&target!=='_self')return;
   if(!dirty())return;
   e.preventDefault();
-  hold(function(){G.leaving=true;G.bypass=true;try{if(s)f.requestSubmit(s);else f.requestSubmit();}finally{G.bypass=false;}});},true);
+  hold(function(){
+    var sent=false;function seen(ev){if(ev.target===f)sent=!ev.defaultPrevented;}
+    window.addEventListener('submit',seen);G.bypass=true;
+    try{if(s)f.requestSubmit(s);else f.requestSubmit();}
+    finally{G.bypass=false;window.removeEventListener('submit',seen);}
+    G.leaving=sent;});},true);
 document.addEventListener('htmx:confirm',function(e){
   var d=e.detail,el=d&&d.elt,t=d&&d.target;
   if(!el||autosave(el)||!t)return;
@@ -244,14 +283,15 @@ window.addEventListener('beforeunload',function(e){
   forms().forEach(function(f){if(state(f)==='pending')saveNow(f);});
   e.preventDefault();e.returnValue='';});
 window.addEventListener('popstate',function(){
+  var h=G.held;if(h){clearTimeout(h.timer);G.held=null;}hideBar();
   var b=bar(),lost=b&&b.getAttribute('data-lost'),dismiss=dismissLabel();
   forms().forEach(function(f){
     var s=state(f);if(s==='clean'||s==='failed')return;
     if(s==='pending')saveNow(f);
     var waiting=state(f)==='pending',told=false;
     f.addEventListener('htmx:afterRequest',function(e){
-      if(told||e.detail.elt!==f||f.isConnected)return;
-      if(e.detail.successful!==true||waiting){told=true;addNotice(lost,dismiss);}});});},true);
+      if(told||reqElt(e.detail)!==f||f.isConnected)return;told=true;finish(f,e.detail);
+      if(e.detail.successful!==true||waiting)addNotice(lost,dismiss);});});},true);
 })();")
 
 (defparameter +guard-script+

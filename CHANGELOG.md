@@ -2090,9 +2090,13 @@ its tag.
   - Back and forward are not held. The guard sends a waiting save, and if a save that was in
     flight fails after the page changed, it adds the notice `:guard/lost` to
     `hyperion/notice:notice-region`. The region must be outside the page's `hx-history-elt`
-    for that notice to be seen.
-  - A failed save is shown by the notice region; where the region's script would not show it
-    (`data-hyperion-notices="off"` or `:htmx-errors nil`), the guard adds its own notice.
+    for that notice to be seen. Going back drops a navigation the guard was holding. Going
+    forward again marks a form restored from htmx's history cache `clean` or `failed` from the
+    outcome of its last save, kept by the form's `id` or its `hx-post`/`hx-put`/`hx-patch` URL.
+  - A failed save is shown by the notice region; for an aborted save, and where the region's
+    script would not show it (`data-hyperion-notices="off"` or `:htmx-errors nil`), the guard
+    adds its own notice. A save whose response replaces its own form (`hx-swap="outerHTML"`)
+    counts as answered.
   - The text keys are `:guard/unsaved`, `:guard/failed`, `:guard/lost`, `:guard/leave` and
     `:guard/stay`. `guard-script` gives the script for an app under a Content-Security-Policy
     that serves it itself (`:script nil`), and `:nonce` is taken as in `notice-region`.

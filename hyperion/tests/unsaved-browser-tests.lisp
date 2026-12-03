@@ -33,6 +33,12 @@
 ;;;;   after htmx has restored the previous page, and a failure after that is shown. The page's
 ;;;;   main content is hx-history-elt, which htmx's history restore replaces; the notice region,
 ;;;;   #hyperion-notices, is outside it, and the check says so;
+;;;;   Forward then restores the form from htmx's cache marked failed, or clean when the save that
+;;;;   was in flight succeeded; a link held when the user went back is not followed later;
+;;;; - a save whose response replaces its own form (hx-swap outerHTML) releases a held link;
+;;;; - an aborted save is failed, and the guard's notice is shown once;
+;;;; - a held submit whose replay another listener cancels leaves the page open and guarded, and
+;;;;   the same submit not cancelled is followed;
 ;;;; - the app's indicator: CSS on data-hyperion-save-state shows "Saving" and "Not saved".
 ;;;;
 ;;;; The page is served with Content-Security-Policy: script-src 'nonce-guard982', and every script
@@ -76,8 +82,11 @@ window.saveLog = [];
     }
     return open.apply(this, arguments);
   };
-})();"
-  "The page's own script: it records the status of every save that ends.")
+})();
+window.cancelSubmits = false;
+window.addEventListener('submit', function (e) { if (window.cancelSubmits) e.preventDefault(); });"
+  "The page's own script: it records the status of every save that ends, and cancels every submit
+while window.cancelSubmits is true, as another submit listener of the app's could.")
 
 (defparameter +guard-page-style+
   ".save-status::after { content: \"Saved\"; }
@@ -85,11 +94,11 @@ window.saveLog = [];
 [data-hyperion-save-state=\"failed\"] .save-status::after { content: \"Not saved\"; }"
   "The app's indicator, drawn from data-hyperion-save-state, as the guard's documentation shows.")
 
-(defun %guard-form (delay off)
+(defun %guard-form (delay off &optional outer)
   (spinneret:with-html
     (:div :data-hyperion-notices (when off "off")
       (:form :id "draft" :attrs (hyperion/unsaved:autosave-attributes :delay delay)
-             :hx-post "/u/save" :hx-swap "none"
+             :hx-post "/u/save" :hx-swap (if outer "outerHTML" "none")
         (:input :id "title" :name "title")
         (:span :id "status" :class "save-status")))))
 
@@ -109,11 +118,14 @@ writes main's contents."
         (:main :id "main" :hx-history-elt t (funcall main))
         (:div :id "side" "side-old")))))
 
-(defun %guard-main (delay off)
+(defun %guard-main (delay off &optional outer)
   (lambda ()
     (spinneret:with-html
-      (%guard-form delay off)
+      (%guard-form delay off outer)
       (:a :id "plain" :href "/u/other" "Other page")
+      (:form :id "plain-form" :action "/u/other" :method "get"
+        (:input :id "q" :name "q" :value "x")
+        (:button :type "submit" :id "plain-submit" "Search"))
       (:button :type "button" :id "replace" :hx-get "/u/frag" :hx-target "#main" "Replace main")
       (:button :type "button" :id "side-refresh" :hx-get "/u/side" :hx-target "#side"
         "Refresh side"))))
@@ -154,7 +166,8 @@ writes main's contents."
     (router:route :get "/u/page"
                   (lambda (env)
                     (%guard-html (%guard-page (%guard-main (%query-integer env "delay" 60000)
-                                                           (http:query-param env "off"))
+                                                           (http:query-param env "off")
+                                                           (http:query-param env "outer"))
                                               :hold (%query-integer env "hold" 5)))))
     (router:route :get "/u/start"
                   (lambda (env)
@@ -354,6 +367,7 @@ wait ran out."
     (aion/cdp:click page ".hyperion-unsaved-leave")
     (is (%js-true page "location.pathname === '/u/other'" 3) "Leave without saving leaves a save that never finished")
     (setf *unsaved-release* t)
+    (sleep 0.2)
 
     ;; htmx requests: one that would replace the form waits; one that would not is not held.
     (%unsaved-reset :slow-ok)
@@ -398,10 +412,17 @@ wait ran out."
         "its failure is shown, in #hyperion-notices-alert: ~S" (%alert-text page))
     (is (aion/cdp:evaluate page "document.getElementById('hyperion-notices-alert').closest('#main') === null")
         "the notice region is outside main#main, the element htmx's history restore replaces")
+    (aion/cdp:evaluate page "history.forward()")
+    (is (%js-true page "location.pathname === '/u/page2' && document.getElementById('draft') !== null" 3)
+        "Forward restores the form's page from htmx's history cache")
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'failed'" 2)
+        "and the restored form shows that the save answered while it was away failed, not saving: ~S"
+        (%save-state page))
 
     ;; Back, ruling (b): a pending save is sent on popstate, and succeeds with no notice.
     (%unsaved-reset :ok)
-    (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=60000" port))
+    ;; The form Forward restored is failed, so leaving it meets Chrome's beforeunload dialog.
+    (%navigate-past-beforeunload page (format nil "http://127.0.0.1:~D/u/start?delay=60000" port))
     (aion/cdp:click page "#next")
     (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
     (aion/cdp:type-text page "#title" "flushed-text")
@@ -412,4 +433,84 @@ wait ran out."
         "the pending save was sent on Back and answered: ~S"
         (aion/cdp:evaluate page "JSON.stringify(window.saveLog)"))
     (is (equal '("flushed-text") (%unsaved-received)))
-    (is (equal "" (%alert-text page)) "and nothing is reported")))
+    (is (equal "" (%alert-text page)) "and nothing is reported")
+
+    ;; Back while a save is in flight, the save succeeds, then Forward: the cached form is clean.
+    (%unsaved-reset :slow-ok)
+    (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=0" port))
+    (aion/cdp:click page "#next")
+    (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
+    (aion/cdp:type-text page "#title" "forward-text")
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
+    (aion/cdp:evaluate page "history.back()")
+    (is (%js-true page "location.pathname === '/u/start' && document.getElementById('start-marker') !== null" 3))
+    (is (%js-true page "window.saveLog.indexOf(200) >= 0" 4) "the save was answered after Back")
+    (aion/cdp:evaluate page "history.forward()")
+    (is (%js-true page "location.pathname === '/u/page2' && document.getElementById('draft') !== null" 3))
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'clean'" 2)
+        "Forward: the restored form is clean, because its save succeeded while it was away: ~S"
+        (%save-state page))
+    (is (equal "\"Saved\"" (%indicator page)) "and the indicator says so")
+    (is (equal "" (%alert-text page)) "and nothing is reported")
+
+    ;; A link held while saving, then Back: the hold ends, and the link is not followed later.
+    (%unsaved-reset :slow-ok)
+    (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=0" port))
+    (aion/cdp:click page "#next")
+    (is (%js-true page "document.getElementById('draft') !== null && location.pathname === '/u/page2'" 3))
+    (aion/cdp:type-text page "#title" "held-back-text")
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
+    (aion/cdp:click page "#plain")
+    (is (aion/cdp:evaluate page "!!window.hyperionUnsaved && window.hyperionUnsaved.held !== null")
+        "the link is held while saving")
+    (aion/cdp:evaluate page "history.back()")
+    (is (%js-true page "location.pathname === '/u/start' && document.getElementById('start-marker') !== null" 3))
+    (is (aion/cdp:evaluate page "!!window.hyperionUnsaved && window.hyperionUnsaved.held === null")
+        "Back ends the hold")
+    (is (%js-true page "!!window.saveLog && window.saveLog.indexOf(200) >= 0" 4))
+    (sleep 0.5)
+    (is (equal "/u/start" (%path page)) "and the save's success does not follow the old link")
+    (is (aion/cdp:evaluate page "!!document.getElementById('hyperion-unsaved-bar') && document.getElementById('hyperion-unsaved-bar').hidden")
+        "and the bar is not shown")
+
+    ;; A save whose swap replaces its own form (hx-swap outerHTML) still releases a held link.
+    (%unsaved-reset :ok)
+    (%open-guard-page page port "delay=60000&outer=1")
+    (aion/cdp:type-text page "#title" "outer-text")
+    (is (equal "pending" (%save-state page)))
+    (aion/cdp:click page "#plain")
+    (is (%js-true page "location.pathname === '/u/other'" 3)
+        "the link is followed when the save that replaced its form succeeds, before the 5 s hold timeout")
+    (is (equal '("outer-text") (%unsaved-received)))
+
+    ;; An aborted save is failed, and the guard shows a notice, which #980's script does not.
+    (%unsaved-reset :hang)
+    (%open-guard-page page port "delay=0")
+    (aion/cdp:type-text page "#title" "abort-text")
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
+    (aion/cdp:evaluate page "htmx.trigger('#draft', 'htmx:abort')")
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'failed'" 2)
+        "the aborted save is failed: ~S" (%save-state page))
+    (is (search (%english :guard/failed) (%alert-text page)) "its failure is shown: ~S" (%alert-text page))
+    (is (eql 1 (aion/cdp:evaluate page "document.querySelectorAll('#hyperion-notices-alert [data-hyperion-notice]').length"))
+        "once")
+    (setf *unsaved-release* t)
+    (sleep 0.2)
+
+    ;; A held submit whose replay another listener cancels: the page stays, and stays guarded.
+    (%unsaved-reset :ok)
+    ;; The aborted form is failed, so leaving it meets Chrome's beforeunload dialog.
+    (%navigate-past-beforeunload page (format nil "http://127.0.0.1:~D/u/page?delay=60000" port))
+    (aion/cdp:type-text page "#title" "cancel-text")
+    (aion/cdp:evaluate page "window.cancelSubmits = true")
+    (aion/cdp:click page "#plain-submit")
+    (is (%js-true page "window.saveLog.indexOf(200) >= 0 && window.hyperionUnsaved.held === null" 3)
+        "the submit was held, the save sent, and the replay made")
+    (is (equal "/u/page" (%path page)) "the cancelled replay leaves the page open")
+    (is (aion/cdp:evaluate page "!!window.hyperionUnsaved && window.hyperionUnsaved.leaving === false")
+        "and does not leave the beforeunload warning switched off")
+    (aion/cdp:evaluate page "window.cancelSubmits = false")
+    (aion/cdp:type-text page "#title" "-more")
+    (aion/cdp:click page "#plain-submit")
+    (is (%js-true page "location.pathname === '/u/other'" 3)
+        "control: the same submit, not cancelled, is followed once the save succeeds")))

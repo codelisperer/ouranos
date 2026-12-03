@@ -749,7 +749,9 @@ draws no indicator of its own; the page draws one from the attribute, as the CSS
 - A click on a link, or a submit of a form, that loads a new page is cancelled. The guard
   sends a pending save at once, and carries out the navigation when every form is clean.
   Clicks with a modifier key, links that open another tab or download a file, and links to
-  another part of the same page are left alone.
+  another part of the same page are left alone. If another submit listener cancels the
+  replayed submit, or the form no longer passes validation, the page stays open and still
+  guarded.
 - An htmx request whose target contains the form, such as a boosted link or a button that
   replaces the main content, waits in `htmx:confirm` and is issued when the form is clean.
   The save itself, and requests whose target does not contain the form, are never held.
@@ -760,6 +762,7 @@ draws no indicator of its own; the page draws one from the attribute, as the CSS
 or the hold has lasted `:hold-timeout` seconds (10 by default), the guard shows a bar with
 **Leave without saving** and **Stay**. Stay keeps the page and marks a save still in flight
 as failed; Escape is Stay. So a save that never finishes cannot keep the user on the page.
+A save whose response replaces its own form (`hx-swap="outerHTML"`) counts as answered.
 
 **Back and forward are not held.** htmx restores a page from its history after the address
 has already changed. The guard sends a pending save at once and lets the page change. A save
@@ -769,12 +772,16 @@ seen, `notice-region` must be outside the element htmx's history restore replace
 main content `hx-history-elt`, as above, and put the region outside it. A form that was
 saving when the user typed again, and then went back, loses the newer change, because htmx
 drops a queued request whose element has left the page; the guard reports it with the same
-notice.
+notice. A navigation the guard was holding when the user went back is dropped. Going forward
+again restores the form from htmx's history cache, where it still read `saving`; the guard
+marks it `clean` or `failed` from the outcome of its last save, which it keeps by the form's
+`id`, or else its `hx-post`, `hx-put` or `hx-patch` URL.
 
-**Failures are shown.** `notice-region`'s script shows a notice for a failed save. Where it
-would not, because the form is inside `data-hyperion-notices="off"` or the region has
-`:htmx-errors nil`, the guard adds its own notice, so a failed save is never silent. The next
-keystroke sends a new save.
+**Failures are shown.** `notice-region`'s script shows a notice for a failed save, except
+one that htmx aborted. For an abort, and where the region would not show a notice, because
+the form is inside `data-hyperion-notices="off"` or the region has `:htmx-errors nil`, the
+guard adds its own notice, so a failed save is never silent. The next keystroke sends a new
+save.
 
 **Text and Content-Security-Policy.** The bar's text and the guard's notices are
 `:guard/unsaved`, `:guard/failed`, `:guard/lost`, `:guard/leave` and `:guard/stay`, from
