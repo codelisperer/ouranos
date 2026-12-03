@@ -48,7 +48,11 @@ pinned version with `scripts/build-sbcl.sh` (#1398); CI's macOS leg builds it th
 **arm64 Linux has no upstream binary either** (none in 2.6.0 to 2.6.10; #9, #1214). There,
 `setup.sh` stops and asks you to install an SBCL yourself, from your distribution's package
 (`sudo apt install sbcl`) or built from source, and on the next run it uses that SBCL and
-warns that its version differs from the pin.
+warns that its version differs from the pin. It asks SourceForge whether a binary exists; when
+SourceForge cannot be reached, arm64 Linux still gets the warning rather than a failure (#1402).
+
+**On Windows**, `setup.ps1` leaves an SBCL it finds alone, and `setup.ps1 -Check` fails when its
+version is not the pin (#1400). Uninstall the other version and run `setup.ps1` again.
 
 ### Provisioning a bare machine
 

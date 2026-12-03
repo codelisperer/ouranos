@@ -843,9 +843,11 @@ if ($Check) {
   function Pass($what) { Write-Host "  PASS    $what" -ForegroundColor Green }
 
   if (Get-Command git -ErrorAction SilentlyContinue) { Pass 'git' } else { Miss 'git' 'winget install --id Git.Git' }
+  # A different version is a failure, as it is in setup.sh on Linux and macOS (#1400). Setup
+  # leaves an SBCL it finds alone, so the fix is to remove that one first.
   $v = Get-SbclVersion
   if (-not $v) { Miss 'SBCL' ".\scripts\setup.ps1   (installs $SbclVersion)" }
-  elseif ($v -ne $SbclVersion) { Write-Host "  WARN    SBCL $v installed, pin is $SbclVersion" -ForegroundColor Yellow }
+  elseif ($v -ne $SbclVersion) { Miss "SBCL $SbclVersion (found $v)" "uninstall SBCL $v, then run .\scripts\setup.ps1   (installs $SbclVersion)" }
   else { Pass "SBCL $v" }
   if (Find-SbclHome) { Pass "SBCL_HOME resolvable ($(Find-SbclHome))" }
   elseif ($v) { Write-Host "  WARN    cannot locate sbcl.core -- set SBCL_HOME by hand" -ForegroundColor Yellow }

@@ -1894,10 +1894,22 @@ its tag.
   there and Homebrew installs only its current version. Now a version other than
   `SBCL_VERSION` in `scripts/versions.env` is reported as `MISSING`, with how to build the
   pinned one with `scripts/build-sbcl.sh`; the one exception is arm64 Linux, where SBCL
-  publishes no binary (#9). Windows is unchanged: `scripts/setup.ps1 -Check` still prints `WARN`
-  for a different version and passes. A developer whose Homebrew SBCL has moved past the pin
-  sees the check fail until they build the pinned version. CI's macOS leg now builds the
-  pinned SBCL from source instead of using Homebrew's.
+  publishes no binary (#9). A developer whose Homebrew SBCL has moved past the pin sees the
+  check fail until they build the pinned version. CI's macOS leg now builds the pinned SBCL
+  from source instead of using Homebrew's.
+
+- **`scripts/setup.ps1 -Check` fails when the installed SBCL is not the pinned version** (#1400).
+  It printed `WARN` and passed, so Windows was the one OS where the doctor accepted any SBCL
+  version. It now reports `MISSING`, with the fix: uninstall the other version and run
+  `scripts/setup.ps1`, which installs `SBCL_VERSION` from `scripts/versions.env` but leaves an
+  SBCL it finds alone.
+
+- **On arm64 Linux, `scripts/setup.sh --check` no longer fails when SourceForge cannot be
+  reached** (#1402). It decides whether SBCL publishes an arm64 binary at the pinned version by
+  asking SourceForge, and only a 404 kept a different installed version as a `WARN`; no answer,
+  or any other status, made it `MISSING`. Now no answer is a `WARN` on arm64, which says the
+  server could not be asked, and setup keeps the installed SBCL instead of trying to download
+  one. On x86-64 Linux, a different version is still `MISSING` whatever the server answers.
 
 
 - **hyperion/server: on Windows, `port-answering-p` and START's readiness probe return within

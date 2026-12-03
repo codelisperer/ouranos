@@ -18,7 +18,9 @@
 # checksum pinned for one build never names a different file.
 #
 # Until setup downloads these builds (#1251, step 5), scripts/versions.env still pins the
-# SourceForge binary of SBCL_VERSION. The two versions can differ while that is so.
+# SourceForge binary of SBCL_VERSION. The two versions can differ while that is so, except for
+# CI: the macOS leg of verify.yml builds the version named here and checks it against
+# SBCL_VERSION, and fails before building when the two differ (#1402). Change both together.
 #
 # To adopt a new SBCL release:
 #   1. git ls-remote --tags https://github.com/codelisperer/sbcl sbcl-X.Y.Z

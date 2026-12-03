@@ -221,6 +221,23 @@ jobs:
       # version, only compiles the first of the script's two builds. SBCL's own test suite is
       # skipped here (--skip-tests), because this build is used only by this run's gate, which
       # is the test; sbcl-build.yml builds the binaries that are published, and runs it.
+      # The macOS leg builds the version sbcl.pin names, and setup.sh --use-installed-sbcl then
+      # checks it against SBCL_VERSION in scripts/versions.env, so the two must agree here even
+      # though sbcl.pin allows them to differ elsewhere (#1402). This says which files to change
+      # instead of letting provisioning fail on a version mismatch.
+      - name: Check sbcl.pin and versions.env name the same SBCL (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
+          env=$(sed -n 's/^SBCL_VERSION=//p' scripts/versions.env)
+          if [ -z "$pin" ] || [ "$pin" != "$env" ]; then
+            echo "::error::sbcl.pin names SBCL '$pin' and scripts/versions.env has SBCL_VERSION=$env. The macOS leg builds sbcl.pin's version and setup.sh checks it against versions.env, so change the one that is wrong until both name the same version."
+            exit 1
+          fi
+          echo "sbcl.pin and scripts/versions.env both name SBCL $pin"
+
       - name: Cache the pinned SBCL build (macOS)
         id: cache-the-pinned-sbcl-build-macos
         if: runner.os == 'macOS'
