@@ -227,7 +227,7 @@ this page and the tree, stated rather than left to be discovered.
 | **dokimasia** | **alpha** — acceptance tests written as data: screens, cases with rows inline or from CSV and s-expression files, and suites, run through `aion/cdp` in a headless Chrome or Edge against a URL or an app the run starts. Every step is checked for console errors, same-origin 5xx responses and request loops; screenshots per viewport and colour scheme with masks; a report.txt and report.json per run; one FiveAM test per case and row; an `:audit` step that runs the vendored axe-core in each colour scheme; `dokimasia/mnemosyne`, ready-made `:expect-stored` probes that read the app's database through mnemosyne; `dokimasia/hyperion`, a target that starts a hyperion app on a scratch database, waits for htmx to settle and can sign a user in with a session. The pipe transport and a worked example *(in progress, #1028)* | 342 |
 | **checkers** | **not a framework** — the gate's own guard scripts (`check-pins`, `check-asd-collisions` and the rest), tested against trees built to break them. A row of its own because the total is the sum of the rows, and a suite that runs in the gate but is excluded from the table would make the two disagree | 859 |
 
-Counts above are from the Linux CI leg at `da46719`; each suite runs in its own image. Nothing here is
+Counts above are from the Linux CI leg at `5bac9a2`; each suite runs in its own image. Nothing here is
 API-stable; expect breakage. See [`ECOSYSTEM.md`](ECOSYSTEM.md), the
 [Roadmap board](https://github.com/orgs/codelisperer/projects/1) (filter
 `label:pkg:<framework>`), and [`docs/wiki/`](docs/wiki/Home.md) for the design narrative.
