@@ -164,10 +164,17 @@ Pins live in [`scripts/versions.env`](../scripts/versions.env) and the repo-root
   `desktop-release.yml` builds on `ubuntu-24.04` (glibc 2.39), so the bundles it produces
   run on Ubuntu 24.04 and later; a build on 26.04 would need glibc 2.43 (#766). Lowering the
   floor below 2.39 means building SBCL from source.
-- **macOS** — **Homebrew, not the pin.** Upstream publishes no macOS SBCL binaries, so
-  there is nothing to pin to and the machine gets whatever brew carries.
-  `setup.sh --check` passes on the mismatch deliberately: it checks *presence*, not
-  equality. `macos-26` is arm64, which is precisely why the Linux leg matters.
+- **macOS** — **the pinned version, built from source in CI (#1398).** Upstream publishes no
+  macOS SBCL binaries, and Homebrew installs only its formula's current version. Until #1398
+  the leg took Homebrew's, and `setup.sh --check` passed on any version; on 2026-12-03 the
+  formula moved from 2.6.10 to 2.6.11 between two runs, and two suites failed on 2.6.11 with
+  nothing reporting the mismatch. The leg now builds the version `sbcl.pin` names with
+  `scripts/build-sbcl.sh --skip-tests`, caches the package under a key naming `sbcl.pin` and
+  the build script, installs it into `~/.local`, and runs `setup.sh --ci --use-installed-sbcl`,
+  which refuses any other version. A cache miss adds about ten minutes, which is why the macOS
+  leg's timeout is 75 minutes. `setup.sh --check` now fails on a version that differs from the
+  pin on every OS, except arm64 Linux, where SBCL publishes no binary (#9). `macos-26` is
+  arm64, which is precisely why the Linux leg matters.
 - **Windows** — the official MSI at the pinned version.
 
 ## The two caches, and why one has no fallback

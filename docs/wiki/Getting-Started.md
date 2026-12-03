@@ -41,10 +41,9 @@ change the Coalton version, edit `coalton.pin`; `versions.env` has no Coalton se
 
 **A macOS caveat worth internalizing:** upstream SBCL publishes binaries for Linux x86-64
 (tarball) and Windows (MSI) only — there are **no macOS binaries**. So on macOS the
-provisioning script installs SBCL from **Homebrew** and you get whatever version brew
-currently carries, regardless of what `SBCL_VERSION` says. The pin is honored on Linux x86-64
-and Windows; on macOS it's documentation of intent. If two machines produce subtly different
-builds, this is the first place to look.
+provisioning script installs SBCL from **Homebrew**, which carries only its current version.
+When that differs from `SBCL_VERSION`, `setup.sh --check` fails and says how to build the
+pinned version with `scripts/build-sbcl.sh` (#1398); CI's macOS leg builds it that way.
 
 **arm64 Linux has no upstream binary either** (none in 2.6.0 to 2.6.10; #9, #1214). There,
 `setup.sh` stops and asks you to install an SBCL yourself, from your distribution's package
