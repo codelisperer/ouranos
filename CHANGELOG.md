@@ -1889,6 +1889,16 @@ its tag.
 
 ### Fixed
 
+- **`scripts/setup.sh --check` fails when the installed SBCL is not the pinned version, on macOS
+  too** (#1398). On macOS it printed `PASS` for any version, because SBCL comes from Homebrew
+  there and Homebrew installs only its current version. Now a version other than
+  `SBCL_VERSION` in `scripts/versions.env` is reported as `MISSING`, with how to build the
+  pinned one with `scripts/build-sbcl.sh`; the one exception is arm64 Linux, where SBCL
+  publishes no binary (#9). Windows is unchanged: `scripts/setup.ps1 -Check` still prints `WARN`
+  for a different version and passes. A developer whose Homebrew SBCL has moved past the pin
+  sees the check fail until they build the pinned version. CI's macOS leg now builds the
+  pinned SBCL from source instead of using Homebrew's.
+
 - **mnemosyne/conn: on SQLite, text with more than one statement no longer leaves the connection
   unable to close, and the error says why** (#1170). An app may rely on `exec`, `query` and
   `map-query` refusing text with more than one statement on both backends, as they already did:

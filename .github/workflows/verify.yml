@@ -143,8 +143,10 @@ jobs:
             timeout: 60
             platform: linux-x86-64
             fasl: "~/.cache/common-lisp"
+          # 75, not 60: on a cache miss the macOS leg first builds the pinned SBCL from source,
+          # about ten minutes (#1398). The leg takes about 45 minutes without that.
           - os: macos-26
-            timeout: 60
+            timeout: 75
             platform: macos-arm64
             fasl: "~/.cache/common-lisp"
           - os: windows-2025
@@ -208,12 +210,64 @@ jobs:
           key: fasl-${{ matrix.platform }}${{ runner.os == 'macOS' && '-dexador-no-ssl' || '' }}-${{ hashFiles('scripts/versions.env', 'coalton.pin', '**/*.asd') }}
 
       # --- toolchain ----------------------------------------------------------------
+      #
+      # THE PINNED SBCL ON MACOS (#1398). Homebrew installs only its formula's current version,
+      # so a macOS leg that took SBCL from Homebrew ran whatever Homebrew had that day: on
+      # 2026-12-03 the formula moved from 2.6.10 to 2.6.11 between two runs an hour apart, and
+      # two suites failed on 2.6.11 while setup printed PASS. SBCL publishes no macOS binary, and
+      # this repository's own builds (#1251) are not released yet, so the leg builds the version
+      # sbcl.pin names with scripts/build-sbcl.sh and caches the package. The key names the pin
+      # and the build script, so a change to either builds again. Homebrew's sbcl, whatever its
+      # version, only compiles the first of the script's two builds. SBCL's own test suite is
+      # skipped here (--skip-tests), because this build is used only by this run's gate, which
+      # is the test; sbcl-build.yml builds the binaries that are published, and runs it.
+      - name: Cache the pinned SBCL build (macOS)
+        id: cache-the-pinned-sbcl-build-macos
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: ~/sbcl-pinned
+          key: sbcl-${{ matrix.platform }}-${{ matrix.os }}-${{ hashFiles('sbcl.pin', 'scripts/build-sbcl.sh') }}
+
+      - name: Build the pinned SBCL (macOS, on a cache miss)
+        id: build-the-pinned-sbcl-macos
+        if: runner.os == 'macOS' && steps.cache-the-pinned-sbcl-build-macos.outputs.cache-hit != 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install sbcl >/dev/null
+          echo "host SBCL for the first build: $(sbcl --version)"
+          ./scripts/build-sbcl.sh --skip-tests \
+            --xc-host "sbcl --disable-debugger --no-sysinit --no-userinit" \
+            --work "$RUNNER_TEMP/sbcl-build" --out "$HOME/sbcl-pinned"
+
+      - name: Install the pinned SBCL (macOS)
+        id: install-the-pinned-sbcl-macos
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
+          (cd "$HOME/sbcl-pinned" && shasum -a 256 -c ./*-binary.tar.bz2.sha256)
+          tarball=$(ls "$HOME"/sbcl-pinned/sbcl-*-arm64-darwin-binary.tar.bz2)
+          mkdir -p "$RUNNER_TEMP/sbcl-unpack"
+          tar -xjf "$tarball" -C "$RUNNER_TEMP/sbcl-unpack"
+          (cd "$RUNNER_TEMP/sbcl-unpack/sbcl-$version-arm64-darwin" && INSTALL_ROOT="$HOME/.local" sh install.sh >/dev/null)
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "SBCL_HOME=$HOME/.local/lib/sbcl" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/sbcl" --version
+
+      # On macOS, --use-installed-sbcl: setup uses the SBCL installed above and refuses any
+      # other version, rather than installing Homebrew's.
       - name: Provision the Lisp toolchain
         id: provision-the-lisp-toolchain
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/setup.ps1 -CI
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            ./scripts/setup.sh --ci --use-installed-sbcl
           else
             ./scripts/setup.sh --ci
           fi
