@@ -416,8 +416,9 @@ design over convenience** unless the maintainer flags time pressure.
 ## How we work
 
 - **Parallelism = git worktrees.** `git worktree add ../ouranos-<track> -b work/<track>`
-  → open each as its own window/agent on its own branch, isolated; merge to `main` when
-  green. The main checkout is the integration hub. (Claude Code's Agent tool also has
+  → open each as its own window/agent on its own branch, isolated, and report it ready
+  on its issue when green. The cloud hub, `ouranos-cloud-pm`, merges it to `main` in a train
+  (AGENTS.md, "The hub (PM) loop"). (Claude Code's Agent tool also has
   `isolation: "worktree"`.)
 - **Memory model** — this file + per-project `CLAUDE.md` (+ `docs/`) are the
   **cross-machine** brain (committed). `~/.claude` auto-memory is **machine-local,

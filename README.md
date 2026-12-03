@@ -190,7 +190,8 @@ the DAG rule, worktrees, tests, and house style.
   are one atomic commit. Individual libraries can still be published independently
   later via `git subtree split` mirrors.
 - **Parallel work = git worktrees.** `git worktree add ../ouranos-<track> -b work/<track>`
-  gives an isolated checkout per track; merge to `main` when green.
+  gives an isolated checkout per track; when it is green, a pull request is opened and the hub
+  merges it to `main`.
 - **The shared brain is committed.** [`ECOSYSTEM.md`](ECOSYSTEM.md) holds the thesis,
   the dependency graph, the decisions log, and how-we-work; each framework keeps its
   own `CLAUDE.md` + `docs/`.
