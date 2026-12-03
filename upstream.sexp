@@ -424,7 +424,7 @@
          (:text ".github/workflows/desktop-release.yml" "- os: windows-" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "runs-on: windows-" nil))
  :upstream (:manual "https://github.com/actions/runner-images")
- :reviewed "2026-10-17")
+ :reviewed "2026-12-02")
 
 (:name "Windows on Arm runner image" :category :ci
  :where ((:text ".github/workflows/windows-arm64-probe.yml" "runs-on: windows-" nil)

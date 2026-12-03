@@ -147,7 +147,7 @@ jobs:
             timeout: 60
             platform: macos-arm64
             fasl: "~/.cache/common-lisp"
-          - os: windows-2022
+          - os: windows-2025
             timeout: 90
             platform: windows-x86-64
             fasl: "~/AppData/Local/cache/common-lisp"
@@ -579,6 +579,20 @@ jobs:
         run: |
           echo "MNEMOSYNE_TEST_PG_URL=${MNEMOSYNE_TEST_PG_URL:-<unset>}"
           test -n "${MNEMOSYNE_TEST_PG_URL:-}" || { echo "no Postgres URL was exported"; exit 1; }
+
+      # The installer suites in scripts/tests/windows-installer-swap.lisp build NSIS installers.
+      # windows-2022 had NSIS preinstalled, but windows-2025 does not, and without it those
+      # suites skip: the Windows leg ran 56 fewer checks in CHECKERS/TESTS, and one test failed
+      # (#767). So this leg installs the NSIS that desktop-release.yml builds with, at the same
+      # pin in scripts/versions.env.
+      - name: NSIS (Windows) -- the pinned version, for the installer suites
+        id: nsis-windows-the-pinned-version-for-the-installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          . scripts/versions.env
+          choco install nsis --version "$NSIS_VERSION" -y --no-progress
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-installer.ps1 -Check
 
       # --- the gate -----------------------------------------------------------------
       #
