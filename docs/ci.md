@@ -173,7 +173,8 @@ Pins live in [`scripts/versions.env`](../scripts/versions.env) and the repo-root
   the build script, installs it into `~/.local`, and runs `setup.sh --ci --use-installed-sbcl`,
   which refuses any other version. A cache miss adds about ten minutes, which is why the macOS
   leg's timeout is 75 minutes. `setup.sh --check` now fails on a version that differs from the
-  pin on every OS, except arm64 Linux, where SBCL publishes no binary (#9). `macos-26` is
+  pin on Linux and macOS, except arm64 Linux, where SBCL publishes no binary (#9). On Windows,
+  `setup.ps1 -Check` still prints `WARN` for a different version and passes. `macos-26` is
   arm64, which is precisely why the Linux leg matters.
 - **Windows** — the official MSI at the pinned version.
 
