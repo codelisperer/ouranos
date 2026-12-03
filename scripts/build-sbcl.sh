@@ -157,7 +157,12 @@ if [ "$zstd_link" = static ]; then
        -o "$work/zstd.tar.gz" "$zstd_url" || die "downloading $zstd_url failed"
   got=$(sha256_of "$work/zstd.tar.gz")
   [ "$got" = "$zstd_sha256" ] || die "$zstd_url has SHA-256 $got, but sbcl.pin pins $zstd_sha256"
-  tar -xzf "$work/zstd.tar.gz" -C "$zsrc" --strip-components 1
+  # The tests directory is left out because the library build does not use it, and it holds
+  # the tarball's only symlinks: tests/cli-tests/bin/unzstd and zstdcat, both pointing to zstd
+  # in the same directory, which comes after them in the tarball. MSYS2's tar cannot create a
+  # symlink before its target exists, so extracting them failed the Windows build with
+  # "Cannot create symlink to 'zstd': No such file or directory".
+  tar -xzf "$work/zstd.tar.gz" -C "$zsrc" --strip-components 1 --exclude '*/tests'
   make -C "$zsrc/lib" libzstd.a >>"$work/zstd.log" 2>&1 \
     || { tail -20 "$work/zstd.log" >&2; die "building libzstd.a failed"; }
   cp "$zsrc/lib/libzstd.a" "$zdir/lib/"
