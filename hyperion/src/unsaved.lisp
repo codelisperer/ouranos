@@ -64,9 +64,17 @@
 ;;;; A navigation the guard was holding when the user went back is dropped, and the bar hidden.
 ;;;; Going forward again restores the page from htmx's cache, which htmx wrote when the user went
 ;;;; back, while the form still read saving. The guard keeps the outcome of each form's last save,
-;;;; keyed by the form's id, or else its hx-post, hx-put or hx-patch URL, and marks a restored form
-;;;; clean or failed from it; a restored form whose save is still in flight reads saving until the
-;;;; save is answered.
+;;;; and marks a restored form clean or failed from it; a restored form whose save is still in
+;;;; flight reads saving until the save is answered. So that an outcome is applied only to the
+;;;; form and the edit it was for, the guard writes two attributes on an autosaving form, which
+;;;; htmx's cache keeps: data-hyperion-save-key, a key the guard makes for that form when it first
+;;;; sends a save, and data-hyperion-save-edits, the number of edits typed into it. An outcome is
+;;;; kept under the form's key, with the number of edits its save carried. A restored form is
+;;;; clean only when that save succeeded and carried every edit the restored form counts; otherwise
+;;;; it is failed, because the newest change was not saved. A restored form the user types in, or
+;;;; that sends a save of its own, no longer waits for the old outcome. A form's id and its save URL
+;;;; are not used as the key, because two forms can share either, as two forms with no id that
+;;;; post to one URL do.
 ;;;;
 ;;;; FAILURES ARE SHOWN. A save that fails puts the form in failed. NOTICE-REGION's script already
 ;;;; shows a notice for an htmx error response, a request with no response and a timeout, but not
@@ -168,8 +176,8 @@ var T=")
 
 (defparameter +script-end+
   ";
-var A='data-hyperion-autosave',S='data-hyperion-save-state';
-var G=window.hyperionUnsaved={table:T,held:null,leaving:false,bypass:false,outcomes:{}};
+var A='data-hyperion-autosave',S='data-hyperion-save-state',K='data-hyperion-save-key',R='data-hyperion-save-edits';
+var G=window.hyperionUnsaved={table:T,held:null,leaving:false,bypass:false,outcomes:{},keys:0};
 function bar(){return document.getElementById('hyperion-unsaved-bar');}
 function forms(){return Array.prototype.slice.call(document.querySelectorAll('['+A+']'));}
 function state(f){var s=f.getAttribute(S);return T[s]?s:'clean';}
@@ -179,17 +187,18 @@ function step(f,ev){var to=T[state(f)][ev];f.setAttribute(S,to);if(G.held)check(
 function saveNow(f){if(window.htmx)window.htmx.trigger(f,'hyperion:save-now');}
 function reqElt(d){return d?(d.requestConfig&&d.requestConfig.elt)||d.elt:null;}
 function key(f){
-  var n=['id','hx-post','hx-put','hx-patch','data-hx-post','data-hx-put','data-hx-patch'];
-  for(var i=0;i<n.length;i++){var v=f.getAttribute(n[i]);if(v)return n[i]+'='+v;}
-  return '';}
+  var k=f.getAttribute(K);
+  if(!k){k='k'+(++G.keys)+'-'+Math.random().toString(36).slice(2,10);f.setAttribute(K,k);}
+  return k;}
+function edits(f){return parseInt(f.getAttribute(R),10)||0;}
 function reconcile(){
   forms().forEach(function(f){
-    if(!f.hyperionRestored)return;var o=G.outcomes[key(f)];if(!o)return;
-    f.hyperionRestored=false;f.setAttribute(S,o==='success'?'clean':'failed');});
+    if(!f.hyperionRestored)return;var k=f.getAttribute(K),o=k&&G.outcomes[k];if(!o)return;
+    f.hyperionRestored=false;f.setAttribute(S,o.ok&&o.edits===edits(f)?'clean':'failed');});
   if(G.held)check();}
 function finish(f,d){
   if(f.hyperionXhr===d.xhr)return null;f.hyperionXhr=d.xhr;
-  var ok=d.successful===true;G.outcomes[key(f)]=ok?'success':'failure';
+  var ok=d.successful===true;G.outcomes[key(f)]={ok:ok,edits:f.hyperionSent||0};
   var to=step(f,ok?'success':'failure');reconcile();return to;}
 function failedNotice(){var b=bar();addNotice(b&&b.getAttribute('data-failed'),dismissLabel());}
 function dirty(){return forms().some(function(f){return state(f)!=='clean';});}
@@ -232,9 +241,12 @@ function hold(go){
   G.held={go:go,timer:setTimeout(showBar,isNaN(ms)?10000:ms)};
   forms().forEach(function(f){if(state(f)==='pending')saveNow(f);});
   check();}
-document.addEventListener('input',function(e){G.leaving=false;var f=owner(e.target);if(f)step(f,'input');},true);
+document.addEventListener('input',function(e){
+  G.leaving=false;var f=owner(e.target);if(!f)return;
+  f.hyperionRestored=false;f.setAttribute(R,String(edits(f)+1));step(f,'input');},true);
 document.addEventListener('htmx:beforeRequest',function(e){
-  var f=reqElt(e.detail);if(!autosave(f))return;delete G.outcomes[key(f)];step(f,'request');});
+  var f=reqElt(e.detail);if(!autosave(f))return;
+  f.hyperionRestored=false;f.hyperionSent=edits(f);delete G.outcomes[key(f)];step(f,'request');});
 document.addEventListener('htmx:afterRequest',function(e){
   var f=reqElt(e.detail);if(!autosave(f))return;
   if(finish(f,e.detail)==='failed'&&!noticesWillShow(f))failedNotice();});

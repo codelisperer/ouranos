@@ -2092,7 +2092,10 @@ its tag.
     `hyperion/notice:notice-region`. The region must be outside the page's `hx-history-elt`
     for that notice to be seen. Going back drops a navigation the guard was holding. Going
     forward again marks a form restored from htmx's history cache `clean` or `failed` from the
-    outcome of its last save, kept by the form's `id` or its `hx-post`/`hx-put`/`hx-patch` URL.
+    outcome of its last save. The guard writes `data-hyperion-save-key` and
+    `data-hyperion-save-edits` on an autosaving form for this, so an outcome applies only to the
+    form that sent the save, and the restored form is `clean` only when the save carried every
+    edit it holds; a form the user types in after going forward keeps its newer change pending.
   - A failed save is shown by the notice region; for an aborted save, and where the region's
     script would not show it (`data-hyperion-notices="off"` or `:htmx-errors nil`), the guard
     adds its own notice. A save whose response replaces its own form (`hx-swap="outerHTML"`)

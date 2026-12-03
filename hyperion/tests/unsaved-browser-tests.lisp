@@ -35,6 +35,10 @@
 ;;;;   #hyperion-notices, is outside it, and the check says so;
 ;;;;   Forward then restores the form from htmx's cache marked failed, or clean when the save that
 ;;;;   was in flight succeeded; a link held when the user went back is not followed later;
+;;;; - an outcome applied on Forward is the form's own and covers its newest edit: of two forms
+;;;;   with no id that post to one URL, the one whose save failed stays failed; a change typed
+;;;;   after Forward stays pending when the older save succeeds; and a change typed after a save
+;;;;   was sent, which htmx dropped on Back, leaves the restored form failed;
 ;;;; - a save whose response replaces its own form (hx-swap outerHTML) releases a held link;
 ;;;; - an aborted save is failed, and the guard's notice is shown once;
 ;;;; - a held submit whose replay another listener cancels leaves the page open and guarded, and
@@ -51,7 +55,9 @@
 (defparameter +guard-nonce+ "guard982")
 
 (defvar *unsaved-save-mode* :ok
-  "How the save route answers: :OK, :FAIL, :SLOW-OK, :SLOW-FAIL or :HANG.")
+  "How the save route answers: :OK, :FAIL, :SLOW-OK, :SLOW-FAIL or :HANG. :BY-TITLE waits, as
+:HANG does, until the test releases it; then a title containing \"fail\" is answered with 500 at
+once, and any other title with 200 half a second later, so the failure arrives first.")
 
 (defvar *unsaved-release* nil
   "Set to true to let a :HANG save answer.")
@@ -130,13 +136,22 @@ writes main's contents."
       (:button :type "button" :id "side-refresh" :hx-get "/u/side" :hx-target "#side"
         "Refresh side"))))
 
-(defun %guard-start-main (delay)
+(defun %guard-start-main (delay &optional twin)
   (lambda ()
     (spinneret:with-html
       (:p :id "start-marker" "start")
       (:button :type "button" :id "next"
-               :hx-get (format nil "/u/form-frag?delay=~D" delay)
+               :hx-get (format nil "/u/~:[form~;twin~]-frag?delay=~D" twin delay)
                :hx-target "#main" :hx-push-url "/u/page2" "Next"))))
+
+(defun %guard-twin-main (delay)
+  "Two autosaving forms with no id that post to the same URL, as a list of notes might."
+  (lambda ()
+    (spinneret:with-html
+      (dolist (name '("a" "b"))
+        (:form :attrs (hyperion/unsaved:autosave-attributes :delay delay)
+               :hx-post "/u/save" :hx-swap "none"
+          (:input :id (format nil "title-~A" name) :name "title"))))))
 
 (defun %query-integer (env name default)
   (let ((v (http:query-param env name)))
@@ -152,9 +167,12 @@ writes main's contents."
         (mode *unsaved-save-mode*))
     (sb-thread:with-mutex (*unsaved-lock*) (push (or title "") *unsaved-saves*))
     (when (member mode '(:slow-ok :slow-fail)) (sleep 1))
-    (when (eq mode :hang)
+    (when (member mode '(:hang :by-title))
       (loop repeat 400 until *unsaved-release* do (sleep 0.05)))
-    (if (member mode '(:fail :slow-fail))
+    (when (and (eq mode :by-title) (not (search "fail" title)))
+      (sleep 0.5))
+    (if (or (member mode '(:fail :slow-fail))
+            (and (eq mode :by-title) (search "fail" title)))
         (list 500 (list :content-type "text/html; charset=utf-8")
               (list "<html><body><h1>Internal Server Error</h1></body></html>"))
         (list 200 (list :content-type "text/html; charset=utf-8") (list "")))))
@@ -171,7 +189,12 @@ writes main's contents."
                                               :hold (%query-integer env "hold" 5)))))
     (router:route :get "/u/start"
                   (lambda (env)
-                    (%guard-html (%guard-page (%guard-start-main (%query-integer env "delay" 60000))))))
+                    (%guard-html (%guard-page (%guard-start-main (%query-integer env "delay" 60000)
+                                                                 (http:query-param env "twin"))))))
+    (router:route :get "/u/twin-frag"
+                  (lambda (env)
+                    (%guard-html (spinneret:with-html-string
+                                   (funcall (%guard-twin-main (%query-integer env "delay" 60000)))))))
     (router:route :get "/u/form-frag"
                   (lambda (env)
                     (%guard-html (spinneret:with-html-string
@@ -527,3 +550,90 @@ wait ran out."
     (aion/cdp:click page "#plain-submit")
     (is (%js-true page "location.pathname === '/u/other'" 3)
         "control: the same submit, not cancelled, is followed once the save succeeds")))
+
+(defun %form-state-of (page input-id)
+  "The save state of the form that holds the input INPUT-ID."
+  (aion/cdp:evaluate page (format nil "document.getElementById('~A').closest('form').getAttribute('data-hyperion-save-state')" input-id)))
+
+(defun %back-to-start (page)
+  (aion/cdp:evaluate page "history.back()")
+  (%js-true page "location.pathname === '/u/start' && document.getElementById('start-marker') !== null" 3))
+
+(defun %forward-to-page2 (page input-id)
+  (aion/cdp:evaluate page "history.forward()")
+  (%js-true page (format nil "location.pathname === '/u/page2' && document.getElementById('~A') !== null" input-id) 3))
+
+(test a-save-answered-while-its-page-was-away-applies-only-to-its-own-form-and-edit
+  "A save answered after Back is applied to the form when Forward restores it, but only to that
+form, and only when the form holds nothing newer than what the save sent. Copilot's two findings on
+train 95 (#1404): two forms with no id that post to the same URL shared one outcome, and the
+outcome of an older save marked clean a form that had changes the save did not carry."
+  (%with-guard-browser (page port)
+    ;; Two forms with no id and one save URL: one save fails, then the other succeeds.
+    (%unsaved-reset :by-title)
+    (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/u/start?delay=60000&twin=1" port))
+    (aion/cdp:click page "#next")
+    (is (%js-true page "location.pathname === '/u/page2' && document.querySelectorAll('form.htmx-added, .htmx-added form').length === 0 && document.getElementById('title-b') !== null" 3)
+        "the page with two forms loaded, and htmx has processed them")
+    (aion/cdp:type-text page "#title-a" "fail-a")
+    (aion/cdp:type-text page "#title-b" "ok-b")
+    (is (equal '("pending" "pending") (list (%form-state-of page "title-a") (%form-state-of page "title-b"))))
+    (is (%back-to-start page) "Back restored the start page")
+    (setf *unsaved-release* t)
+    (is (%js-true page "window.saveLog.length === 2" 4)
+        "both saves sent on Back were answered: ~S" (aion/cdp:evaluate page "JSON.stringify(window.saveLog)"))
+    (is (equal "[500,200]" (aion/cdp:evaluate page "JSON.stringify(window.saveLog)")) "the failure first, then the success")
+    (is (%forward-to-page2 page "title-a") "Forward restored the page with two forms")
+    (is (equal "failed" (%form-state-of page "title-a"))
+        "the form whose save failed is failed, whatever the other form's save did")
+    (is (equal "clean" (%form-state-of page "title-b")) "the form whose save succeeded is clean")
+    (is-true (%beforeunload-cancelled-p page) "so leaving the page still warns")
+
+    ;; Typed after Forward while the save sent on Back is still running: its success leaves the
+    ;; newer change pending.
+    ;; Leaving a form that is not clean sends its save from beforeunload, so the reset waits
+    ;; until that save has reached the server and been recorded.
+    (%unsaved-reset :ok)
+    (%navigate-past-beforeunload page (format nil "http://127.0.0.1:~D/u/start?delay=60000" port))
+    (sleep 0.5)
+    (%unsaved-reset :hang)
+    (is (%next-page page) "the form's page loaded, and htmx has processed the form")
+    (aion/cdp:type-text page "#title" "first")
+    (is (%back-to-start page) "Back restored the start page")
+    (is (%js-true page "window.saveLog.length === 0" 1) "the save sent on Back is still running")
+    (is (%forward-to-page2 page "title") "Forward restored the form while its save was running")
+    (is (equal "saving" (%save-state page)))
+    (aion/cdp:type-text page "#title" "-second")
+    (is (equal "pending" (%save-state page)) "typing in the restored form makes it pending")
+    (setf *unsaved-release* t)
+    (is (%js-true page "window.saveLog.indexOf(200) >= 0" 4) "the older save succeeded")
+    (sleep 0.3)
+    (is (equal '("first") (%unsaved-received)) "and it carried only what was typed before Back")
+    (is (equal "pending" (%save-state page))
+        "the restored form keeps the change typed after Forward pending, not clean")
+    (is-true (%beforeunload-cancelled-p page) "so leaving the page still warns")
+
+    ;; Typed after a save was sent, then Back: the older save's success does not mark the
+    ;; restored form clean.
+    ;; Leaving a form that is not clean sends its save from beforeunload, so the reset waits
+    ;; until that save has reached the server and been recorded.
+    (%unsaved-reset :ok)
+    (%navigate-past-beforeunload page (format nil "http://127.0.0.1:~D/u/start?delay=60000" port))
+    (sleep 0.5)
+    (%unsaved-reset :hang)
+    (is (%next-page page) "the form's page loaded, and htmx has processed the form")
+    (aion/cdp:type-text page "#title" "sent")
+    (aion/cdp:evaluate page "htmx.trigger('#draft', 'hyperion:save-now')")
+    (is (%js-true page "document.getElementById('draft').getAttribute('data-hyperion-save-state') === 'saving'" 2))
+    (aion/cdp:type-text page "#title" "-queued")
+    (is (equal "pending" (%save-state page)))
+    (is (%back-to-start page) "Back restored the start page")
+    (setf *unsaved-release* t)
+    (is (%js-true page "window.saveLog.indexOf(200) >= 0" 4) "the save sent before Back succeeded")
+    (sleep 1)
+    (let ((received (%unsaved-received)))
+      (is (equal "sent" (first received)) "the first save carried what was typed before it: ~S" received)
+      (is (%forward-to-page2 page "title") "Forward restored the form")
+      (is (equal (if (member "sent-queued" received :test #'equal) "clean" "failed") (%save-state page))
+          "the restored form is clean only if the change typed after the first save reached the server: ~S"
+          received))))
