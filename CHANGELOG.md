@@ -1914,9 +1914,11 @@ its tag.
 
 - **praxeon/trace: `praxeon.tool.duration_ms` is documented as the means' own time** (#1383).
   `+tool-duration-ms+` says it is the `:ms` of the call's `:tool-result` event, measured with
-  `get-internal-real-time` around the means' `act`, so it lies between 0 and the `execute_tool`
-  span's length. The span also covers the event and storage work around the call, on another
-  clock. The value is unchanged. An app that compared `duration_ms` with the span's length, or
+  `get-internal-real-time` around the means' `act`. When the call's `:tool-call` and
+  `:tool-result` are both recorded, it lies between 0 and the `execute_tool` span's length,
+  because the span also covers the event and storage work around the call, on another clock. A
+  `:tool-result` with no open call gets a span of length 0 that keeps the event's `:ms`, so
+  there the value can exceed the span. The value is unchanged. An app that compared `duration_ms` with the span's length, or
   with a sleep inside the means, should expect it to be shorter, and on a Windows runner it
   recorded 5 ms for a means that sleeps 20 ms.
 

@@ -168,6 +168,27 @@ anywhere in their OTLP JSON. NIL when there is none."
     ;; durations: every span ended, and none ends before it starts
     (is (every (lambda (s) (and (trace:span-end s) (>= (trace:span-duration-ns s) 0))) spans))))
 
+(test a-tool-result-with-no-open-call-gets-a-span-of-no-length-that-keeps-its-ms
+  "The case where duration_ms can exceed the span's length (#1383). A :TOOL-RESULT whose
+:TOOL-CALL was never recorded gets an execute_tool span that starts and ends at the result, and
+the span keeps the event's :MS. Events are sent to the tracer's observer directly."
+  (let* ((exporter (trace:make-memory-exporter))
+         (tracer (trace:make-tracer :exporter exporter))
+         (observe (trace:tracer-observer tracer)))
+    (funcall observe (list :type :turn-started :agent "a"))
+    (funcall observe (list :type :tool-result :id "t9" :name "add" :ms 7 :outcome :ok))
+    (funcall observe (list :type :turn-ended))
+    (let ((tool (find "execute_tool" (trace:exported-spans exporter)
+                      :key (lambda (s) (trace:span-attribute s trace:+operation-name+))
+                      :test #'equal)))
+      (is-true tool "the result got an execute_tool span: ~S" (trace:exported-spans exporter))
+      (when tool
+        (is (= 0 (trace:span-duration-ns tool)) "the span has no length: ~S ns"
+            (trace:span-duration-ns tool))
+        (is (eql 7 (trace:span-attribute tool trace:+tool-duration-ms+))
+            "it keeps the event's :ms, larger than the span: ~S"
+            (trace:span-attribute tool trace:+tool-duration-ms+))))))
+
 (test a-sub-agent-s-turn-is-a-child-of-the-tool-call-that-delegated-to-it
   (let* ((sub (actor:make-agent
                :name "mathematician"
