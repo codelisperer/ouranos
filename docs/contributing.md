@@ -49,8 +49,9 @@ never on mnemosyne / hyperion / praxeon, and nothing in the DAG depends on it.
 git worktree add ../ouranos-<track> -b work/<track>
 ```
 
-Open each as its own window/agent on its own branch; merge to `main` when green. `main` is
-the integration hub — one repo per worktree branch, no cross-branch edits.
+Open each as its own window/agent on its own branch. When it is green, open a pull request;
+the hub merges it to `main` (AGENTS.md, "The hub (PM) loop"). One repo per worktree branch,
+no cross-branch edits.
 
 ## Build / test
 

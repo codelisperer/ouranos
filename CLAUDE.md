@@ -56,8 +56,9 @@ Windows, and `bin/cons` (a warm image) drives the tree. **SBCL-exclusive** by de
 ## Parallel work
 
 Use **git worktrees**: `git worktree add ../ouranos-<track> -b work/<track>`, open
-each as its own window/agent on its own branch, merge to `main` when green. The main
-checkout is the integration hub. One repo per worktree branch — no cross-branch edits.
+each as its own window/agent on its own branch, and report it ready on its issue when green.
+The cloud hub, `ouranos-cloud-pm`, merges it to `main` in a train (AGENTS.md, "The hub (PM)
+loop"). One repo per worktree branch — no cross-branch edits.
 
 ## AI / system tasks → GitHub issues
 
