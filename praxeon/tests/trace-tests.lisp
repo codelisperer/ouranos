@@ -151,10 +151,15 @@ anywhere in their OTLP JSON. NIL when there is none."
         ;; get-internal-real-time in the actor; the span runs from the :tool-call event to the
         ;; :tool-result event, on get-time-of-day, so it contains the means. A failure with one
         ;; number left the other unknown (#1383).
+        ;;
+        ;; duration_ms is checked against the span, not against the sleep: it must lie between 0
+        ;; and the span's length. A floor of 15 ms on a 20 ms sleep tested whether SBCL's SLEEP
+        ;; waited its full time, and on a Windows runner it recorded 5 (#1383, maintainer's
+        ;; ruling of 2026-12-03). The span's own floor stays.
         (let ((ms (trace:span-attribute add trace:+tool-duration-ms+))
               (ns (trace:span-duration-ns add)))
-          (is (>= ms 15)
-              "add sleeps 20 ms: duration_ms ~S, span ~S ns" ms ns)
+          (is (<= 0 ms (ceiling ns 1000000))
+              "duration_ms lies between 0 and the add span's length: duration_ms ~S, span ~S ns" ms ns)
           (is (>= ns 15000000)
               "the add span lasts at least the means' 20 ms: span ~S ns, duration_ms ~S" ns ms))
         ;; the calls come after the first model call and before the second
@@ -162,6 +167,27 @@ anywhere in their OTLP JSON. NIL when there is none."
         (is (<= (trace:span-end lookup) (trace:span-start (second chats))))))
     ;; durations: every span ended, and none ends before it starts
     (is (every (lambda (s) (and (trace:span-end s) (>= (trace:span-duration-ns s) 0))) spans))))
+
+(test a-tool-result-with-no-open-call-gets-a-span-of-no-length-that-keeps-its-ms
+  "The case where duration_ms can exceed the span's length (#1383). A :TOOL-RESULT whose
+:TOOL-CALL was never recorded gets an execute_tool span that starts and ends at the result, and
+the span keeps the event's :MS. Events are sent to the tracer's observer directly."
+  (let* ((exporter (trace:make-memory-exporter))
+         (tracer (trace:make-tracer :exporter exporter))
+         (observe (trace:tracer-observer tracer)))
+    (funcall observe (list :type :turn-started :agent "a"))
+    (funcall observe (list :type :tool-result :id "t9" :name "add" :ms 7 :outcome :ok))
+    (funcall observe (list :type :turn-ended))
+    (let ((tool (find "execute_tool" (trace:exported-spans exporter)
+                      :key (lambda (s) (trace:span-attribute s trace:+operation-name+))
+                      :test #'equal)))
+      (is-true tool "the result got an execute_tool span: ~S" (trace:exported-spans exporter))
+      (when tool
+        (is (= 0 (trace:span-duration-ns tool)) "the span has no length: ~S ns"
+            (trace:span-duration-ns tool))
+        (is (eql 7 (trace:span-attribute tool trace:+tool-duration-ms+))
+            "it keeps the event's :ms, larger than the span: ~S"
+            (trace:span-attribute tool trace:+tool-duration-ms+))))))
 
 (test a-sub-agent-s-turn-is-a-child-of-the-tool-call-that-delegated-to-it
   (let* ((sub (actor:make-agent

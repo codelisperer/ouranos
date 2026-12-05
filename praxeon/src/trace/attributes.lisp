@@ -66,7 +66,17 @@ the cause is not known).")
   "The :OUTCOME of the call's :TOOL-RESULT event in lower case (ok, error, not-run, unknown,
 started), or held for a call the turn's policy held.")
 (defparameter +tool-duration-ms+ "praxeon.tool.duration_ms"
-  "The call's duration in milliseconds as the actor measured it (the event's :MS).")
+  "The time the means itself took, in milliseconds: the :MS of the call's :TOOL-RESULT event,
+which the actor measures with GET-INTERNAL-REAL-TIME around the means' ACT call (#1383). The
+execute_tool span's own length is longer: it runs from the :TOOL-CALL event to the :TOOL-RESULT
+event, so it also covers the event and storage work around the call, and it is read from a
+different clock (GET-TIME-OF-DAY). So when the call's :TOOL-CALL and :TOOL-RESULT events are both
+recorded, duration_ms lies between 0 and the span's length. It is the only number on the span
+that times the means alone.
+
+One case breaks that bound. A :TOOL-RESULT with no open call, for example one whose :TOOL-CALL
+span a cleanup had already closed, gets a span of its own that starts and ends at the result, so
+its length is 0, and it keeps the event's :MS, which can be larger.")
 (defparameter +usage-estimated-input-tokens+ "praxeon.usage.estimated_input_tokens"
   "praxeon's estimate of the prompt, the one the history budget was enforced against.")
 (defparameter +usage-cancelled+ "praxeon.usage.cancelled"
