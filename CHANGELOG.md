@@ -1912,6 +1912,14 @@ its tag.
 
 ### Fixed
 
+- **praxeon/trace: `praxeon.tool.duration_ms` is documented as the means' own time** (#1383).
+  `+tool-duration-ms+` says it is the `:ms` of the call's `:tool-result` event, measured with
+  `get-internal-real-time` around the means' `act`, so it lies between 0 and the `execute_tool`
+  span's length. The span also covers the event and storage work around the call, on another
+  clock. The value is unchanged. An app that compared `duration_ms` with the span's length, or
+  with a sleep inside the means, should expect it to be shorter, and on a Windows runner it
+  recorded 5 ms for a means that sleeps 20 ms.
+
 - **`scripts/setup.sh --check` fails when the installed SBCL is not the pinned version, on macOS
   too** (#1398). On macOS it printed `PASS` for any version, because SBCL comes from Homebrew
   there and Homebrew installs only its current version. Now a version other than

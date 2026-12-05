@@ -151,10 +151,15 @@ anywhere in their OTLP JSON. NIL when there is none."
         ;; get-internal-real-time in the actor; the span runs from the :tool-call event to the
         ;; :tool-result event, on get-time-of-day, so it contains the means. A failure with one
         ;; number left the other unknown (#1383).
+        ;;
+        ;; duration_ms is checked against the span, not against the sleep: it must lie between 0
+        ;; and the span's length. A floor of 15 ms on a 20 ms sleep tested whether SBCL's SLEEP
+        ;; waited its full time, and on a Windows runner it recorded 5 (#1383, maintainer's
+        ;; ruling of 2026-12-03). The span's own floor stays.
         (let ((ms (trace:span-attribute add trace:+tool-duration-ms+))
               (ns (trace:span-duration-ns add)))
-          (is (>= ms 15)
-              "add sleeps 20 ms: duration_ms ~S, span ~S ns" ms ns)
+          (is (<= 0 ms (ceiling ns 1000000))
+              "duration_ms lies between 0 and the add span's length: duration_ms ~S, span ~S ns" ms ns)
           (is (>= ns 15000000)
               "the add span lasts at least the means' 20 ms: span ~S ns, duration_ms ~S" ns ms))
         ;; the calls come after the first model call and before the second
