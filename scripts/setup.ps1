@@ -200,10 +200,38 @@ function Install-Sbcl {
       "       scripts/versions.env is the pin; a mismatch means the downloaded file is not the pinned one. Nothing was installed.")
   }
   Note "sha256 $got matches $pinKey"
-  Info "installing (msiexec, per-machine -- may prompt for elevation) ..."
-  $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$tmp`"", '/quiet', '/norestart' -Wait -PassThru
+  # The MSI installs per machine, which needs administrator rights. msiexec started with
+  # /quiet from a shell that is not elevated shows no UAC prompt: it fails with 1603 and
+  # installs nothing (#1414). So an elevated shell, which is what a CI runner has, keeps the
+  # silent install, and any other shell starts msiexec with -Verb RunAs, which shows the
+  # prompt. /passive shows a progress bar and needs no clicks besides the prompt.
+  if (Test-Elevated) {
+    Info "installing (msiexec, per-machine) ..."
+    $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$tmp`"", '/quiet', '/norestart' -Wait -PassThru
+  } elseif ($CI) {
+    # Nobody is there to answer a UAC prompt, so the job would wait until it timed out.
+    Die ("installing SBCL needs administrator rights, and this shell does not have them.`n" +
+      "       Run setup from an elevated shell. Nothing was installed.")
+  } else {
+    Info "installing (msiexec, per-machine) -- Windows will ask for administrator rights ..."
+    try {
+      $p = Start-Process msiexec.exe -Verb RunAs -ArgumentList '/i', "`"$tmp`"", '/passive', '/norestart' -Wait -PassThru
+    } catch {
+      # Start-Process throws when the UAC prompt is declined, before msiexec runs.
+      Die ("the administrator prompt was declined, so SBCL was not installed.`n" +
+        "       Run .\scripts\setup.ps1 again and accept the prompt, or run it from a PowerShell" +
+        " started with 'Run as administrator'.")
+    }
+  }
   if ($p.ExitCode -ne 0) { Die "msiexec exited $($p.ExitCode) installing $msi" }
   Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+}
+
+function Test-Elevated {
+  # True when this process holds administrator rights (an elevated token), which is what a
+  # per-machine MSI needs. Under UAC an administrator's ordinary shell is not elevated.
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 function Find-SbclHome {

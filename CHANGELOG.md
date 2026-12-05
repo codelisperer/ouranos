@@ -1912,6 +1912,27 @@ its tag.
 
 ### Fixed
 
+- **On Windows without `sha256sum` on `PATH`, `scripts/build-libuv.lisp`, `build-libgit2.lisp`,
+  `build-mbedtls.lisp` and `build-sqlite.lisp` verify checksums again** (#1414). Their certutil
+  fallback kept the carriage return at the end of certutil's hash line, so every download failed
+  with `sha256 MISMATCH` while printing two identical values, and `scripts/setup.ps1` could not
+  build libuv. A machine that added Git for Windows' `usr\bin` to `PATH` to get past this no
+  longer needs to.
+
+- **`hyperion/hyperion-view/build.ps1` builds the launcher when the checkout path contains a
+  space** (#1414). It passed cl.exe `/Fo:"<dir>\"`, which Windows reads as an escaped quote, and
+  the build failed with C1083, so `bootstrap.lisp` printed `launcher NOT built`. It now names the
+  object file. A checkout that was moved, or built through a `subst` drive, to avoid the space can
+  build from its own path.
+
+- **`scripts/setup.ps1` installs SBCL from a PowerShell that is not running as administrator**
+  (#1414). It ran the per-machine MSI with `msiexec /quiet`, which cannot show a UAC prompt, so
+  from an ordinary shell the install failed with `msiexec exited 1603` and nothing was installed.
+  Setup now checks whether the shell is elevated. An elevated shell keeps the silent install. Any
+  other shell gets the UAC prompt and a progress bar (`/passive`), and a declined prompt stops
+  setup with a message saying how to run it. With `-CI`, a shell that is not elevated stops with
+  that message instead of prompting. Running SBCL's MSI by hand before setup is no longer needed.
+
 - **`scripts/setup.sh --check` fails when the installed SBCL is not the pinned version, on macOS
   too** (#1398). On macOS it printed `PASS` for any version, because SBCL comes from Homebrew
   there and Homebrew installs only its current version. Now a version other than

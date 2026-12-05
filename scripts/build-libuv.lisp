@@ -215,7 +215,10 @@ every Windows build log between the download and the checksum, where it reads li
        (let* ((out (uiop:run-program (list "certutil" "-hashfile" (namestring file) "SHA256")
                                      :output '(:string :stripped t)))
               (lines (uiop:split-string out :separator '(#\Newline))))
-         (string-downcase (remove #\Space (or (second lines) "")))))
+         ;; certutil ends its lines with CR LF, and splitting on LF alone leaves the CR on the
+         ;; hash, so it is removed here with the spaces older Windows put between the bytes.
+         (string-downcase (remove-if (lambda (c) (member c '(#\Space #\Return)))
+                                     (or (second lines) "")))))
       (t (error "No sha256 tool found (looked for sha256sum, shasum, certutil).")))))
 
 ;;; ---------------------------------------------------------------- toolchain
