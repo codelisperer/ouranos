@@ -1,9 +1,9 @@
 # ADR-0001: Ouranos builds and publishes its own SBCL binaries
 
 **Status:** Accepted. Decided by the maintainer on 2026-11-15 (#1251); recorded 2026-11-24.
-Partly carried out: the Linux x86-64 and macOS arm64 builds run in CI (#1253, #1262). The
-Windows build, the first published release and the switch of setup to these builds are still to
-do; #1251 lists them.
+Partly carried out: the Linux x86-64 and macOS arm64 builds run in CI (#1253, #1262), and the
+Windows x86-64 build is added by #1251's Windows leg. The first published release and the switch
+of setup to these builds are still to do; #1251 lists them.
 
 ## Context
 
@@ -50,9 +50,20 @@ SourceForge's.
 5. **Host Lisp.** Any SBCL can compile the first build: the distribution's package on Linux,
    Homebrew's on macOS. The build record states which one was used. Once our own build of a version
    exists, the next build's host can be our previous release.
+   **On Windows, the first build's host is Clozure CL** (the maintainer's ruling on #1251,
+   2026-12-03). Windows has no SBCL package outside SourceForge's MSI, and downloading that MSI on
+   a GitHub runner would route around SourceForge's block, which #1216 ruled out. Clozure CL comes
+   from its own GitHub releases; `sbcl.pin` pins its version, URL and SHA-256, and the Windows leg
+   checks the download before unpacking it. SBCL's own CI builds SBCL with Clozure as the host, on
+   Linux. Clozure is the host for the first Windows release only: every later Windows build is
+   compiled by this repository's previous Windows release.
 6. **Build images.** Linux builds on `ubuntu-24.04` and macOS on `macos-15`, the same images
    `desktop-release.yml` builds on, because a binary needs at least the glibc or macOS of its build
    machine (#766, #763). Each build records the newest glibc symbol or the minimum macOS it needs.
+   Windows builds on `windows-2025` in MSYS2's UCRT64 environment, as SBCL's own Windows CI does.
+   The runtime links the Universal C Runtime, which Windows 10 and later include, and the build
+   fails if it imports any DLL that is neither in the build machine's `System32` directory nor an
+   API set name (`api-ms-win-…`, which Windows maps to a system DLL; the UCRT is imported that way).
 7. **Publishing.** A tag `sbcl-v<version>-ouranos.<n>`, or a dispatch with `publish=true`, creates
    that release and uploads each platform's tarball with a `.sha256` file and a build record. Only
    the publish job can write to the repository, and it cannot run on a pull request. An asset that
