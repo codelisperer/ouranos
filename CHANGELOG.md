@@ -1912,6 +1912,19 @@ its tag.
 
 ### Fixed
 
+- **cons/coalton-repl: `cancel-evaluation` no longer ends the process when it arrives just as
+  an evaluation starts or finishes** (#1411). The cancel interrupts the evaluation's thread,
+  and SBCL can run that interrupt before the thread's own function starts. The interrupt used to
+  signal `evaluation-stopped` unconditionally, and outside the evaluation's handler nothing
+  caught it, so with the debugger disabled SBCL ended the whole process. Measured on macOS arm64:
+  50 of 50 cancels sent the moment the evaluation's thread existed reached no handler, and so
+  did a cancel in 2 of 100 short evaluations while a cancel was sent every millisecond. A cancel now signals only while the
+  handler is in place, and a cancel that arrives earlier is acted on as soon as it is.
+  `eval-input` then returns the `:error` result whose message says the evaluation was cancelled,
+  and the session can evaluate again. The `:time-limit` stop works the same way. An app that
+  called `cancel-evaluation` only after waiting for the evaluation to start, to avoid this, no
+  longer needs to wait.
+
 - **`scripts/setup.sh --check` fails when the installed SBCL is not the pinned version, on macOS
   too** (#1398). On macOS it printed `PASS` for any version, because SBCL comes from Homebrew
   there and Homebrew installs only its current version. Now a version other than

@@ -236,3 +236,43 @@ this passes there with or without the call."
       (when (sb-thread:thread-alive-p thread)
         (repl:cancel-evaluation s)
         (sb-thread:join-thread thread :default nil :timeout 10)))))
+
+(test a-cancel-the-moment-the-evaluation-thread-exists-is-caught
+  "#1411. A cancel sent as soon as the evaluation's thread exists can run in that thread before
+the thread's own function starts, because SBCL's thread start unmasks signals first. Before
+the fix nothing handled it there, and with the debugger disabled the process ended: measured
+on macOS arm64, 50 such cancels out of 50 escaped. For the length of this test the process's
+debugger hook counts an escaped EVALUATION-STOPPED and ends only that thread, so an escape
+fails a check here instead of ending the test process."
+  (let* ((s (repl:make-session "COALTON-REPL-TESTS-EARLY-CANCEL"))
+         (escaped 0)
+         (lock (sb-thread:make-mutex :name "escaped count"))
+         (old-hook sb-ext:*invoke-debugger-hook*)
+         (results '()))
+    (unwind-protect
+         (progn
+           (setf sb-ext:*invoke-debugger-hook*
+                 (lambda (condition hook)
+                   (declare (ignore hook))
+                   (when (typep condition 'repl::evaluation-stopped)
+                     (sb-thread:with-mutex (lock) (incf escaped)))
+                   (sb-thread:abort-thread)))
+           (dotimes (i 10)
+             (let* ((result nil)
+                    (caller (sb-thread:make-thread
+                             (lambda () (setf result (%ev s (%loop-forever))))
+                             :name "early-cancel caller")))
+               (loop until (or (repl::session-worker s)
+                               (not (sb-thread:thread-alive-p caller))))
+               (repl:cancel-evaluation s)
+               (sb-thread:join-thread caller :default nil :timeout 30)
+               (push result results))))
+      (setf sb-ext:*invoke-debugger-hook* old-hook))
+    (is (= 0 escaped) "~D of 10 cancels reached no handler" escaped)
+    (is (= 10 (count-if (lambda (r)
+                          (and r (eq :error (repl:result-kind r))
+                               (search "cancelled" (repl:result-message r))))
+                        results))
+        "every evaluation returned the cancelled result: ~S"
+        (mapcar (lambda (r) (and r (repl:result-message r))) results))
+    (is (string= "42" (repl:result-value (%ev s "(* 6 7)"))) "the session evaluates again")))
