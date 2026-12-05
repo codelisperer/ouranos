@@ -176,6 +176,55 @@ list CALLS names. The definition is put back afterwards."
         (is (eq :error (getf record :kind)))
         (is (search "was not evaluated" html) "~A rendered: ~A" language html)))))
 
+;;; #1413: inspect-repl-entry read the job's result, then its status. A job that finished
+;;; between the two reads gave a status of :DONE with a result of NIL, so :KIND was NIL and an
+;;; ECASE on it failed (seen once on a release-mode leg). The test puts the finish exactly
+;;; there: JOBS:JOB-RESULT is wrapped so that, after it has read the result, it lets the job
+;;; return and waits until the job has ended.
+
+(defun %entry-whose-job-ends-inside-job-result ()
+  "INSPECT-REPL-ENTRY's record for an entry whose job ends during the record's call of
+JOBS:JOB-RESULT, after that call has read the result."
+  (let* ((gate (sb-thread:make-semaphore))
+         (job (jobs:start-job (lambda () (sb-thread:wait-on-semaphore gate) (list :kind :value :value "3"))
+                              :name "a job held open (#1413)"))
+         (entry (make-instance 'ide::repl-entry :number 1 :language :lisp :input "3" :job job))
+         (real (fdefinition 'jobs:job-result)))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'jobs:job-result)
+                 (lambda (j)
+                   (prog1 (funcall real j)
+                     (when (eq j job)
+                       (sb-thread:signal-semaphore gate)
+                       (loop repeat 500 while (jobs:job-running-p j) do (sleep 0.01))))))
+           (values (ide:inspect-repl-entry entry) job))
+      (setf (fdefinition 'jobs:job-result) real)
+      (sb-thread:signal-semaphore gate))))
+
+(test a-repl-entry-read-while-its-job-finishes-has-a-kind
+  (multiple-value-bind (record job) (%entry-whose-job-ends-inside-job-result)
+    (is (not (jobs:job-running-p job)) "the job ended during the read, as the test intends")
+    ;; Read status first, the job is still running at that read, so the record is :RUNNING; it
+    ;; could only be :VALUE if the job had already ended. Anything else, NIL or the :ERROR of
+    ;; the missing-:KIND guard, is the race.
+    (is (member (getf record :kind) '(:running :value))
+        "a record read while the job finished is :RUNNING or the job's own :VALUE: ~S" record)
+    (is (eq :value (getf (ide:inspect-repl-entry (make-instance 'ide::repl-entry :number 1 :language :lisp
+                                                                                 :input "3" :job job))
+                         :kind))
+        "read again after the job ended, the record has the result's kind")))
+
+(test a-finished-entry-whose-result-has-no-kind-is-an-error-with-its-cause
+  "INSPECT-REPL-ENTRY's guard: a :DONE job whose result has no :KIND is shown as an error that
+says so, instead of failing an ECASE later."
+  (let ((job (jobs:start-job (lambda () (list :value "3")) :name "a result with no kind (#1413)")))
+    (loop repeat 500 while (jobs:job-running-p job) do (sleep 0.01))
+    (let ((record (ide:inspect-repl-entry (make-instance 'ide::repl-entry :number 1 :language :lisp
+                                                                          :input "3" :job job))))
+      (is (eq :error (getf record :kind)) "~S" record)
+      (is (search "has no :KIND" (or (getf record :message) "")) "~S" record))))
+
 (test redefining-a-window-from-the-repl-changes-its-next-body
   "The claim of the proof of concept: a DEFUN sent to the REPL window, over the same routes
 the page uses, changes what another window shows, with no restart and no change to the window."

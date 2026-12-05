@@ -186,16 +186,28 @@ Read when an input is sent.")
   "ENTRY as a property list, for the inspector, a REPL and the tests. :KIND is :RUNNING while
 the job runs, then :VALUE, :DEFINITION or :ERROR from the evaluation, or :CANCELLED or
 :TIMED-OUT. :OUTPUT is what the input has printed so far. :JOB is the job's id."
+  ;; The status is read before the result, and the order matters (#1413). The jobs system
+  ;; stores the result and sets the status to :DONE in one step under the job's lock, so once
+  ;; the status reads :DONE the result is there. Read the other way round, a job that finished
+  ;; between the two reads gave a result of NIL with a status of :DONE, so :KIND was NIL and the
+  ;; ECASEs on it in RENDER-REPL-ENTRY and the editor failed.
   (let* ((job (item-job entry))
+         (status (jobs:job-status job))
          (result (jobs:job-result job)))
     (append
      (list :number (repl-entry-number entry) :language (repl-entry-language entry)
            :input (repl-entry-input entry) :job (jobs:job-id job)
            :output (jobs:job-output job))
-     (ecase (jobs:job-status job)
+     (ecase status
        (:running (list :kind :running :value nil :type nil :message nil))
-       (:done (list :kind (getf result :kind) :value (getf result :value)
-                    :type (getf result :type) :message (getf result :message)))
+       (:done (if (getf result :kind)
+                  (list :kind (getf result :kind) :value (getf result :value)
+                        :type (getf result :type) :message (getf result :message))
+                  ;; An entry's job always returns a :KIND, so this is a defect in this file.
+                  ;; It is shown as an error with its cause, not left to fail an ECASE.
+                  (list :kind :error :value nil :type nil
+                        :message (format nil "Internal error: the evaluation finished, but its result has no :KIND (~S)."
+                                         result))))
        (:failed (list :kind :error :value nil :type nil
                       :message (jobs:job-error-text job)))
        (:cancelled (list :kind :cancelled :value nil :type nil
