@@ -119,18 +119,30 @@ instead of reading the build files overstates it fivefold -- a mistake also alre
 (defun sha256-of (file)
   "Hex sha256 of FILE, by whatever the platform provides. Same approach as
 build-libuv.lisp: an external tool rather than a crypto dependency in a --script."
-  (flet ((which (p) (ignore-errors (uiop:run-program (list "sh" "-c" (format nil "command -v ~A" p))
-                                                     :output '(:string :stripped t)
-                                                     :ignore-error-status t)))
+  ;; `where' on Windows and `which' elsewhere, as build-libuv.lisp does, not `sh -c command -v':
+  ;; a stock Windows has no sh, so the old lookup found nothing there even when certutil was
+  ;; present, and build-mbedtls.lisp stopped after its own checksum had passed (#1414).
+  (flet ((which (p)
+           (zerop (nth-value 2 (uiop:run-program (list (if (uiop:os-windows-p) "where" "which") p)
+                                                 :output nil :error-output nil
+                                                 :ignore-error-status t))))
          (first-word (s) (subseq s 0 (or (position #\Space s) (length s)))))
     (cond
-      ((plusp (length (or (which "sha256sum") "")))
+      ((which "sha256sum")
        (first-word (uiop:run-program (list "sha256sum" (namestring file))
                                      :output '(:string :stripped t))))
-      ((plusp (length (or (which "shasum") "")))
+      ((which "shasum")
        (first-word (uiop:run-program (list "shasum" "-a" "256" (namestring file))
                                      :output '(:string :stripped t))))
-      (t (error "No sha256 tool found (looked for sha256sum, shasum).")))))
+      ((and (uiop:os-windows-p) (which "certutil"))
+       ;; certutil prints a banner, the hex on line 2, then a trailer. Its lines end in CR LF,
+       ;; so the CR is removed with the spaces older Windows put between the bytes.
+       (let* ((out (uiop:run-program (list "certutil" "-hashfile" (namestring file) "SHA256")
+                                     :output '(:string :stripped t)))
+              (lines (uiop:split-string out :separator '(#\Newline))))
+         (string-downcase (remove-if (lambda (c) (member c '(#\Space #\Return)))
+                                     (or (second lines) "")))))
+      (t (error "No sha256 tool found (looked for sha256sum, shasum, certutil).")))))
 
 (defun sha256-of-string (text)
   (uiop:with-temporary-file (:pathname p :stream s :direction :output)
