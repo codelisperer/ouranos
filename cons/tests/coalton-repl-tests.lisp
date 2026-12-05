@@ -276,3 +276,46 @@ fails a check here instead of ending the test process."
         "every evaluation returned the cancelled result: ~S"
         (mapcar (lambda (r) (and r (repl:result-message r))) results))
     (is (string= "42" (repl:result-value (%ev s "(* 6 7)"))) "the session evaluates again")))
+
+;;; The finish side of #1411. The interrupt a stop sends runs %STOP-OR-RECORD in the evaluation's
+;;; thread, so calling it directly in this thread is what the interrupt does, at a moment the test
+;;; chooses instead of one the scheduler does. Each case below would have signalled
+;;; EVALUATION-STOPPED with no handler before the fix.
+
+(defun %cancelled-result-p (r)
+  (and (repl:result-p r) (eq :error (repl:result-kind r))
+       (search "cancelled" (repl:result-message r))))
+
+(test a-stop-before-the-handler-is-in-place-is-recorded-and-acted-on
+  (let ((stop (repl::%make-stop))
+        (called nil))
+    (finishes (repl::%stop-or-record stop :cancelled nil))
+    (is (equal '(:cancelled nil) (repl::%stop-request stop)) "recorded, not signalled")
+    (let ((r (repl::%call-stoppably stop "early" (lambda () (setf called t) :never))))
+      (is-true (%cancelled-result-p r) "the recorded stop became the cancelled result: ~S" r)
+      (is-false called "the evaluation did not run after a stop was already requested")
+      (is-false (repl::%stop-armed stop)))))
+
+(test a-stop-after-the-handler-has-returned-is-only-recorded
+  (let ((stop (repl::%make-stop))
+        (done (repl::%make-result :kind :value :input "done" :value "1")))
+    (is (eq done (repl::%call-stoppably stop "done" (lambda () done))))
+    (is-false (repl::%stop-armed stop) "disarmed once the handler has returned")
+    (finishes (repl::%stop-or-record stop :cancelled nil))
+    (finishes (repl::%stop-or-record stop :time-limit 3))
+    (is (equal '(:time-limit 3) (repl::%stop-request stop)) "recorded, not signalled")))
+
+(test repeated-stops-during-and-after-the-unwind-reach-no-debugger
+  "A stop while armed unwinds through %CALL-STOPPABLY's cleanup. More stops in the cleanup,
+which runs with interrupts deferred, and after it, are recorded and signal nothing."
+  (let ((stop (repl::%make-stop)))
+    (let ((r (repl::%call-stoppably
+              stop "unwind"
+              (lambda ()
+                (unwind-protect (repl::%stop-or-record stop :cancelled nil)
+                  ;; The thunk's own cleanup runs during the unwind, inside the handler.
+                  (handler-case (repl::%stop-or-record stop :cancelled nil)
+                    (repl::evaluation-stopped () nil)))))))
+      (is-true (%cancelled-result-p r) "the stop while armed returned the cancelled result: ~S" r))
+    (is-false (repl::%stop-armed stop))
+    (finishes (dotimes (i 3) (repl::%stop-or-record stop :cancelled nil)))))
