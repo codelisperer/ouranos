@@ -1936,8 +1936,8 @@ its tag.
 - **On Windows without `sh` or `sha256sum` on `PATH`, `scripts/build-mbedtls.lisp` gets past
   its source-list check** (#1414). `scripts/mbedtls-sources.lisp` looked for a hash tool
   through `sh -c command -v` and had no certutil fallback, so it stopped with `No sha256 tool
-  found` after the tarball's checksum had passed. It now looks tools up the way
-  `build-libuv.lisp` does and falls back to certutil.
+  found` after the tarball's checksum had passed. On Windows it now looks tools up with
+  `where` and falls back to certutil; elsewhere it still uses `sh -c command -v`.
 
 - **`scripts/setup.sh --check` fails when the installed SBCL is not the pinned version, on macOS
   too** (#1398). On macOS it printed `PASS` for any version, because SBCL comes from Homebrew

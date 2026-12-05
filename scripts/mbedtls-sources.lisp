@@ -119,13 +119,20 @@ instead of reading the build files overstates it fivefold -- a mistake also alre
 (defun sha256-of (file)
   "Hex sha256 of FILE, by whatever the platform provides. Same approach as
 build-libuv.lisp: an external tool rather than a crypto dependency in a --script."
-  ;; `where' on Windows and `which' elsewhere, as build-libuv.lisp does, not `sh -c command -v':
-  ;; a stock Windows has no sh, so the old lookup found nothing there even when certutil was
-  ;; present, and build-mbedtls.lisp stopped after its own checksum had passed (#1414).
+  ;; On Windows the lookup uses `where': a stock Windows has no sh, so `sh -c command -v' found
+  ;; nothing there even when certutil was present, and build-mbedtls.lisp stopped after its own
+  ;; checksum had passed (#1414). Elsewhere it stays `sh -c command -v', because a minimal image
+  ;; can have sh and sha256sum without a separate `which' program.
   (flet ((which (p)
-           (zerop (nth-value 2 (uiop:run-program (list (if (uiop:os-windows-p) "where" "which") p)
-                                                 :output nil :error-output nil
-                                                 :ignore-error-status t))))
+           (if (uiop:os-windows-p)
+               (zerop (nth-value 2 (uiop:run-program (list "where" p)
+                                                     :output nil :error-output nil
+                                                     :ignore-error-status t)))
+               (plusp (length (or (ignore-errors
+                                   (uiop:run-program (list "sh" "-c" (format nil "command -v ~A" p))
+                                                     :output '(:string :stripped t)
+                                                     :ignore-error-status t))
+                                  "")))))
          (first-word (s) (subseq s 0 (or (position #\Space s) (length s)))))
     (cond
       ((which "sha256sum")
