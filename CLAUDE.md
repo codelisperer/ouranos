@@ -26,8 +26,8 @@ A framework never depends on one to its **right** (ASDF errors on cycles). Aux
 systems (e.g. `praxeon/web → hyperion`) may reach right; **core** systems may not.
 Combined apps/examples live in the **highest** framework they need.
 **Satellites sit outside this line** — they depend leftward into it and nothing in the
-line depends on them. `hermes` (integrations) and `hades` attach at `aion`; `klio` (the
-git-backed content engine) attaches at `hyperion`.
+line depends on them. `hermes` (integrations), `hades` and `dokimasia` (browser acceptance
+tests) attach at `aion`; `klio` (the git-backed content engine) attaches at `hyperion`.
 
 ## Build / run — no external build tools
 
@@ -37,7 +37,7 @@ sbcl --dynamic-space-size 4096 --script bootstrap.lisp   # → bin/cons  (identi
 bin/cons build|test|serve|run …                          # from one root spec — INTENDED, in progress
 ```
 
-Today: `scripts/setup.sh` provisions a bare machine (SBCL, Quicklisp, Coalton, libev), then
+Today: `scripts/setup.sh` provisions a bare machine (SBCL, Quicklisp, Coalton, libuv), then
 the seed (`bootstrap.lisp` → `bin/cons`) builds the tree; it also writes an ASDF `(:tree)`
 source-registry drop-in so every REPL finds the tree with no symlinking. Verify the
 provisioning step on an operating system that has none of it with
@@ -56,8 +56,9 @@ Windows, and `bin/cons` (a warm image) drives the tree. **SBCL-exclusive** by de
 ## Parallel work
 
 Use **git worktrees**: `git worktree add ../ouranos-<track> -b work/<track>`, open
-each as its own window/agent on its own branch, merge to `main` when green. The main
-checkout is the integration hub. One repo per worktree branch — no cross-branch edits.
+each as its own window/agent on its own branch, and report it ready on its issue when green.
+The cloud hub, `ouranos-cloud-pm`, merges it to `main` in a train (AGENTS.md, "The hub (PM)
+loop"). One repo per worktree branch — no cross-branch edits.
 
 ## AI / system tasks → GitHub issues
 
