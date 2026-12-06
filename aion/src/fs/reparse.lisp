@@ -47,17 +47,30 @@ This only classifies a number, so it gives the same answer on every operating sy
         ((= (logand tag #xFFFF0FFF) #x9000001A) :cloud)
         (t :other)))
 
+#+win32
+(defun %drive-designator-p (name)
+  "True when NAME is a drive letter and a colon, such as C:, either alone or after the long-path
+prefix \\\\?\\ or the device prefix \\\\.\\. Followed by a separator, each of these names the
+drive's root."
+  (let ((n (length name)))
+    (and (>= n 2)
+         (char= (char name (1- n)) #\:)
+         (alpha-char-p (char name (- n 2)))
+         (or (= n 2)
+             (and (= n 6)
+                  (member (subseq name 0 4) '("\\\\?\\" "\\\\.\\") :test #'string=))))))
+
 (defun %entry-name (path)
   "PATH's native name without a trailing separator, as %NATIVE gives it, except that a root keeps
-its separator. %NATIVE turns / into the empty string, which lstat cannot find, and on Windows
-turns C:\\ into C:, which names drive C's current folder rather than its root (Copilot's review
-of #1165)."
+its separator. %NATIVE turns / into the empty string, which lstat cannot find. On Windows it
+turns C:\\ into C:, which names drive C's current folder rather than its root, and \\\\?\\C:\\
+into \\\\?\\C:, which is not the root either (Copilot's reviews of #1165 and of #1426)."
   (let* ((name (path:native-name path))
          (trimmed (string-right-trim (path:separators) name)))
     (cond ((and (zerop (length trimmed)) (plusp (length name))) (subseq name 0 1))
           #+win32
-          ((and (= (length trimmed) 2) (char= (char trimmed 1) #\:) (> (length name) 2))
-           (subseq name 0 3))
+          ((and (> (length name) (length trimmed)) (%drive-designator-p trimmed))
+           (subseq name 0 (1+ (length trimmed))))
           (t trimmed))))
 
 #+win32

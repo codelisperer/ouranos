@@ -36,9 +36,9 @@
       (%cleanup base))))
 
 (test a-root-is-asked-about-as-the-root
-  "/ and, on Windows, a drive root such as C:\\ keep their separator. Without it / became the
-empty name, which lstat cannot find, and C:\\ became C:, drive C's current folder (Copilot's
-review of #1165)."
+  "/ and, on Windows, a drive root such as C:\\ or \\\\?\\C:\\ keep their separator. Without it /
+became the empty name, which lstat cannot find, and C:\\ became C:, drive C's current folder
+(Copilot's reviews of #1165 and of #1426)."
   #+win32
   (let* ((drive (or (uiop:getenv "SystemDrive") "C:"))
          (root (concatenate 'string drive "\\")))
@@ -46,7 +46,16 @@ review of #1165)."
     (is (string= (concatenate 'string drive "/") (fs::%entry-name (concatenate 'string drive "/"))))
     (is (string= drive (fs::%entry-name drive)) "~S, the current folder, stays as it is" drive)
     (is (null (fs:reparse-kind root)))
-    (is (null (fs:reparse-tag root))))
+    (is (null (fs:reparse-tag root)))
+    ;; The same root behind the long-path prefix, \\?\C:\ (Copilot's review of #1426).
+    (let* ((long-drive (concatenate 'string "\\\\?\\" drive))
+           (long-root (concatenate 'string long-drive "\\")))
+      (is (string= long-root (fs::%entry-name long-root))
+          "~S gives ~S" long-root (fs::%entry-name long-root))
+      (is (string= long-drive (fs::%entry-name long-drive))
+          "~S without its separator stays as it is" long-drive)
+      (is (null (fs:reparse-kind long-root)))
+      (is (null (fs:reparse-tag long-root)))))
   #-win32
   (progn
     (is (string= "/" (fs::%entry-name "/")))
