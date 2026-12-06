@@ -8,29 +8,20 @@
 
 ;;; --- Hunchentoot without SSL, on every platform (#249, #115, #337) ----------------------
 ;;;
-;;; Hunchentoot is built without its SSL support, so it does not load cl+ssl and OpenSSL. A
-;;; desktop bundle that loaded OpenSSL at build time reopens it by path at startup, and quits
-;;; before `main' on any machine without that copy: on Windows, which ships no OpenSSL (#249),
-;;; and on a Mac without Homebrew, measured on #332. Nothing in this tree serves HTTPS through
-;;; Hunchentoot -- no SSL acceptor and no certificate options anywhere (#337) -- and TLS
-;;; belongs in front of the app (#125), so only that unused half is dropped. HTTPS requests
-;;; the application makes are unaffected by this: they go through aion/http-client, which on
-;;; macOS and Linux still loads cl+ssl itself when an app uses it.
-;;;
-;;; This was Windows-only until #337, so every macOS and Linux app carried OpenSSL through
-;;; Hunchentoot. An app that does want Hunchentoot's SSL acceptor removes the feature before
-;;; hunchentoot.asd is read.
-;;;
-;;; WHY HERE. `:hunchentoot-no-ssl' has to be on *FEATURES* before hunchentoot.asd is read,
-;;; because that file decides at read time whether Hunchentoot depends on cl+ssl, and its
-;;; sources test the feature with reader conditionals. ASDF reads this file before it resolves
-;;; the :DEPENDS-ON of any system defined below, and resolving `clack-handler-hunchentoot' is
-;;; what reads hunchentoot.asd. So the tree, the gate (every child image loads systems through
-;;; ASDF) and the desktop build (which loads the app's system) all see the feature. The same
-;;; form is at the top of hyperion/hyperion.asd, the other file whose systems depend on
-;;; clack-handler-hunchentoot. An application outside the tree that depends on
-;;; clack-handler-hunchentoot must list "hyperion" before it, or push the feature itself.
+;;; No praxeon system depends on Hunchentoot any more (#373). An app may still add
+;;; clack-handler-hunchentoot to its own :depends-on, and this form makes that Hunchentoot one
+;;; built without its SSL support, so it does not load cl+ssl and OpenSSL: a desktop bundle
+;;; that loaded OpenSSL at build time quits before `main' on a machine without that copy (#249,
+;;; #332). The full explanation is at the top of hyperion/hyperion.asd, which pushes the same
+;;; feature. It is repeated here for an app whose first dependency is a praxeon system, because
+;;; the feature has to be on *FEATURES* before hunchentoot.asd is read, and ASDF reads this file
+;;; first in that case.
 (pushnew :hunchentoot-no-ssl *features*)
+
+;;; dexador without cl+ssl on macOS (#905): see the same form at the top of aion/aion.asd. It is
+;;; repeated here because this file names dexador, and ASDF may resolve that dependency before it
+;;; reads aion.asd.
+#+os-macosx (pushnew :dexador-no-ssl *features*)
 
 (defsystem "praxeon"
   :description "A praxeological framework for agentic AI in Common Lisp + Coalton."
@@ -42,6 +33,7 @@
                "aion/interceptor"  ; the typed pipeline a turn is threaded through (pre-publication issue 130)
                "aion/boundary"     ; RUN-TURN-THROUGH checks its CHAIN before it enters Coalton (#110)
                "aion/http-client"  ; the shared outbound client (pre-publication issue 202)
+               "aion/retry"        ; *RETRY* and PROVIDER-REQUEST-FAILED's TRANSIENCE (#79)
                "aion/random"       ; a held turn's id (#531)
                "coalton"
                "alexandria"
@@ -199,7 +191,8 @@
   :description "Clean-room probe: praxeon retrieval on the SQLite a desktop bundle carries (#899)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("praxeon" "praxeon/retrieval" "mnemosyne")
+  ;; aion/http-client for the optional --https request (#905); praxeon already loads it.
+  :depends-on ("praxeon" "praxeon/retrieval" "mnemosyne" "aion/http-client")
   :components ((:module "examples/sqlite-probe"
                 :components ((:file "app")))))
 
@@ -212,7 +205,8 @@
   ;; aion/windows on Windows only, for the job object each local server runs in (#599).
   :depends-on ("praxeon" "aion/http-client" "aion/log" "aion/oauth" "com.inuoe.jzon" "cl-base64"
                (:feature :win32 "aion/windows")
-               "aion/dynamic")   ; unblock-interrupts, first in each thread it starts (#541)
+               "aion/dynamic"    ; unblock-interrupts, first in each thread it starts (#541)
+               "aion/retry")     ; a failed task poll's backoff is RETRY-DELAY's (#79)
   :serial t
   :components ((:module "src/mcp"
                 :serial t
@@ -243,6 +237,79 @@
                (:static-file "tests/mcp-stdio-server.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/mcp/tests :run-tests)))
 
+;;; OpenTelemetry spans for every turn, model call and tool call (#1225). Opt-in: an app loads
+;;; it and wraps its turns in WITH-TRACING. It reads the event stream praxeon already emits, and
+;;; sends to a collector through aion/http-client, so it adds no dependency to praxeon's core.
+(defsystem "praxeon/trace"
+  :description "OpenTelemetry spans built from praxeon's event stream, exported in memory or over OTLP/HTTP JSON (#1225)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.1.0"
+  :depends-on ("praxeon"
+               "aion/log"          ; an export failure is logged with a count, never a payload
+               "aion/random"       ; trace and span ids, from the OS generator
+               "aion/dynamic"      ; unblock-interrupts, first in the exporter's thread (#541)
+               "aion/http-client"  ; the POST to the collector, on dexador (pre-publication issue 202)
+               "com.inuoe.jzon"    ; the OTLP JSON encoding
+               "quri"              ; percent-decoding OTEL_EXPORTER_OTLP_HEADERS' values
+               "bordeaux-threads") ; the exporter's thread, lock and condition variable
+  :serial t
+  :components ((:module "src/trace"
+                :serial t
+                :components ((:file "packages")
+                             (:file "attributes")  ; every attribute name, in one place
+                             (:file "tracer")      ; events -> spans
+                             (:file "export"))))   ; in memory, and OTLP/HTTP JSON
+  :in-order-to ((test-op (test-op "praxeon/trace/tests"))))
+
+(defsystem "praxeon/trace/tests"
+  :description "praxeon/trace: span trees from stub-provider turns, content withheld by default, and OTLP export to a stub collector on 127.0.0.1 (#1225)."
+  :depends-on ("praxeon/trace" "praxeon" "aion/log" "aion/test-http" "com.inuoe.jzon"
+               "bordeaux-threads" "fiveam")
+  :components ((:module "tests" :components ((:file "trace-tests"))))
+  :perform (test-op (o c) (symbol-call :praxeon/trace/tests '#:run-tests)))
+;;; Evals (#1224): run agents against fixed cases, grade the runs, compare with a baseline and
+;;; decide whether a build passes. Opt-in, outside core. The grade type and the aggregation are
+;;; Coalton (src/eval/core.lisp); running agents and calling the judge are the CL shell.
+(defsystem "praxeon/eval"
+  :description "Run agents against fixed cases, grade them, and fail a build when results get worse (#1224)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon"
+               "coalton"           ; core.lisp is Coalton
+               "aion/boundary"     ; the case counts are checked before they enter core.lisp (#110)
+               "aion/sexp"         ; a dataset file is read as plain data (#972)
+               "com.inuoe.jzon"    ; the report is JSON
+               "cl-ppcre")         ; the regular-expression grader; dexador already loads it
+  :serial t
+  :components ((:module "src/eval"
+                :serial t
+                :components ((:file "packages")
+                             (:file "core")
+                             (:file "eval")
+                             (:file "report"))))
+  :in-order-to ((test-op (test-op "praxeon/eval/tests"))))
+
+;;; The example agent and dataset for praxeon/eval (#1224).
+(defsystem "praxeon/examples/eval"
+  :description "An order-support agent and a dataset that grades it with praxeon/eval (#1224)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon" "praxeon/eval")
+  :components ((:module "examples/eval"
+                :components ((:file "support")
+                             (:static-file "support.sexp")))))
+
+(defsystem "praxeon/eval/tests"
+  :description "praxeon/eval with stub providers for the agent and the judge, so no network (#1224)."
+  :depends-on ("praxeon/eval" "praxeon/examples/eval" "praxeon" "aion/boundary"
+               "aion/sexp"         ; a dataset with code in it is refused with UNSAFE-DATA
+               "com.inuoe.jzon" "fiveam")
+  :components ((:module "tests" :components ((:file "eval-tests"))))
+  :perform (test-op (o c)
+             (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :eval :praxeon/eval/tests))))
+
 (defsystem "praxeon/web-search"
   :description "A web-search Means (Tavily-backed) for Praxeon agents."
   :author "Bob <eternal.recursion@proton.me>"
@@ -272,7 +339,8 @@
   :license "MIT"
   :depends-on ("praxeon" "aion/http-client" "aion/log" "com.inuoe.jzon"
                "cl-base64"            ; the provider sends each image as base64
-               "aion/random")         ; the multipart boundary of an edit, from the OS generator
+               "aion/random"          ; the multipart boundary of an edit, from the OS generator
+               "aion/retry")          ; IMAGE-REQUEST-FAILED's TRANSIENCE and RETRY-AFTER (#79)
   :serial t
   :components ((:file "src/image")
                (:file "src/image-google")))  ; Google's Gemini API as a second provider (#758)
@@ -304,6 +372,81 @@
                 :serial t
                 :components ((:file "chat-rbt")))))
 
+;;; The Ouranos IDE proof of concept (#1218): a desktop of windows in one image, with a
+;;; Coalton REPL, a clock, a chart from SQLite, an agent and an inspector. It is in praxeon
+;;; because it needs praxeon, the rightmost framework it uses. It is an application, so it
+;;; declares its HTTP server: hyperion/server-uv, hyperion's own, which needs libuv built once
+;;; with scripts/build-libuv.lisp. START gives it a pool of handler threads, because each open
+;;; page holds one for its GET /events stream.
+(defsystem "praxeon/examples/ouranos-ide"
+  :description "Example: the Ouranos IDE proof of concept, a desktop of live windows in one SBCL image (#1218)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon" "praxeon/chat-ui"          ; the agent and its chat bubbles
+               "hyperion" "hyperion/desktop-ui"     ; the server and the window desktop
+               "hyperion/desktop"                   ; run-app, for the native window
+               "cons/coalton-repl"                  ; the Coalton REPL engine
+               "mnemosyne"                          ; the chart's SQLite query
+               "praxeon/examples/ouranos-ide/runtime" ; the editor's Coalton runtime client
+               "hyperion/server-uv"                 ; the HTTP server START uses
+               "aion/fs"                            ; LINK-P, for a project's paths on Windows (#1228)
+               "spinneret"
+               ;; rename(2) and mkdir for a project's files (#1228)
+               (:feature :unix (:require "sb-posix")))
+  ;; editor/ holds the editor window's script bundle, which editor/build.sh builds once with
+  ;; npm and esbuild and which is committed, so loading or running this needs no Node.
+  :components ((:module "examples/ouranos-ide"
+                :serial t
+                :components ((:file "project")      ; a project folder's files (#1228)
+                             (:file "ide")
+                             (:file "editor")
+                             (:file "files")        ; the files window and the editor's tabs
+                             (:static-file "editor/ouranos-editor.min.js")
+                             (:static-file "editor/ouranos-editor.min.js.sha256"))))
+  :in-order-to ((test-op (test-op "praxeon/examples/ouranos-ide/tests"))))
+
+(defsystem "praxeon/examples/ouranos-ide/tests"
+  :description "The Ouranos IDE example's windows, driven through its routes and over HTTP on 127.0.0.1."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/examples/ouranos-ide" "praxeon" "hyperion" "hyperion/desktop-ui"
+               "hyperion/test-ports" "cons/coalton-repl" "mnemosyne" "dexador" "quri" "fiveam"
+               "praxeon/examples/ouranos-ide/runtime" ; the editor tests stop its runtime
+               "ironclad"                     ; the SHA-256 of the committed editor bundle
+               "hyperion/assets"              ; the browser test's page loads the vendored htmx
+               "hyperion/assets/tests"        ; its headless browser helpers
+               "aion/cdp"                     ; FIND-BROWSER names the browser the test runs (#1028)
+               "hyperion/server-uv"           ; the server the tests start
+               "spinneret"                    ; it escapes what its server sends back
+               "aion/fs"                      ; temporary folders and links for the project tests
+               (:require "sb-bsd-sockets"))   ; the test that reads GET /events over a socket
+  :components ((:module "examples/ouranos-ide"
+                :components ((:file "tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/examples/ouranos-ide/tests :run-tests)))
+
+;;; A spike for the IDE's code editor (#1218): a client for Coalton's `mine/runtime` server
+;;; running in a child SBCL. The child loads `mine/runtime`; this image does not, so the
+;;; system depends on nothing but SBCL's sockets. child.lisp is what the child loads, and it
+;;; is a static file because this image must not compile it.
+(defsystem "praxeon/examples/ouranos-ide/runtime"
+  :description "Spike: a client for Coalton's mine/runtime evaluation server in a child SBCL (#1218)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ((:require "sb-bsd-sockets"))
+  :components ((:module "examples/ouranos-ide/runtime"
+                :components ((:file "client")
+                             (:static-file "child.lisp"))))
+  :in-order-to ((test-op (test-op "praxeon/examples/ouranos-ide/runtime/tests"))))
+
+(defsystem "praxeon/examples/ouranos-ide/runtime/tests"
+  :description "The runtime client against a real child SBCL: diagnostics, completion, types, interrupt, stop."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/examples/ouranos-ide/runtime" "fiveam")
+  :components ((:module "examples/ouranos-ide/runtime"
+                :components ((:file "tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/examples/ouranos-ide/runtime/tests :run-tests)))
+
 (defsystem "praxeon/elise"
   :description "Elise: a reflective, psychologically-informed conversational actor."
   :author "Bob <eternal.recursion@proton.me>"
@@ -316,10 +459,10 @@
                "praxeon/translate"          ; lets Elise converse in the user's locale
                ;; THE APP declares its HTTP backend, not the framework (pre-publication issue 139/pre-publication issue 218). Elise
                ;; is a real deployable with `bin/elise --server', so it is the layer where
-               ;; this choice belongs. Hunchentoot rather than Woo because a supervisor
-               ;; must be able to stop it: Woo does not answer SIGTERM (measured -- see
-               ;; praxeon/web above and hyperion/docs/signals-and-shutdown.md).
-               "clack-handler-hunchentoot")
+               ;; this choice belongs. The native server, which answers SIGTERM (#373; it was
+               ;; Hunchentoot before). Not Woo, which does not answer SIGTERM (measured -- see
+               ;; praxeon/web below and hyperion/docs/signals-and-shutdown.md).
+               "hyperion/server-uv")
   :serial t
   :components ((:module "examples/elise"
                 :serial t
@@ -333,9 +476,11 @@
                "aion/signature"       ; the #67 tests mint grant tokens
                "praxeon/web-page" "aion/test-http"  ; the #757 tests serve pages from 127.0.0.1
                "aion/http-client"     ; the #719 tests build an http-error to stand for a refused connection
+               "aion/retry"           ; the #79 tests set a retry policy and record its waits
                "quri"                 ; the #1034 tests read a provider's request URL as the request does
                "fiveam"
                "aion/test-threads"    ; the #531 tests continue a held turn on another thread
+               "aion/dynamic"         ; the #1172 test starts a thread through INHERITING
                ;; The #678 tests answer the meta impl from a server on 127.0.0.1. An SBCL
                ;; contrib, declared because it otherwise arrives only through usocket.
                (:require "sb-bsd-sockets"))
@@ -355,16 +500,36 @@
                              ;; #827: untrusted content in a turn, using the stub reader pattern
                              (:file "reader-guard-tests")
                              ;; #984: streaming a completion from stub servers, and cancelling it
-                             (:file "stream-tests"))))
+                             (:file "stream-tests")
+                             ;; #1293: a provider set to stay local, after stream-tests
+                             (:file "stay-local-tests")
+                             ;; #1172: vendor-specific request fields, after stream-tests,
+                             ;; whose stub servers it uses
+                             (:file "extra-body-tests")
+                             ;; #1368: a tool call's extra_content, after stream-tests, whose
+                             ;; stub-server helpers it uses
+                             (:file "extra-content-tests")
+                             ;; #1373: openai-compatible's :reasoning-effort, after stream-tests,
+                             ;; whose stub server and replies it uses
+                             (:file "reasoning-effort-tests")
+                             ;; #1370: structured output on Anthropic models that refuse a
+                             ;; forced tool choice, after stream-tests, whose stub server it uses
+                             (:file "anthropic-structured-tests")
+                             ;; #1373: OpenAI's Responses API, after stream-tests and
+                             ;; praxeon-tests, whose stub server and fixtures it uses
+                             (:file "responses-tests")
+                             ;; #1171: where an Ollama model runs
+                             (:file "ollama-location-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
 ;;; praxeon/web's OWN suite, and the reason it is a separate system rather than another file
-;;; in praxeon/tests: driving a real server needs a real Clack handler, and which handler is
-;;; the APPLICATION's choice -- praxeon/web must keep declaring none (pre-publication issue 139/ADR-0011, pre-publication issue 218).
-;;; A test system is an application for that purpose, so this one declares hunchentoot (the
-;;; backend that answers SIGTERM, as praxeon/elise does) and the core suite stays free of an
-;;; HTTP server it has no use for.
+;;; in praxeon/tests: driving a real server needs a real backend, and which backend is the
+;;; APPLICATION's choice -- praxeon/web must keep declaring none (pre-publication issue 139/ADR-0011, pre-publication issue 218).
+;;; A test system is an application for that purpose, so this one declares hyperion/server-uv,
+;;; the native server, as praxeon/elise does (#373; both declared Hunchentoot before), and the
+;;; core suite stays free of an HTTP server it has no use for. It needs a built libuv, so it
+;;; runs in verify-tree's uv axis.
 ;;;
 ;;; IT EXISTS BECAUSE praxeon/web EXPORTED A SURFACE AND NOTHING LOADED IT (pre-publication issue 151). The two
 ;;; existing tests that mention it read its .asd rather than loading the system, so they pass
@@ -375,12 +540,16 @@
   :depends-on ("praxeon/web" "praxeon" "hyperion"   ; web-tests.lisp calls actor: and server:
                "praxeon/chat-ui" "hyperion/assets"  ; the bubble and embed tests (#67)
                "hyperion/assets/tests" "hyperion/test-ports"  ; the embed test's headless browser
-               "clack-handler-hunchentoot" "fiveam" "aion/test-threads" "aion/log"
-               "aion/signature" "com.inuoe.jzon")  ; the #67 tests mint grants and read JSON
+               "aion/cdp"                    ; FIND-BROWSER names that browser (#1028)
+               "hyperion/server-uv" "fiveam" "aion/test-threads" "aion/log"
+               "aion/signature" "com.inuoe.jzon"  ; the #67 tests mint grants and read JSON
+               "aion/test-http" "aion/http-client")  ; the #1339 tests: a stub provider, a request
   :serial t
   :components ((:module "tests"
                 :serial t
-                :components ((:file "web-tests"))))
+                :components ((:file "web-tests")
+                             (:file "web-stream-tests")
+                             (:file "web-service-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run!
                                (uiop:find-symbol* :praxeon-web :praxeon/web/tests))))
@@ -395,7 +564,7 @@
                "spinneret" "parenscript")
   :components ((:file "src/chat-ui")))
 
-;;; A Clack-based web + REST surface for Praxeon agents (HTMX UI). The server backend is
+;;; A web + REST surface for Praxeon agents (HTMX UI). The server backend is
 ;;; the APPLICATION's choice and is declared by the application -- this system deliberately
 ;;; declares none (pre-publication issue 139/ADR-0011, applied here by pre-publication issue 218). See the :depends-on comment below.
 (defsystem "praxeon/web"
@@ -409,10 +578,9 @@
                "praxeon/chat-ui"             ; the page's parts, shared with the embed panel
                "spinneret" "com.inuoe.jzon"  ; still used directly by the chat UI
                "parenscript"                 ; the page's stream client (#67)
-               ;; The HTTP backend is the APP's choice, not hyperion's (pre-publication issue 139) -- and it is
-               ;; declared as the CLACK HANDLER system, not the bare server, because that
-               ;; is what `clackup` resolves :woo / :hunchentoot through. Depending on the
-               ;; raw server (as this did) left Clack to lazy-load the handler at runtime.
+               ;; The HTTP backend is the APP's choice, not hyperion's (pre-publication issue 139): the
+               ;; native hyperion/server-uv, or a Clack handler system the app adds itself
+               ;; (hyperion/docs/user-guide.md, "Choosing a server").
                ;; NO HTTP BACKEND HERE, deliberately -- the same decision hyperion took
                ;; at pre-publication issue 139 / ADR-0011, which this system was simply missed by. See the long
                ;; comment in hyperion.asd: a FRAMEWORK does not get to choose the

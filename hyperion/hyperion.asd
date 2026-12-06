@@ -7,29 +7,33 @@
 
 ;;; --- Hunchentoot without SSL, on every platform (#249, #115, #337) ----------------------
 ;;;
+;;; No system in this tree depends on Hunchentoot any more (#373): the tree's suites and
+;;; examples serve on hyperion/server-uv. An APP may still add clack-handler-hunchentoot to
+;;; its own :depends-on and select it (hyperion/docs/user-guide.md, "Choosing a server"), and
+;;; this form decides how that Hunchentoot is built.
+;;;
 ;;; Hunchentoot is built without its SSL support, so it does not load cl+ssl and OpenSSL. A
 ;;; desktop bundle that loaded OpenSSL at build time reopens it by path at startup, and quits
 ;;; before `main' on any machine without that copy: on Windows, which ships no OpenSSL (#249),
-;;; and on a Mac without Homebrew, measured on #332. Nothing in this tree serves HTTPS through
-;;; Hunchentoot -- no SSL acceptor and no certificate options anywhere (#337) -- and TLS
-;;; belongs in front of the app (#125), so only that unused half is dropped. HTTPS requests
-;;; the application makes are unaffected by this: they go through aion/http-client, which on
-;;; macOS and Linux still loads cl+ssl itself when an app uses it.
-;;;
-;;; This was Windows-only until #337, so every macOS and Linux app carried OpenSSL through
-;;; Hunchentoot. An app that does want Hunchentoot's SSL acceptor removes the feature before
-;;; hunchentoot.asd is read.
+;;; and on a Mac without Homebrew, measured on #332. TLS belongs in front of the app (#125), so
+;;; only that unused half is dropped. HTTPS requests the application makes are unaffected by
+;;; this: they go through aion/http-client, which on macOS and Linux still loads cl+ssl itself
+;;; when an app uses it. An app that does want Hunchentoot's SSL acceptor removes the feature
+;;; before hunchentoot.asd is read.
 ;;;
 ;;; WHY HERE. `:hunchentoot-no-ssl' has to be on *FEATURES* before hunchentoot.asd is read,
 ;;; because that file decides at read time whether Hunchentoot depends on cl+ssl, and its
-;;; sources test the feature with reader conditionals. ASDF reads this file before it resolves
-;;; the :DEPENDS-ON of any system defined below, and resolving `clack-handler-hunchentoot' is
-;;; what reads hunchentoot.asd. So the tree, the gate (every child image loads systems through
-;;; ASDF) and the desktop build (which loads the app's system) all see the feature. The same
-;;; form is at the top of praxeon/praxeon.asd, the other file whose systems depend on
-;;; clack-handler-hunchentoot. An application outside the tree that depends on
-;;; clack-handler-hunchentoot must list "hyperion" before it, or push the feature itself.
+;;; sources test the feature with reader conditionals. ASDF reads this file when it first
+;;; resolves "hyperion", so an app that lists "hyperion" (or a system that depends on it)
+;;; before clack-handler-hunchentoot in its :depends-on gets the feature. An app that lists
+;;; the handler first pushes the feature itself. The same form is at the top of
+;;; praxeon/praxeon.asd, for an app whose first dependency is a praxeon system.
 (pushnew :hunchentoot-no-ssl *features*)
+
+;;; dexador without cl+ssl on macOS (#905): see the same form at the top of aion/aion.asd. It is
+;;; repeated here because this file names dexador, and ASDF may resolve that dependency before it
+;;; reads aion.asd.
+#+os-macosx (pushnew :dexador-no-ssl *features*)
 
 (defsystem "hyperion"
   :description "A full-stack, HTMX-first web framework for Common Lisp (Coalton core)."
@@ -66,18 +70,18 @@
   ;; "libev.so.4"`. ADR-0011 decided against that a week before pre-publication issue 139 and was never
   ;; implemented at this level.
   ;;
-  ;; The fix is not to swap in a different permanent third-party server. A framework does
-  ;; not get to choose the application's HTTP server, so the APP declares the backend it
-  ;; wants -- exactly like every other opt-in capability in this tree -- and
-  ;; hyperion/server:default-server picks from what the image actually loaded. When the
-  ;; native libuv server lands (pre-publication issue 117) it arrives as one more choice rather than as surgery
-  ;; on this file.
+  ;; A framework does not get to choose the application's HTTP server, so the APP declares
+  ;; the backend it wants, and hyperion/server:default-server picks from what the image
+  ;; actually loaded. The native server, hyperion/server-uv, is the default and the one the
+  ;; tree's own suites and examples use (#710, #373). Core still does not depend on it,
+  ;; because it needs a built libuv and core must load without a C toolchain.
   ;;
-  ;; Apps: depend on the CLACK HANDLER system, not the bare server. `clackup` resolves
-  ;; :woo / :hunchentoot through clack.handler.<name>, which lives in the handler system
-  ;; (each pulls its server transitively); depending on the raw server leaves Clack to
-  ;; lazy-load the handler at runtime, which fails with "... is unknown handler" wherever
-  ;; that system was never fetched.
+  ;; An app that wants Woo or Hunchentoot instead adds the CLACK HANDLER system to its own
+  ;; :depends-on (clack-handler-woo, clack-handler-hunchentoot), not the bare server:
+  ;; `clackup` resolves :woo / :hunchentoot through clack.handler.<name>, which lives in the
+  ;; handler system, and depending on the raw server leaves Clack to lazy-load the handler
+  ;; at runtime, which fails with "... is unknown handler" wherever that system was never
+  ;; fetched. hyperion/docs/user-guide.md, "Choosing a server", says how to select it.
   :serial t
   :components ((:module "src"
                 :serial t
@@ -109,6 +113,7 @@
                              (:file "page-meta") ; Open Graph + Twitter-card tags (#821); after i18n
                              (:file "consent")  ; cookie/tracking consent (GDPR/ePrivacy)
                              (:file "notice")   ; in-page notices; htmx error responses shown (#980)
+                             (:file "unsaved")  ; the unsaved-changes guard for autosave forms; uses notice's region (#982)
                              (:file "appearance") ; theme, contrast and look, and the --hy-* tokens (#981)
                              (:file "static")   ; static asset serving
                              (:file "markdown") ; Markdown -> HTML (safe by default)
@@ -182,34 +187,6 @@
 ;;; Native: needs a built vendor/libuv (scripts/build-libuv.lisp), so it is opt-in and sits
 ;;; in verify-tree's +UV-SYSTEMS+ rather than +SYSTEMS+ -- see the commentary there.
 
-;;; Hyperion served by Woo (#372). Hyperion declares no HTTP backend (pre-publication issue 139), so no
-;;; suite in the tree ran a real Woo server, and a 429 that Woo could not write reached every
-;;; client as an empty 500 without a test noticing. This system exists for its suite,
-;;; hyperion/woo/tests, which serves real requests through Woo; it loads Woo's Clack handler
-;;; beside hyperion and has nothing of its own. It is not for an app: an app that wants Woo
-;;; declares clack-handler-woo itself, and ADR-0020 (#377) plans to remove Woo from every
-;;; :depends-on in the tree, this one included. Woo binds libev when it loads and does not run on Windows, so the
-;;; system is registered in scripts/platform-packages.lisp, owned by Linux, rather than in
-;;; verify-tree's host-neutral lists.
-(defsystem "hyperion/woo"
-  :description "Woo's Clack handler beside hyperion, for hyperion/woo/tests only (Unix only); an app declares clack-handler-woo itself."
-  :author "Bob <eternal.recursion@proton.me>"
-  :license "MIT"
-  ;; Guarded on :OS-WINDOWS, as scripts/install-deps.lisp explains: Woo cannot load there, and
-  ;; the Windows CI leg installs only the dependencies that apply to it.
-  :depends-on ("hyperion" (:feature (:not :os-windows) "clack-handler-woo"))
-  :in-order-to ((test-op (test-op "hyperion/woo/tests"))))
-
-(defsystem "hyperion/woo/tests"
-  :description "Responses served through a real Woo server, read back over a TCP socket (#372)."
-  :author "Bob <eternal.recursion@proton.me>"
-  :license "MIT"
-  :depends-on ("hyperion/woo" "hyperion" "hyperion/http1" "hyperion/test-ports" "fiveam"
-               (:require "sb-bsd-sockets"))
-  :components ((:module "tests"
-                :components ((:file "woo-tests"))))
-  :perform (test-op (o c) (symbol-call :hyperion/woo/tests '#:run-tests)))
-
 (defsystem "hyperion/server-uv"
   :description "A native HTTP/1.1 server for Ring handlers, on aion/uv (no Clack)."
   :author "Bob <eternal.recursion@proton.me>"
@@ -222,12 +199,36 @@
   :components ((:file "src/server-uv"))
   :in-order-to ((test-op (test-op "hyperion/server-uv/tests"))))
 
+;;; WebSockets on server-uv (#376): the frames are parsed by aion/websocket, the connection
+;;; is server-uv's after a 101. A system of its own so server-uv does not depend on the
+;;; WebSocket code, and an application that does not use WebSockets does not load it.
+(defsystem "hyperion/server-uv/websocket"
+  :description "WebSockets (RFC 6455) on hyperion/server-uv (#376)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion/server-uv" "aion/websocket" "aion/log")
+  :serial t
+  :components ((:file "src/server-uv-websocket"))
+  :in-order-to ((test-op (test-op "hyperion/server-uv/websocket/tests"))))
+
+(defsystem "hyperion/server-uv/websocket/tests"
+  :description "WebSockets on server-uv over real sockets, with a minimal client written in the suite (#376)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion/server-uv/websocket" "hyperion/server-uv" "aion/websocket"
+               "hyperion/test-ports" "aion/pool" "fiveam" (:require "sb-bsd-sockets"))
+  :serial t
+  :components ((:module "tests/websocket"
+                :components ((:file "server-uv-websocket-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :hyperion/server-uv/websocket/tests :run-tests)))
+
 (defsystem "hyperion/clack-handler-uv"
   :description "A Clack handler for hyperion/server-uv: (clack:clackup app :server :uv) (#373, ADR-0020)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("hyperion/server-uv" "bordeaux-threads"
-               "aion/dynamic") ; the delayed-response thread inherits the request's bindings (#158)
+               "aion/dynamic" ; the delayed-response thread inherits the request's bindings (#158)
+               "clack-socket") ; the protocol the :CLACK.IO socket implements, for websocket-driver (#376)
   :serial t
   :components ((:file "src/clack-handler-uv"))
   :in-order-to ((test-op (test-op "hyperion/clack-handler-uv/tests"))))
@@ -241,9 +242,14 @@
   ;; those three were already in the tree. aion/uv for uv-error, which tells a taken port
   ;; from other listen failures (#519).
   :depends-on ("hyperion/clack-handler-uv" "hyperion/server-uv" "aion/uv" "clack" "dexador"
-               "usocket" "fiveam")
+               "usocket" "fiveam"
+               ;; websocket-driver's server, run on :uv through the :CLACK.IO socket, and the
+               ;; minimal WebSocket client of server-uv's WebSocket suite (#376). Test-only:
+               ;; no system an app loads depends on websocket-driver.
+               "websocket-driver-server" "hyperion/server-uv/websocket/tests")
   :serial t
-  :components ((:file "tests/clack-handler-uv-tests"))
+  :components ((:file "tests/clack-handler-uv-tests")
+               (:file "tests/clack-handler-uv-websocket-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/clack-handler-uv/tests :run-tests)))
 
 (defsystem "hyperion/server-uv/tests"
@@ -314,8 +320,36 @@
   :components ((:file "tests/calendar-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/calendar/tests :run-tests)))
 
+;;; A desktop of floating windows on one page: the proof of concept for #1218. Coalton holds
+;;; a window's state and the events that change it; the CL shell holds the windows, serves
+;;; them and describes them to the inspector. It declares no HTTP server, as hyperion does not.
+(defsystem "hyperion/desktop-ui"
+  :description "A desktop of floating windows served as one page: movable, stackable, closable windows that are live objects in the image, with an inspector (#1218, proof of concept)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  ;; hyperion/assets for the vendored htmx the page loads.
+  ;; aion/dynamic for unblock-interrupts, which a job's thread calls so it can be cancelled.
+  :depends-on ("hyperion" "hyperion/assets" "aion/dynamic" "coalton" "spinneret" "parenscript")
+  :serial t
+  :components ((:module "src/desktop-ui"
+                :serial t
+                :components ((:file "state")       ; Coalton: state, events, apply-event
+                             (:file "desktop")     ; CL: windows, rendering, routes, inspector
+                             (:file "job-status")  ; Coalton: a job's status and its transitions
+                             (:file "jobs"))))     ; CL: background jobs for windows
+  :in-order-to ((test-op (test-op "hyperion/desktop-ui/tests"))))
+
+(defsystem "hyperion/desktop-ui/tests"
+  :description "Tests for hyperion/desktop-ui: the state function, the window records, the inspector, the routes, redefinition while running, and background jobs."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion/desktop-ui" "hyperion" "spinneret" "fiveam")
+  :components ((:file "tests/desktop-ui-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :hyperion/desktop-ui/tests :run-tests)))
+
 (defsystem "hyperion/kit"
-  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel (#981), and the dock panel (#67)."
+  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), and the dock panel (#67)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
@@ -332,7 +366,8 @@
                              (:file "dialog")
                              (:file "toolbar")
                              (:file "panel")
-                             (:file "dock"))))
+                             (:file "dock")
+                             (:file "appearance"))))
   :in-order-to ((test-op (test-op "hyperion/kit/tests"))))
 
 (defsystem "hyperion/kit/tests"
@@ -340,7 +375,9 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   ;; plump parses the markup, so a test reads elements and attributes, not strings.
-  :depends-on ("hyperion/kit" "hyperion/list" "spinneret" "plump" "fiveam")
+  ;; com.inuoe.jzon reads the HX-Trigger header back as JSON.
+  :depends-on ("hyperion" "hyperion/kit" "hyperion/list" "spinneret" "plump" "fiveam"
+               "com.inuoe.jzon")
   :components ((:file "tests/kit-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/kit/tests :run-tests)))
 
@@ -426,14 +463,17 @@
   ;; aion/windows on Windows starts each sidecar suspended in a kill-on-close job object with no
   ;; console window (#700). Nothing here depends on hyperion, so hyperion can depend on this.
   :depends-on ("aion/log" "aion/secret" (:feature :win32 "aion/windows")
-               "aion/dynamic")   ; unblock-interrupts, first in each sidecar thread (#541)
+               "aion/dynamic"    ; unblock-interrupts, first in each sidecar thread (#541)
+               "aion/retry")     ; the restart schedule is RETRY-DELAY's (#79)
   :components ((:file "src/sidecar"))
   :in-order-to ((test-op (test-op "hyperion/sidecar/tests"))))
 
 (defsystem "hyperion/sidecar/tests"
   :description "Tests for hyperion/sidecar. Each sidecar is a child SBCL started with --eval."
+  ;; hyperion/server-uv: the dev-server tests serve on :uv (#373), so this suite needs a built
+  ;; libuv and runs in verify-tree's uv axis.
   :depends-on ("hyperion/sidecar" "hyperion" "hyperion/test-ports" "aion/secret" "aion/log" "log4cl" "fiveam"
-               "clack-handler-hunchentoot"
+               "hyperion/server-uv"
                ;; On Windows, for WIN32-ERROR, which the no-job test signals.
                (:feature :win32 "aion/windows"))
   :components ((:file "tests/sidecar-tests"))
@@ -454,20 +494,24 @@
   :license "MIT"
   ;; ironclad is a TEST-time dependency only -- it is what lets the suite prove the
   ;; embedded bytes hash to the pinned sha256. hyperion/assets itself ships no crypto.
-  ;; clack-handler-hunchentoot likewise: pre-publication issue 148's regression test serves the assets over a
-  ;; real socket, because the bug was invisible to every in-image check. Hunchentoot
-  ;; rather than Woo so the suite needs no libev (ADR-0011, and pre-publication issue 139 left the backend to
-  ;; the consumer -- here the consumer is the test).
+  ;; hyperion/server-uv likewise: pre-publication issue 148's regression test serves the assets over a
+  ;; real socket, because the bug was invisible to every in-image check. It used to be
+  ;; Hunchentoot; the tree's suites serve on :uv since #373, so this suite needs a built libuv
+  ;; and runs in verify-tree's uv axis.
   :depends-on ("hyperion/assets" "hyperion"   ; assets-tests.lisp calls router: and server:
-               "hyperion/test-ports" "fiveam" "ironclad" "clack-handler-hunchentoot"
+               "hyperion/test-ports" "fiveam" "ironclad" "hyperion/server-uv"
                ;; kit-browser-tests runs hyperion/kit's dialogs in the smoke page's browser (#981).
                "hyperion/kit" "hyperion/list" "spinneret"
+               ;; The browser the smoke pages run in is found by aion/cdp's FIND-BROWSER (#1028).
+               "aion/cdp"
                (:require "sb-bsd-sockets"))
   :serial t
   :components ((:file "tests/assets-tests")
                (:file "tests/htmx-smoke-tests")
                ;; after htmx-smoke-tests, whose browser helpers it uses (#980)
                (:file "tests/notice-smoke-tests")
+               ;; the unsaved-changes guard, driven through aion/cdp (#982)
+               (:file "tests/unsaved-browser-tests")
                (:file "tests/kit-browser-tests"))   ; uses the smoke page's browser helpers
   :perform (test-op (o c) (uiop:symbol-call :hyperion/assets/tests :run-tests)))
 
@@ -694,10 +738,11 @@
   :description "Example: Bulma + HTMX + Alpine + Parenscript, server-rendered (no Node)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  ;; The app declares its own HTTP backend (pre-publication issue 139). Hunchentoot: pure CL, identical on all
-  ;; three platforms, and indistinguishable from Woo on this workload once Content-Length
-  ;; is set (ADR-0011 measured it). An example that cannot be run on Windows is not one.
-  :depends-on ("hyperion" "hyperion/assets" "spinneret" "clack-handler-hunchentoot")
+  ;; The app declares its own HTTP backend (pre-publication issue 139): the native server, which
+  ;; runs on all three platforms and is what `cons init --template web' scaffolds (#373). It
+  ;; used to be Hunchentoot; an app that wants a Clack server instead adds its handler system
+  ;; (hyperion/docs/user-guide.md, "Choosing a server").
+  :depends-on ("hyperion" "hyperion/assets" "spinneret" "hyperion/server-uv")
   :serial t
   :components ((:module "examples/active-search"
                 :serial t
@@ -710,7 +755,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("hyperion" "hyperion/assets" "mnemosyne" "spinneret"
-               "clack-handler-hunchentoot")
+               "hyperion/server-uv")                  ; its server, as in active-search (#373)
   :serial t
   :components ((:module "examples/active-search-db"
                 :serial t
@@ -727,10 +772,10 @@
   ;; Not Woo: Woo binds libev at LOAD time, so a desktop bundle built against it died before
   ;; `main` on any machine without libev (pre-publication issue 139, ADR-0011). The desktop
   ;; window runs on :uv (#472, ADR-0017), whose libuv the bundle carries and the
-  ;; desktop-release dry runs check is the one loaded. The web modes (`start', `serve') keep
-  ;; Hunchentoot, which is pure CL.
+  ;; desktop-release dry runs check is the one loaded. The web modes (`start', `serve') use
+  ;; :uv too since #373; they used to use Hunchentoot.
   :depends-on ("hyperion" "hyperion/desktop" "hyperion/assets" "cons/coalton-repl"
-               "spinneret" "lass" "clack-handler-hunchentoot" "hyperion/server-uv")
+               "spinneret" "lass" "hyperion/server-uv")
   :serial t
   :components ((:module "examples/coalton-repl"
                 :serial t
@@ -772,7 +817,15 @@
                ;; that actually starts a server picks its own, and server-tests starts real
                ;; ones. Without this the suite dies on NO-SERVER-BACKEND -- correctly, since
                ;; refusing to start beats answering on a server nobody chose.
-               "clack-handler-hunchentoot"
+               ;;
+               ;; The native server (#373). It used to be clack-handler-hunchentoot; no system
+               ;; in the tree declares a third-party Clack handler now. The tests of START's
+               ;; Clack path (#159, #502) run that path through hyperion/clack-handler-uv,
+               ;; which is a Clack handler like any other (see %WITH-CLACK-PATH in
+               ;; server-tests.lisp). So this suite needs a built libuv and runs in
+               ;; verify-tree's uv axis. The tests that need hyperion/server-uv NOT loaded
+               ;; are in hyperion/backends/tests.
+               "hyperion/server-uv" "hyperion/clack-handler-uv"
                ;; same-origin-tests starts a real embedded desktop server to show RUN-APP
                ;; installs the CSRF defence by default (#293). Pure CL, no webview.
                "hyperion/desktop")
@@ -794,7 +847,6 @@
                              ;; rather than keeping a second copy of them (pre-publication issue 336). The port
                              ;; helpers are in hyperion/test-ports (#159).
                              (:file "dev-serve-tests")
-                             (:file "backend-tests")
                              (:file "session-tests")
                              (:file "csrf-tests")
                              ;; AFTER csrf-tests (its suite and %QUIETLY) and server-tests
@@ -803,6 +855,7 @@
                              (:file "desktop-window-tests")
                              (:file "browser-tests")   ; the :browser shell opens no shell (#851)
                              (:file "notice-tests")    ; after i18n-tests, whose %HT it uses (#980)
+                             (:file "unsaved-tests")   ; after notice-tests and i18n-tests, whose %NOTICE-HTML and %HT it uses (#982)
                              (:file "desktop-dialogs-tests")   ; the dialog call a page renders (#986)
                              (:file "ratelimit-tests")
                              (:file "proxy-tests")   ; after ratelimit-tests, whose helpers it uses (#381)
@@ -818,3 +871,19 @@
                              (:file "page-meta-tests")  ; after i18n-tests, whose %ATTR-P it uses
                              (:file "appearance-tests"))))
   :perform (test-op (op c) (uiop:symbol-call :hyperion/tests :run-tests)))
+
+;;; Which HTTP backend START chooses (pre-publication issue 139, #710, #373). Its own system, and on
+;;; purpose without any server in its image: hyperion/tests loads hyperion/server-uv, so the
+;;; questions "what happens when hyperion/server-uv is not loaded" and "is a Clack handler
+;;; offered when only its package is there" can only be asked here. It declares no Clack handler
+;;; either. A handler is stood in for by a package of the name hyperion/server looks for, which
+;;; is the whole of what the selection reads. Needs no libuv, so it runs in verify-tree's base
+;;; axis.
+(defsystem "hyperion/backends/tests"
+  :description "Which HTTP backend hyperion/server chooses, in an image that loads no server."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion" "fiveam")
+  :components ((:module "tests"
+                :components ((:file "backend-tests"))))
+  :perform (test-op (op c) (uiop:symbol-call :hyperion/backends/tests :run-tests)))

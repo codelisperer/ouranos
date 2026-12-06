@@ -11,19 +11,22 @@
 - **SBCL** + **Quicklisp** + **Coalton** — the last a *pinned git checkout*, not a
   Quicklisp system; `scripts/setup.sh` installs all three (see `coalton.pin`). (Hyperion's
   typed core is written in Coalton; pinning a checkout is a later hardening item).
-- **No native library** — Hyperion itself declares no HTTP server, so nothing to install.
-  An app that chooses `clack-handler-woo` needs **`libev`** (macOS `brew install libev`,
-  Debian/Ubuntu `sudo apt-get install libev-dev`) and cannot be shipped as a desktop bundle
-  without carrying it; `clack-handler-hunchentoot` is pure CL (pre-publication issue 139), but its
-  SSL support loads the system's OpenSSL on Linux and macOS (on macOS that means Homebrew's,
-  #191).
-- **No HTTPS from Hunchentoot on Windows.** On Windows the tree builds Hunchentoot without
-  its SSL support (`:hunchentoot-no-ssl`, set at the top of `hyperion.asd` and
-  `praxeon.asd`), because Windows ships no OpenSSL and a desktop bundle that loaded it quit
-  at startup on machines without it (#249). Hunchentoot therefore cannot serve HTTPS on
-  Windows. Outbound HTTPS is unaffected, because dexador uses WinHTTP there. This is a
-  stopgap: `hyperion/server-uv` terminating TLS with the mbedTLS this tree builds and carries
-  is #125, and Postgres over TLS on Windows and macOS is #258.
+- **libuv, for the server.** Hyperion itself declares no HTTP server. The server an app
+  normally declares is `hyperion/server-uv`, which needs the libuv the tree builds
+  (`scripts/build-libuv.lisp`; `scripts/setup.sh` runs it). No framework system in the tree
+  declares Woo or Hunchentoot since #373; an app that wants one of them adds it itself, as
+  described in [Choosing a server](#choosing-a-server). An app that chooses
+  `clack-handler-woo` needs **`libev`** (macOS `brew install libev`, Debian/Ubuntu
+  `sudo apt-get install libev-dev`) and cannot be shipped as a desktop bundle without
+  carrying it; `clack-handler-hunchentoot` is pure CL.
+- **No HTTPS from Hunchentoot.** The tree builds Hunchentoot without its SSL support
+  (`:hunchentoot-no-ssl`, set at the top of `hyperion.asd` and `praxeon.asd`) on every
+  platform: on Windows since #249, because Windows ships no OpenSSL and a desktop bundle that
+  loaded it quit at startup, and on Linux and macOS since #337. An app that adds Hunchentoot
+  gets this only when `hyperion.asd` is read before `hunchentoot.asd`, so list `hyperion`
+  before `clack-handler-hunchentoot` in its `:depends-on`. Outbound HTTPS is unaffected.
+  `hyperion/server-uv` terminating TLS with the mbedTLS this tree builds and carries is #125,
+  and Postgres over TLS on Windows and macOS is #258.
 
 ## Getting started
 
@@ -55,7 +58,7 @@ Package-per-module:
 
 | Module | What |
 |---|---|
-| `hyperion/server` | the Clack backend behind a neutral protocol — **your app declares the handler** (`clack-handler-hunchentoot` or `clack-handler-woo`); `default-server` picks from what is loaded, the native `hyperion/server-uv` first when libuv itself loads (#710), `HYPERION_SERVER` overrides, and no backend at all is a clear error rather than a guess — plus `start`/`stop`. |
+| `hyperion/server` | the HTTP backend behind a neutral protocol — **your app declares the server** (normally `hyperion/server-uv`; a Clack handler such as `clack-handler-hunchentoot` or `clack-handler-woo` if it wants one, see [Choosing a server](#choosing-a-server)); `default-server` picks from what is loaded, the native `hyperion/server-uv` first when libuv itself loads (#710), `HYPERION_SERVER` overrides, and no backend at all is a clear error rather than a guess — plus `start`/`stop`. |
 | `hyperion/clack-handler-uv` | hyperion's own server as a **Clack handler**: load it, then `(clack:clackup app :server :uv)` runs any Clack app on `hyperion/server-uv`, not only hyperion's (#373, ADR-0020). It passes Clack's own handler cases. `:workers` (or Woo's `:worker-num`) sets the worker pool, 16 by default; a streamed response holds one worker while it is open. `hyperion/server:start` does not go through it: it calls `:uv` directly. |
 | `hyperion/http` | request/response utilities over the raw Clack env: body, form/query params, cookies, headers, JSON. |
 | `hyperion/session` | cookie-based **HTTP sessions**: a `store` protocol + in-memory backend, `wrap-session` middleware (owns the `Set-Cookie` so an app cannot drop it), `rotate-session` for the privilege boundary, a thread-safe per-session key/value bag, and **REPL/dev management** (list/inspect/reset/kill). |
@@ -73,6 +76,67 @@ Package-per-module:
 component library, **auth** + security middleware (HTTP sessions now shipped — see
 `hyperion/session` above, and the fan-out primitive next), dynamic-resource
 hot-reload, and the desktop story.
+
+## Choosing a server
+
+Hyperion declares no HTTP server: the application names one in its own `:depends-on`, and
+`hyperion/server` uses what is loaded. `cons init` writes `hyperion/server-uv`, the native
+server, and that is the default. No system in this tree declares Woo or Hunchentoot (#373),
+so an app that wants either adds it itself.
+
+To run on Hunchentoot or Woo instead:
+
+1. Add the **Clack handler system** to the app's `:depends-on`: `clack-handler-hunchentoot`
+   or `clack-handler-woo`. Not the bare `hunchentoot` or `woo`: Clack finds a server through
+   the package `clack.handler.<name>`, which only the handler system defines. List `hyperion`
+   before `clack-handler-hunchentoot`, so that Hunchentoot is built without SSL (see
+   Prerequisites).
+
+   ```lisp
+   (defsystem "myapp"
+     :depends-on ("hyperion" "clack-handler-hunchentoot")
+     ...)
+   ```
+
+   The app may keep `hyperion/server-uv` as well, or drop it. Dropping it means the image
+   does not need libuv.
+
+2. Select it, with either of:
+   - `:server :hunchentoot` (or `:woo`) to `hyperion/server:start`,
+     `hyperion/server:serve-forever` or `hyperion/dev:serve`;
+   - the environment variable `HYPERION_SERVER=hunchentoot` (or `woo`), which
+     `hyperion/server:default-server` reads whenever no `:server` is passed.
+
+**When more than one is loaded**, `default-server` takes the first loaded one in this order:
+`:uv`, then `:woo`, then `:hunchentoot` (`hyperion/server::+backends+`). `:uv` is skipped
+when `hyperion/server-uv` is loaded but libuv itself does not load; the second value
+`default-server` returns is then `:libuv-unavailable`, and the third is libuv's error
+message. So an app that declares both `hyperion/server-uv` and `clack-handler-hunchentoot`
+runs on `:uv` unless it selects `:hunchentoot`.
+
+**When the requested one is not loaded**, the result depends on how it was requested:
+
+- `HYPERION_SERVER` naming `uv`, `woo` or `hunchentoot` when that system is not loaded:
+  `default-server` signals `hyperion/server:no-server-backend`, whose message names the
+  backend and the systems to add. It does not fall back to another loaded server.
+- `HYPERION_SERVER` naming a backend hyperion does not know: the name is passed to Clack
+  unchanged, and Clack refuses it if it has no such handler.
+- Nothing requested and nothing loaded: `no-server-backend`.
+- `:server` passed to `start` directly is not checked against what is loaded. Clack then
+  looks for `clack.handler.<name>`, and when that package is absent it loads the system of
+  that name itself through Quicklisp or ASDF, or signals that the handler is unknown. Do not
+  rely on that loading: declare the handler, so that a build or a desktop bundle contains it.
+
+The backends differ in a few places worth knowing:
+
+- `:workers` is honoured by `:uv` and by Woo. Hunchentoot runs a thread per connection and
+  ignores it, with a warning.
+- A streamed response that fails part way is truncated by `:uv`, so the client can tell. On
+  Hunchentoot the response is reported to the client as complete.
+- Woo does not stop on `SIGTERM` (`docs/signals-and-shutdown.md`), and only one Woo server
+  can run in an image (`hyperion/server:woo-server-running`).
+- A static file is sent with its `Content-Length` by `:uv` and Hunchentoot, and chunked by
+  Woo (see [Static files](#static-files--http-caching-hyperionstatic)).
 
 ## Project tooling — `cons`, not Hyperion
 
@@ -708,6 +772,86 @@ startup, then call `meta-tags` in the layout's head:
 - `page-meta` returns the tags as a list of `(kind name value)` for a test or a layout that
   writes its own markup.
 
+## Autosave and unsaved changes (`hyperion/unsaved`, #982)
+
+A form that saves itself as the user types can lose a change if the user leaves the page
+while the save is waiting to be sent, still in flight, or failed. The unsaved-changes guard
+holds the navigation until the save is done, and asks the user when it cannot finish.
+
+```lisp
+(defun draft-page (draft)
+  (spin:with-html-string
+    (:html
+      (:head (:script :src (hyperion/assets:url :htmx))
+             (:style (:raw "
+form[data-hyperion-save-state=\"saving\"] .save-status::after { content: \"Saving…\"; }
+form[data-hyperion-save-state=\"failed\"] .save-status::after { content: \"Not saved\"; }")))
+      (:body
+        (hyperion/notice:notice-region)
+        (hyperion/unsaved:unsaved-changes-guard)          ; :hold-timeout 10 by default
+        (:main :hx-history-elt t
+          (:form :attrs (hyperion/unsaved:autosave-attributes) ; :delay 800 (ms) by default
+                 :hx-post "/drafts/save" :hx-swap "none"
+            (:input :name "title" :value (draft-title draft))
+            (:span :class "save-status")))))))
+```
+
+`autosave-attributes` makes htmx send the form 800 ms after the last keystroke, and at once
+when the guard asks for it. The save route answers 2xx when it saved, and an error status
+with a notice as the body when it did not (see `hyperion/notice`).
+
+**The four states.** The guard keeps `data-hyperion-save-state` on each autosaving form, and
+draws no indicator of its own; the page draws one from the attribute, as the CSS above does.
+
+- `clean`: nothing was typed since the page loaded or since the last save that succeeded.
+- `pending`: the user typed, and the save has not been sent yet.
+- `saving`: the save was sent and has not been answered.
+- `failed`: the last save failed: an error response, no response, a timeout or an abort.
+
+**What is held.** While any form is not clean:
+
+- A click on a link, or a submit of a form, that loads a new page is cancelled. The guard
+  sends a pending save at once, and carries out the navigation when every form is clean.
+  Clicks with a modifier key, links that open another tab or download a file, and links to
+  another part of the same page are left alone. If another submit listener cancels the
+  replayed submit, or the form no longer passes validation, the page stays open and still
+  guarded.
+- An htmx request whose target contains the form, such as a boosted link or a button that
+  replaces the main content, waits in `htmx:confirm` and is issued when the form is clean.
+  The save itself, and requests whose target does not contain the form, are never held.
+- Closing the tab, reloading or typing an address cannot be held. The guard sends a pending
+  save and asks the browser to show its own "leave this page?" dialog.
+
+**When a hold ends.** When every form is clean, the navigation goes ahead. When a save failed,
+or the hold has lasted `:hold-timeout` seconds (10 by default), the guard shows a bar with
+**Leave without saving** and **Stay**. Stay keeps the page and marks a save still in flight
+as failed; Escape is Stay. So a save that never finishes cannot keep the user on the page.
+A save whose response replaces its own form (`hx-swap="outerHTML"`) counts as answered.
+
+**Back and forward are not held.** htmx restores a page from its history after the address
+has already changed. The guard sends a pending save at once and lets the page change. A save
+already sent is still answered. If it fails, the guard adds the notice "Your last change on
+the previous page was not saved." The change is reported, not retried. For that notice to be
+seen, `notice-region` must be outside the element htmx's history restore replaces: mark the
+main content `hx-history-elt`, as above, and put the region outside it. A form that was
+saving when the user typed again, and then went back, loses the newer change, because htmx
+drops a queued request whose element has left the page; the guard reports it with the same
+notice. A navigation the guard was holding when the user went back is dropped. Going forward
+again restores the form from htmx's history cache, where it still read `saving`; the guard
+marks it `clean` or `failed` from the outcome of its last save, which it keeps by the form's
+`id`, or else its `hx-post`, `hx-put` or `hx-patch` URL.
+
+**Failures are shown.** `notice-region`'s script shows a notice for a failed save, except
+one that htmx aborted. For an abort, and where the region would not show a notice, because
+the form is inside `data-hyperion-notices="off"` or the region has `:htmx-errors nil`, the
+guard adds its own notice, so a failed save is never silent. The next keystroke sends a new
+save.
+
+**Text and Content-Security-Policy.** The bar's text and the guard's notices are
+`:guard/unsaved`, `:guard/failed`, `:guard/lost`, `:guard/leave` and `:guard/stay`, from
+`:locale` and `:source`, in English when a key is missing. `:nonce` puts a nonce on the
+script; `:script nil` writes none, for an app that serves `guard-script` itself.
+
 ## Static files + HTTP caching (`hyperion/static`)
 
 `file-response` maps a URL path onto a file under a root directory, refusing `..`
@@ -724,8 +868,8 @@ bounded pieces (`hyperion/server-uv:*file-chunk-bytes*`, 64 KiB), so a large dow
 one piece of memory rather than the whole file. It does not use `sendfile` (pre-publication
 issue 313; `sendfile` on `:uv` is PLANNED). On Clack backends, `hyperion:wrap-streaming-body`
 turns the stream into a writer loop of 64 KiB pieces with `Content-Length` taken from the
-stream: Hunchentoot sends that length, and Woo sends the file chunked, without
-`Content-Length`. Every server closes the stream after the response. A `HEAD` request that
+stream: Hunchentoot sends that length, and Woo and `hyperion/clack-handler-uv` send the
+file chunked, without `Content-Length`. Every server closes the stream after the response. A `HEAD` request that
 reaches `file-response` directly gets the file's length and no body, and the server closes the
 stream. A `HEAD` request answered through `hyperion/router`'s GET route has its body removed
 by the router, which closes the stream; that response carries no file length, as before.

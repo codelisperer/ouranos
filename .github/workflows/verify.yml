@@ -72,7 +72,34 @@ jobs:
     # turn a slow cache miss into a red build. The limit was 40 minutes until 2026-10-04. By
     # then, Windows runs that missed the fasl cache (any change to an .asd file misses it) took
     # 35 to 40 minutes, and one was cancelled at the limit with every suite it had run passing.
-    timeout-minutes: 60
+    #
+    # WINDOWS GETS 90 AND THE OTHERS KEEP 60, from 2026-11-03 (#1146). The same thing happened
+    # again four weeks after the last raise: #1142's Windows leg was cancelled at 60m23s inside
+    # `Verify the tree`, and that pull request changes AGENTS.md and nothing else, so nothing in
+    # it could make a suite slower. The margins measured that day were
+    #
+    #   main 19d77df9   59m11s   49s under
+    #   #1134 a652d1ba  58m47s   1m13s under
+    #   #1120 052737ea  55m47s   4m13s under
+    #   #1141 0d8682fa  51m41s   8m19s under
+    #
+    # so two of five legs were within about a minute and which pull request got cancelled was
+    # a matter of how busy the runners were. Only Windows is raised: Linux and macOS finish well
+    # under 60 minutes, so the lower limit there still cancels a job that hangs, which is what a
+    # timeout is for.
+    #
+    # THIS IS THE SECOND RAISE, AND THAT IS THE PART TO NOTICE: 40 -> 60 -> 90, each time after
+    # a cancellation rather than before one. Raising the limit stops the cancellations without
+    # telling anyone how close the next one is, so #1146 asks for the job to print how long
+    # `Verify the tree` took and how far that was from the limit. Until it does, the figures
+    # above are the record of what the margin was when this limit was set.
+    #
+    # THE LIMIT IS A MATRIX FIELD, from 2026-11-03 (#1146), so each number is written once and
+    # used twice: here, and by the job summary, which prints how close the job came to it. It was
+    # an expression keyed on the Windows runner label, and printing the margin would have meant
+    # writing the limit a second time as the summary's argument -- two copies that would drift
+    # the way a URL written in two places does.
+    timeout-minutes: ${{ matrix.timeout }}
 
     # The credential-store tests (hades/credentials, #357) store, read and delete items in the
     # real Credential Manager, Keychain or Secret Service keyring of whoever runs them, so they
@@ -80,8 +107,13 @@ jobs:
     # sets it. On Linux the store is a GNOME Keyring the gate step starts for itself (see
     # "Secret Service (Linux)" below). A leg where they were skipped fails the gate
     # (+BACKEND-RULES+ in scripts/verify-tree.lisp).
+    #
+    # The runners for all three operating systems have Chrome, so aion/cdp's real-browser tests
+    # (#1028) must run on every leg: OURANOS_REQUIRE_BROWSER makes a missing browser fail them
+    # instead of skipping them.
     env:
       OURANOS_TEST_REAL_CREDENTIAL_STORE: "1"
+      OURANOS_REQUIRE_BROWSER: "1"
 
     strategy:
       # One OS failing must never hide the other two. The whole value of a matrix is
@@ -100,7 +132,7 @@ jobs:
         #   - Linux: tests run on ubuntu-26.04 (glibc 2.43), the current LTS image, and
         #     desktop-release.yml builds on ubuntu-24.04, because a binary built on 26.04
         #     needs glibc 2.43 and Ubuntu 24.04 desktops have 2.39 (the maintainer's ruling on
-        #     #766). SBCL's own binary sets the lowest image either can use: 2.6.9 needs
+        #     #766). SBCL's own binary sets the lowest image either can use: 2.6.11 needs
         #     GLIBC_2.38, and ubuntu-22.04 ships 2.35. See scripts/versions.env.
         #   - macOS: tests run on macos-26, and desktop-release.yml builds on an older image,
         #     because a build on macos-26 requires macOS 26 to run (#763).
@@ -108,16 +140,29 @@ jobs:
         # Linux one matters.
         include:
           - os: ubuntu-26.04
+            timeout: 60
             platform: linux-x86-64
             fasl: "~/.cache/common-lisp"
+          # 75, not 60: on a cache miss the macOS leg first builds the pinned SBCL from source,
+          # about ten minutes (#1398). The leg takes about 45 minutes without that.
           - os: macos-26
+            timeout: 75
             platform: macos-arm64
             fasl: "~/.cache/common-lisp"
-          - os: windows-2022
+          - os: windows-2025
+            timeout: 90
             platform: windows-x86-64
             fasl: "~/AppData/Local/cache/common-lisp"
 
     steps:
+      # WHEN THE JOB STARTED, so the job summary can say how close it came to its limit (#1146).
+      # The steps context carries no timings, and the job cannot read its own start time, so it
+      # writes one down. This is the first step, after `Set up job', so the figure the summary
+      # prints overstates the margin by however long that took -- seconds, normally.
+      - name: Record when the job started
+        shell: bash
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
 
       # --- caches -------------------------------------------------------------------
@@ -152,20 +197,94 @@ jobs:
           restore-keys: |
             toolchain-${{ matrix.platform }}-
 
+      # The macOS key also names :dexador-no-ssl (#905). On macOS dexador must be compiled with
+      # that feature, which aion.asd pushes, and aion.asd stops with an error when the cached
+      # dexador was compiled without it. Every .asd is already in the hash, so a change to
+      # aion.asd gives a cold build anyway; the name makes the macOS key differ from every key
+      # saved before #905 whatever the .asd files hash to.
       - name: Cache compiled fasls (exact match only)
         id: cache-compiled-fasls-exact-match-only
         uses: actions/cache@v6
         with:
           path: ${{ matrix.fasl }}
-          key: fasl-${{ matrix.platform }}-${{ hashFiles('scripts/versions.env', 'coalton.pin', '**/*.asd') }}
+          key: fasl-${{ matrix.platform }}${{ runner.os == 'macOS' && '-dexador-no-ssl' || '' }}-${{ hashFiles('scripts/versions.env', 'coalton.pin', '**/*.asd') }}
 
       # --- toolchain ----------------------------------------------------------------
+      #
+      # THE PINNED SBCL ON MACOS (#1398). Homebrew installs only its formula's current version,
+      # so a macOS leg that took SBCL from Homebrew ran whatever Homebrew had that day: on
+      # 2026-12-03 the formula moved from 2.6.10 to 2.6.11 between two runs an hour apart, and
+      # two suites failed on 2.6.11 while setup printed PASS. SBCL publishes no macOS binary, and
+      # this repository's own builds (#1251) are not released yet, so the leg builds the version
+      # sbcl.pin names with scripts/build-sbcl.sh and caches the package. The key names the pin
+      # and the build script, so a change to either builds again. Homebrew's sbcl, whatever its
+      # version, only compiles the first of the script's two builds. SBCL's own test suite is
+      # skipped here (--skip-tests), because this build is used only by this run's gate, which
+      # is the test; sbcl-build.yml builds the binaries that are published, and runs it.
+      # The macOS leg builds the version sbcl.pin names, and setup.sh --use-installed-sbcl then
+      # checks it against SBCL_VERSION in scripts/versions.env, so the two must agree here even
+      # though sbcl.pin allows them to differ elsewhere (#1402). This says which files to change
+      # instead of letting provisioning fail on a version mismatch.
+      - name: Check sbcl.pin and versions.env name the same SBCL (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
+          env=$(sed -n 's/^SBCL_VERSION=//p' scripts/versions.env)
+          if [ -z "$pin" ] || [ "$pin" != "$env" ]; then
+            echo "::error::sbcl.pin names SBCL '$pin' and scripts/versions.env has SBCL_VERSION=$env. The macOS leg builds sbcl.pin's version and setup.sh checks it against versions.env, so change the one that is wrong until both name the same version."
+            exit 1
+          fi
+          echo "sbcl.pin and scripts/versions.env both name SBCL $pin"
+
+      - name: Cache the pinned SBCL build (macOS)
+        id: cache-the-pinned-sbcl-build-macos
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: ~/sbcl-pinned
+          key: sbcl-${{ matrix.platform }}-${{ matrix.os }}-${{ hashFiles('sbcl.pin', 'scripts/build-sbcl.sh') }}
+
+      - name: Build the pinned SBCL (macOS, on a cache miss)
+        id: build-the-pinned-sbcl-macos
+        if: runner.os == 'macOS' && steps.cache-the-pinned-sbcl-build-macos.outputs.cache-hit != 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install sbcl >/dev/null
+          echo "host SBCL for the first build: $(sbcl --version)"
+          ./scripts/build-sbcl.sh --skip-tests \
+            --xc-host "sbcl --disable-debugger --no-sysinit --no-userinit" \
+            --work "$RUNNER_TEMP/sbcl-build" --out "$HOME/sbcl-pinned"
+
+      - name: Install the pinned SBCL (macOS)
+        id: install-the-pinned-sbcl-macos
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '$1 == "version" {print $2; exit}' sbcl.pin)
+          (cd "$HOME/sbcl-pinned" && shasum -a 256 -c ./*-binary.tar.bz2.sha256)
+          tarball=$(ls "$HOME"/sbcl-pinned/sbcl-*-arm64-darwin-binary.tar.bz2)
+          mkdir -p "$RUNNER_TEMP/sbcl-unpack"
+          tar -xjf "$tarball" -C "$RUNNER_TEMP/sbcl-unpack"
+          (cd "$RUNNER_TEMP/sbcl-unpack/sbcl-$version-arm64-darwin" && INSTALL_ROOT="$HOME/.local" sh install.sh >/dev/null)
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "SBCL_HOME=$HOME/.local/lib/sbcl" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/sbcl" --version
+
+      # On macOS, --use-installed-sbcl: setup uses the SBCL installed above and refuses any
+      # other version, rather than installing Homebrew's.
       - name: Provision the Lisp toolchain
         id: provision-the-lisp-toolchain
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/setup.ps1 -CI
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            ./scripts/setup.sh --ci --use-installed-sbcl
           else
             ./scripts/setup.sh --ci
           fi
@@ -409,15 +528,15 @@ jobs:
           # The image may or may not still ship a postgresql formula; install is a no-op
           # when it does. `|| true` on link: a keg-only formula that is already linked
           # exits non-zero and that is not a failure.
-          brew install postgresql@17 >/dev/null
-          brew link --overwrite --force postgresql@17 || true
-          export PATH="$(brew --prefix postgresql@17)/bin:$PATH"
-          echo "$(brew --prefix postgresql@17)/bin" >> "$GITHUB_PATH"
+          brew install postgresql@18 >/dev/null
+          brew link --overwrite --force postgresql@18 || true
+          export PATH="$(brew --prefix postgresql@18)/bin:$PATH"
+          echo "$(brew --prefix postgresql@18)/bin" >> "$GITHUB_PATH"
           # pgvector BEFORE the server starts, so the extension files are in place when it
           # reads its share directory (pre-publication issue 371). Without it, mnemosyne's vector operator and
           # index tests skip with "no pgvector on this host" and macOS covers neither.
           brew install pgvector >/dev/null
-          brew services start postgresql@17
+          brew services start postgresql@18
           # Wait for it rather than sleeping: a fixed sleep is either too short (flaky) or
           # too long (paid on every run).
           for i in $(seq 1 60); do
@@ -430,7 +549,7 @@ jobs:
           # ASSERT THE PROBE, NOT THE INSTALL. `brew install pgvector` exiting 0 and the
           # running server being able to see the extension are different facts: the formula
           # builds against a Postgres installation, and if it picks a different one than
-          # postgresql@17 the files land where this server does not look. The install still
+          # postgresql@18 the files land where this server does not look. The install still
           # succeeds, the tests still skip, and the step still looks fine. This is the same
           # question mnemosyne/tests/param.lisp asks before it decides to skip.
           n=$(psql -h 127.0.0.1 -d postgres -tAc \
@@ -441,6 +560,12 @@ jobs:
             exit 1
           fi
           echo "pgvector is available to this server." 
+          # THE VERSIONS IN THE LOG (#736): the major is pinned to the Linux leg's, 18, and the
+          # minor and pgvector are whatever Homebrew has today, so the log is where a later reader
+          # finds out which ones a run used.
+          psql -h 127.0.0.1 -d postgres -tAc "select version()"
+          psql -h 127.0.0.1 -d postgres -tAc \
+            "select 'pgvector ' || default_version from pg_available_extensions where name = 'vector'"
           createdb -h 127.0.0.1 -O ouranos ouranos_test || true
           echo "MNEMOSYNE_TEST_PG_URL=postgres://ouranos:ouranos@127.0.0.1:5432/ouranos_test?sslmode=disable" >> "$GITHUB_ENV"
 
@@ -461,6 +586,9 @@ jobs:
           Start-Service -Name $svc.Name
           $pgbin = (Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin' | Select-Object -First 1).FullName
           if (-not $pgbin) { throw "PostgreSQL service $($svc.Name) exists but no bin directory was found" }
+          # THE VERSION IN THE LOG (#736): this leg keeps the runner image's PostgreSQL, by the
+          # hub's ruling, so the log is where a later reader finds out which version a run used.
+          & "$pgbin\postgres.exe" --version
           $env:PATH = "$pgbin;$env:PATH"
           echo $pgbin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           # The image documents this superuser password; it is a throwaway on a throwaway
@@ -523,6 +651,20 @@ jobs:
           echo "MNEMOSYNE_TEST_PG_URL=${MNEMOSYNE_TEST_PG_URL:-<unset>}"
           test -n "${MNEMOSYNE_TEST_PG_URL:-}" || { echo "no Postgres URL was exported"; exit 1; }
 
+      # The installer suites in scripts/tests/windows-installer-swap.lisp build NSIS installers.
+      # windows-2022 had NSIS preinstalled, but windows-2025 does not, and without it those
+      # suites skip: the Windows leg ran 56 fewer checks in CHECKERS/TESTS, and one test failed
+      # (#767). So this leg installs the NSIS that desktop-release.yml builds with, at the same
+      # pin in scripts/versions.env.
+      - name: NSIS (Windows) -- the pinned version, for the installer suites
+        id: nsis-windows-the-pinned-version-for-the-installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          . scripts/versions.env
+          choco install nsis --version "$NSIS_VERSION" -y --no-progress
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-installer.ps1 -Check
+
       # --- the gate -----------------------------------------------------------------
       #
       # ONE command, and deliberately not a hand-rolled asdf:test-system loop. A system
@@ -542,13 +684,39 @@ jobs:
           OURANOS_WITH_UV: "1"
           OURANOS_WITH_TLS: "1"
           OURANOS_WITH_LIBGIT: "1"
+          # dokimasia's worked example (#1028, step 4) writes its report and screenshots here,
+          # and the next step uploads them, so a reader can see what the suite saw on each leg.
+          OURANOS_DOKIMASIA_EXAMPLE_OUT: ${{ runner.temp }}/dokimasia-example
         run: |
           set -o pipefail
-          # On Linux the gate runs with a throwaway Secret Service (the step above).
+          # On Linux the gate runs with a throwaway Secret Service (the step above), and under
+          # Xvfb, so hyperion-view's Linux real-window tests have a display (#485). Xvfb has no
+          # window manager, so those tests cannot check maximising; see hyperion/docs/desktop.md.
+          # Xvfb is started from display 1 (-n 1), not xvfb-run's default of 99, so :99 stays
+          # free for anything that assumes nothing runs there. The hades credentials test
+          # a-locked-keyring-is-reported-as-locked-by-every-operation once did: it set
+          # DISPLAY=:99, and with Xvfb on :99 gnome-keyring showed its unlock prompt there and
+          # the gate waited until the job's time limit (run 45500824746). That test no longer
+          # relies on it; it sets DISPLAY=no-display.invalid:0, which no server can answer on.
           wrap=()
-          if [ "$RUNNER_OS" = "Linux" ]; then wrap=(scripts/with-secret-service.sh); fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            wrap=(xvfb-run -a -n 1 -s "-screen 0 1920x1080x24" scripts/with-secret-service.sh)
+          fi
           "${wrap[@]}" sbcl --dynamic-space-size 4096 --script scripts/verify-tree.lisp \
             2>&1 | tee verify.log
+
+      # The worked example's report.txt, report.json and screenshots, laid out as
+      # <case>/<row>/NN-name-viewport-scheme.png. Uploaded when the gate fails too, since that is
+      # when the screenshots are most useful. A leg where the example did not run uploads nothing.
+      - name: Upload the dokimasia example's report and screenshots
+        id: upload-the-dokimasia-example-s-report-and-screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dokimasia-example-${{ matrix.platform }}
+          path: ${{ runner.temp }}/dokimasia-example
+          if-no-files-found: ignore
+          retention-days: 14
 
       # --- the README's numbers, against the run that just happened -------------------
       #
@@ -586,6 +754,7 @@ jobs:
         shell: bash
         env:
           STEPS_JSON: ${{ toJSON(steps) }}
+          JOB_TIMEOUT_MINUTES: ${{ matrix.timeout }}
         run: bash scripts/ci-job-summary.sh "${{ matrix.platform }}" verify.log readme.log
 
   # --- release mode ---------------------------------------------------------------
@@ -604,11 +773,33 @@ jobs:
   # well, so a representation violation is found before it merges. It skipped them while
   # the repo was private, for the same billing reason as the matrix above.
   release-mode:
-    name: release-mode (linux-x86-64)
+    name: ${{ matrix.label }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    # THE LIMIT IS STATED ONCE, as a one-entry matrix, because the job summary prints how close
+    # the job came to it (#1146) and `timeout-minutes' can read the matrix context but not the
+    # job's own `env'.
+    #
+    # THE NAME COMES FROM THE MATRIX TOO, and has to. GitHub appends a job's matrix values to its
+    # name unless the name itself refers to the matrix, so with a literal name this job showed as
+    # `release-mode (linux-x86-64) (120)' -- measured on #1148's first run, against a comment here
+    # that said the literal name would prevent it. The verify job above never had the problem
+    # because its name is already `${{ matrix.platform }}'.
+    strategy:
+      matrix:
+        include:
+          - label: release-mode (linux-x86-64)
+            timeout: 120
+    timeout-minutes: ${{ matrix.timeout }}
 
     steps:
+      # WHEN THE JOB STARTED, so the job summary can say how close it came to its limit (#1146).
+      # The steps context carries no timings, and the job cannot read its own start time, so it
+      # writes one down. This is the first step, after `Set up job', so the figure the summary
+      # prints overstates the margin by however long that took -- seconds, normally.
+      - name: Record when the job started
+        shell: bash
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
 
       # Its OWN cache, keyed apart from the development one. Sharing would be the exact
@@ -744,7 +935,9 @@ jobs:
           OURANOS_TEST_REAL_CREDENTIAL_STORE: "1"
         run: |
           set -o pipefail
-          scripts/with-secret-service.sh \
+          # Under Xvfb, as the matrix leg's gate is, so the same real-window tests run (#485).
+          # From display 1, not 99, for the reason given at the matrix leg's gate step.
+          xvfb-run -a -n 1 -s "-screen 0 1920x1080x24" scripts/with-secret-service.sh \
             sbcl --dynamic-space-size 4096 --script scripts/with-mode.lisp release scripts/verify-tree.lisp \
             2>&1 | tee verify.log
 
@@ -767,4 +960,5 @@ jobs:
         shell: bash
         env:
           STEPS_JSON: ${{ toJSON(steps) }}
-        run: bash scripts/ci-job-summary.sh "release-mode (linux-x86-64)" verify.log
+          JOB_TIMEOUT_MINUTES: ${{ matrix.timeout }}
+        run: bash scripts/ci-job-summary.sh "${{ matrix.label }}" verify.log

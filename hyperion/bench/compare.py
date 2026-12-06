@@ -4,6 +4,9 @@
     python3 hyperion/bench/compare.py                      # uv and woo
     python3 hyperion/bench/compare.py uv woo hunchentoot
 
+The Woo backend needs libev installed separately (macOS: brew install libev; Debian/Ubuntu:
+sudo apt-get install libev-dev). The tree's setup does not install it.
+
 The same subject as run.sh (server.lisp) and the same client measurements as load.py, which
 this imports, plus a load generator for throughput, because Python threads cannot drive these
 servers hard enough to measure them.
@@ -16,6 +19,17 @@ limited by the generator instead of as a number, because the generator, not the 
 what set it. The ceiling is measured with the generator and trivial.c sharing the machine's
 cores, which is also how the backends are measured. (trivial.c used to run one process, so its
 rate was one core's limit and Woo went past it on Linux; #413.)
+
+WORKER THREADS ARE SWEPT, PER BACKEND (#1238). Each backend is measured at its shipped default
+(HYPERION_WORKERS unset, so START gives it hyperion/server:default-workers: 2 for :uv) and at each
+count in --sweep, 1, 2, 4 and 8 by default. The table has a row per count, and under it each
+backend's best rate, with the count that reached it, next to its rate at the shipped default.
+Hunchentoot runs a thread per connection and ignores the count, so it is measured once.
+--workers N measures every backend at N alone, as compare.py did before.
+
+The figures on #413 were taken with every backend at 8 workers, the old default here, which is not
+:uv's shipped default of 2. On an 8-CPU Linux host 8 workers cost :uv 10 to 25% of its throughput
+against 4 (#1238), so those figures overstate its gap to Woo by an amount the sweep measures.
 
 :uv closes a kept-alive connection after *MAX-REQUESTS-PER-CONNECTION* requests (100 by
 default); Woo and Hunchentoot run with their own defaults. So that :uv is not the only backend
@@ -263,11 +277,16 @@ def busy(before, after, elapsed):
     return process, loops, conns
 
 
-def measure(backend, gen, args):
+def measure(backend, gen, args, workers):
+    """One backend at WORKERS worker threads, or at its shipped default when WORKERS is None
+    (HYPERION_WORKERS unset, so START gives the backend hyperion/server:default-workers)."""
     port = free_port()
-    env = dict(os.environ, HYPERION_SERVER=backend, HYPERION_WORKERS=str(args.workers),
+    env = dict(os.environ, HYPERION_SERVER=backend,
                HYPERION_MAX_REQUESTS_PER_CONNECTION=str(args.uv_max_requests),
                CL_SOURCE_REGISTRY=f"{ROOT}//:")
+    env.pop("HYPERION_WORKERS", None)
+    if workers is not None:
+        env["HYPERION_WORKERS"] = str(workers)
     if backend == "uv" and args.loops:
         env["HYPERION_LOOPS"] = str(args.loops)
     if backend == "uv" and args.scheme:
@@ -280,7 +299,7 @@ def measure(backend, gen, args):
     try:
         wait_for(url + "/ping", proc, 600)
         load.latency(url, "/tile", 50, reuse=False)          # warm up, as load.py does
-        row = {"backend": backend}
+        row = {"backend": backend, "workers": workers}
         for path in ("/ping", "/tile"):
             before, started = cpu(url), time.monotonic()
             rps, errors, timeouts, kept, steps = drive(gen, url + path, args.connections,
@@ -353,10 +372,41 @@ def cpu_cell(m):
     return f"{m['cpu_process']:.2f} / {loops}{spread}"
 
 
+def workers_label(workers):
+    """A row's worker count as the table shows it."""
+    if workers is None:
+        return "default"
+    return "inline" if workers == 0 else str(workers)
+
+
+def best_lines(rows, top):
+    """Per backend, its best /ping and /tile rates over the worker counts measured, each with the
+    count that reached it, next to its rates at its shipped default when that was measured."""
+    lines = []
+    for backend in dict.fromkeys(r["backend"] for r in rows):
+        mine = [r for r in rows if r["backend"] == backend]
+        default = next((r for r in mine if r["workers"] is None), None)
+        parts = []
+        for path in ("/ping", "/tile"):
+            best = max(mine, key=lambda r: r[path]["rps"])
+            text = f"{path} best {best[path]['rps']:,.0f} at {workers_label(best['workers'])} workers"
+            if default is not None:
+                text += f", at the shipped default {default[path]['rps']:,.0f}"
+            parts.append(text)
+        lines.append(f"- **{backend}**: " + "; ".join(parts) + ".")
+    return lines
+
+
 def table(rows, gen_line, top, args):
-    workers_text = (f"Workers: {args.workers} (Woo `:worker-num`, `:uv` `:workers`)."
-                    if args.workers else
-                    "Workers: none; handlers run inline (on `:uv`, on the loop thread).")
+    if args.workers is not None:
+        workers_text = (f"Workers: {args.workers} (Woo `:worker-num`, `:uv` `:workers`)."
+                        if args.workers else
+                        "Workers: none; handlers run inline (on `:uv`, on the loop thread).")
+    else:
+        workers_text = ("Workers: each backend over its shipped default (`default`, HYPERION_WORKERS "
+                        "unset) and " + ", ".join(str(w) for w in args.sweep) +
+                        " (Woo `:worker-num`, `:uv` `:workers`); Hunchentoot, which runs a thread "
+                        "per connection, at its default only.")
     osname = {"Darwin": "macOS", "Linux": "Linux"}.get(platform.system(), platform.system())
     lines = [
         f"**{osname}** ({platform.machine()}, {os.cpu_count()} CPUs). Generator: `{gen_line}`, "
@@ -374,19 +424,22 @@ def table(rows, gen_line, top, args):
         "thread; a loop near 1.00 is saturated. With several loops, the connections each loop "
         "took during the run follow.",
         "",
-        "| backend | /ping req/s | /ping CPU process / loop | /tile req/s "
+        "| backend | workers | /ping req/s | /ping CPU process / loop | /tile req/s "
         "| /tile CPU process / loop | /tile p50 / p95 / p99 ms (1 connection) "
         f"| RSS MB before / with {args.idle} open | threads before / with {args.idle} open |",
-        "|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lat, idle = r["latency"], r["idle"]
         lines.append(
-            f"| {r['backend']} | {cell(r['/ping'], top)} | {cpu_cell(r['/ping'])} "
+            f"| {r['backend']} | {workers_label(r['workers'])} | {cell(r['/ping'], top)} | {cpu_cell(r['/ping'])} "
             f"| {cell(r['/tile'], top)} | {cpu_cell(r['/tile'])} "
             f"| {lat.get('p50_ms')} / {lat.get('p95_ms')} / {lat.get('p99_ms')} "
             f"| {idle['before']['rss_mb']} / {idle['during']['rss_mb']} "
             f"| {idle['before']['threads']} / {idle['during']['threads']} |")
+    if len(rows) > len({r["backend"] for r in rows}):
+        lines += ["", "Each backend's best rate, and its rate at its shipped default:", ""]
+        lines += best_lines(rows, top)
     return "\n".join(lines)
 
 
@@ -395,8 +448,12 @@ def main():
     ap.add_argument("backends", nargs="*", default=["uv", "woo"])
     ap.add_argument("--connections", type=int, default=64)
     ap.add_argument("--seconds", type=int, default=10)
-    ap.add_argument("--workers", type=int, default=8,
-                    help="worker threads; 0 runs handlers inline, with no pool")
+    ap.add_argument("--workers", type=int, default=None,
+                    help="one worker count for every backend; 0 runs handlers inline, with no "
+                         "pool. Unset, each backend is measured over --sweep and at its shipped "
+                         "default (#1238)")
+    ap.add_argument("--sweep", default="1,2,4,8",
+                    help="the worker counts measured when --workers is unset, comma-separated")
     ap.add_argument("--requests", type=int, default=2000)
     ap.add_argument("--loops", type=int, default=None,
                     help=":uv event loops (HYPERION_LOOPS); unset keeps server-uv's default")
@@ -406,14 +463,22 @@ def main():
     ap.add_argument("--uv-max-requests", type=int, default=10 ** 9,
                     help=":uv's requests per kept-alive connection (shipped default 100)")
     args = ap.parse_args()
+    args.sweep = [int(w) for w in args.sweep.split(",") if w.strip()]
 
     gen, gen_line = generator()
     top = ceiling(gen, args.connections, args.seconds)
     print(f"compare: {gen_line}; ceiling {top:,.0f} requests/s against trivial.c", file=sys.stderr)
     rows = []
     for b in args.backends:
-        print(f"compare: measuring {b} ...", file=sys.stderr)
-        rows.append(measure(b, gen, args))
+        if args.workers is not None:
+            counts = [args.workers]
+        elif b == "hunchentoot":
+            counts = [None]               # a thread per connection: the worker count is not used
+        else:
+            counts = [None] + args.sweep
+        for w in counts:
+            print(f"compare: measuring {b} at {workers_label(w)} workers ...", file=sys.stderr)
+            rows.append(measure(b, gen, args, w))
     print(table(rows, gen_line, top, args))
 
 

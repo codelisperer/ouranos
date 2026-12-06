@@ -142,9 +142,9 @@ page shows a second post of a double click."
 back to the opener; a dialog loaded by htmx opens after its contents arrive; the confirm
 starts on Cancel with the action last, closes when its request succeeds; the undo notice
 arrives in the status region, and dismiss and undo remove it."
-  (let ((browser (%smoke-browser)))
+  (let ((browser (aion/cdp:find-browser)))
     (if (null browser)
-        (skip "No Chrome or Edge found; set HYPERION_SMOKE_BROWSER to run the kit page")
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the kit page")
         (let* ((app (%kit-app))
                (port nil)
                (handler (ports:call-with-port
@@ -319,9 +319,9 @@ row and from its button, and becomes the current row, and a click on another con
 loads nothing; Escape and the close button empty the panel and put focus back on the current
 row's button. The button is a <button>, so the browser presses it on Enter and Space; a script
 cannot test that with a keydown it makes, because a browser does not activate a button for one."
-  (let ((browser (%smoke-browser)))
+  (let ((browser (aion/cdp:find-browser)))
     (if (null browser)
-        (skip "No Chrome or Edge found; set HYPERION_SMOKE_BROWSER to run the kit list page")
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the kit list page")
         (let* ((app (%kit-list-app))
                (port nil)
                (handler (ports:call-with-port
@@ -460,9 +460,9 @@ panel's contents were asked for."
 panel in a tab that is not shown loads with the page and stays loaded across tab switches; the
 launcher opens and closes its panel, says so in aria-expanded, and loads it on the first open
 only; and the page's window.htmx is still the object it loaded."
-  (let ((browser (%smoke-browser)))
+  (let ((browser (aion/cdp:find-browser)))
     (if (null browser)
-        (skip "No Chrome or Edge found; set HYPERION_SMOKE_BROWSER to run the dock page")
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the dock page")
         (let* ((loads (list (cons "a" 0) (cons "b" 0) (cons "c" 0)))
                (app (%dock-app loads))
                (port nil)
@@ -495,5 +495,306 @@ only; and the page's window.htmx is still the object it loaded."
                    (is (equal "true" (saw "htmx-same")) "window.htmx was replaced")
                    (is (equal '(("a" . 1) ("b" . 1) ("c" . 1)) loads)
                        "each panel's contents should be asked for once: ~S" loads)))
+            (ignore-errors (hyperion/server:stop handler))
+            (is (ports:await-released port) "the port was still accepting after teardown"))))))
+
+;;; --- the appearance picker --------------------------------------------------------------
+
+(defparameter *appearance-scenario* "
+var r = [];
+function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
+function root(name) { var v = document.documentElement.getAttribute('data-' + name); return v === null ? 'none' : v; }
+function pressed(name) {
+  var b = document.querySelectorAll('[data-hy-setting=' + name + '][aria-pressed=true]');
+  return b.length === 1 ? b[0].value : b.length; }
+function button(name, value) { return document.querySelector('[name=' + name + '][value=' + value + ']'); }
+var steps = [
+  function () { log('start-theme', root('theme')); log('start-contrast', root('contrast'));
+    log('start-pressed', pressed('theme') + ',' + pressed('contrast') + ',' + pressed('look'));
+    button('theme', 'dark').click(); },
+  function () { log('dark-theme', root('theme')); log('dark-pressed', pressed('theme'));
+    log('dark-contrast', root('contrast')); log('dark-cookie', document.cookie);
+    button('theme', 'system').click(); },
+  function () { log('system-theme', root('theme')); log('system-pressed', pressed('theme'));
+    button('look', 'gradient').click(); },
+  function () { log('gradient-look', root('look')); log('gradient-pressed', pressed('look'));
+    log('gradient-contrast', root('contrast'));
+    // The two posts run in sequence and the last logs done, so the dump waits for both.
+    fetch('/appearance', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded', 'HX-Request': 'true'},
+                          body: 'theme=purple'})
+      .then(function (res) { return res.text().then(function (t) {
+        log('forged-status', res.status); log('forged-echo', t.indexOf('purple') >= 0);
+        log('forged-trigger', res.headers.get('HX-Trigger') === null); }); })
+      .then(function () {
+        return fetch('/appearance', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                                     body: 'contrast=normal', redirect: 'manual'}); })
+      .then(function (res) { log('plain-post', res.type); log('final-cookie', document.cookie);
+        // Two more presses while the first is in flight, made from htmx:beforeSend, which
+        // fires after htmx has sent nothing yet and has disabled the buttons. Timers cannot be
+        // used: headless Chrome's virtual time stands still while a request is outstanding, so
+        // a timer set during one fires only after the answer.
+        var first = true;
+        document.addEventListener('htmx:beforeSend', function () {
+          if (!first) { return; }
+          first = false;
+          log('rapid-disabled', button('contrast', 'high').matches(':disabled'));
+          log('rapid-focus-during', document.activeElement === button('theme', 'dark'));
+          button('contrast', 'high').click(); button('look', 'flat').click(); });
+        // Focused first, as a keyboard press would leave it, so the test can see where focus
+        // goes when the buttons are disabled and enabled again.
+        button('theme', 'dark').focus();
+        button('theme', 'dark').click(); })
+      .then(function () {
+        setTimeout(function () {
+          log('rapid', root('theme') + ',' + root('contrast') + ',' + root('look'));
+          log('rapid-pressed', pressed('theme') + ',' + pressed('contrast') + ',' + pressed('look'));
+          log('rapid-cookie', document.cookie);
+          log('rapid-enabled', !button('contrast', 'high').matches(':disabled'));
+          log('rapid-focus', document.activeElement === button('theme', 'dark')); log('done', 'yes'); }, 1500); })
+      .catch(function (e) { log('error-fetch', String(e).replace(/ /g, '_')); }); }
+];
+var i = 0;
+function next() {
+  if (i < steps.length) {
+    try { steps[i++](); } catch (e) { log('error-' + i, e.message.replace(/ /g, '_')); }
+    setTimeout(next, 300);
+  }
+}
+document.addEventListener('DOMContentLoaded', function () { setTimeout(next, 100); });
+"
+  "The steps the appearance page runs, logged as key=value and read back by %KIT-RESULTS.")
+
+(defparameter *appearance-store* (hyperion/appearance:make-cookie-appearance-store))
+
+(defun %appearance-page (appearance)
+  (spinneret:with-html-string
+    (:doctype)
+    (:html :attrs (hyperion/appearance:html-attributes appearance)
+      (:head (:meta :charset "utf-8")
+             (:script :src (assets:url :htmx))
+             (:script (:raw (hyperion/kit/appearance:apply-appearance-js))))
+      (:body
+        (hyperion/kit/appearance:appearance-picker appearance "/appearance" :id "picker")
+        (:pre :id "results")
+        (:script (:raw *appearance-scenario*))))))
+
+(defun %appearance-app ()
+  "The appearance page, and the handler the picker posts to, written as the outline in
+hyperion/kit/appearance describes: 400 for a refused form, 204 with the trigger for htmx, and a
+303 back to the page without it."
+  (progn
+    (router:to-app
+     (router:router
+      (assets:mount)
+      (router:route :get "/appearance"
+                    (lambda (env)
+                      (%html (%appearance-page
+                              (hyperion/appearance:read-appearance *appearance-store* env)))))
+      (router:route :post "/appearance"
+                    (lambda (env)
+                      (let ((change (hyperion/kit/appearance:appearance-from-form
+                                     (http:body-string env))))
+                        (if (null change)
+                            (list 400 '(:content-type "text/plain") '("bad appearance"))
+                            (let ((new (hyperion/kit/appearance:merge-appearance
+                                        (hyperion/appearance:read-appearance *appearance-store*
+                                                                             env)
+                                        change)))
+                              (if (http:htmx-request-p env)
+                                  (list 204 (hyperion/kit/appearance:appearance-response-headers
+                                             *appearance-store* new)
+                                        '())
+                                  (list 303 (list* :location "/appearance"
+                                                   (hyperion/appearance:persist-appearance
+                                                    *appearance-store* new))
+                                        '())))))))))))
+
+(test the-appearance-picker-in-a-real-browser
+  "Pressing Dark posts the form with htmx, and the response's event sets data-theme on <html>,
+moves aria-pressed to Dark and stores the choice in the cookie, leaving contrast alone; System
+removes data-theme, so the CSS follows the system again; Gradient sets data-look. A forged value
+is refused with 400, not echoed and not triggered; a post without htmx is redirected. While a
+press is in flight the buttons are disabled, so presses made then have no effect and the page
+still shows what was stored, and focus returns to the pressed button afterwards (#1115's
+review)."
+  (let ((browser (aion/cdp:find-browser)))
+    (if (null browser)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the appearance page")
+        (let* ((app (%appearance-app))
+               (port nil)
+               (handler (ports:call-with-port
+                         (lambda (p)
+                           (prog1 (hyperion/server:start app :port p :host "127.0.0.1" :log nil)
+                             (setf port p))))))
+          (unwind-protect
+               (let* ((dom (%run-browser browser (format nil "http://127.0.0.1:~D/appearance" port)))
+                      (results (%kit-results dom)))
+                 (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+                   (is (equal "yes" (saw "done")) "the page ran every step: ~S" results)
+                   (is (null (remove-if-not (lambda (p) (search "error" (car p))) results))
+                       "a step threw: ~S" results)
+                   (is (equal "none" (saw "start-theme")) "a fresh visitor follows the system")
+                   (is (equal "system,system,flat" (saw "start-pressed")))
+                   (is (equal "dark" (saw "dark-theme")) "the event did not set data-theme")
+                   (is (equal "dark" (saw "dark-pressed")) "aria-pressed did not move to Dark")
+                   (is (equal "none" (saw "dark-contrast")) "contrast changed with the theme")
+                   (is (equal "appearance=dark.system.system" (saw "dark-cookie"))
+                       "the choice was not stored: ~S" (saw "dark-cookie"))
+                   (is (equal "none" (saw "system-theme")) "System did not remove data-theme")
+                   (is (equal "system" (saw "system-pressed")))
+                   (is (equal "gradient" (saw "gradient-look")))
+                   (is (equal "gradient" (saw "gradient-pressed")))
+                   (is (equal "none" (saw "gradient-contrast")))
+                   (is (equal "400" (saw "forged-status")) "a forged value was not refused")
+                   (is (equal "false" (saw "forged-echo")) "the forged value was echoed")
+                   (is (equal "true" (saw "forged-trigger")) "a refused form sent the event")
+                   (is (equal "opaqueredirect" (saw "plain-post"))
+                       "a post without htmx was not redirected: ~S" (saw "plain-post"))
+                   (is (equal "appearance=system.normal.gradient" (saw "final-cookie"))
+                       "the redirect did not store the choice: ~S" (saw "final-cookie"))
+                   (is (equal "true" (saw "rapid-disabled"))
+                       "the buttons were not disabled while the first press was in flight")
+                   (is (equal "dark,normal,gradient" (saw "rapid"))
+                       "a press made during a request had an effect: ~S" (saw "rapid"))
+                   (is (equal "dark,normal,gradient" (saw "rapid-pressed"))
+                       "the pressed buttons do not show the settings: ~S" (saw "rapid-pressed"))
+                   (is (equal "appearance=dark.normal.gradient" (saw "rapid-cookie"))
+                       "the page and the stored choice disagree: ~S" (saw "rapid-cookie"))
+                   (is (equal "true" (saw "rapid-enabled")) "the buttons stayed disabled")
+                   (is (equal "false" (saw "rapid-focus-during"))
+                       "disabling the buttons left focus on the pressed one, so the focus check
+below cannot see the restore: ~S" (saw "rapid-focus-during"))
+                   (is (equal "true" (saw "rapid-focus"))
+                       "focus did not return to the pressed button after the request")))
+            (ignore-errors (hyperion/server:stop handler))
+            (is (ports:await-released port) "the port was still accepting after teardown"))))))
+
+;;; --- two pickers and a slow response (#1138) ----------------------------------------------
+;;;
+;;; Two pickers on one page each disabled only their own buttons, so both could send before
+;;; either answer came, each request carrying the old cookie, and the later answer undid the
+;;; other choice. And when the answer came, focus went back to the pressed button even if the
+;;; visitor had moved on. The page here has two pickers and a text field, and its handler waits
+;;; before it answers. While picker one's request is outstanding, the page checks that picker
+;;; two is disabled, presses it anyway, and moves focus to the field.
+
+(defparameter *two-pickers-scenario* "
+var r = [];
+function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
+function root(name) { var v = document.documentElement.getAttribute('data-' + name); return v === null ? 'none' : v; }
+function button(picker, name, value) {
+  return document.querySelector('#' + picker + ' [name=' + name + '][value=' + value + ']'); }
+function pressed(picker, name) {
+  var b = document.querySelectorAll('#' + picker + ' [data-hy-setting=' + name + '][aria-pressed=true]');
+  return b.length === 1 ? b[0].value : b.length; }
+document.addEventListener('DOMContentLoaded', function () { setTimeout(function () {
+  try {
+    // From htmx:beforeSend, as in the test above: headless Chrome's timers stand still while
+    // a request is outstanding.
+    var first = true;
+    document.addEventListener('htmx:beforeSend', function () {
+      if (!first) { return; }
+      first = false;
+      log('other-disabled', button('picker-two', 'contrast', 'high').matches(':disabled'));
+      button('picker-two', 'contrast', 'high').click();
+      document.getElementById('elsewhere').focus();
+      log('moved', document.activeElement.id); });
+    button('picker-one', 'theme', 'dark').focus();
+    button('picker-one', 'theme', 'dark').click();
+    setTimeout(function () {
+      log('settings', root('theme') + ',' + root('contrast'));
+      log('cookie', document.cookie);
+      log('other-pressed', pressed('picker-two', 'theme') + ',' + pressed('picker-two', 'contrast'));
+      log('focus', document.activeElement.id || document.activeElement.tagName);
+      // Focus on a button of picker two while picker one is pressed without taking focus, as
+      // a click does in Safari. Disabling every picker moves focus to the body, and it has to
+      // come back to picker two's button.
+      button('picker-two', 'theme', 'light').focus();
+      button('picker-one', 'look', 'gradient').click();
+      setTimeout(function () {
+        log('look', root('look'));
+        log('focus-other', document.activeElement === button('picker-two', 'theme', 'light'));
+        log('done', 'yes'); }, 2000); }, 2000);
+  } catch (e) { log('error', e.message.replace(/ /g, '_')); }
+}, 100); });
+"
+  "The steps the two-picker page runs, logged as key=value and read back by %KIT-RESULTS.")
+
+(defun %two-pickers-page (appearance)
+  (spinneret:with-html-string
+    (:doctype)
+    (:html :attrs (hyperion/appearance:html-attributes appearance)
+      (:head (:meta :charset "utf-8")
+             (:script :src (assets:url :htmx))
+             (:script (:raw (hyperion/kit/appearance:apply-appearance-js))))
+      (:body
+        (hyperion/kit/appearance:appearance-picker appearance "/two" :id "picker-one")
+        (:input :id "elsewhere" :name "elsewhere")
+        (hyperion/kit/appearance:appearance-picker appearance "/two" :id "picker-two")
+        (:pre :id "results")
+        (:script (:raw *two-pickers-scenario*))))))
+
+(defun %two-pickers-app ()
+  "The two-picker page, and a handler that waits half a second before it answers, as the
+appearance page's handler does otherwise."
+  (router:to-app
+   (router:router
+    (assets:mount)
+    (router:route :get "/two"
+                  (lambda (env)
+                    (%html (%two-pickers-page
+                            (hyperion/appearance:read-appearance *appearance-store* env)))))
+    (router:route :post "/two"
+                  (lambda (env)
+                    (sleep 0.5)
+                    (let ((change (hyperion/kit/appearance:appearance-from-form
+                                   (http:body-string env))))
+                      (if (null change)
+                          (list 400 '(:content-type "text/plain") '("bad appearance"))
+                          (list 204 (hyperion/kit/appearance:appearance-response-headers
+                                     *appearance-store*
+                                     (hyperion/kit/appearance:merge-appearance
+                                      (hyperion/appearance:read-appearance *appearance-store* env)
+                                      change))
+                                '()))))))))
+
+(test two-pickers-and-a-slow-response-in-a-real-browser
+  "#1138: while picker one's request is outstanding, picker two's buttons are disabled too, so a
+press on picker two does nothing, and the stored choice and both pickers show picker one's
+choice only. Focus, moved to a text field during the request, stays there when the slow answer
+arrives. Then picker one is pressed while focus is on a button of picker two, as a click that
+does not take focus leaves it: focus returns to that button when the answer arrives, because
+the focused element is kept when it is in any picker, not only the one that sent."
+  (let ((browser (aion/cdp:find-browser)))
+    (if (null browser)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the two-picker page")
+        (let* ((app (%two-pickers-app))
+               (port nil)
+               (handler (ports:call-with-port
+                         (lambda (p)
+                           (prog1 (hyperion/server:start app :port p :host "127.0.0.1" :log nil)
+                             (setf port p))))))
+          (unwind-protect
+               (let* ((dom (%run-browser browser (format nil "http://127.0.0.1:~D/two" port)))
+                      (results (%kit-results dom)))
+                 (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+                   (is (equal "yes" (saw "done")) "the page ran every step: ~S" results)
+                   (is (null (saw "error")) "a step threw: ~S" (saw "error"))
+                   (is (equal "true" (saw "other-disabled"))
+                       "picker two was not disabled while picker one's request was outstanding")
+                   (is (equal "dark,none" (saw "settings"))
+                       "the press on picker two had an effect: ~S" (saw "settings"))
+                   (is (equal "appearance=dark.system.system" (saw "cookie"))
+                       "the stored choice is not picker one's: ~S" (saw "cookie"))
+                   (is (equal "dark,system" (saw "other-pressed"))
+                       "picker two does not show the stored choice: ~S" (saw "other-pressed"))
+                   (is (equal "elsewhere" (saw "moved"))
+                       "focus did not move to the field, so the check below cannot see it kept")
+                   (is (equal "elsewhere" (saw "focus"))
+                       "the slow answer took focus from the field: ~S" (saw "focus"))
+                   (is (equal "gradient" (saw "look"))
+                       "the second press, on picker one, had no effect: ~S" (saw "look"))
+                   (is (equal "true" (saw "focus-other"))
+                       "focus did not return to picker two's button after picker one's request")))
             (ignore-errors (hyperion/server:stop handler))
             (is (ports:await-released port) "the port was still accepting after teardown"))))))

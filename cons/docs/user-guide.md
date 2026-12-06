@@ -40,8 +40,8 @@ obvious use is pasting the output somewhere.
 
 ## Prerequisites
 
-- **SBCL** + **Quicklisp**. (cons is pure-CL and dependency-light — no Coalton or
-  libev needed.)
+- **SBCL** + **Quicklisp**. (cons is pure-CL and dependency-light — no Coalton
+  needed.)
 
 ## Setup
 
@@ -78,6 +78,7 @@ rlwrap sbcl
 cons init my-app --template web    # scaffold a project (lib | cli | web | agent)
 cons init my-app --template web --db sqlite   # ... with a database (sqlite | postgres)
 cons conform                       # install the AI-conformance pack into a project
+cons outdated [--online] [--strict]   # is this app current with its framework? (below)
 cons setup                         # write this project's ASDF (:tree) drop-in, per-OS
 cons env                           # which config keys does this project need?
 cons db-repl / cons db-url         # a database session per environment
@@ -130,10 +131,56 @@ refused for the same reason, so under `--strict` every `:load` entry must be one
 project's systems: load an outside library, such as `swank`, through the project's own system's
 `:depends-on`.
 
+`--strict` also fails the load when a `defun`, `defmacro`, `defgeneric`, or a `defmethod` with
+the same qualifiers and specializers, replaces one that another file of the project already
+defined (#1121). SBCL reports that only as a `STYLE-WARNING`, and the program then runs with
+whichever file loaded last. The error names the kind of definition, its name and both files.
+A definition replaced from the same file, such as a file loaded twice, is not counted, nor is
+one in a library outside the project. A method on other specializers adds to its generic
+function and is not counted either. `defparameter`, `defvar`, `defstruct` and `defclass` are not
+checked, because SBCL signals nothing when they are repeated in another file. Without
+`--strict`, `cons build` and `cons test` do not count these.
+
+Only a definition that the same build made is counted as replaced. An image that has built
+the project before, such as `bin/cons` or a REPL, still holds the earlier build's definitions,
+so after you move a function from one file to another, the next build in that image is not
+failed for replacing the old copy. The check also applies when an app has set
+`uiop:*uninteresting-conditions*` to `uiop:*usual-uninteresting-conditions*`, which lists these
+warnings: the strict load leaves them out of that list while it runs.
+
 **Still ahead:** dependency management — `cons add`, Quicklisp/ocicl backends, a native
 resolver + lockfiles (see
 [`docs/wiki/Framework-Cons.md`](../../docs/wiki/Framework-Cons.md), the dependency-source
 protocol).
+
+## `cons outdated` — is this app current?
+
+Run from an app's directory (#716). It prints three sections, one line per item, each with a
+status: `current`, `behind`, `unknown`, `differs`, `problem`, or `note`.
+
+- **framework**: the release recorded in the app's `ouranos.pin` against the newest Ouranos
+  release, with the CHANGELOG's "An app may have to act" entries in between, and whether the
+  framework checkout is at the pinned commit.
+- **toolchain**: the running SBCL, the Coalton that loads and the Quicklisp dist, against the
+  framework's `scripts/versions.env` and `coalton.pin`.
+- **app pins**: the app's own `upstream.sexp` (a new app gets one that lists nothing), checked
+  the way Ouranos checks its own.
+
+`ouranos.pin` names the release and the commit the app was made from:
+
+```
+release v0.1.7
+commit  9e2915f1…
+```
+
+`cons init` writes it, and `cons conform` writes it into an app that has none; neither ever
+overwrites it. Edit it when the app moves to a newer release. An app without it still works;
+`cons outdated` reports its release as unknown.
+
+It is offline unless given `--online`, which asks the framework's remote for its newest release
+and each `upstream.sexp` entry's upstream for its latest version. It exits 0 whatever it finds.
+`--strict` exits 1 when any line is `behind`, `unknown`, `differs`, a `problem`, or past its
+shutdown date, so an app's CI can fail on it. A `note` never counts.
 
 ## `cons.lisp` — the build spec (replaces the Makefile)
 
@@ -241,11 +288,14 @@ a fasl compiled by another version. `cons` refuses to run a target (#701):
 cons: this cons runs SBCL 2.6.8, but the contribs in C:\Program Files\SBCL\contrib\ were compiled by SBCL 2.6.9.
 cons: The SBCL install it was built from has been replaced. SBCL 2.6.8 cannot load another version's fasls, so the first REQUIRE of a contrib it did not bake in (sb-sprof, sb-simple-streams, ...) fails.
 cons: Rebuild: sbcl --dynamic-space-size 4096 --script bootstrap.lisp
-cons: not running build until the problem above is fixed.
+cons: not running build until the problem above is fixed, since build would run in cons's own image.
 ```
 
-The built-in commands (`cons version`, `cons help`, `cons setup`, ...) still run, and so does a
-`--fresh` target, which uses the `sbcl` on `PATH` and its own contribs.
+The built-in commands (`cons version`, `cons help`, `cons setup`, ...) still run. So does a target
+whose work runs in a subprocess, which uses the `sbcl` on `PATH` and its own contribs: a Lisp
+target run with `--fresh` or marked `:isolate t`, and an `:sh` target. A `:steps` target is
+refused when any of its steps does Lisp work, with or without `--fresh`, because `cons` performs
+the steps in its own image; the message names those steps.
 
 **When a contrib fails to load during a target** for any other reason, `cons` says where it
 loads contribs from before the error itself. With no SBCL home:

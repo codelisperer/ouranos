@@ -69,11 +69,6 @@ trailing dotted IPv4 part."
               do (setf (aref v i) (ash w -8) (aref v (1+ i)) (logand w #xff)))
         v))))
 
-(defun %port-of (uri)
-  "URI's port, or its scheme's default when the URL gives none: QURI-PORT is NIL then."
-  (or (quri:uri-port uri)
-      (if (string-equal (quri:uri-scheme uri) "https") 443 80)))
-
 (defun parse-address (x)
   "X as an octet vector of 4 or 16 elements: X may already be one, or an IPv4 or IPv6 address
 in text, with or without the brackets a URL puts around IPv6. NIL if X is not an address."
@@ -240,6 +235,30 @@ itself: loopback, private or link-local, and neither 6to4 nor NAT64."
        (member (address-category address) '(:loopback :private :link-local))
        t))
 
+(defun %loopback-address-p (address)
+  "Whether ADDRESS, an octet vector or text, is a loopback address of this machine: ADDRESS-CATEGORY
+says :LOOPBACK, and it is neither 6to4 nor NAT64, whose traffic goes through a relay or gateway
+whatever IPv4 address it carries (#1211). An IPv4-mapped loopback address counts."
+  (and (not (%6to4-p address))
+       (not (%nat64-p address))
+       (eq :loopback (ignore-errors (address-category address)))))
+
+(defun loopback-host-p (host)
+  "Whether HOST, as URL-HOST returns it, is this machine by its spelling alone: \"localhost\", or
+an IP address in text that %LOOPBACK-ADDRESS-P accepts, such as 127.0.0.1, ::1 or
+::ffff:127.0.0.1. A 6to4 or NAT64 address carrying 127.0.0.1 is not, and neither is a dotted
+quad with a leading zero, which a resolver may read differently (%LEADING-ZERO-QUAD-P).
+
+NOTHING IS RESOLVED, so any other name is NIL, even one that resolves to a loopback address. This
+is the rule a request made with :STAY-LOCAL is held to (#1212), and the one #1211 asks
+praxeon/llm's ENDPOINT-LOOPBACK-P to share."
+  (and (stringp host)
+       (not (%leading-zero-quad-p host))
+       (or (string-equal host "localhost")
+           (let ((literal (parse-address host)))
+             (and literal (%loopback-address-p literal))))
+       t))
+
 (defun local-host-p (host)
   "Whether HOST names something only this machine or this network can reach, so sending it
 requests in plaintext does not put them on the public internet. HOST is a name or an IP address
@@ -280,9 +299,169 @@ may travel in the clear is the last rule that should exist twice (#1082)."
                  (let ((addresses (ignore-errors (resolve-host host))))
                    (and addresses (every #'%local-address-p addresses) t)))))))
 
+(defun credential-url-refusal (value &key setting example credential
+                                          (carried-in
+                                           "every request carries them in an Authorization header")
+                                          appends-path)
+  "NIL when VALUE is a URL a framework may send CREDENTIAL to, and otherwise the sentence to
+refuse it with (#1106). Second value: the parsed URI, or NIL when it did not parse. Third value:
+the host approved as LOCAL, or NIL.
+
+IT RETURNS A REASON RATHER THAN SIGNALLING, so each caller signals its own condition -- hermes
+signals CONFIGURATION-ERROR, hermes/blob signals BLOB-CONFIGURATION-ERROR -- and this function
+needs to know about neither. That is what lets the rule live here, beside LOCAL-HOST-P, with
+nothing new in anyone's :DEPENDS-ON: hermes/blob does not depend on hermes core and must not
+start to, and both already depend on aion/http-client.
+
+WHY THE RULE IS IN ONE PLACE. It was written twice -- once in hermes for a Twilio API base, once
+in hermes/blob for an S3 endpoint -- and the two copies acquired three different holes between
+them, each a case the other's fix had already closed: a bracketed IPv6 address in the userinfo, a
+scheme inside the endpoint, and a bucket label in front of the host (#1089, and the reviews of
+#1084 and #1090). Every one was found by someone running the check rather than reading it. Four
+more call sites deciding for themselves would have been the same bet four more times (#1106).
+
+SETTING names the value in the message (`Twilio API-BASE'), EXAMPLE is a URL that would be
+accepted, CREDENTIAL says what would travel (`the account SID and auth token', `the API key'),
+CARRIED-IN is the whole clause after `because', so a caller can say how its own credential
+travels in a sentence that reads correctly, and APPENDS-PATH says whether the caller appends a
+path to VALUE. It is the clause rather than a noun phrase because the default read
+`every request carries them in an Authorization header', and Telegram substituting into the tail
+of that produced `carries them in the path of every request' -- a plural pronoun for one token,
+and `every request' twice. Reading the output is what showed it.
+
+CARRIED-IN EXISTS BECAUSE NOT EVERY CREDENTIAL IS A HEADER. Telegram's bot token is in the PATH
+of every request, so a refusal reading `in an Authorization header' would tell the reader
+something false about their own configuration -- and a token in a path is the more exposed of the
+two, because it reaches any access log along the way.
+
+NO REFUSAL REPEATS VALUE, OR QURI'S ERROR TEXT. The value may carry a password -- that is one of
+the things refused -- and these reports reach logs and terminals. An earlier version printed it in
+every branch, and its parse-failure branch also appended quri's error, which quotes the URI
+again, so a password appeared twice (the review of #1084).
+
+What is refused, and why each is here rather than only the obvious one:
+
+  - anything QURI cannot parse. QURI is used because it is the parser dexador parses the request
+    URL with, so this asks the same question of the same parser;
+  - a scheme that is not http or https. Refusing only plaintext is not enough: for
+    `evil.example://127.0.0.1' quri reads the scheme `evil.example' and the host 127.0.0.1, which
+    a check looking for `http' lets through;
+  - any userinfo, whatever the scheme and host, including over https and including when the host
+    is local. No API here uses it, and its only effects are to hide the real host from a reader
+    and to defeat this check;
+  - no host;
+  - a query or a fragment, but only when APPENDS-PATH: the request's path would land inside them.
+    A caller that sends VALUE as it stands has no such problem, and refusing a query there would
+    turn away a legitimate local mock;
+  - a bracketed IPv6 host, which cannot be connected to -- usocket:socket-connect answers
+    NS-HOST-NOT-FOUND-ERROR for `[::1]' while `::1' resolves;
+  - plaintext http to a host this machine or this network cannot reach by itself, which is
+    LOCAL-HOST-P. That function also refuses a leading-zero IPv4 spelling, where its parser and
+    the system resolver can disagree.
+
+The host is resolved at the moment this runs, once. A provider made while a name resolved locally
+is not re-checked if that name later resolves elsewhere.
+
+THE THIRD VALUE COSTS NO SECOND LOOKUP, because it is already known here: a plaintext URL this
+function accepts is one whose host LOCAL-HOST-P approved, since the only other way out of that
+branch is a refusal. A caller records it and binds it around the send, so the plaintext request is
+not given to a proxy and does not follow redirects. It is NIL for an https URL, whose host is
+never resolved here, which matches PROXY-ARGUMENTS: the proxy decision is only made for
+plaintext. It is the host rather than T so that a recorded verdict cannot be read against a URL
+it was not about."
+  ;; CONTROL CHARACTERS ARE REFUSED FIRST, before the value is parsed. A newline in a URL is the
+  ;; shape of a header injection, and although the credential would still have gone only to the
+  ;; local host, a value that cannot appear in a URL has no reading worth arguing about. Refusing
+  ;; it removes the question rather than answering it (the review of #1104).
+  (when (and (stringp value)
+             (some (lambda (c) (let ((n (char-code c))) (or (< n 32) (= n 127)))) value))
+    (return-from credential-url-refusal
+      (format nil "a ~A without control characters in it. The value contains at least one, and it is not repeated here because it may contain a password"
+              setting)))
+  (let ((uri (ignore-errors (quri:uri value))))
+    (unless uri
+      (return-from credential-url-refusal
+        (format nil "a ~A that parses as a URL. The value given does not, and it is not repeated here because it may contain a password"
+                setting)))
+    (let ((scheme (quri:uri-scheme uri))
+          (host (quri:uri-host uri)))
+      (flet ((refuse (why)
+               (return-from credential-url-refusal
+                 (values (format nil "a ~A such as ~A. ~A" setting example why) uri nil))))
+        (when (quri:uri-userinfo uri)
+          (refuse (format nil "The value carries a user name or password before an at-sign, which this API does not use and which hides the host a request would reach. That host is ~S." host)))
+        (unless (and scheme (or (string-equal scheme "https") (string-equal scheme "http")))
+          (refuse (format nil "The scheme is ~S. Only http and https are sent, and another scheme means the host this check reads is not the host a request would reach." scheme)))
+        (unless host
+          (refuse "The value has no host."))
+        (when (and appends-path (or (quri:uri-query uri) (quri:uri-fragment uri)))
+          (refuse "The value carries a query or a fragment, and the rest of each request's path is appended to it, so the path would end up inside them."))
+        (when (and (plusp (length host)) (char= #\[ (char host 0)))
+          (refuse (format nil "The host ~S is a bracketed IPv6 address, which cannot be connected to: it is looked up as a name and no such name exists. Use a name that resolves to the address, or an IPv4 address. Writing the address without brackets is not a fix: an S3 endpoint in hermes/blob refuses that spelling too." host)))
+        (when (and (string-equal scheme "http") (not (local-host-p host)))
+          (refuse (format nil "The host ~S would receive ~A in the clear, because ~A. Use https, or a host only this machine or this network can reach."
+                          host credential carried-in))))
+      (values nil uri (and scheme (string-equal scheme "http") host)))))
+
+(defvar *approved-local-host* nil
+  "The host a configuration step resolved and approved as LOCAL, bound around a send by the code
+that holds that verdict (#1091).
+
+NOT EXPORTED, AND NOT AN ARGUMENT TO ANYTHING EXPORTED, which is the point of it. It was a
+:APPROVED-LOCAL keyword on MAKE-REQUEST and on PROXY-ARGUMENTS, both exported, so any caller
+could assert an approval for any host:
+
+  (make-request :url \"http://public.example/x\" :approved-local \"public.example\"
+                :headers <an Authorization header>)
+
+got :PROXY NIL and :MAX-REDIRECTS 0 for a public host -- the same door that was closed by taking
+the initarg off hermes/blob's slot, left open one layer down (the re-review of #1134). The
+exported surface can no longer express an approval at all; what a caller builds its own request
+with is the rule for an address or \"localhost\" and nothing else.
+
+Bound with CALL-WITH-APPROVED-LOCAL-HOST, by hermes's providers and hermes/blob's S3 backend.
+Reaching this symbol from outside takes a double-colon, which is the line this codebase draws
+around anything a caller is not meant to use.
+
+A DYNAMIC BINDING IS SAFE HERE BECAUSE OF THE HOST COMPARISON. The binding covers everything the
+send does, including an interceptor that issues a request of its own, but PROXY-ARGUMENTS grants
+nothing unless the URL's host equals this value, so the approval cannot spread to another host.")
+
+(defun call-with-approved-local-host (host thunk)
+  "Call THUNK with HOST bound as the approved local host (#1091). Not exported: see
+*APPROVED-LOCAL-HOST*."
+  (let ((*approved-local-host* host))
+    (funcall thunk)))
+
 (defun proxy-arguments (url)
   "The dexador keyword arguments that say how URL is to be proxied: (:PROXY NIL) for a plaintext
 request to a host this machine reaches by itself, and no arguments otherwise (#1091).
+
+*APPROVED-LOCAL-HOST* IS THE HOST a configuration step resolved and approved as local -- the
+string, not a boolean -- and it grants the exemption only when it equals URL's host. A boolean
+said only that somebody had approved something, which is not a statement about the request being
+sent: a provider
+whose URL had moved on, or a verdict recorded for one host and read while another was in the
+slot, would have exempted a request to a host nothing had approved. Pass it from a recorded
+verdict, not from a resolution made now; see below for why that distinction is the whole point.
+
+AN APPROVED-LOCAL REQUEST ALSO STOPS FOLLOWING REDIRECTS, which is why :MAX-REDIRECTS 0 comes
+back with the exemption in that case. dexador follows a redirect to a DIFFERENT host by recursing
+with the same arguments and the same headers -- it prepends a new Host and keeps the rest
+(src/backend/usocket.lisp, the cross-host branch of its redirect handling) -- so a 307 from the
+approved host to http://public.example/ would be fetched with :PROXY NIL and with the
+Authorization header built for the approved host. That is the credential leaving the machine, not
+only a proxy being skipped. A 3xx is the response for such a request instead (the review of
+#1134).
+
+ONLY FOR AN APPROVED-LOCAL REQUEST, not for one exempted by the literal rule. The literal rule
+has the same hazard in principle, and the same cause, which is dexador carrying headers across a
+cross-host redirect; but it is the rule every caller of this client gets, redirect following to a
+local server is behaviour this client documents and tests, and turning it off here broke
+REDIRECTS-CAN-BE-REFUSED-CAPPED-OR-FOLLOWED, which follows redirects on a test server at
+127.0.0.1. APPROVED-LOCAL is passed only by a configuration step that is about to send a
+credential, and none of those three callers follows redirects, so the restriction costs them
+nothing. The general case is dexador's behaviour rather than this rule's and is filed separately.
 
 EVERY CALLER THAT SENDS A REQUEST MUST USE THIS, including one that calls dexador directly.
 dexador sets *DEFAULT-PROXY* from HTTPS_PROXY or HTTP_PROXY when it loads and honours no
@@ -292,22 +471,41 @@ that was checked. The first version of this lived inside %DEX-ARGS, which meant 
 S3 backend was NOT covered -- it calls dexador directly -- while the CHANGELOG and a comment
 both said it was (the review of #1094).
 
-NO NAME IS RESOLVED HERE. The decision is made for \"localhost\" and for IP literals only, and a
-DNS name keeps whatever proxy is configured. Two reasons. A lookup on this path would be a
-blocking resolution on every plaintext request, which CONNECT-TIMEOUT does not cover. And a name
-that answers private now can answer public at connect time, which would mean skipping a
-configured egress proxy on the strength of a resolution that no longer holds; deciding by name
-belongs at configuration time, where hermes and hermes/blob do it and where a wrong answer is a
-refusal rather than a silently unproxied request."
+NO NAME IS RESOLVED HERE, in either case. Without APPROVED-LOCAL the decision is made for
+\"localhost\" and for IP literals only, and a DNS name keeps whatever proxy is configured. Two
+reasons. A lookup on this path would be a blocking resolution on every plaintext request, which
+CONNECT-TIMEOUT does not cover. And a name that answers private now can answer public at connect
+time, which would mean skipping a configured egress proxy on the strength of a resolution that no
+longer holds.
+
+THAT IS WHY APPROVED-LOCAL IS A RECORDED VERDICT RATHER THAN A LOOKUP. \"This host was approved as
+local when the configuration was built\" is a statement about the past, and it stays true; \"this
+name resolves locally right now\" is a guess about the present, made on the send path, and it is
+the thing the paragraph above refuses to do. A caller that has no configuration step passes
+nothing and gets the literal rule.
+
+Until a caller passed APPROVED-LOCAL the two answers disagreed for the same destination: a
+plaintext store or provider at a NAME that resolves to a loopback address was approved for
+plaintext at configuration time and then still sent its credentials to HTTP_PROXY in the clear,
+because this function would not decide by name. Measured on Linux before the fix, with a name
+/etc/hosts maps to a loopback address:
+
+  <a local name>  local-host-p=T  proxy-arguments=NIL
+  localhost       local-host-p=T  proxy-arguments=(:PROXY NIL)"
   (let* ((uri (ignore-errors (quri:uri url)))
          (scheme (and uri (quri:uri-scheme uri)))
          (host (and uri (url-host url))))
-    (if (and scheme (string-equal scheme "http") host
-             (or (string-equal host "localhost")
-                 (let ((literal (parse-address host)))
-                   (and literal (not (%leading-zero-quad-p host)) (%local-address-p literal)))))
-        (list :proxy nil)
-        '())))
+    (let ((approved (and (stringp *approved-local-host*) host
+                         (string-equal *approved-local-host* host)
+                         (and scheme (string-equal scheme "http")))))
+      (cond (approved (list :proxy nil :max-redirects 0))
+            ((and scheme (string-equal scheme "http") host
+                  (or (string-equal host "localhost")
+                      (let ((literal (parse-address host)))
+                        (and literal (not (%leading-zero-quad-p host))
+                             (%local-address-p literal)))))
+             (list :proxy nil))
+            (t '())))))
 
 (defun resolve-host (host)
   "The addresses HOST resolves to, as octet vectors; NIL when it does not resolve. A host that is
@@ -335,7 +533,7 @@ is how cl+ssl writes a certificate's iPAddress entries before it compares them, 
         (values nil (usocket:host-to-hostname address))
         (values host host))))
 
-#-os-windows
+#-(or os-windows os-macosx)
 (defun %verify-peer-name (stream name)
   "Verify the certificate the server on STREAM presented against NAME, and free it. Signals
 HTTP-ERROR when the certificate does not name NAME.
@@ -369,7 +567,7 @@ cl+ssl for the whole image (#917)."
                     :detail (format nil "the server's certificate does not name ~A" name))))
       (cl+ssl:x509-free certificate))))
 
-#-os-windows
+#-(or os-windows os-macosx)
 (defun %request-pinned (req)
   "Run REQ over a connection to its CONNECT-ADDRESS, returning (values BODY STATUS HEADERS).
 
@@ -430,7 +628,9 @@ like any other response, while the connection is open, so its body is kept (#527
              (multiple-value-bind (body status headers)
                  (http1-exchange stream (request-method req) uri (request-headers req)
                                  (request-content req) :closer #'close-connection)
-               (if (request-max-body-bytes req)
+               ;; A body is handed back as a stream when the caller caps it, or when a caller
+               ;; must see the headers before deciding to read it at all (#1178).
+               (if (or (request-max-body-bytes req) *%pinned-body-stream*)
                    (progn (setf body-owns-connection t)
                           (values body status headers))
                    (let ((octets (let ((out (make-array 0 :element-type '(unsigned-byte 8)
@@ -441,19 +641,23 @@ like any other response, while the connection is open, so its body is kept (#527
                      (values octets status headers)))))
         (unless body-owns-connection (close-connection))))))
 
-#+os-windows
-(defvar *server-certificate-verifier* 'aion/windows:verify-server-certificate-chain
-  "The function that decides about a pinned connection's server certificate on Windows: called
+#+(or os-windows os-macosx)
+(defvar *server-certificate-verifier*
+  #+os-windows 'aion/windows:verify-server-certificate-chain
+  #+os-macosx 'aion/darwin:verify-server-certificate-chain
+  "The function that decides about an https server's certificate on Windows and macOS: called
 with the chain, DER and leaf first, and the URL's host, it returns (values VERDICT CODE) as
-AION/WINDOWS:VERIFY-SERVER-CERTIFICATE-CHAIN does. A test binds it; nothing else should.")
+AION/WINDOWS:VERIFY-SERVER-CERTIFICATE-CHAIN and AION/DARWIN:VERIFY-SERVER-CERTIFICATE-CHAIN do.
+On Windows it decides for a pinned connection; on macOS for every https connection, pinned or
+through dexador (#905). A test binds it; nothing else should.")
 
-#+os-windows
+#+(or os-windows os-macosx)
 (defvar *%verifying-config* nil
   "The aion/tls client config whose verifier is the one above, made once on first use.")
-#+os-windows
+#+(or os-windows os-macosx)
 (defvar *%verifying-config-lock* (sb-thread:make-mutex :name "aion/http-client tls config"))
 
-#+os-windows
+#+(or os-windows os-macosx)
 (defun %verifying-config ()
   (sb-thread:with-mutex (*%verifying-config-lock*)
     (or *%verifying-config*
@@ -466,13 +670,13 @@ AION/WINDOWS:VERIFY-SERVER-CERTIFICATE-CHAIN does. A test binds it; nothing else
                        (error (certificate-condition-class verdict)
                               :host host :verdict verdict :code code)))))))))
 
-#+os-windows
+#+(or os-windows os-macosx)
 (defun %ca-path-config (path)
   "A client config that trusts the CA certificates in the PEM file PATH, as cl+ssl's
-:VERIFY-LOCATION does on the other platforms, and the certificate chain it holds: (values CONFIG
+:VERIFY-LOCATION does on Linux, and the certificate chain it holds: (values CONFIG
 CHAIN), both for the caller to free. A directory is refused: aion/tls reads one file."
   (when (uiop:directory-exists-p path)
-    (error 'http-error :detail (format nil "ca-path ~A is a directory; on Windows give one PEM file" path)))
+    (error 'http-error :detail (format nil "ca-path ~A is a directory; on Windows and macOS give one PEM file" path)))
   (let ((octets (with-open-file (in path :element-type '(unsigned-byte 8))
                   (let* ((buffer (make-array (file-length in) :element-type '(unsigned-byte 8)))
                          (n (read-sequence buffer in)))
@@ -595,22 +799,23 @@ is NIL."
         (make-instance '%idle-watched-stream :inner stream :socket socket :seconds seconds)
         stream)))
 
-#+os-windows
+#+(or os-windows os-macosx)
 (defun %request-pinned (req)
   "Run REQ over a connection to its CONNECT-ADDRESS, returning (values BODY STATUS HEADERS) as
-DEX:REQUEST does (#536).
+DEX:REQUEST does (#536; on macOS since #905).
 
 The socket is opened here, to that address and nowhere else. For https, aion/tls does the
-handshake with the URL's host name, so the server is asked for that name (SNI), and Windows
-decides whether to trust the certificate, for that name, through *SERVER-CERTIFICATE-VERIFIER*:
-a refusal is a CERTIFICATE-REJECTED of the matching subclass. With the request's CA-PATH, the CA
-certificates in that file decide instead. The request is written and the response read by
-http1.lisp, whose limits apply, and the Host header is the URL's.
+handshake with the URL's host name, so the server is asked for that name (SNI), and the
+operating system decides whether to trust the certificate, for that name, through
+*SERVER-CERTIFICATE-VERIFIER*: a refusal is a CERTIFICATE-REJECTED of the matching subclass.
+With the request's CA-PATH, the CA certificates in that file decide instead. The request is
+written and the response read by http1.lisp, whose limits apply, and the Host header is the
+URL's.
 
-The socket is lent to FETCH-PUBLIC's deadline watch. The read timeout is kept by
-%IDLE-WATCHED-STREAM, because Windows ignores the socket's receive timeout. A body read as a
-stream (MAX-BODY-BYTES) keeps the connection, and closing the body closes it; otherwise the body
-is read here and the connection closed."
+The socket is lent to FETCH-PUBLIC's deadline watch. On Windows the read timeout is kept by
+%IDLE-WATCHED-STREAM, because Windows ignores the socket's receive timeout; on macOS it is the
+socket's receive timeout. A body read as a stream (MAX-BODY-BYTES) keeps the connection, and
+closing the body closes it; otherwise the body is read here and the connection closed."
   (let* ((uri (quri:uri (request-url req)))
          (host (quri:uri-host uri))
          (address (or (parse-address (request-connect-address req))
@@ -636,7 +841,12 @@ is read here and the connection closed."
              (when own-chain (ignore-errors (aion/tls:free-certificate-chain own-chain)))))
       (unwind-protect
            (progn
-             (setf stream (%watch-reads socket (request-read-timeout req)))
+             #+os-windows (setf stream (%watch-reads socket (request-read-timeout req)))
+             #-os-windows (progn
+                            (setf stream (usocket:socket-stream socket))
+                            (when (request-read-timeout req)
+                              (setf (usocket:socket-option socket :receive-timeout)
+                                    (request-read-timeout req))))
              (when (string-equal (quri:uri-scheme uri) "https")
                (when (request-ca-path req)
                  (multiple-value-setq (own-config own-chain) (%ca-path-config (request-ca-path req))))
@@ -649,7 +859,9 @@ is read here and the connection closed."
              (multiple-value-bind (body status headers)
                  (http1-exchange stream (request-method req) uri (request-headers req)
                                  (request-content req) :closer #'close-connection)
-               (if (request-max-body-bytes req)
+               ;; A body is handed back as a stream when the caller caps it, or when a caller
+               ;; must see the headers before deciding to read it at all (#1178).
+               (if (or (request-max-body-bytes req) *%pinned-body-stream*)
                    (progn (setf body-owns-connection t)
                           (values body status headers))
                    (let ((octets (let ((out (make-array 0 :element-type '(unsigned-byte 8)
@@ -664,16 +876,6 @@ is read here and the connection closed."
 
 (defparameter *fetch-public-max-body-bytes* (* 10 1024 1024)
   "FETCH-PUBLIC's default body limit: 10 MiB.")
-
-(defun %origin (uri)
-  (list (string-downcase (or (quri:uri-scheme uri) ""))
-        (string-downcase (or (quri:uri-host uri) ""))
-        (%port-of uri)))
-
-(defun %without-credentials (headers)
-  (remove-if (lambda (h) (member (string (car h)) '("authorization" "cookie")
-                                 :test #'string-equal))
-             headers))
 
 (defun %checked-address (url uri resolve address-policy)
   "The address to connect to for URI, after refusing anything FETCH-PUBLIC must not reach."

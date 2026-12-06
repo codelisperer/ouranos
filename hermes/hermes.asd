@@ -7,6 +7,11 @@
 ;;;; event). A dependency-light leaf: dexador/jzon/base64 for the wire, ironclad for the
 ;;;; inbound signature. Consumable by any app; hermes is "the messenger".
 
+;;; dexador without cl+ssl on macOS (#905): see the same form at the top of aion/aion.asd. It is
+;;; repeated here because this file names dexador, and ASDF may resolve that dependency before it
+;;; reads aion.asd.
+#+os-macosx (pushnew :dexador-no-ssl *features*)
+
 (defsystem "hermes"
   :description "External-integrations framework: neutral email + SMS delivery and inbound (SendGrid/Twilio)."
   :author "Bob <eternal.recursion@proton.me>"
@@ -53,7 +58,11 @@
                 :serial t
                 :components ((:file "hermes")
                              (:file "telegram") (:file "facebook")
-                             (:file "timeouts"))))  ; a send that gets no answer (#1077)
+                             (:file "timeouts")   ; a send that gets no answer (#1077)
+                             ;; Which URLs a backend may send a credential to (#1105). It uses
+                             ;; %AN-EMAIL and %AN-SMS from timeouts.lisp; the order is for the
+                             ;; reader, since a swapped order was measured to build cleanly too.
+                             (:file "credential-urls"))))
   :perform (test-op (o c) (uiop:symbol-call :hermes/tests :run-tests)))
 
 ;;; The blob store. Bytes belong in object storage; a row holds a key and metadata, never

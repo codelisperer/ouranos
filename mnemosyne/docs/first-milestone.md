@@ -74,6 +74,6 @@ but Mnemosyne is a *consumer*, not its home (DBs are just one resource type). Fo
 - **Deps to add (keep lean):** `cl-dbi` + `dbd-sqlite3` (SQLite driver); optionally
   `sxql` for a query DSL.
 - **Work the `mnemosyne/` subtree** — use a git worktree per track (see the root
-  `CLAUDE.md`), merge to `main` when green. `../hyperion` is a sibling dir in this
+  `CLAUDE.md`), report it ready when green (the hub merges). `../hyperion` is a sibling dir in this
   monorepo; a consuming app lives in a separate external repo. Commit + push often so both can
   build against it.
