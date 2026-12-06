@@ -305,17 +305,75 @@ fails a check here instead of ending the test process."
     (finishes (repl::%stop-or-record stop :time-limit 3))
     (is (equal '(:time-limit 3) (repl::%stop-request stop)) "recorded, not signalled")))
 
+;;; Copilot's review of train 106 (#1426): the version of the next test before this one caught the
+;;; second stop with a HANDLER-CASE inside the thunk's cleanup, so a stop that escaped
+;;; %CALL-STOPPABLY there could not have failed it. This version has no handler of its own: every
+;;; stop is sent by INTERRUPT-THREAD to a real worker, and the process's debugger hook counts each
+;;; EVALUATION-STOPPED that no handler caught.
+
+(defun %wait-until (predicate)
+  "Wait up to ten seconds for PREDICATE to return true, and return what it returned last."
+  (loop repeat 10000
+        for value = (funcall predicate)
+        until value
+        do (sleep 0.001)
+        finally (return value)))
+
 (test repeated-stops-during-and-after-the-unwind-reach-no-debugger
-  "A stop while armed unwinds through %CALL-STOPPABLY's cleanup. More stops in the cleanup,
-which runs with interrupts deferred, and after it, are recorded and signal nothing."
-  (let ((stop (repl::%make-stop)))
-    (let ((r (repl::%call-stoppably
-              stop "unwind"
-              (lambda ()
-                (unwind-protect (repl::%stop-or-record stop :cancelled nil)
-                  ;; The thunk's own cleanup runs during the unwind, inside the handler.
-                  (handler-case (repl::%stop-or-record stop :cancelled nil)
-                    (repl::evaluation-stopped () nil)))))))
-      (is-true (%cancelled-result-p r) "the stop while armed returned the cancelled result: ~S" r))
-    (is-false (repl::%stop-armed stop))
-    (finishes (dotimes (i 3) (repl::%stop-or-record stop :cancelled nil)))))
+  "A worker evaluates a thunk that waits forever. The first stop unwinds it, and the worker then
+waits in the thunk's own UNWIND-PROTECT cleanup, which has no handler. Three more stops are sent
+while it waits there, and three after %CALL-STOPPABLY has returned. None may reach the debugger,
+and the worker returns the cancelled result. With the check of ARMED taken out of
+%STOP-OR-RECORD, the three stops after the return reach the debugger."
+  (let* ((stop (repl::%make-stop))
+         (escaped 0)
+         (lock (sb-thread:make-mutex :name "escaped count"))
+         (old-hook sb-ext:*invoke-debugger-hook*)
+         (in-cleanup (sb-thread:make-semaphore :name "in the thunk's cleanup"))
+         (returned (sb-thread:make-semaphore :name "%call-stoppably returned"))
+         (finish (sb-thread:make-semaphore :name "worker may end"))
+         (result nil)
+         (reached-cleanup nil)
+         (worker nil))
+    (unwind-protect
+         (progn
+           (setf sb-ext:*invoke-debugger-hook*
+                 (lambda (condition hook)
+                   (declare (ignore hook))
+                   (when (typep condition 'repl::evaluation-stopped)
+                     (sb-thread:with-mutex (lock) (incf escaped)))
+                   (sb-thread:abort-thread)))
+           (setf worker
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (aion/dynamic:unblock-interrupts)
+                    (setf result
+                          (repl::%call-stoppably
+                           stop "unwind"
+                           (lambda ()
+                             (unwind-protect (loop (sleep 0.01))
+                               (sb-thread:signal-semaphore in-cleanup)
+                               (sleep 2)))))
+                    (sb-thread:signal-semaphore returned)
+                    (sb-thread:wait-on-semaphore finish :timeout 10))
+                  :name "repeated-stops worker"))
+           (setf (repl::%stop-thread stop) worker)
+           (%wait-until (lambda () (repl::%stop-armed stop)))
+           (repl::%interrupt-worker stop :cancelled nil)
+           (when (setf reached-cleanup (sb-thread:wait-on-semaphore in-cleanup :timeout 10))
+             (dotimes (i 3)
+               (repl::%interrupt-worker stop :cancelled nil)
+               (sleep 0.01)))
+           (when (sb-thread:wait-on-semaphore returned :timeout 10)
+             (dotimes (i 3)
+               (repl::%interrupt-worker stop :cancelled nil)
+               (sleep 0.01)))
+           (sb-thread:signal-semaphore finish)
+           (sb-thread:join-thread worker :default nil :timeout 10))
+      (setf sb-ext:*invoke-debugger-hook* old-hook)
+      (when (and worker (sb-thread:thread-alive-p worker))
+        (sb-thread:terminate-thread worker)))
+    (is-true reached-cleanup "the first stop unwound the thunk into its cleanup")
+    (is (= 0 escaped) "~D stop~:P reached the debugger" escaped)
+    (is-true (%cancelled-result-p result) "the worker returned the cancelled result: ~S" result)
+    (is-false (repl::%stop-armed stop) "disarmed after the unwind")))
