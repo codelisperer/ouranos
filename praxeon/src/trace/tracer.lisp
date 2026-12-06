@@ -333,6 +333,9 @@ give it REASON as its finish reason."
              (outcome (evt:event-get event :outcome))
              (failed (or (evt:event-get event :is-error) (member outcome '(:error :unknown)))))
         (%set-attribute span +tool-outcome+ (and outcome (string-downcase (symbol-name outcome))))
+        ;; duration_ms is the actor's GET-INTERNAL-REAL-TIME from just before ACT until the result
+        ;; has been turned into a string. The span's length also covers the event and storage work around the call, on another
+        ;; clock, so the two differ by design (#1383; see +TOOL-DURATION-MS+).
         (%set-attribute span +tool-duration-ms+ (evt:event-get event :ms))
         (let ((result (%content tracer (evt:event-get event :content))))
           (when result

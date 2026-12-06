@@ -64,6 +64,14 @@
          (:text "sbcl.pin" "zstd/releases/download/v" "/"))
  :upstream (:github-release "facebook/zstd"))
 
+;; Clozure CL, the host Lisp for the first Windows build of Ouranos's SBCL (#1251, maintainer
+;; ruling of 2026-12-03). The version is written twice in sbcl.pin, once on its own line and
+;; once in the URL, and both must agree.
+(:name "Clozure CL (host for the first Windows SBCL build)" :category :toolchain
+ :where ((:field "sbcl.pin" "ccl-version")
+         (:text "sbcl.pin" "ccl/releases/download/v" "/"))
+ :upstream (:github-release "Clozure/ccl"))
+
 (:name "Coalton" :category :toolchain
  :where ((:field "coalton.pin" "sha"))
  :upstream (:github-commit "coalton-lang/coalton"))
@@ -387,6 +395,10 @@
          (:text ".github/workflows/sbcl-build.yml" "uses: actions/download-artifact@" nil))
  :upstream (:github-release "actions/download-artifact"))
 
+(:name "msys2/setup-msys2" :category :ci
+ :where ((:text ".github/workflows/sbcl-build.yml" "uses: msys2/setup-msys2@" nil))
+ :upstream (:github-release "msys2/setup-msys2"))
+
 (:name "Linux runner image" :category :ci
  :where ((:text ".github/workflows/verify.yml" "- os: ubuntu-" nil)
          (:text ".github/workflows/verify.yml" "runs-on: ubuntu-" nil)
@@ -422,7 +434,9 @@
 (:name "Windows runner image" :category :ci
  :where ((:text ".github/workflows/verify.yml" "- os: windows-" nil)
          (:text ".github/workflows/desktop-release.yml" "- os: windows-" nil)
-         (:text ".github/workflows/libuv-prebuilt.yml" "runs-on: windows-" nil))
+         (:text ".github/workflows/libuv-prebuilt.yml" "runs-on: windows-" nil)
+         (:text ".github/workflows/sbcl-build.yml" "- os: windows-" nil)
+         (:text ".github/workflows/sbcl-build.yml" "runs-on: windows-" nil))
  :upstream (:manual "https://github.com/actions/runner-images")
  :reviewed "2026-12-02")
 
@@ -435,7 +449,8 @@
  :reviewed "2026-10-23")
 
 (:name "pgvector (Windows CI)" :category :ci
- :where ((:text ".github/workflows/verify.yml" "PGVECTOR_VERSION: \"" "\""))
+ :where ((:text ".github/workflows/verify.yml" "PGVECTOR_VERSION: \"" "\"")
+         (:text ".github/workflows/sbcl-build.yml" "PGVECTOR_VERSION: \"" "\""))
  :upstream (:github-tag "pgvector/pgvector" "v"))
 
 ;; The commit the Windows leg checks out for PGVECTOR_VERSION's tag. It must be that tag's commit:
@@ -443,7 +458,8 @@
 ;; (gh api repos/pgvector/pgvector/git/ref/tags/v0.8.7: a lightweight tag, object type commit).
 ;; Moving PGVECTOR_VERSION means moving this too, and reviewing it.
 (:name "pgvector commit (Windows CI)" :category :ci
- :where ((:text ".github/workflows/verify.yml" "PGVECTOR_COMMIT: \"" "\""))
+ :where ((:text ".github/workflows/verify.yml" "PGVECTOR_COMMIT: \"" "\"")
+         (:text ".github/workflows/sbcl-build.yml" "PGVECTOR_COMMIT: \"" "\""))
  :upstream (:manual "https://github.com/pgvector/pgvector/tags")
  :reviewed "2026-10-24")
 

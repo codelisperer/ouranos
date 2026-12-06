@@ -361,9 +361,13 @@ function Build-Msvc($inc) {
   #        that still has an ordinary main().
   # webview.h #pragma-links advapi32/ole32/shell32/shlwapi/user32/version itself;
   # oleaut32 is the one it does not.
+  # /Fo names the object file rather than its directory. A directory needs a trailing
+  # backslash, and "$obj\" passed to a native program becomes \" when the path contains a
+  # space, which Windows reads as an escaped quote: the rest of the command line then runs
+  # into one argument and cl.exe fails with C1083.
   & cl.exe /nologo /std:c++17 /EHsc /O2 /MT `
     /I "$Here" /I "$inc" `
-    "$Src" /Fo:"$obj\" /Fe:"$Out" `
+    "$Src" /Fo:"$obj\hyperion-view.obj" /Fe:"$Out" `
     /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup oleaut32.lib uuid.lib bcrypt.lib
   if ($LASTEXITCODE -ne 0) { Die "cl.exe failed (exit $LASTEXITCODE)" }
   Remove-Item $obj -Recurse -Force -ErrorAction SilentlyContinue

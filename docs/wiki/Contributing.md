@@ -178,8 +178,8 @@ git worktree add ../ouranos-<track> -b work/<track>
 ```
 
 Open each worktree as its own editor window or agent session, on its own branch, fully
-isolated. Merge to `main` when green. The main checkout is the **integration hub** — one
-repo per worktree branch, and **no cross-branch edits**. (Claude Code's Agent tool also
+isolated. When it is green, open a pull request; the hub merges it to `main` (AGENTS.md,
+"The hub (PM) loop"). One repo per worktree branch, and **no cross-branch edits**. (Claude Code's Agent tool also
 supports `isolation: "worktree"`, which does the same thing for a delegated task.)
 
 This matters more than it sounds like it does: a live SBCL image is stateful, and two tracks

@@ -52,6 +52,19 @@ zstd-version 1.5.7
 zstd-url     https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
 zstd-sha256  eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 
+# Clozure CL, the host Lisp for the first Windows build only (maintainer ruling on #1251,
+# 2026-12-03). The project will not route around SourceForge's block (#1216), and SBCL's
+# Windows MSI comes from SourceForge, so no SBCL was available to compile the first Windows
+# build. Clozure comes from its own GitHub releases. SBCL's own CI builds SBCL with Clozure
+# as the host (cl-host.yml in SBCL's source). Every later Windows build is compiled by this
+# repository's previous Windows release instead, so this pin is used until that release
+# exists. The SHA-256 is the digest GitHub gives for the asset in Clozure's v1.14 release,
+# read on 2026-12-03. The Windows leg of .github/workflows/sbcl-build.yml checks the
+# download against it before unpacking.
+ccl-version 1.14
+ccl-url     https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-windowsx86.zip
+ccl-sha256  c00e974d8ab8a91fc377ea3150b1e26f97fda94afb017bd8bf5dab79b65a0148
+
 # --- staying current -------------------------------------------------------
 #
 # SBCL has no security advisory feed. It lists every change in a release, fixes for security
