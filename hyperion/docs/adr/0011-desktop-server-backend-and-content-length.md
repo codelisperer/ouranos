@@ -11,6 +11,10 @@ backend half is a WAYPOINT, not a destination** — see Provenance.
 > on the assumption that a third-party HTTP server is permanent should be built so that
 > assumption is cheap to withdraw.
 
+> **Note, 2026-12-05.** `tinyfiledialogs`, listed under Consequences as queued behind this
+> decision, is no longer planned. Since #986, hyperion-view shows the native file dialogs and
+> nothing is carried for them; see `hyperion/docs/desktop.md`.
+
 ## Context
 
 Desktop bundles built by CI **do not run on a clean machine**. The Linux artifact dies with:
