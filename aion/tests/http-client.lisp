@@ -1477,20 +1477,33 @@ test.
 
 A PEER THAT CLOSES THE CONNECTION DURING THE HANDSHAKE GETS ONE RETRY, not a skip
 (%FETCH-PUBLIC-RETRYING-ONCE, #1382): a defect in this client's TLS looks the same, and would
-fail the retry too."
-  (if (not (uiop:getenvp "GITHUB_ACTIONS"))
-      (skip "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it uses the network")
-      (block network
-        (handler-bind ((error (lambda (e)
-                                (when (%runner-network-failure-p e)
-                                  (skip "~A" (format nil "the runner's network failed: ~A" e))
-                                  (return-from network)))))
-          (let* ((r (%fetch-public-retrying-once "https://example.com/"))
-                 (status (http:response-status r)))
-            (is (and (integerp status) (<= 100 status 599)) "the status was ~S" status))
-          #+(or os-windows os-macosx)
-          (signals http:certificate-expired
-            (%fetch-public-retrying-once "https://expired.badssl.com/"))))))
+fail the retry too.
+
+THE TEST RECORDS THE SAME NUMBER OF RESULTS ON EVERY RUN: one per check it would make, which is
+two where the expired certificate is checked and one elsewhere. A check it does not reach, because
+GITHUB_ACTIONS is not set or the runner's network failed, is recorded as a skip. A network failure
+used to record a single skip in place of both checks, so the macOS suite counted 788 checks on some
+runs and 789 on others at the same commit (#1409)."
+  (let ((planned #+(or os-windows os-macosx) 2 #-(or os-windows os-macosx) 1)
+        (made 0))
+    (flet ((skip-the-rest (reason)
+             (loop repeat (- planned made) do (skip "~A" reason))))
+      (if (not (uiop:getenvp "GITHUB_ACTIONS"))
+          (skip-the-rest "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it uses the network")
+          (block network
+            (handler-bind ((error (lambda (e)
+                                    (when (%runner-network-failure-p e)
+                                      (skip-the-rest (format nil "the runner's network failed: ~A" e))
+                                      (return-from network)))))
+              (let* ((r (%fetch-public-retrying-once "https://example.com/"))
+                     (status (http:response-status r)))
+                (is (and (integerp status) (<= 100 status 599)) "the status was ~S" status)
+                (incf made))
+              #+(or os-windows os-macosx)
+              (progn
+                (signals http:certificate-expired
+                  (%fetch-public-retrying-once "https://expired.badssl.com/"))
+                (incf made))))))))
 
 (test the-handshake-closed-text-is-what-aion-tls-reports
   "#1382: the retry matches +HANDSHAKE-CLOSED-TEXT+ in an HTTP-ERROR's detail, because the client
