@@ -2223,6 +2223,22 @@ its tag.
 
 ### Added
 
+- **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
+  `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
+  `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every
+  reparse point, so an app that refused links also refused a folder synced by OneDrive, whose
+  files-on-demand placeholders are reparse points with a cloud tag. An app can now refuse
+  `:symlink` and `:junction` and accept `:cloud`. `aion/fs:reparse-tag` gives the tag itself,
+  read from `FindFirstFileW` without opening the file, so asking does not make OneDrive download
+  it. `aion/fs:reparse-tag-kind` classifies a tag: `IO_REPARSE_TAG_CLOUD` and `_CLOUD_1` to
+  `_CLOUD_F` are `:cloud`. On Linux and macOS a symbolic link is `:symlink` and anything else
+  `nil`. Both signal `aion/fs:reparse-kind-error` when the path cannot be read, for example
+  because it does not exist. A root, `/` or a drive root such as `C:\`, is asked about as
+  the root itself. `link-p` and `delete-tree` are unchanged and still treat every
+  reparse point, a cloud placeholder included, as a link. `:cloud` is tested only through `reparse-tag-kind` on
+  the tags Windows defines, not on a real placeholder; `:symlink` and `:junction` are tested on
+  real links.
+
 - **hyperion/unsaved: an unsaved-changes guard for forms that autosave** (#982). A page that
   writes `hyperion/unsaved:unsaved-changes-guard` holds a link click, a form submit, or an htmx
   request that would replace the form, while a save made with
