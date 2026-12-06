@@ -147,10 +147,10 @@ anywhere in their OTLP JSON. NIL when there is none."
         (is (equal "t2" (trace:span-attribute lookup trace:+tool-call-id+)))
         (is (equal "ok" (trace:span-attribute add trace:+tool-outcome+)))
         (is (integerp (trace:span-attribute add trace:+tool-duration-ms+)))
-        ;; Each message prints both numbers. duration_ms times the means alone, with
-        ;; get-internal-real-time in the actor; the span runs from the :tool-call event to the
-        ;; :tool-result event, on get-time-of-day, so it contains the means. A failure with one
-        ;; number left the other unknown (#1383).
+        ;; Each message prints both numbers. duration_ms times ACT and the conversion of its
+        ;; result to a string, with get-internal-real-time in the actor; the span runs from the
+        ;; :tool-call event to the :tool-result event, on get-time-of-day, so it contains the
+        ;; means. A failure with one number left the other unknown (#1383).
         ;;
         ;; duration_ms is checked against the span, not against the sleep: it must lie between 0
         ;; and the span's length. A floor of 15 ms on a 20 ms sleep tested whether SBCL's SLEEP

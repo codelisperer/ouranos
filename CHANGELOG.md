@@ -1939,9 +1939,10 @@ its tag.
   found` after the tarball's checksum had passed. On Windows it now looks tools up with
   `where` and falls back to certutil; elsewhere it still uses `sh -c command -v`.
 
-- **praxeon/trace: `praxeon.tool.duration_ms` is documented as the means' own time** (#1383).
-  `+tool-duration-ms+` says it is the `:ms` of the call's `:tool-result` event, measured with
-  `get-internal-real-time` around the means' `act`. When the call's `:tool-call` and
+- **praxeon/trace: the docs say what `praxeon.tool.duration_ms` measures** (#1383).
+  `+tool-duration-ms+` says it is the `:ms` of the call's `:tool-result` event, which the actor
+  measures with `get-internal-real-time` from just before the means' `act` until it has turned
+  the result into a string. When the call's `:tool-call` and
   `:tool-result` are both recorded, it lies between 0 and the `execute_tool` span's length,
   because the span also covers the event and storage work around the call, on another clock. A
   `:tool-result` with no open call gets a span of length 0 that keeps the event's `:ms`, so
