@@ -57,7 +57,10 @@ Hyperion **core stays webview-free** — only apps that want desktop pull the FF
 
 - `hyperion/desktop` — depends on `hyperion` + `usocket` + `uiop`. Public API: `run-app`
   + lifecycle. (No CFFI yet — the launcher is a subprocess, not in-image FFI.)
-- `hyperion/desktop/dialog` — `tinyfiledialogs` CFFI (file/save/folder/message). **M2.**
+- Native open, save-as and folder dialogs are part of `hyperion/desktop`
+  (`src/desktop-dialogs.lisp`, #986). hyperion-view shows them, owned by its window; there is no
+  CFFI in the image. See "Native file dialogs (#986)" below. Windows has them; macOS and Linux answer
+  `{error: "unavailable"}` until hyperion-view gains their backends.
 - Distribution (the auto-updater) is **cons's**, not here — see Open decisions.
 
 ## The core API
@@ -368,7 +371,8 @@ token refusal and the user-action refusal.
   proven on Windows/WebView2); the **visual Coalton REPL** as the example app
   (`hyperion/examples/coalton-repl` front-end + `cons/coalton-repl` engine). Runs in a
   native window; validates window + webview + 127.0.0.1 + Hyperion + lifecycle end to end.
-- **M2** — `hyperion/desktop/dialog` (`tinyfiledialogs`) + single-instance + hardening.
+- **M2** — native dialogs (Windows done in #986, shown by hyperion-view; macOS and Linux to
+  come) + single-instance + hardening.
 - **M3** — the `cons desktop` scaffold (config, launcher build, shell components).
 - **M4** — distribution: Ed25519 S3 updater + installers + release CI.
 - **M5** — a writing-assistant app, fresh on the stack (praxeon agents + this capability).
@@ -378,15 +382,16 @@ token refusal and the user-action refusal.
 1. **Updater home** — a reusable **`cons/dist`** (recommended: serves any `bin/<app>`,
    optional system so Ironclad stays out of cons core) vs `hyperion/desktop/update` vs FFI
    to WinSparkle/Sparkle for native update UIs. *(M4.)*
-2. **macOS file dialogs** — `tinyfiledialogs` from the server thread may need the app's
-   main thread on macOS; if so, host dialogs in the launcher process instead of the server.
-   *(M2.)*
+2. **Where file dialogs run** — decided in #986: hyperion-view shows them, in the launcher
+   process and owned by its window, not the server process. This also answers the macOS
+   concern that a dialog may need the app's main thread. `tinyfiledialogs`, the library this
+   decision first named, is not used. *(M2.)*
 3. **WebView2 bootstrap on Windows 10** — embed the bootstrapper in the installer vs assume
    the runtime. *(M4.)*
 
 ## References
 
 - [ADR-0008](adr/0008-desktop-shell-cl-native-webview.md) — the decision + rejected alternatives.
-- `webview/webview` (MIT) — the OS-webview shim. `tinyfiledialogs` (MIT) — dialogs.
+- `webview/webview` (MIT) — the OS-webview shim.
 - The Tauri app playbook, and the Tauri app it describes — the requirements this mirrors in CL:
   `~/.<app>` config, signed-S3 auto-update, NSIS/MSI installer, the panel shell vocabulary.
