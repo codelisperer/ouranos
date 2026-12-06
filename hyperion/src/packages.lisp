@@ -104,7 +104,7 @@
            #:native-backend-p
            #:*default-port* #:start #:stop #:handler-port
            ;; the same-origin guard for a server on this machine (#304)
-           #:loopback-host-p
+           #:loopback-host-p #:origins-setting
            ;; the blocking, production entry point (pre-publication issue 124) + its interrupt seam
            #:serve-forever #:request-shutdown #:request-shutdown-from-signal
            ;; pre-publication issue 238: the preflight, and the condition a caller may handle.
@@ -175,6 +175,7 @@
     an existing handler needs no change to be routed. PATH-PARAM reads one.")
   (:export #:route #:router #:mount #:routes #:route-p #:mount-p
            #:route-method #:route-template #:route-params #:route-handler #:route-name
+           #:route-log-path
            #:mount-prefix #:mount-router
            #:dispatch #:to-app #:describe-routes
            #:path-param #:path-params #:+params-key+
@@ -336,7 +337,9 @@
   (:export #:wrap #:request-id #:new-request-id #:*request-id*
            #:*request-id-header* #:*echo-request-id* #:*id-bits*
            ;; quiet paths: machine traffic on a timer (dev poller, health checks)
-           #:*quiet-paths* #:register-quiet-path #:quiet-path-p))
+           #:*quiet-paths* #:register-quiet-path #:quiet-path-p
+           ;; the path a log line records: the route's template, never a token in it (#1036)
+           #:logged-path #:note-route #:+max-logged-path-length+))
 
 ;;; --- Broadcast channel (fan-out to many readers) ------------------------
 (cl:defpackage #:hyperion/channel
@@ -504,6 +507,18 @@
     aria-live (assertive for errors, polite otherwise). The region's script shows an htmx 2
     error response there instead of letting htmx drop it. Not stored; see notice.lisp.")
   (:export #:notice #:notice-oob #:notice-region #:notices-script))
+;;; --- The unsaved-changes guard for pages that autosave (#982) --------------
+(cl:defpackage #:hyperion/unsaved
+  (:use #:cl)
+  (:local-nicknames (#:spin #:spinneret)
+                    (#:i18n #:hyperion/i18n))
+  (:documentation
+   "Holds a navigation while an autosaving form's save is waiting, in flight or failed, and asks
+    the user with a Leave without saving / Stay bar when the save fails or takes too long. Keeps
+    data-hyperion-save-state on each autosaving form. Failures are shown in hyperion/notice's
+    region. See unsaved.lisp.")
+  (:export #:autosave-attributes #:unsaved-changes-guard #:guard-script
+           #:save-states #:transition #:transition-table-js))
 ;;; --- Appearance: theme, contrast and look, and the tokens (#981) -----------
 (cl:defpackage #:hyperion/appearance
   (:use #:cl)

@@ -9,8 +9,8 @@ history behind every rule below: [`docs/evidence-catalogue.md`](docs/evidence-ca
 ## Dependency DAG
 
 `aion → cons → mnemosyne → elenchon → hyperion → praxeon`, plus the satellites `hermes`,
-`hades` and `klio`. **A satellite depends leftward into the line and nothing in the line
-depends on it** — that is the whole rule. `hermes` and `hades` attach at `aion`; `klio`
+`hades`, `klio` and `dokimasia`. **A satellite depends leftward into the line and nothing in the line
+depends on it** — that is the whole rule. `hermes`, `hades` and `dokimasia` attach at `aion`; `klio`
 attaches at `hyperion`, which is allowed for the same reason and was the case that forced
 this sentence to be widened from "depend only on `aion`". A framework never depends on one
 to its right; aux systems may reach right if acyclic. Combined examples live in the highest
@@ -114,9 +114,11 @@ define it.
   the main checkout. On each of the maintainer's machines, set it once with
   `git config --global ouranos.privateNames <path>`: that covers every clone and worktree on
   the machine, and a missing or empty list then refuses commits instead of skipping the
-  check. A refusal gives locations, never the matching text, so it is safe to quote. The
-  hooks cannot see pull-request text, issues or comments; the rule above is the only guard
-  there. Details: `.githooks/private-names.sh`.
+  check. The list must end with a newline; one whose last line has none is refused, because
+  `wc -l` does not count that line (#1328). A refusal gives locations and the number of entries
+  in the list, never the matching text, so it is safe to quote. The hooks cannot see
+  pull-request text, issues or comments; the rule above is the only guard there. Details:
+  `.githooks/private-names.sh`.
 - **Post issue and PR text from a file, because backticks inside a double-quoted shell body are
   command substitution.** `--body "… \`foo\` …"` runs every inline code span as a command and
   substitutes empty, which deletes the span, leaves grammatical prose behind and exits 0. Safe:
@@ -189,6 +191,29 @@ back before reporting it.** More of the same shape in pre-publication issue 478.
 The lane rules above say what a lane does; this is the counterpart. A pass is bounded — it
 ends, rather than running until something interrupts it.
 
+**The hub is one session, `ouranos-cloud-pm`, which runs in the cloud** (the maintainer,
+2026-12-03, #1392). It runs scheduled passes, at 5:12am and 8:12pm US Eastern every day and
+8:42am on Saturdays, and GitHub events wake it between passes. Only the hub builds trains and
+merges pull requests to `main`. A session on the maintainer's own machines is a lane, even one
+that used to be a hub: `ouranos-pm` is the Mac's lane (Agent `Mac (home)`) and
+`ouranos-products-pm` is the Windows lane (Agent `Windows`). A lane does not take the board
+back when it finds the hub quiet. It reports on the issue and messages `ouranos-cloud-pm`.
+The reason: a hub that moved to whichever laptop was awake depended on Remote Control,
+which drops when the desktop app restarts. On 2026-12-03 that left two sessions, each
+believing it was the hub, with neither able to reach the other.
+
+The cloud hub cannot call GitHub's GraphQL API, dispatch workflows or re-run jobs. Workflows
+in `codelisperer/ouranos-ops` are meant to do those things for it when it sends a
+`repository_dispatch` event, but they are not running yet: they wait on ouranos-ops PR 1 and
+its `OPS_TOKEN` secret. Until they run:
+
+- The hub cannot read or write the board. It takes state from issues and pull requests, and a
+  lane on a machine sets Status and Agent when it starts or finishes an item.
+- When a train needs a dispatched `verify` run for its README rows, or a job never started
+  because no runner was available, the hub asks the maintainer or a running lane to start it
+  (`gh workflow run verify.yml --ref <branch>`, or "Re-run failed jobs" on the run's page). It
+  names the branch or run id. It does not merge until that run is read green.
+
 1. `scripts/board.sh` — read the whole board before touching anything.
 2. **Rule on `Blocked` first.** A lane blocked on a decision is the only thing that cannot
    proceed without the hub. Everything else can wait a pass.
@@ -209,8 +234,8 @@ issue — a message is read once by one session, an issue outlives it.
 
 ## One agent, one working tree
 
-- The main checkout is the hub (PM): review, tree-wide verification, docs, ADRs, merges
-  — on the loop above. Never a lane's workspace.
+- On each machine, the main checkout is for review, tree-wide verification, docs and ADRs.
+  It is never a lane's workspace. Merges to `main` are the cloud hub's (the loop above).
 - Every lane works in its own worktree on `work/<track>`. Two agents on one machine still
   need two trees.
 - The ASDF drop-in names one tree. Set `CL_SOURCE_REGISTRY=<worktree>//:` (`//;` on
