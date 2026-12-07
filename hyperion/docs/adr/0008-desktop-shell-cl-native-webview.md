@@ -3,6 +3,11 @@
 **Status:** Provisional — 2026-07-25 (accepted direction; unbuilt, revisitable under
 time-to-ship pressure — see Alternatives)
 
+> **Note, 2026-12-05.** The file pickers are not built with `tinyfiledialogs`, as the Decision
+> below first said. Since #986, hyperion-view shows the native open, save-as and folder dialogs,
+> owned by its window, and the image carries no CFFI for them; see `hyperion/docs/desktop.md`.
+> Windows has them; the macOS and Linux backends are open work (#78).
+
 ## Context
 
 We want to ship **desktop apps** on the stack — the visual Coalton REPL first (see the

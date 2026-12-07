@@ -33,10 +33,12 @@
   "A REPL session. PACKAGE is its own package (uses COALTON + COALTON-PRELUDE) in which
 inputs are read and toplevel definitions land -- so definitions persist across inputs and
 independent sessions don't collide. LOCK lets one evaluation run at a time; WORKER is the
-thread running it, which CANCEL-EVALUATION interrupts (#355)."
+thread running it, and RUNNING that evaluation's stop state, which CANCEL-EVALUATION uses to
+interrupt it (#355, #1411)."
   package
   (lock (sb-thread:make-mutex :name "coalton-repl session"))
-  (worker nil))
+  (worker nil)
+  (running nil))
 
 (defun session-package-name (session)
   "The name of SESSION's package (handy for display/reset)."
@@ -215,20 +217,59 @@ code does not swallow it and carry on."))
   "How long EVAL-INPUT waits for an evaluation to stop once it has been interrupted, before it
 gives up on the thread and returns anyway.")
 
-(defun %interrupt-worker (thread reason seconds)
-  "Make THREAD signal EVALUATION-STOPPED with REASON. Returns T if it was interrupted."
-  (when (and thread (sb-thread:thread-alive-p thread))
-    (ignore-errors
-     (sb-thread:interrupt-thread
-      thread
-      (lambda () (error 'evaluation-stopped :reason reason :seconds seconds)))
-     t)))
+(defstruct (%stop (:constructor %make-stop ()) (:copier nil))
+  "One evaluation's stop state. THREAD is the evaluation's thread. ARMED is true while that
+thread is inside %CALL-STOPPABLY's handler for EVALUATION-STOPPED. REQUEST is (REASON SECONDS)
+when a stop arrived while it was not armed.
+
+An interrupt can run in the evaluation's thread before the thread's own function starts:
+SBCL's thread start unmasks signals, and so runs a pending interrupt, before it calls the
+function (#1411). An interrupt that signalled EVALUATION-STOPPED there, or after the handler
+had returned, found no handler, and with the debugger disabled SBCL ended the process. So the
+interrupt signals only while ARMED, and otherwise records REQUEST, which the thread acts on
+once it is armed."
+  (thread nil)
+  (armed nil)
+  (request nil))
+
+(defun %stop-or-record (stop reason seconds)
+  "The interrupt an evaluation's thread runs to stop it: signal EVALUATION-STOPPED if the
+thread is inside its handler, otherwise record the request for the thread to act on."
+  (if (%stop-armed stop)
+      (error 'evaluation-stopped :reason reason :seconds seconds)
+      (setf (%stop-request stop) (list reason seconds))))
+
+(defun %interrupt-worker (stop reason seconds)
+  "Stop the evaluation STOP belongs to, with REASON. Returns T if its thread was interrupted."
+  (let ((thread (and stop (%stop-thread stop))))
+    (when (and thread (sb-thread:thread-alive-p thread))
+      (ignore-errors
+       (sb-thread:interrupt-thread thread (lambda () (%stop-or-record stop reason seconds)))
+       t))))
+
+(defun %call-stoppably (stop input thunk)
+  "Call THUNK, which returns a RESULT, with a handler that turns EVALUATION-STOPPED into an
+:ERROR RESULT for INPUT. STOP is armed only while the handler is in place, and a stop that was
+requested before it was armed is acted on as soon as it is."
+  (handler-case
+      (unwind-protect
+           (progn
+             (setf (%stop-armed stop) t)
+             (let ((request (%stop-request stop)))
+               (when request
+                 (error 'evaluation-stopped :reason (first request) :seconds (second request))))
+             (funcall thunk))
+        ;; Disarmed with interrupts deferred, so a stop cannot arrive between leaving the
+        ;; handler's dynamic extent and clearing ARMED.
+        (sb-sys:without-interrupts (setf (%stop-armed stop) nil)))
+    (evaluation-stopped (e)
+      (%make-result :kind :error :input input :message (princ-to-string e)))))
 
 (defun cancel-evaluation (session)
   "Stop the evaluation SESSION is running, if any: it returns an :ERROR result saying it was
 cancelled, and the session can evaluate again. Returns T if an evaluation was running.
 Safe to call from any thread; a front end calls it from the request for its cancel button."
-  (%interrupt-worker (session-worker session) :cancelled nil))
+  (%interrupt-worker (session-running session) :cancelled nil))
 
 (defun %busy-result (input)
   (%make-result :kind :error :input input
@@ -240,21 +281,24 @@ TIME-LIMIT seconds (NIL: no limit) the thread is interrupted and the result says
 of its own, rather than the caller's, so the caller -- a server's request thread -- is never
 the one interrupted, and CANCEL-EVALUATION has a thread to aim at."
   (let* ((box (list nil))
+         (stop (%make-stop))
          ;; THREAD-LIFETIME: independent -- one evaluation, joined or abandoned before
          ;; EVAL-INPUT returns. It binds *PACKAGE* itself (see EVAL-INPUT) and does not see the
          ;; caller's other bindings; the CHANGELOG entry for #355 tells apps so.
          (worker (sb-thread:make-thread
                   (lambda ()
                     (aion/dynamic:unblock-interrupts)
-                    (setf (car box) (funcall thunk)))
+                    (setf (car box) (%call-stoppably stop input thunk)))
                   :name "coalton-repl evaluation")))
-    (setf (session-worker session) worker)
+    (setf (%stop-thread stop) worker
+          (session-running session) stop
+          (session-worker session) worker)
     (unwind-protect
          (multiple-value-bind (value outcome)
              (sb-thread:join-thread worker :default nil :timeout time-limit)
            (declare (ignore value))
            (when (eq outcome :timeout)
-             (%interrupt-worker worker :time-limit time-limit)
+             (%interrupt-worker stop :time-limit time-limit)
              (sb-thread:join-thread worker :default nil :timeout *stop-grace-seconds*))
            (or (car box)
                (%make-result
@@ -262,7 +306,8 @@ the one interrupted, and CANCEL-EVALUATION has a thread to aim at."
                 :message (if (sb-thread:thread-alive-p worker)
                              (format nil "The evaluation did not stop within ~A seconds of being interrupted, and was left running. Restart the REPL if it keeps the machine busy." *stop-grace-seconds*)
                              "The evaluation ended without a result."))))
-      (setf (session-worker session) nil))))
+      (setf (session-worker session) nil
+            (session-running session) nil))))
 
 ;;; --- evaluation ------------------------------------------------------------
 

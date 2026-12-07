@@ -144,7 +144,7 @@
 ;;; drag Coalton into a plain `(asdf:test-system :cons/tests)`.
 (defsystem "cons/coalton-repl/tests"
   :description "Test suite for the headless Coalton REPL engine."
-  :depends-on ("cons/coalton-repl" "fiveam")
+  :depends-on ("cons/coalton-repl" "aion/dynamic" "fiveam")
   :serial t
   :components ((:module "tests"
                 :components ((:file "coalton-repl-tests"))))
