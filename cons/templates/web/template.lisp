@@ -19,14 +19,14 @@
  ;; under options/db/ are added to files/, and replace the files there at the same path.
  :options ((:db
             (:sqlite
-             :dependencies ("mnemosyne" "hyperion/db-connection" "hyperion/session-db"
+             :dependencies ("mnemosyne" "mnemosyne/sqlite" "hyperion/db-connection" "hyperion/session-db"
                             "hyperion/auth-db")
              :files "options/db/"
              :markers (("{{db-dialect}}" . ":sqlite")
                        ("{{db-default-url}}" . "\"sqlite://data/{{name}}.db\"")
                        ("{{db-env-line}}" . "DATABASE_URL=sqlite://data/{{name}}.db")))
             (:postgres
-             :dependencies ("mnemosyne" "hyperion/db-connection" "hyperion/session-db"
+             :dependencies ("mnemosyne" "mnemosyne/postgres" "hyperion/db-connection" "hyperion/session-db"
                             "hyperion/auth-db")
              :files "options/db/"
              :markers (("{{db-dialect}}" . ":postgres")

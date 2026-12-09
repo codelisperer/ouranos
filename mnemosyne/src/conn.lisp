@@ -39,6 +39,19 @@ server's own setting, such as ALTER ROLE ... SET statement_timeout (#959). The c
 still usable. A statement cancelled for another reason, such as pg_cancel_backend, is a plain
 DB-ERROR."))
 
+;; #1427. Each backend's code is in a system of its own, mnemosyne/sqlite and mnemosyne/postgres,
+;; and an app loads the ones it uses. CONNECT signals this when the backend's system is not
+;; loaded, rather than letting cl-dbi load a driver by name, which it does through ASDF and which
+;; fails in a delivered image, because the image has no ASDF source tree.
+(define-condition db-driver-not-loaded (db-error)
+  ((backend :initarg :backend :reader db-driver-not-loaded-backend)
+   (system :initarg :system :reader db-driver-not-loaded-system))
+  (:documentation
+   "CONNECT was given a backend whose code is not in this image. BACKEND is the backend's name,
+\"sqlite\" or \"postgres\", and SYSTEM is the ASDF system that holds its code,
+\"mnemosyne/sqlite\" or \"mnemosyne/postgres\". The fix is to add SYSTEM to the application's
+:depends-on."))
+
 (defun %statement-timeout-cause-p (cause)
   "Is CAUSE Postgres cancelling a statement for its statement_timeout? SQLSTATE 57014 is any
 cancellation; the server's message is what tells a timeout from pg_cancel_backend. It is in the
@@ -73,53 +86,70 @@ DB-STATEMENT-TIMEOUT, a subtype."
                (setf i (if close (+ close 2) n))))
             (t (return nil))))))
 
-(defun %sqlite-one-statement (connection sql context)
-  "SQL as it is to be given to the driver on CONNECTION, after checking that it is one statement
-(#1170). On anything but SQLite, and for text with no semicolon, it is SQL unchanged.
+;;; --- the driver protocol (#1427) ----------------------------------------------------------
+;;;
+;;; What differs between SQLite and Postgres, as generic functions. The methods are in
+;;; sqlite.lisp (the system mnemosyne/sqlite) and postgres.lisp (mnemosyne/postgres), the only
+;;; files that name a driver's own packages, so this file loads with neither driver. The default
+;;; methods are what a connection gets when its driver's system is not loaded; only
+;;; %OPEN-CONNECTION's refuses, because a connection of the other kinds exists only once
+;;; %OPEN-CONNECTION has made one. DRIVER is the backend's name as a keyword (:SQLITE,
+;;; :POSTGRES) for %OPEN-CONNECTION, and cl-dbi's driver type (:SQLITE3, :POSTGRES) for the rest.
 
-On SQLite, SQL is prepared once with sqlite3_prepare_v2, the text after the first statement is
-read, and the statement is always finalized. When that text is only whitespace and comments, as
-in \"x;\" followed by a newline or by \"-- note\", the result is SQL up to the end of the first
-statement, so the driver does not refuse it; Postgres runs such text too. When anything else
-follows, DB-ERROR is signalled before anything is sent, saying the text holds more than one
-statement.
+(defgeneric %open-connection (driver backend &key connect-timeout statement-timeout)
+  (:documentation "A new CL-DBI connection for BACKEND. See CONNECT."))
 
-Why here and not in the driver: cl-sqlite refuses any text at all after the first statement, but
-signals without finalizing the statement it prepared, so the connection keeps an open statement
-and closing it later fails with SQLITE_BUSY (\"unable to close due to unfinalized statements\"),
-and its reason is in the condition's report and not in the field cl-dbi copies, so the error
-reads \"DB Error: NIL (Code: NIL)\".
+(defmethod %open-connection (driver backend &key &allow-other-keys)
+  (declare (ignore backend))
+  (let ((system (format nil "mnemosyne/~(~A~)" driver)))
+    (error 'db-driver-not-loaded
+           :backend (string-downcase driver) :system system
+           :message (format nil "connect: the ~(~A~) backend is in the system ~A, which this image has not loaded; add ~S to the application's :depends-on" driver system system))))
 
-The text is passed to SQLite as its own UTF-8 octets, and sqlite3_prepare_v2 reports where the
-first statement ends as a position in them; it is turned back into a character position by
-decoding those octets, never by assuming one octet per character. Text SQLite cannot prepare is
-left to the driver, which reports its own error."
-  (if (not (and (find #\; sql)
-                (eq (dbi:connection-driver-type connection) :sqlite3)))
-      sql
-      (let* ((db (slot-value (dbi:connection-handle connection) 'sqlite::handle))
-             (octets (sb-ext:string-to-octets sql :external-format :utf-8))
-             (length (length octets))
-             (end nil))
-        (cffi:with-foreign-pointer (text (1+ length))
-          (dotimes (i length) (setf (cffi:mem-aref text :uint8 i) (aref octets i)))
-          (setf (cffi:mem-aref text :uint8 length) 0)
-          (cffi:with-foreign-objects ((statement :pointer) (tail :pointer))
-            (setf (cffi:mem-ref statement :pointer) (cffi:null-pointer))
-            (let ((code (sqlite-ffi:sqlite3-prepare db text -1 statement tail)))
-              (unwind-protect
-                   (when (eq code :ok)
-                     (setf end (- (cffi:pointer-address (cffi:mem-ref tail :pointer))
-                                  (cffi:pointer-address text))))
-                (unless (cffi:null-pointer-p (cffi:mem-ref statement :pointer))
-                  (sqlite-ffi:sqlite3-finalize (cffi:mem-ref statement :pointer)))))))
-        (if (or (null end) (>= end length))
-            sql
-            (let ((rest (sb-ext:octets-to-string octets :external-format :utf-8 :start end)))
-              (if (%blank-sql-p rest)
-                  (sb-ext:octets-to-string octets :external-format :utf-8 :end end)
-                  (error 'db-error
-                         :message (format nil "~A: SQL string contains more than one SQL statement, and SQLite runs one statement per call" context))))))))
+(defgeneric %one-statement (driver connection sql context)
+  (:documentation "SQL as it is to be given to the driver, after checking that it is one
+statement (#1170). See %SQLITE-ONE-STATEMENT for SQLite, where this matters.")
+  (:method (driver connection sql context)
+    (declare (ignore driver connection context))
+    sql))
+
+(defgeneric %set-statement-timeout (driver connection milliseconds)
+  (:documentation "Set CONNECTION's statement timeout, where its driver has one; see
+*POSTGRES-STATEMENT-TIMEOUT-MS*.")
+  (:method (driver connection milliseconds)
+    (declare (ignore driver connection milliseconds))
+    nil))
+
+(defgeneric %handle-open-p (handle)
+  (:documentation "Whether the driver HANDLE of a connection is still open, as far as the client
+knows. See CONNECTION-OPEN-P.")
+  (:method (handle)
+    (declare (ignore handle))
+    t))
+
+(defgeneric %reset-for-reuse (driver connection)
+  (:documentation "The driver's part of %RESET-CONNECTION.")
+  (:method (driver connection)
+    (declare (ignore connection))
+    (error "no way to reset a ~S connection for reuse" driver)))
+
+(defgeneric %roll-back-failed-commit (driver connection)
+  (:documentation "Roll back a transaction whose COMMIT failed, on a driver that leaves it open.
+See CALL-WITH-TRANSACTION.")
+  (:method (driver connection)
+    (declare (ignore driver connection))
+    nil))
+
+(defgeneric %prepare-for-scan (driver connection sql)
+  (:documentation "SQL prepared on CONNECTION for MAP-QUERY, which reads its rows one at a time
+where the driver can.")
+  (:method (driver connection sql)
+    (declare (ignore driver))
+    (dbi:prepare connection sql)))
+
+(defun %one-statement-for (connection sql context)
+  "%ONE-STATEMENT for CONNECTION's driver."
+  (%one-statement (dbi:connection-driver-type connection) connection sql context))
 
 (defun %ms-since (start)
   "Milliseconds since START (an internal-real-time reading), rounded."
@@ -229,22 +259,6 @@ request threads, then failed with BUSY at once instead of waiting a few millisec
 other to commit. Read when CONNECT opens the connection; bind it around CONNECT to change it for
 one connection.")
 
-(defvar *sqlite-library-logged* nil
-  "True once CONNECT has logged which SQLite library this image uses (#129). Once per image,
-because the library cannot change while the image runs.")
-
-(defun %log-sqlite-library-once ()
-  "Log, at :info and once per image, the SQLite library file and version the first SQLite
-connection runs on. Logged when things work, not only when they fail: a working connection
-through the wrong library looks exactly like one through the right library, and this line is
-where the difference shows."
-  (unless *sqlite-library-logged*
-    (setf *sqlite-library-logged* t)
-    (destructuring-bind (&key path version error) (sqlite-library:loaded-library)
-      (if error
-          (log:info "db sqlite library unknown" :reason error)
-          (log:info "db sqlite library" :version version :path path)))))
-
 (defvar *postgres-connect-timeout-seconds* 10
   "Seconds CONNECT waits for a Postgres connection to be established, from the start of the TCP
 connect to the end of authentication, before it signals DB-CONNECT-TIMEOUT; or NIL to wait as
@@ -266,15 +280,13 @@ connection back, because the pool's reset runs RESET ALL. A setting made on the 
 ALTER ROLE app SET statement_timeout = '30s', also limits connections that do not set one
 here, and is the fallback for connections mnemosyne does not open.")
 
-(defparameter +connect-thread-specials+
-  '(cl-postgres:*ssl-certificate-file* cl-postgres:*ssl-key-file*
-    cl-postgres:*ssl-root-ca-file* #+(and sbcl unix) cl-postgres:*unix-socket-dir*)
-  "cl-postgres's settings for opening a connection, which %CALL-WITHIN-SECONDS passes from the
-caller's thread to the thread that connects. A new thread sees only global values, so an app
-that binds one of these around CONNECT would otherwise connect without it. These four are the
-only ones passed. Any other cl-postgres or cl+ssl special, such as cl+ssl's verification
-settings, is read on the connecting thread at its global value, so an app that changes one sets
-it globally rather than binding it around CONNECT.")
+(defvar *connect-thread-specials* '()
+  "The driver's settings for opening a connection, which %CALL-WITHIN-SECONDS passes from the
+caller's thread to the thread that connects; mnemosyne/postgres adds cl-postgres's four. A new
+thread sees only global values, so an app that binds one of these around CONNECT would otherwise
+connect without it. These are the only ones passed. Any other cl-postgres or cl+ssl special, such
+as cl+ssl's verification settings, is read on the connecting thread at its global value, so an
+app that changes one sets it globally rather than binding it around CONNECT.")
 
 (defun %stop-thread (thread)
   "Ask THREAD to stop, ignoring a thread that has already ended."
@@ -318,8 +330,8 @@ connect to be stoppable without unwinding it, which TERMINATE-THREAD is not."
             (value nil)
             (failure nil)
             (thread nil)
-            (symbols +connect-thread-specials+)
-            (bound (mapcar #'symbol-value +connect-thread-specials+)))
+            (symbols *connect-thread-specials*)
+            (bound (mapcar #'symbol-value *connect-thread-specials*)))
         (setf thread
               ;; THREAD-LIFETIME: this connect's own, and not inheriting the caller's bindings.
               ;; The only ones it needs are cl-postgres's, passed through PROGV below.
@@ -368,8 +380,8 @@ connect to be stoppable without unwinding it, which TERMINATE-THREAD is not."
 (defun %apply-statement-timeout (connection milliseconds)
   "Set CONNECTION's statement_timeout to MILLISECONDS, when it is a Postgres connection and
 MILLISECONDS is not NIL."
-  (when (and milliseconds (eq (dbi:connection-driver-type connection) :postgres))
-    (dbi:do-sql connection (format nil "SET statement_timeout = ~D" milliseconds))))
+  (when milliseconds
+    (%set-statement-timeout (dbi:connection-driver-type connection) connection milliseconds)))
 
 (defun connect (backend &key (connect-timeout *postgres-connect-timeout-seconds*)
                              (statement-timeout *postgres-statement-timeout-ms*))
@@ -385,59 +397,16 @@ is why the argument is always supplied.
 For Postgres, CONNECT-TIMEOUT is the seconds to wait for the connection, or NIL for no limit;
 past it, DB-CONNECT-TIMEOUT is signalled. STATEMENT-TIMEOUT is the milliseconds a statement
 may run before the server cancels it, or NIL to leave the server's setting. See
-*POSTGRES-CONNECT-TIMEOUT-SECONDS* and *POSTGRES-STATEMENT-TIMEOUT-MS*. SQLite ignores both."
+*POSTGRES-CONNECT-TIMEOUT-SECONDS* and *POSTGRES-STATEMENT-TIMEOUT-MS*. SQLite ignores both.
+
+Each backend's code is in a system of its own (#1427): SQLite in mnemosyne/sqlite and Postgres in
+mnemosyne/postgres, and the application puts the one it uses in its :depends-on. When BACKEND's
+system is not loaded, this signals DB-DRIVER-NOT-LOADED, which names the system."
   (check-type connect-timeout (or null (real (0))))
   (check-type statement-timeout (or null (integer 1 2147483647)))
   (%wrapping-db-errors "connect"
-    (let ((name (be:backend-name backend)))
-      (cond
-        ((string= name "sqlite")
-         (log:debug "db connect" :backend name :busy-timeout-ms *sqlite-busy-timeout-ms*)
-         (%log-sqlite-library-once)
-         (dbi:connect :sqlite3
-                      :database-name (%ensure-sqlite-directory (be:sqlite-path backend))
-                      :busy-timeout *sqlite-busy-timeout-ms*))
-        ((string= name "postgres")
-         ;; Resolved BEFORE the log line, so the line reports the mode actually used
-         ;; rather than the one requested -- a log that says `require' about a plaintext
-         ;; connection is worse than no log.
-         (let ((ssl (%resolve-ssl backend))
-               (host (be:backend-pg-host backend))
-               (port (be:backend-pg-port backend)))
-           (log:debug "db connect" :backend name :sslmode (string-downcase (symbol-name ssl))
-                      :connect-timeout-s connect-timeout :statement-timeout-ms statement-timeout)
-           (let ((connection
-                   (%call-within-seconds
-                    connect-timeout
-                    (lambda ()
-                      (dbi:connect :postgres
-                                   :database-name (be:backend-pg-database backend)
-                                   :host          host
-                                   :port          port
-                                   :username      (be:backend-pg-user backend)
-                                   ;; The ONE place mnemosyne turns the password back into plaintext
-                                   ;; (pre-publication issue 209): the driver needs a String. Everywhere else it stays an
-                                   ;; opaque SECRET, so no backtrace, log line or printed config can
-                                   ;; render it. `grep -rn reveal' enumerates the disclosure points.
-                                   :password      (sec:reveal (be:backend-pg-password backend))
-                                   :use-ssl       ssl))
-                    (lambda ()
-                      (log:warn "db connect timed out" :host host :port port
-                                :connect-timeout-s connect-timeout)
-                      (error 'db-connect-timeout
-                             :host host :port port :seconds connect-timeout
-                             :message (format nil "connect: no connection to ~A:~D within ~A seconds"
-                                              host port connect-timeout)))
-                    (lambda (late)
-                      (log:debug "db connect finished after its timeout, closing it"
-                                 :host host :port port)
-                      (ignore-errors (dbi:disconnect late))))))
-             (handler-bind ((error (lambda (e)
-                                     (declare (ignore e))
-                                     (ignore-errors (dbi:disconnect connection)))))
-               (%apply-statement-timeout connection statement-timeout))
-             connection)))
-        (t (error 'db-error :message (format nil "unknown backend ~S" name)))))))
+    (%open-connection (intern (string-upcase (be:backend-name backend)) :keyword) backend
+                      :connect-timeout connect-timeout :statement-timeout statement-timeout)))
 
 (defun disconnect (connection)
   "Close CONNECTION."
@@ -457,8 +426,7 @@ to send a statement through (#675)."
   (let ((handle (ignore-errors (dbi:connection-handle connection))))
     (typecase handle
       (null nil)
-      (cl-postgres:database-connection (cl-postgres:database-open-p handle))
-      (t t))))
+      (t (%handle-open-p handle)))))
 
 (defmacro with-connection ((var source) &body body)
   "Bind VAR to a connection from SOURCE, run BODY, and give the connection back on exit.
@@ -481,7 +449,7 @@ the driver does, because the driver leaves a statement open when it does
 (%SQLITE-ONE-STATEMENT). One statement followed only by whitespace or comments runs on both. An app may rely on this (#1170); the test
 a-string-with-two-statements-is-refused-and-neither-runs pins it on both backends."
   (%wrapping-db-errors "exec"
-    (setf sql (%sqlite-one-statement connection sql "exec"))
+    (setf sql (%one-statement-for connection sql "exec"))
     (let ((start (get-internal-real-time))
           ;; pre-publication issue 165: what NIL, :TRUE and :FALSE mean is mnemosyne's decision, not the
           ;; driver's -- the drivers disagreed, and one of them corrupted data silently.
@@ -497,7 +465,7 @@ a-string-with-two-statements-is-refused-and-neither-runs pins it on both backend
   "Run a SELECT SQL with positional PARAMS and return every row as a plist
 (column-keyword -> value)."
   (%wrapping-db-errors "query"
-    (setf sql (%sqlite-one-statement connection sql "query"))
+    (setf sql (%one-statement-for connection sql "query"))
     (let ((start (get-internal-real-time))
           ;; pre-publication issue 165: normalised on the way out here too -- a WHERE clause binds values the
           ;; same way an INSERT does, so `(:= :col nil)` must mean the same thing in both.
@@ -528,13 +496,11 @@ SQLite driver catches the error from sqlite3_step and finalizes the statement, a
 sqlite3_finalize returns the same error, which cl-sqlite signals. The test
 a-query-that-fails-part-way-signals-and-does-not-return-the-rows-before pins that."
   (%wrapping-db-errors "map-query"
-    (setf sql (%sqlite-one-statement connection sql "map-query"))
+    (setf sql (%one-statement-for connection sql "map-query"))
     (let* ((start (get-internal-real-time))
            (driver (dbi:connection-driver-type connection))
            (params (param:to-driver-params params driver))
-           (query (if (eq driver :sqlite3)
-                      (dbi:prepare connection sql :store nil)
-                      (dbi:prepare connection sql)))
+           (query (%prepare-for-scan driver connection sql))
            (n 0))
       (unwind-protect
            (let ((result (dbi:execute query params)))
@@ -569,11 +535,6 @@ on SQLite begins with BEGIN IMMEDIATE (#653). See CALL-WITH-TRANSACTION."
 (defvar *sqlite-begin-immediate* nil
   "True while CALL-WITH-TRANSACTION begins an outermost SQLite transaction with IMMEDIATE.")
 
-(defmethod dbi.driver:begin-transaction :around ((connection dbd.sqlite3:dbd-sqlite3-connection))
-  (if *sqlite-begin-immediate*
-      (sqlite:execute-non-query (dbi:connection-handle connection) "BEGIN IMMEDIATE")
-      (call-next-method)))
-
 (defun call-with-transaction (connection thunk &key immediate)
   "WITH-TRANSACTION's function. A SQLITE COMMIT THAT FAILS IS ROLLED BACK. SQLite refuses a
 COMMIT with BUSY while another connection still holds a read lock, and it leaves the transaction
@@ -599,10 +560,8 @@ outermost transaction the body opens on another connection is not made immediate
                             ;; is left alone: it is not wrapped, and restarts the body
                             ;; established are still there for handlers further out.
                             (when (and body-done outermost)
-                              (when (and (eq (dbi:connection-driver-type connection) :sqlite3)
-                                         (not (%sqlite-autocommit-p connection)))
-                                (log:warn "db commit failed, rolling back")
-                                (ignore-errors (dbi:do-sql connection "ROLLBACK")))
+                              (%roll-back-failed-commit (dbi:connection-driver-type connection)
+                                                        connection)
                               (unless (typep e 'db-error)
                                 (error 'db-error :message (format nil "commit: ~A" e)
                                                  :cause e))))))
@@ -796,19 +755,6 @@ POOL-EXHAUSTED."
              (%close-quietly connection)
              (%release-slot pool))))))))
 
-(defparameter +postgres-reset+
-  '("CLOSE ALL"
-    "SET SESSION AUTHORIZATION DEFAULT"
-    "RESET ALL"
-    "UNLISTEN *"
-    "SELECT pg_advisory_unlock_all()"
-    "DISCARD PLANS"
-    "DISCARD TEMP"
-    "DISCARD SEQUENCES")
-  "What %RESET-CONNECTION runs on a Postgres connection after the rollback: the statements
-Postgres documents DISCARD ALL as equivalent to, without DEALLOCATE ALL. The advisory-lock
-release is the one #325 was ranked for.")
-
 (defun %reset-connection (connection)
   "Put CONNECTION back into the state a new connection is in, as far as a later borrower can
 tell: no open transaction and, on Postgres, no session settings, role, advisory locks,
@@ -824,26 +770,7 @@ transaction is answered with a warning, which is muffled here; cl-dbi only knows
 transactions opened by its own WITH-TRANSACTION in the current dynamic extent, so it cannot
 be asked. SQLite refuses a ROLLBACK outside a transaction, so there the library's own
 autocommit flag is asked first."
-  (case (dbi:connection-driver-type connection)
-    (:postgres
-     (handler-bind ((warning #'muffle-warning))
-       (dbi:do-sql connection "ROLLBACK"))
-     (dolist (statement +postgres-reset+)
-       (dbi:do-sql connection statement)))
-    (:sqlite3
-     (unless (%sqlite-autocommit-p connection)
-       (dbi:do-sql connection "ROLLBACK")))
-    (t
-     (error "no way to reset a ~S connection for reuse"
-            (dbi:connection-driver-type connection)))))
-
-(defun %sqlite-autocommit-p (connection)
-  "Is the SQLite CONNECTION outside a transaction? sqlite3_get_autocommit, asked of the
-database handle cl-sqlite keeps in a slot it does not export."
-  (not (zerop (cffi:foreign-funcall "sqlite3_get_autocommit"
-                                    :pointer (slot-value (dbi:connection-handle connection)
-                                                         'sqlite::handle)
-                                    :int))))
+  (%reset-for-reuse (dbi:connection-driver-type connection) connection))
 
 (defun %checkin (pool connection clean-exit)
   "Take CONNECTION back into POOL. See the section header for why a non-local exit closes it."

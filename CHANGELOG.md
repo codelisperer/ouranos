@@ -14,6 +14,32 @@ its tag.
 
 ### An app may have to act
 
+- **`mnemosyne` no longer loads a database driver; each backend is a system an app adds to its
+  `:depends-on`** (#1427). An app that connects to SQLite adds `"mnemosyne/sqlite"`, an app that
+  connects to Postgres adds `"mnemosyne/postgres"`, and an app that uses both adds both. No other
+  code in the app changes. The reason is the size of a delivered image: `mnemosyne` used to depend
+  on both `dbd-sqlite3` and `dbd-postgres`, so an app that only used SQLite carried the Postgres
+  client, measured at about 28 MB of heap.
+  - An app that adds neither still builds. Its first `mnemosyne/conn:connect` then signals
+    `mnemosyne/conn:db-driver-not-loaded`, a subtype of `db-error`, whose report names the system
+    to add. Its readers are `db-driver-not-loaded-backend` (`"sqlite"` or `"postgres"`) and
+    `db-driver-not-loaded-system` (`"mnemosyne/sqlite"` or `"mnemosyne/postgres"`). `connect`
+    does not let cl-dbi load the driver by name, because cl-dbi does that through ASDF, and a
+    delivered image has no ASDF source tree.
+  - The package `mnemosyne/sqlite-library` (`loaded-library`, `describe-loaded-library`) is now
+    in `mnemosyne/sqlite`, and `dbd-sqlite3` and `cffi` arrive through that system rather than
+    through `mnemosyne`. `dbd-postgres` arrives through `mnemosyne/postgres`.
+  - `mnemosyne/test-template` now depends on `mnemosyne/sqlite`, so an app's test system that
+    loads it gets SQLite without naming it.
+  - Tree systems that use a database load neither backend themselves: `hyperion/session-db`,
+    `hyperion/auth-db`, `hyperion/db-connection`, `hyperion/list-db`,
+    `hyperion/notifications-db`, `praxeon/memory-db`, `praxeon/results-db`, `praxeon/retrieval`,
+    `mnemosyne/jobs`, `dokimasia/mnemosyne` and `dokimasia/hyperion`. The app that uses them
+    chooses. Their test systems load both.
+  - `cons init NAME --template web --db sqlite` puts `"mnemosyne/sqlite"` in the new project's
+    dependencies, and `--db postgres` puts `"mnemosyne/postgres"`. A project made before this
+    change adds the line itself.
+
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
