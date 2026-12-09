@@ -264,6 +264,15 @@ and DIRECTORY makes no promise about order."
       (is (search "cons/env" src)
           "the ~A template must nickname the loader it calls" kind))))
 
+(test the-cli-template-gives-clingons-tree-walk-a-fresh-sub-command-list
+  "#1430: clingon-20260101-git's tree walk NCONCs onto each command's own sub-command list, so a
+command gains its later siblings as sub-commands. The cli template carries the :AROUND method
+that returns a copy, until the Quicklisp pin reaches a dist with clingon's fix (bdbed39)."
+  (let ((src (%template-src :cli)))
+    (is (search "(defmethod clingon.command:command-sub-commands :around" src))
+    (is (search "(copy-list (call-next-method))" src))
+    (is (search "#1430" src) "the method names the issue it works around")))
+
 (test the-lib-template-does-not-load-the-environment
   ;; A library has no entry point, and loading the environment on its consumer's behalf
   ;; would be exactly the surprising action pre-publication issue 120 is trying to remove.
