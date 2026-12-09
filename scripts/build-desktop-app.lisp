@@ -9,6 +9,14 @@
 ;;;;          [--carry path/to/lib [--carry-license path/to/license] ...]
 ;;;;          [--product NAME] [--display-name TEXT] [--public-key-file PATH]
 ;;;;          [--update-source github=URL|s3=URL ...] [--default-channel NAME] [--release]
+;;;;          [--compress]
+;;;;
+;;;; --compress dumps a zstd-compressed core, smaller on disk and slower to start, on every OS.
+;;;; It needs an SBCL built with core compression (scripts/build-sbcl.sh builds one), and the
+;;;; build stops at once, before loading the app, on an SBCL without it. On macOS the core stays
+;;;; a separate file beside the runtime and the launcher, so the bundle can still be signed;
+;;;; the runtime then links libzstd, which the build carries like any other library it links
+;;;; (ADR-0014, #1428).
 ;;;;
 ;;;; --product, --display-name, --public-key-file, --update-source, --default-channel and
 ;;;; --release set hyperion/update's settings in the dumped image: its product name, signing
@@ -73,6 +81,17 @@
 (defparameter *name*    (or (argv-value "--name")    (error "build-desktop-app: --name is required")))
 (defparameter *version* (or (argv-value "--version") "0.0.0"))
 (defparameter *out*     (argv-value "--out" "dist"))
+(defparameter *compress* (and (member "--compress" (rest sb-ext:*posix-argv*) :test #'string=) t)
+  "Whether --compress was given: dump a compressed core (#1428).")
+(defun compress-args ()
+  "--compress again, for a build that re-runs itself as a child, which is the one that dumps."
+  (and *compress* (list "--compress")))
+;;; Checked here, before the minutes-long load, for the same reason as --carry below. The same
+;;; test as ouranos-dump:compression-supported-p, which is loaded later and checks again.
+(when (and *compress* (not (member :sb-core-compression *features*)))
+  (format *error-output* "~&build-desktop-app: --compress needs an SBCL built with core compression, and this one (~A, ~A) was built without it. scripts/build-sbcl.sh builds one; or build without --compress.~%"
+          (lisp-implementation-version) sb-ext:*runtime-pathname*)
+  (sb-ext:exit :code 3))
 ;;; --allow-missing-natives: go on, with a warning, when hyperion-view or a library the runtime
 ;;; links against is missing. Without it the build stops and names the file (#956).
 (defparameter *allow-missing-natives*
@@ -316,7 +335,8 @@ itself already finished, and its exit code is what the caller returns."
                                 (%window-icon-args)
                                 (carry-args)
                                 (release-args)
-                                (allow-missing-args))
+                                (allow-missing-args)
+                                (compress-args))
                         :output t :error-output t :ignore-error-status t
                         ;; The child's own runtime now says @executable_path, so it cannot
                         ;; rediscover which files to carry -- it is told.
@@ -408,7 +428,8 @@ Returns the child's exit code."
          (%window-icon-args)
          (carry-args)
          (release-args)
-         (allow-missing-args))
+         (allow-missing-args)
+         (compress-args))
         :output t :error-output t :ignore-error-status t
         ;; A copied runtime sits in <out>/.runtime, away from SBCL's own directory, so it is
         ;; told where its contribs are. OURANOS_PATCHED_RUNTIME marks the child, which then
@@ -835,10 +856,10 @@ Exits with code 3, naming the compiler's output, if it does not compile."
       (format t "~&build-desktop-app: runtime  -> ~A~%" (human-path:human-path runtime))
       (%compile-macos-launcher launcher heap-mb)
       (format t "~&build-desktop-app: launcher -> ~A (heap ~D MB)~%" (human-path:human-path launcher) heap-mb)
-      (format t "~&build-desktop-app: dumping ~A -> ~A~%" *entry* (human-path:human-path core))
+      (format t "~&build-desktop-app: dumping ~A -> ~A~:[~; (compressed)~]~%" *entry* (human-path:human-path core) *compress*)
       (finish-output)
       (funcall (read-from-string "ouranos-dump:dump-core")
-               core (fdefinition (read-from-string *entry*)))))
+               core (fdefinition (read-from-string *entry*)) :compression *compress*)))
   ((uiop:os-windows-p)
    ;; This is the child (see "Windows: the build runs in a child"). It writes the runtime and
    ;; the core; the parent then compiles <name>.exe with the core's SHA-256.
@@ -848,13 +869,13 @@ Exits with code 3, naming the compiler's output, if it does not compile."
      ;; given, so Task Manager shows the app's icon for it too.
      (uiop:copy-file sb-ext:*runtime-pathname* runtime)
      (format t "~&build-desktop-app: runtime  -> ~A~%" (human-path:human-path runtime))
-     (format t "~&build-desktop-app: dumping ~A -> ~A~%" *entry* (human-path:human-path core))
+     (format t "~&build-desktop-app: dumping ~A -> ~A~:[~; (compressed)~]~%" *entry* (human-path:human-path core) *compress*)
      (finish-output)
      (funcall (read-from-string "ouranos-dump:dump-core")
-              core (fdefinition (read-from-string *entry*)))))
+              core (fdefinition (read-from-string *entry*)) :compression *compress*)))
   (t
    (let ((bin (merge-pathnames *name* *bundle*)))
-     (format t "~&build-desktop-app: dumping ~A -> ~A~%" *entry* (human-path:human-path bin))
+     (format t "~&build-desktop-app: dumping ~A -> ~A~:[~; (compressed)~]~%" *entry* (human-path:human-path bin) *compress*)
      (finish-output)
      (funcall (read-from-string "ouranos-dump:dump-executable")
-              bin (fdefinition (read-from-string *entry*))))))
+              bin (fdefinition (read-from-string *entry*)) :compression *compress*))))

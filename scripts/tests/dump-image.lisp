@@ -377,3 +377,53 @@ the second case."
 
 (test an-unhandled-error-ends-a-core-from-dump-core
   (%check-unhandled-error-exits :core))
+
+;;; DUMP-CORE takes :COMPRESSION, as DUMP-EXECUTABLE does, so the macOS form that can be signed
+;;; can also be compressed (#1428). On an SBCL built with core compression, a compressed core and
+;;; an uncompressed one are dumped from the same image and both run; the compressed one is the
+;;; smaller. On an SBCL without it, the dump is refused with a message saying so, and writes
+;;; nothing. Both branches make three checks, so the suite's count does not depend on the SBCL.
+
+(defun %dump-printing-core (tree compression)
+  "Dump a core into TREE, through DUMP-CORE with COMPRESSION, whose entry prints a line. Returns
+(values PATH-OR-NIL DUMP-OUTPUT)."
+  (let* ((probe (merge-pathnames "prints.lisp" tree))
+         (core (merge-pathnames (format nil "prints-~:[plain~;compressed~].core" compression) tree)))
+    (%write probe (%lines "(defpackage #:dump-prints (:use #:cl))"
+                          "(in-package #:dump-prints)"
+                          "(defun main () (write-line \"dump-prints: started\") (finish-output))"))
+    (let ((output (uiop:run-program
+                   (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                         "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+                         "--eval" "(require :asdf)"
+                         "--eval" (format nil "(load ~S)" (uiop:native-namestring probe))
+                         "--eval" (format nil "(load ~S)" (uiop:native-namestring (merge-pathnames "dump-image.lisp" *scripts*)))
+                         "--eval" (format nil "(ouranos-dump:dump-core ~S 'dump-prints::main :compression ~:[nil~;t~])"
+                                          (uiop:native-namestring core) compression))
+                   :input nil :output :string :error-output :output :ignore-error-status t)))
+      (values (probe-file core) output))))
+
+(defun %run-core (core)
+  "Run CORE under this SBCL's runtime and return its output."
+  (uiop:run-program (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                          "--core" (uiop:native-namestring core) "--noinform" "--end-runtime-options")
+                    :input nil :output :string :error-output :output :ignore-error-status t))
+
+(test dump-core-compresses-on-an-sbcl-with-core-compression
+  (let ((tree (%fresh-tree)))
+    (if (member :sb-core-compression *features*)
+        (let ((compressed (%dump-printing-core tree t))
+              (plain (%dump-printing-core tree nil)))
+          (is (and compressed plain
+                   (< (with-open-file (s compressed :element-type '(unsigned-byte 8)) (file-length s))
+                      (floor (with-open-file (s plain :element-type '(unsigned-byte 8)) (file-length s)) 2)))
+              "the compressed core is less than half the size of the plain one: ~S ~S" compressed plain)
+          (is (search "dump-prints: started" (if compressed (%run-core compressed) ""))
+              "the compressed core starts")
+          (is (search "dump-prints: started" (if plain (%run-core plain) ""))
+              "control: the plain core starts"))
+        (multiple-value-bind (core output) (%dump-printing-core tree t)
+          (is (null core) "no core is written when compression is refused: ~S" core)
+          (is (search "built without core compression" output) "the refusal says why: ~A" output)
+          (is (search (lisp-implementation-version) output)
+              "and names this SBCL's version: ~A" output)))))
