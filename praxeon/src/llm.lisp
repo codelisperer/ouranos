@@ -1777,9 +1777,33 @@ true would add rules of its own about the schema (https://dev.meta.ai/docs/struc
           (gethash "json_schema" response-format) json-schema)
     response-format))
 
+(defparameter +max-completion-tokens-hosts+ '("api.openai.com")
+  "The hosts to which an OPENAI-COMPATIBLE request sends its output-token limit as
+max_completion_tokens rather than max_tokens (#1434). See %OAI-TOKEN-LIMIT-FIELD.")
+
+(defun %oai-token-limit-field (p)
+  "The name of the output-token limit in a Chat Completions request from P (#1434):
+\"max_completion_tokens\" when P's base URL is on a host in +MAX-COMPLETION-TOKENS-HOSTS+, which is
+OpenAI's own API, and \"max_tokens\" for every other server.
+
+OpenAI's API reference for Chat Completions says max_tokens \"is now deprecated in favor of
+max_completion_tokens, and is not compatible with o-series models\", and gives max_completion_tokens
+no restriction by model (read 2026-12-09); a consuming app measured HTTP 400 unsupported_parameter
+for max_tokens on a GPT-5 model too. So every request to OpenAI sends max_completion_tokens. The choice is made by host, not by model name: a list of model names would
+need a new entry for each model family OpenAI adds, and a request with the wrong one fails on every
+call. The backend name is not used either, because the \"openai\" backend's default base URL is a
+local server (+OPENAI-COMPATIBLE-IMPLS+). Other OpenAI-compatible servers, such as Ollama,
+OpenRouter and local servers, keep max_tokens, which is what they were sent before #1434. A base URL
+that cannot be parsed keeps max_tokens; the request then fails on the URL, as it did before."
+  (let ((endpoint (ignore-errors (parse-endpoint (oai-base-url p)))))
+    (if (and endpoint
+             (member (endpoint-host endpoint) +max-completion-tokens-hosts+ :test #'string-equal))
+        "max_completion_tokens"
+        "max_tokens")))
+
 (defparameter +openai-built-fields+
-  '("model" "max_tokens" "messages" "tools" "temperature" "tool_choice" "response_format"
-    "stream" "stream_options" "reasoning_effort")
+  '("model" "max_tokens" "max_completion_tokens" "messages" "tools" "temperature" "tool_choice"
+    "response_format" "stream" "stream_options" "reasoning_effort")
   "The request fields OPENAI-REQUEST-BODY and the streaming path build, which extra fields may not
 name (#1172).")
 
@@ -1788,10 +1812,18 @@ name (#1172).")
                                          temperature tool-choice response-format)
   "The request body this backend sends, as a hash-table. Separate from the POST for the
 same reason as the Anthropic one. RESPONSE-FORMAT, a TOOL-SPEC, asks for a reply in its schema
-through response_format (#680)."
+through response_format (#680).
+
+MAX-TOKENS is sent as max_completion_tokens to OpenAI's own API and as max_tokens to every other
+server; see %OAI-TOKEN-LIMIT-FIELD (#1434). The streaming path sends this same body.
+
+TEMPERATURE is sent when given, to every server and for every model. Some of OpenAI's reasoning
+models refuse a temperature other than the default, and OpenAI's reference says parameter support
+\"can differ depending on the model\", so praxeon does not keep its own list of models: the service's HTTP 400 names the parameter, as it does for a
+reasoning effort the model does not take (#1434)."
   (let ((body (make-hash-table :test #'equal)))
     (setf (gethash "model" body) (oai-model p)
-          (gethash "max_tokens" body) max-tokens
+          (gethash (%oai-token-limit-field p) body) max-tokens
           (gethash "messages" body) (%messages->openai messages system))
     (when tools
       (setf (gethash "tools" body)
