@@ -102,6 +102,8 @@ excuse one here. `fiveam` is in both and for different reasons.
 | `aion/uv` | web | In-tree. Declared by the generated app so that the libuv binding is part of the project's own load, rather than arriving only through `hyperion/server-uv` (#711). |
 | `aion/log` | web | In-tree. The generated `start` logs which server `default-server` chose and why (#711). |
 | `mnemosyne` | web | In-tree. Only with `cons init --db sqlite\|postgres`: the one connection pool the generated `src/db.lisp` makes from `DATABASE_URL` (#711). |
+| `mnemosyne/sqlite` | web | In-tree. Only with `cons init --db sqlite`: the SQLite backend `mnemosyne` connects through, which is a system of its own since #1427. |
+| `mnemosyne/postgres` | web | In-tree. Only with `cons init --db postgres`: the Postgres backend `mnemosyne` connects through, which is a system of its own since #1427. |
 | `hyperion/db-connection` | web | In-tree. Only with `--db`: `wrap-connection`, which lends each request a connection from that pool (#711). |
 | `hyperion/session-db` | web | In-tree. Only with `--db`: the session store, over the same pool (#711). |
 | `hyperion/auth-db` | web | In-tree. Only with `--db`: the user store, over the same pool (#711). |
