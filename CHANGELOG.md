@@ -14,6 +14,17 @@ its tag.
 
 ### An app may have to act
 
+- **The appearance cookie is HttpOnly, and `make-cookie-appearance-store` takes `:secure`**
+  (#1116). The `cookie-appearance-store` from `hyperion/appearance` now writes
+  `appearance=<theme>.<contrast>.<look>; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`, so a
+  page's scripts can no longer read or change it through `document.cookie`. Nothing in hyperion
+  reads it from script: the server reads it with `read-appearance`, and
+  `hyperion/kit/appearance`'s picker learns a change from the `hy-appearance` event in
+  `HX-Trigger`. An app whose own script read the `appearance` cookie must use that event or ask
+  its server instead. `(make-cookie-appearance-store :secure t)` adds `Secure`, so the browser
+  sends the cookie over https only. It is off by default, because a browser does not send a
+  Secure cookie over plain http to any host but localhost, and an app served that way would lose
+  the setting.
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
