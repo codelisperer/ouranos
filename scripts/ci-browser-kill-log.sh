@@ -14,7 +14,9 @@
 #
 # When the gate's log has a browser that ended before it was ready, this prints:
 #   * the kernel's log lines since the job started that are about killing a process;
-#   * every log line, from any process, that names the browser's process id;
+#   * every log line, from any process, that names the browser's process id as a whole number,
+#     whatever words surround it ("[N]", "process N", "p=N" and "pid N" are all forms the
+#     kernel and launchd use);
 #   * the machine's swap use and memory pressure as the step runs.
 # aion/cdp's BROWSER-EXITED message names the process id as "(process N)". With no such message
 # in the log, this prints one line and exits 0. It always exits 0: it reports, and the gate step
@@ -42,7 +44,7 @@ tail -n 100 "$kernel"
 for pid in $pids; do
   echo "--- every log line naming process $pid (the last 40)"
   /usr/bin/log show --start "$start" --style compact \
-    --predicate "process != \"log\" AND (eventMessage CONTAINS \"[$pid]\" OR eventMessage CONTAINS \"pid $pid \" OR processID == $pid)" \
+    --predicate "process != \"log\" AND (processID == $pid OR eventMessage MATCHES \"(?s)(.*[^0-9])?$pid([^0-9].*)?\")" \
     2>&1 | tail -n 40
 done
 
