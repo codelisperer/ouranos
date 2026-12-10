@@ -27,7 +27,8 @@
 ;;;;
 ;;;; Not part of any suite: it takes a minute, and its numbers depend on the host.
 
-(ql:quickload '(:praxeon/retrieval) :silent t)
+;; praxeon/retrieval loads no database backend; this measures it on SQLite and Postgres (#1427).
+(ql:quickload '(:praxeon/retrieval :mnemosyne/sqlite :mnemosyne/postgres) :silent t)
 
 (defpackage #:praxeon/bench/retrieval-scan
   (:use #:cl)
