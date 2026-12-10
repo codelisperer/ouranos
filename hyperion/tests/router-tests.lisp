@@ -287,6 +287,23 @@
 (test a-router-rejects-entries-that-are-not-routes-or-mounts
   (signals rt:route-error (rt:router "/x")))
 
+(test a-router-leaves-out-nil-entries-and-keeps-the-order-of-the-rest
+  "#101: (when dev (route ...)) can sit in its place in the table. A NIL entry is left out,
+the other entries keep their order, so first match still wins, and NIL is the only entry
+that is not a route or mount and is accepted."
+  (flet ((table (dev)
+           (rt:router (rt:route :get "/" (%rt-ok "home") :name :home)
+                      (when dev (rt:route :get "/x/new" (%rt-ok "dev") :name :dev))
+                      (rt:route :get "/x/:id" (%rt-ok "param") :name :param)
+                      nil)))
+    (is (equal '(:home :param) (mapcar #'rt:route-name (rt:routes (table nil)))))
+    (is (equal '(:home :dev :param) (mapcar #'rt:route-name (rt:routes (table t)))))
+    (is (equal '("param") (%rt-body (rt:dispatch (table nil) (%rt-env :get "/x/new")))))
+    (is (equal '("dev") (%rt-body (rt:dispatch (table t) (%rt-env :get "/x/new"))))
+        "the conditional route lost its place in front of /x/:id")
+    (is (null (rt:routes (rt:router nil nil))))
+    (signals rt:route-error (rt:router nil "/x"))))
+
 (test route-error-reports-a-message
   (handler-case (progn (rt:route :nope "/x" (%rt-ok))
                        (is-true nil "declaring :nope should have signalled"))
