@@ -14,6 +14,15 @@ its tag.
 
 ### An app may have to act
 
+- **The `cli` template works around clingon's tree walk, which added later sibling commands to
+  every command that has sub-commands** (#1430). The clingon in the pinned Quicklisp dist,
+  `clingon-20260101-git`, validates the command tree by `nconc`ing onto each command's own
+  sub-command list, so after `clingon:run` or `clingon:command-tree`, `app sub --help` lists
+  unrelated top-level commands. A project made with `cons init --template cli` now has, in
+  `src/<name>.lisp`, an `:around` method on `clingon.command:command-sub-commands` that returns
+  `(copy-list (call-next-method))`. An app made from the `cli` template before this change, or any
+  app that uses clingon sub-commands with this dist, adds the same method. clingon fixed this
+  upstream in commit `bdbed39`; the method can go once the Quicklisp pin is 2026-11-29 or later.
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
