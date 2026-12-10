@@ -152,7 +152,8 @@ every Mac (and in the dyld shared cache). On Linux, the distribution's directori
 (defun %libraries-outside-the-os (os text)
   "The absolute library paths in TEXT that are not under OS's own directories, in order and
 without repeats. TEXT is the output of `otool -L' (OS :MACOS) or `ldd' (OS :LINUX) for a
-binary. A path is the first word of an otool line, or the word after \"=>\" in an ldd line."
+binary. The path is the text of a line, after \"=> \" in an ldd line, up to the \" (\" that starts
+the tool's own note: otool's versions, ldd's load address. A path may contain spaces."
   (let ((prefixes (rest (assoc os +os-library-prefixes+)))
         (found '()))
     (with-input-from-string (in text)
@@ -163,7 +164,7 @@ binary. A path is the first word of an otool line, or the word after \"=>\" in a
                       (arrow (search "=> " trimmed))
                       (from (if (eq os :linux) (if arrow (+ arrow 3) 0) 0))
                       (rest (subseq trimmed from))
-                      (path (subseq rest 0 (or (position #\Space rest) (length rest)))))
+                      (path (subseq rest 0 (or (search " (" rest :from-end t) (length rest)))))
                  (when (and (plusp (length path))
                             (eql #\/ (char path 0))
                             (notany (lambda (prefix) (uiop:string-prefix-p prefix path)) prefixes))

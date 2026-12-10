@@ -479,6 +479,17 @@ the second case."
              (%lines "	libzstd.so.1 => /lib/x86_64-linux-gnu/libzstd.so.1 (0x1)"
                      "	/lib64/ld-linux-x86-64.so.2 (0x2)")))
       "control: a runtime that links only the distribution's libraries gets no warning")
+  (is (equal '("/opt/custom runtime/lib/libzstd.so.1")
+             (%dump-image-call
+              "%LIBRARIES-OUTSIDE-THE-OS" :linux
+              (%lines "	libzstd.so.1 => /opt/custom runtime/lib/libzstd.so.1 (0x1)")))
+      "Linux: a path with a space is kept whole (review of #1435)")
+  (is (equal '("/Users/someone/My Libraries/libzstd.1.dylib")
+             (%dump-image-call
+              "%LIBRARIES-OUTSIDE-THE-OS" :macos
+              (%lines "/x/sbcl:"
+                      "	/Users/someone/My Libraries/libzstd.1.dylib (compatibility version 1.0.0, current version 1.5.7)")))
+      "macOS: a path with a space is kept whole")
   (let ((text (with-output-to-string (out)
                 (%dump-image-call "WARN-ABOUT-RUNTIME-LIBRARIES"
                                   :label "build-demo" :stream out
