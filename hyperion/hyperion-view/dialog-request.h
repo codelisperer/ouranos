@@ -98,12 +98,26 @@ inline bool dialog_pattern_ok(const std::string &pattern) {
 // Every other automounted directory, /home included, mounts only servers an administrator
 // configured, so the page cannot choose the host. The check is on the text, so it is the same
 // wherever it runs. /System/Volumes/Data/net and /System/Volumes/Data/Network are the same
-// directories as /net and /Network on macOS 10.15 and later, so they are refused too, and the
-// names are compared without case, as the default APFS volume compares them.
+// directories as /net and /Network on macOS 10.15 and later, so they are refused too.
+//
+// The default APFS volume compares names after Unicode case folding, and that maps some non-ASCII
+// characters onto ASCII letters: "\u212A" (KELVIN SIGN) is "k", "\u017F" (LONG S) is "s", and
+// "\uFB06" (the ligature st) is "st", so "/Syst\uFB06m" names /System (measured on macOS 27). A
+// name the rule compares is therefore compared without case when it is ASCII, and refused when it
+// holds any other character, because this check cannot tell which directory it names. Those are
+// the first component, and the second, third and fourth when the ones before them are System,
+// Volumes and Data. Every directory at the root of macOS and under /System/Volumes/Data has an
+// ASCII name, so a folder such as /Users/Jos\u00E9 is not affected.
 //
 // A symbolic link can still lead from an allowed path into /net. hyperion-view follows the links
 // in a folder one at a time before the dialog opens, and checks each step with this rule before
 // looking it up (RESOLVE-DIALOG-FOLDER in hyperion-view.cc).
+inline bool dialog_folder_ascii(const std::string &part) {
+  for (char c : part)
+    if (static_cast<unsigned char>(c) >= 0x80) return false;
+  return true;
+}
+
 inline bool dialog_folder_ascii_iequal(const std::string &a, const char *b) {
   size_t n = std::strlen(b);
   if (a.size() != n) return false;
@@ -129,13 +143,16 @@ inline bool dialog_folder_ok(const std::string &folder) {
     start = end + 1;
     if (end + 1 == folder.size()) break;  // a trailing "/"
   }
-  size_t first = 0;
-  if (parts.size() >= 3 && dialog_folder_ascii_iequal(parts[0], "System") &&
-      dialog_folder_ascii_iequal(parts[1], "Volumes") && dialog_folder_ascii_iequal(parts[2], "Data"))
-    first = 3;
-  if (parts.size() > first && (dialog_folder_ascii_iequal(parts[first], "net") ||
-                               dialog_folder_ascii_iequal(parts[first], "Network")))
-    return false;
+  // Walk the optional System/Volumes/Data prefix, then check the component after it.
+  static const char *const prefix[] = {"System", "Volumes", "Data"};
+  for (size_t i = 0; i < parts.size(); i++) {
+    if (!dialog_folder_ascii(parts[i])) return false;
+    if (i == 3 || !dialog_folder_ascii_iequal(parts[i], prefix[i])) {
+      bool after_prefix = (i == 0 || i == 3);
+      return !(after_prefix && (dialog_folder_ascii_iequal(parts[i], "net") ||
+                                dialog_folder_ascii_iequal(parts[i], "Network")));
+    }
+  }
   return true;
 }
 #else

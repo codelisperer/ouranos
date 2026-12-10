@@ -50,9 +50,15 @@ same request (the hub's review of #999)."
     ;; On Windows and Linux only a local drive path. On macOS an absolute path, written plainly,
     ;; and not where a path names the server the automounter mounts (#1423).
     (dolist (folder #-darwin '("/\\server" "FILE:///C:/x" "/home/me")
-                    #+darwin '("C:\\Users" "c:/data" "/net/host" "/NET/host/x" "/Network/Servers/h"
-                               "/System/Volumes/Data/net/h" "/system/volumes/data/network"
-                               "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"))
+                    #+darwin (list "C:\\Users" "c:/data" "/net/host" "/NET/host/x"
+                                   "/Network/Servers/h" "/System/Volumes/Data/net/h"
+                                   "/system/volumes/data/network"
+                                   "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"
+                                   ;; APFS folds these onto ASCII: KELVIN SIGN is k, the
+                                   ;; ligature st is st, LONG S is s.
+                                   (format nil "/Networ~C/Servers/h" (code-char #x212A))
+                                   (format nil "/Sy~Cem/Volumes/Data/net/h" (code-char #xFB06))
+                                   (format nil "/System/Volume~C/Data/net/h" (code-char #x17F))))
       (refused :folder :folder folder))
     (refused :pattern :filters (list (list "Odd" (format nil "*.~C" (code-char #x212A)))))   ; KELVIN SIGN
     (refused :name :kind :open :name "a.txt")
@@ -76,6 +82,9 @@ same request (the hub's review of #999)."
   (progn
     (is (stringp (hyperion/desktop:dialog-request-json :folder "/Users/me/" :filters '(("K" "*.K"))))
         "an absolute path, with a trailing slash")
+    (is (stringp (hyperion/desktop:dialog-request-json
+                  :folder (format nil "/Users/Jos~C" (code-char #xE9))))
+        "a name that is not ASCII below the first component")
     (is (stringp (hyperion/desktop:dialog-request-json :folder "/Volumes/USB/network"))
         "a component named network that is not the first"))
   (is (stringp (hyperion/desktop:dialog-request-json

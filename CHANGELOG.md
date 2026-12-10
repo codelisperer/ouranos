@@ -22,16 +22,20 @@ its tag.
   `hyperion-view` to get this: an older macOS build still answers `unavailable` while
   `dialogs-available-p` says the page has a dialog. The panel shows `title` as its message line,
   because a sheet has no title bar. macOS panels have no list of filters to choose from, so an open
-  panel accepts the files any filter accepts, or any file when a filter is `"*"`, and a save panel
-  adds the first filter's first extension to a name typed without one. **On macOS, `folder` is
-  now an absolute path, and a drive path such as `C:\Users` is refused**:
-  `dialog-request-json` and `dialog-onclick` signal `dialog-request-refused` with reason
-  `:folder`, as hyperion-view does. A path under `/net` or `/Network` is refused too, because the
-  automounter mounts the server such a path names, and hyperion-view follows the folder's symbolic
-  links before the panel opens and leaves the panel where it last was when one leads there. An app
-  that passes a Windows folder on every OS passes it on Windows only. `hyperion-view
-  --dialog-folder FOLDER` prints where a panel asked to open in FOLDER opens. Windows and Linux
-  are unchanged.
+  panel accepts the files any filter accepts, or any file when a filter is `"*"`. A save panel adds
+  the first filter's first extension to a name typed without one when it is its file type's usual
+  extension, such as `html`; for another spelling, such as `htm`, hyperion-view adds it to the
+  request's `name` instead, because a panel restricted to the type would write `.html`. **On macOS,
+  `folder` is now an absolute path, and a drive path such as `C:\Users` is refused**:
+  `dialog-request-json` and `dialog-onclick` signal `dialog-request-refused` with reason `:folder`,
+  as hyperion-view does. A path under `/net` or `/Network` is refused too, because the automounter
+  mounts the server such a path names. So is a path whose first component, or the one after
+  `/System/Volumes/Data`, is not ASCII, because APFS folds some such names onto `net` and `Network`.
+  hyperion-view follows the folder's symbolic links before the panel opens, and leaves the panel
+  where it last was when one leads to a refused path. An app that passes a Windows folder on every
+  OS passes it on Windows only. `hyperion-view --dialog-folder FOLDER` prints where a panel asked to
+  open in FOLDER opens, and `--dialog-save-extension EXT` who adds a save filter's extension.
+  Windows and Linux are unchanged.
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit

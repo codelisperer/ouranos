@@ -311,9 +311,14 @@ defines `window.hyperionDialog(request)` in the app's page. REQUEST is
     user's credentials to that host.
   - On macOS (#1423), an absolute path with no empty, `.` or `..` component, which is not under
     `/net` or `/Network` (or `/System/Volumes/Data/net` or `/System/Volumes/Data/Network`, the same
-    directories), the names compared without case. Under those, a path names the server the
-    automounter mounts when the path is looked up, which sends the user's credentials to it. Other
-    automounted directories, such as `/home`, mount only servers an administrator configured.
+    directories). Under those, a path names the server the automounter mounts when the path is
+    looked up, which sends the user's credentials to it. Other automounted directories, such as
+    `/home`, mount only servers an administrator configured. APFS compares names after Unicode case
+    folding, which turns some other characters into ASCII letters (a KELVIN SIGN is `k`, the
+    ligature `ﬆ` is `st`), so the names the rule checks, the first component and the ones after
+    `/System/Volumes/Data`, are compared without case when they are ASCII and refused when they are
+    not. Every directory at those places has an ASCII name, and a folder such as `/Users/José` is
+    accepted.
     Before the panel opens, hyperion-view follows any symbolic links in the folder one at a time
     and checks each step with the same rule before looking it up, so a link into `/net` is refused
     too. A folder that is refused there, does not exist or is not a directory leaves the panel
@@ -321,8 +326,12 @@ defines `window.hyperionDialog(request)` in the app's page. REQUEST is
 - `name` is the file name a save dialog suggests, with no `/` or `\`.
 - `filters` is a list of `[label, "*.ext;*.ext"]`, at most 32; a folder dialog takes none. On
   Windows the user picks one from the dialog's list. macOS panels have no such list: an open panel
-  accepts the files any filter accepts, or any file when a filter is `"*"`, and a save panel adds
-  the first filter's first extension to a name typed without one and lets the user type another.
+  accepts the files any filter accepts, or any file when a filter is `"*"`. A save panel uses the
+  first filter's first extension. When that is the usual extension of its file type, such as
+  `html`, the panel adds it to a name typed without one and lets the user type another. A panel
+  restricted to a type always adds the type's usual extension, so for another spelling, such as
+  `htm` or `jpg`, the panel is not restricted, and hyperion-view adds the extension to `name` when
+  `name` has none.
 
 The promise resolves to `{path}`, `{paths}` (open-many), `{cancelled: true}` or
 `{error: reason}`. Build the request in Lisp with `dialog-request-json`, or the whole button with
@@ -380,7 +389,8 @@ Testing without a window: `hyperion-view --dialog-request TOKEN PARAMS` prints `
 `refuse REASON` for a call, and `hyperion-view --dialog-origin URL` prints the origin the function
 is offered to. `hyperion/view/tests` runs both on every OS. On macOS, `hyperion-view --dialog-folder
 FOLDER` prints `ok DIRECTORY`, the directory a panel asked to open in FOLDER opens in, with its
-links followed, or `refuse`. On a GitHub Actions runner the tests also start a real window with
+links followed, or `refuse`, and `hyperion-view --dialog-save-extension EXT` prints `panel` when a
+save panel adds EXT itself or `name` when hyperion-view adds it to the request's name. On a GitHub Actions runner the tests also start a real window with
 `--dialogs --exit-after 40` and check the frame and origin rules, the token refusal and the
 user-action refusal, and, on Windows and macOS, the fake dialog's "busy" and where its answer goes.
 

@@ -1304,14 +1304,25 @@ the launcher, so it runs everywhere."
       ;; On Windows and Linux only a local drive path. On macOS an absolute path, written plainly,
       ;; and not where a path names the server the automounter mounts (#1423).
       (dolist (folder #-darwin '("/\\server" "FILE:///C:/x" "/home/me")
-                      #+darwin '("C:\\Users" "c:/data" "/net/host" "/NET/host/x" "/Network/Servers/h"
-                                 "/System/Volumes/Data/net/h" "/system/volumes/data/network"
-                                 "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"))
+                      #+darwin (list "C:\\Users" "c:/data" "/net/host" "/NET/host/x"
+                                     "/Network/Servers/h" "/System/Volumes/Data/net/h"
+                                     "/system/volumes/data/network"
+                                     "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"
+                                     ;; APFS folds these onto ASCII: KELVIN SIGN is k, the
+                                     ;; ligature st is st, LONG S is s.
+                                     (format nil "/Networ~C/Servers/h" (code-char #x212A))
+                                     (format nil "/Sy~Cem/Volumes/Data/net/h" (code-char #xFB06))
+                                     (format nil "/System/Volume~C/Data/net/h" (code-char #x17F))))
         (refused "folder" (format nil "{'kind':'open','folder':~A}" (%json-quote folder))))
       #-darwin
       (is (equal "ok open folder=\"c:/data\""
                  (%dialog-request "t" "['t',1,{'kind':'open','folder':'c:/data'}]"))
           "a drive path with a slash is accepted")
+      #+darwin
+      (is (equal (format nil "ok open folder=\"/Users/Jos~C\"" (code-char #xE9))
+                 (%dialog-request "t" (format nil "['t',1,{'kind':'open','folder':'/Users/Jos~C'}]"
+                                              (code-char #xE9))))
+          "a name that is not ASCII is accepted below the first component")
       #+darwin
       (is (equal "ok open folder=\"/Volumes/USB/network/\""
                  (%dialog-request "t" "['t',1,{'kind':'open','folder':'/Volumes/USB/network/'}]"))
@@ -1377,6 +1388,25 @@ is refused."
                  (is (equal "refuse" (folder (format nil "~A/missing" root))) "a folder that does not exist")
                  (is (equal "refuse" (folder "/net/host")) "/net itself"))))
         (uiop:run-program (list "rm" "-rf" (or root (namestring dir))))))))
+
+(test a-save-panel-keeps-the-spelling-of-its-filters-extension
+  "On macOS, a save panel restricted to a type adds that type's usual extension to a bare name, so
+hyperion-view restricts it only when the first filter's extension is that one, and otherwise adds
+the extension to the request's name itself: *.htm must not save as .html (#1423). Elsewhere
+--dialog-save-extension is refused."
+  (with-launcher
+    #-darwin
+    (is (eql 2 (run-launcher "--dialog-save-extension" "htm"))
+        "--dialog-save-extension is for macOS only")
+    #+darwin
+    (flet ((who (ext)
+             (multiple-value-bind (code out) (run-launcher "--dialog-save-extension" ext)
+               (is (eql 0 code) "--dialog-save-extension ~S exited ~S" ext code)
+               (string-right-trim '(#\Return #\Newline) out))))
+      (is (equal "panel" (who "html")) "html is the web page type's usual extension")
+      (is (equal "panel" (who "TXT")) "compared without case")
+      (is (equal "name" (who "htm")) "htm is a web page too, but the panel would write html")
+      (is (equal "name" (who "jpg")) "the image type's usual extension is jpeg"))))
 
 (test dialog-request-takes-a-token-and-params-and-nothing-else
   (with-launcher

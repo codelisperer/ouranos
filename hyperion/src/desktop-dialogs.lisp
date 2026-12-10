@@ -50,14 +50,29 @@ refuses."
                                        (find c "_+-")))
                        (subseq pattern 2))))))
 
+(defun %dialog-folder-root-ok-p (parts)
+  "Whether the components PARTS of an absolute macOS path stay out of /net and /Network, with or
+without the /System/Volumes/Data prefix. A name the check compares must be ASCII."
+  (loop for part in parts
+        for i from 0
+        for expected in '("System" "Volumes" "Data" nil)
+        do (unless (every (lambda (c) (< (char-code c) 128)) part)
+             (return nil))
+           (unless (and expected (string-equal part expected))
+             (return (not (and (member i '(0 3))
+                               (member part '("net" "Network") :test #'string-equal)))))
+        finally (return t)))
+
 (defun %dialog-folder-ok-p (folder)
   "Whether hyperion-view accepts FOLDER on this operating system (dialog_folder_ok in
 dialog-request.h).
 
 On macOS (#1423): an absolute path with no empty, \".\" or \"..\" component, which is not under
-/net or /Network, or /System/Volumes/Data/net or /System/Volumes/Data/Network, the names compared
-without case. A path there names the server the automounter mounts when the path is looked up,
-which sends the user's credentials to it.
+/net or /Network, or /System/Volumes/Data/net or /System/Volumes/Data/Network. A path there names
+the server the automounter mounts when the path is looked up, which sends the user's credentials
+to it. The names the rule compares, the first component and the ones after a System, Volumes and
+Data prefix, are compared without case when they are ASCII and refused otherwise: APFS folds case
+the Unicode way, so a KELVIN SIGN, a LONG S or the ligature st can spell /Network or /System.
 
 Elsewhere: a local drive path, a letter, a colon, then a backslash or a slash. The Windows dialog
 opens FOLDER as a shell parsing name, so \\\\host\\share, file://host/share and
@@ -70,13 +85,7 @@ credentials to that host."
               (parts (if (string= body "") '() (uiop:split-string body :separator "/"))))
          (and (not (search "//" folder))
               (notany (lambda (p) (member p '("" "." "..") :test #'string=)) parts)
-              (let ((rest (if (and (>= (length parts) 3)
-                                   (string-equal (first parts) "System")
-                                   (string-equal (second parts) "Volumes")
-                                   (string-equal (third parts) "Data"))
-                              (nthcdr 3 parts)
-                              parts)))
-                (not (and rest (member (first rest) '("net" "Network") :test #'string-equal)))))))
+              (%dialog-folder-root-ok-p parts))))
   #-darwin
   (and (>= (length folder) 3)
        (or (char<= #\A (char folder 0) #\Z) (char<= #\a (char folder 0) #\z))

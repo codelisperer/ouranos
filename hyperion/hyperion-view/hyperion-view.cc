@@ -1661,9 +1661,13 @@ static LRESULT CALLBACK dialog_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 //   the folder cannot be resolved or is refused there, the panel opens where it last was.
 // - name: the save panel's file name.
 // - filters: macOS has no list of filters to choose from in these panels. An open panel accepts
-//   the files any filter accepts, and any file at all when a filter is "*". A save panel adds the
-//   first filter's first extension to a name typed without one, as Windows does, and still lets
-//   the user type another (setAllowsOtherFileTypes:).
+//   the files any filter accepts, and any file at all when a filter is "*". For a save panel the
+//   first filter's first extension counts. When it is the usual extension of its type ("html" for
+//   web pages), the panel adds it to a name typed without one, as Windows does, and still lets the
+//   user type another (setAllowsOtherFileTypes:). A panel restricted to a type adds that type's
+//   usual extension, so for any other spelling ("htm") the panel is not restricted, and
+//   hyperion-view adds the extension to the request's name when that has none
+//   (SAVE-EXTENSION-IS-THE-TYPES).
 
 static id ns_class(const char *name) { return reinterpret_cast<id>(objc_getClass(name)); }
 
@@ -1746,35 +1750,76 @@ static std::string pattern_extension(const std::string &pattern) {
   return pattern.size() > 2 ? pattern.substr(2) : "";
 }
 
+static bool ascii_iequal(const std::string &a, const std::string &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+    if (x != y) return false;
+  }
+  return true;
+}
+
+// The UTType for the file extension EXT, or nullptr before macOS 11, where UTType does not exist.
+static id dialog_content_type(const std::string &ext) {
+  id ut_type = ns_class("UTType");  // UniformTypeIdentifiers, which AppKit loads, macOS 11 on
+  if (ut_type == nullptr) return nullptr;
+  return reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
+      ut_type, sel_registerName("typeWithFilenameExtension:"), ns_string(ext.c_str()));
+}
+
+// Whether a save panel restricted to EXT's type adds EXT itself, spelled as EXT is: true when EXT
+// is the type's preferred extension. A save panel adds the preferred one, so "htm" would become
+// "html".
+static bool save_extension_is_the_types(const std::string &ext) {
+  id type = dialog_content_type(ext);
+  if (type == nullptr) return false;
+  std::string preferred;
+  id pref = ns_send(type, "preferredFilenameExtension");
+  if (pref != nullptr) {
+    const char *utf8 = reinterpret_cast<const char *(*)(id, SEL)>(objc_msgSend)(
+        pref, sel_registerName("UTF8String"));
+    if (utf8 != nullptr) preferred = utf8;
+  }
+  return ascii_iequal(preferred, ext);
+}
+
 // Restrict PANEL to the files R's filters accept (see the notes above).
 static void set_dialog_filters(id panel, const dialog_request &r, bool save) {
-  std::vector<std::string> extensions;
+  bool have_types = ns_class("UTType") != nullptr;
+  id types = ns_send(ns_class("NSMutableArray"), "array");
+  if (save) {
+    std::string ext;
+    if (!r.filters.empty() && !r.filters[0].patterns.empty())
+      ext = pattern_extension(r.filters[0].patterns[0]);
+    if (ext.empty()) return;
+    if (!have_types) {
+      ns_send_id(types, "addObject:", ns_string(ext.c_str()));
+      ns_send_id(panel, "setAllowedFileTypes:", types);
+    } else if (save_extension_is_the_types(ext)) {
+      ns_send_id(types, "addObject:", dialog_content_type(ext));
+      ns_send_id(panel, "setAllowedContentTypes:", types);
+    } else {
+      if (!r.name.empty() && r.name.find('.') == std::string::npos)
+        ns_send_id(panel, "setNameFieldStringValue:", ns_string((r.name + "." + ext).c_str()));
+      return;
+    }
+    ns_send_bool(panel, "setAllowsOtherFileTypes:", true);
+    return;
+  }
   for (const dialog_filter &f : r.filters) {
     for (const std::string &pattern : f.patterns) {
       std::string ext = pattern_extension(pattern);
-      if (save) {
-        if (!ext.empty()) extensions.push_back(ext);
-        break;  // the first pattern of the first filter only
-      }
       if (ext.empty()) return;  // "*": any file
-      extensions.push_back(ext);
+      id item = have_types ? dialog_content_type(ext) : ns_string(ext.c_str());
+      if (item != nullptr) ns_send_id(types, "addObject:", item);
     }
-    if (save) break;
   }
-  if (extensions.empty()) return;
-  id types = ns_send(ns_class("NSMutableArray"), "array");
-  id ut_type = ns_class("UTType");  // UniformTypeIdentifiers, which AppKit loads, macOS 11 on
-  for (const std::string &ext : extensions) {
-    id item = ns_string(ext.c_str());
-    if (ut_type != nullptr) {
-      item = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
-          ut_type, sel_registerName("typeWithFilenameExtension:"), item);
-      if (item == nullptr) continue;
-    }
-    ns_send_id(types, "addObject:", item);
-  }
-  ns_send_id(panel, ut_type != nullptr ? "setAllowedContentTypes:" : "setAllowedFileTypes:", types);
-  if (save) ns_send_bool(panel, "setAllowsOtherFileTypes:", true);
+  unsigned long count = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(
+      types, sel_registerName("count"));
+  if (count == 0) return;
+  ns_send_id(panel, have_types ? "setAllowedContentTypes:" : "setAllowedFileTypes:", types);
 }
 
 static webview_t g_dialog_view = nullptr;
@@ -2001,6 +2046,9 @@ static void print_usage(std::FILE *out) {
                "  --dialog-folder FOLDER\n"
                "           macOS: print the directory a dialog asked to open in FOLDER opens in,\n"
                "           with its links followed, or refuse, with no window\n"
+               "  --dialog-save-extension EXT\n"
+               "           macOS: print panel when a save panel adds the extension EXT itself, or\n"
+               "           name when hyperion-view adds it to the request's name, with no window\n"
                "  --dialog-origin URL\n"
                "           print the origin --dialogs offers the dialog to, with no window\n"
                "\n"
@@ -2348,6 +2396,21 @@ int main(int argc, char **argv) {
       return 0;
 #else
       std::fprintf(stderr, "hyperion-view: --dialog-folder is for macOS only\n");
+      return 2;
+#endif
+    } else if (std::strcmp(argv[i], "--dialog-save-extension") == 0) {
+      // Who adds a save filter's extension EXT to a bare name, with no window (#1423).
+      if (i != 1 || argc != 3) {
+        std::fprintf(stderr,
+                     "hyperion-view: --dialog-save-extension takes EXT and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+#if defined(__APPLE__)
+      std::printf("%s\n", save_extension_is_the_types(argv[2]) ? "panel" : "name");
+      return 0;
+#else
+      std::fprintf(stderr, "hyperion-view: --dialog-save-extension is for macOS only\n");
       return 2;
 #endif
     } else if (std::strcmp(argv[i], "--dialog-origin") == 0) {
