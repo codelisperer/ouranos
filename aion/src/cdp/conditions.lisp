@@ -16,13 +16,13 @@
 (define-condition browser-exited (cdp-condition)
   ((code :initarg :code :initform nil :reader browser-exited-code)
    (signal :initarg :signal :initform nil :reader browser-exited-signal)
-   (output :initarg :output :initform "" :reader browser-exited-output))
+   (output :initarg :output :initform "" :reader browser-exited-output)
+   (pid :initarg :pid :initform nil :reader browser-exited-pid))
   (:report (lambda (c s)
+             (format s "The browser~@[ (process ~A)~] " (browser-exited-pid c))
              (if (browser-exited-signal c)
-                 (format s "The browser was killed by signal ~A before it was ready."
-                         (browser-exited-signal c))
-                 (format s "The browser exited~@[ with code ~A~] before it was ready."
-                         (browser-exited-code c)))
+                 (format s "was killed by signal ~A before it was ready." (browser-exited-signal c))
+                 (format s "exited~@[ with code ~A~] before it was ready." (browser-exited-code c)))
              (let ((o (browser-exited-output c)))
                (if (plusp (length o))
                    (format s "~%Its last output:~%~A" o)
@@ -30,7 +30,9 @@
   (:documentation "The browser process ended while it was being started or used. CODE is the
 status it exited with, and NIL when it was killed by a signal. SIGNAL is the number of the
 signal that killed it, and NIL when it exited by itself; it is always NIL on Windows. OUTPUT is
-the end of what it wrote to standard error."))
+the end of what it wrote to standard error. PID is its process id, so that an entry in the
+system's log about the process, such as the kernel's record of killing it, can be matched to it
+(#1305)."))
 
 (define-condition cdp-error (cdp-condition)
   ((method :initarg :method :initform nil :reader cdp-error-method)

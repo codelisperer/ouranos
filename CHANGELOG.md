@@ -2223,6 +2223,13 @@ its tag.
 
 ### Added
 
+- **`aion/cdp:browser-exited` names the browser's process id** (#1305). The new reader
+  `browser-exited-pid` returns it, and the message now reads "The browser (process N) was killed by
+  signal 9 before it was ready." or "The browser (process N) exited with code 1 before it was
+  ready." The id lets the message be matched to an entry about that process in the system's log;
+  on macOS the kernel logs the processes it kills for memory or for an invalid code signature. An
+  app that matched the old message should match "was killed by signal" or "exited", which are
+  unchanged, rather than "The browser was" or "The browser exited".
 - **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
   `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
   `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every
