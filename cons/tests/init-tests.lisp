@@ -296,7 +296,7 @@ the probe printed, or NIL."
                      "--eval" (format nil "(load ~S)" (uiop:native-namestring
                                                        (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))))
                (if name
-                   (list "--eval" (format nil "(asdf:load-asd ~S)"
+                   (list "--eval" (format nil "(asdf:load-asd (uiop:parse-native-namestring ~S))"
                                           (uiop:native-namestring (merge-pathnames (format nil "~A.asd" name) root)))
                          "--eval" (format nil "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system ~S))" name))
                    (list "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system \"clingon\"))"))
