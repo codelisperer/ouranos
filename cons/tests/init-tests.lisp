@@ -273,6 +273,57 @@ that returns a copy, until the Quicklisp pin reaches a dist with clingon's fix (
     (is (search "(copy-list (call-next-method))" src))
     (is (search "#1430" src) "the method names the issue it works around")))
 
+(defparameter *clingon-walk-probe*
+  "(let ((a (clingon:make-command :name \"a\" :sub-commands (list (clingon:make-command :name \"a1\"))))
+       (b (clingon:make-command :name \"b\" :sub-commands (list (clingon:make-command :name \"b1\")))))
+   (clingon:command-tree (clingon:make-command :name \"top\" :sub-commands (list a b (clingon:make-command :name \"c\"))))
+   (flet ((names (c) (mapcar (function clingon:command-name) (clingon:command-sub-commands c))))
+     (format t \"~&WALK ~S~%\" (list (names a) (names b)))))"
+  "A child image's last form: build a command tree in which A and B each have a child and later
+siblings, walk it with CLINGON:COMMAND-TREE, which clingon:run calls before parsing, and print
+A's and B's sub-command names.")
+
+(defun %clingon-walk-in-child (root name)
+  "Walk *CLINGON-WALK-PROBE*'s tree in a child SBCL, and return (values EXIT-CODE WALK OUTPUT).
+With NAME, the child first loads the project ROOT/NAME scaffolded from this tree, which loads
+clingon and the cli template's source; with NAME NIL it loads clingon alone. WALK is the list
+the probe printed, or NIL."
+  (multiple-value-bind (out err code)
+      (uiop:run-program
+       (append (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                     "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+                     "--eval" "(require :asdf)"
+                     "--eval" (format nil "(load ~S)" (uiop:native-namestring
+                                                       (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))))
+               (if name
+                   (list "--eval" (format nil "(asdf:load-asd ~S)"
+                                          (uiop:native-namestring (merge-pathnames (format nil "~A.asd" name) root)))
+                         "--eval" (format nil "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system ~S))" name))
+                   (list "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system \"clingon\"))"))
+               (list "--eval" *clingon-walk-probe*))
+       :output :string :error-output :output :ignore-error-status t)
+    (declare (ignore err))
+    (let ((at (search "WALK " out)))
+      (values code
+              (and at (ignore-errors (let ((*read-eval* nil)) (read-from-string out t nil :start (+ at 5)))))
+              out))))
+
+(test a-scaffolded-cli-project-walks-a-command-tree-without-changing-it
+  "#1430, run rather than read (review of #1431): a project scaffolded with the cli template is
+loaded in a child SBCL, and clingon's tree walk must leave each command's sub-commands as they
+were. The control loads clingon alone and must show the defect, or this test cannot see it.
+When the control stops showing it, the Quicklisp pin has reached a clingon with the fix
+(bdbed39): remove the template's method, this test and its control."
+  (with-scaffold (root "walkdemo" :template :cli)
+    (multiple-value-bind (code walk out) (%clingon-walk-in-child root "walkdemo")
+      (is (eql 0 code) "the scaffolded project must load and walk, exit ~A:~%~A" code out)
+      (is (equal '("a1") (first walk)) "a's sub-commands changed in the walk: ~S~%~A" walk out)
+      (is (equal '("b1") (second walk)) "b's sub-commands changed in the walk: ~S~%~A" walk out))
+    (multiple-value-bind (code walk out) (%clingon-walk-in-child root nil)
+      (is (eql 0 code) "clingon alone must load and walk, exit ~A:~%~A" code out)
+      (is (and walk (not (equal '("a1") (first walk))))
+          "control: clingon alone must still add a's later siblings to it, or this test cannot see #1430; it printed ~S. If the pin now has clingon's fix, remove the workaround (see the docstring).~%~A" walk out))))
+
 (test the-lib-template-does-not-load-the-environment
   ;; A library has no entry point, and loading the environment on its consumer's behalf
   ;; would be exactly the surprising action pre-publication issue 120 is trying to remove.
