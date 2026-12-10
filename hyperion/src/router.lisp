@@ -134,11 +134,21 @@ chat surface -- instead of an app retyping them."
   "A route table from ENTRIES (routes and mounts), matched in order -- FIRST MATCH
 WINS, so a literal declared before a parameter shadows it, which is usually what you
 want (`/contacts/new` before `/contacts/:id`). Returns the list itself: the table is
-data, and ROUTES reads it back."
-  (dolist (e entries)
-    (unless (or (route-p e) (mount-p e))
-      (%fail "~S is neither a route nor a mount." e)))
-  (copy-list entries))
+data, and ROUTES reads it back.
+
+A NIL entry is left out, so a route that exists only sometimes is written in its place
+in the table (#101):
+
+    (router (route :get \"/\" #'home)
+            (when dev (route :get \"/api/dev-error\" #'dev-error))
+            (route :get \"/contacts/:id\" #'contact))
+
+Any other entry that is neither a route nor a mount signals ROUTE-ERROR."
+  (let ((entries (copy-list (remove nil entries))))   ; REMOVE may share APPLY's list
+    (dolist (e entries)
+      (unless (or (route-p e) (mount-p e))
+        (%fail "~S is neither a route nor a mount." e)))
+    entries))
 
 (defun routes (router)
   "ROUTER's entries, in match order. The table is data -- this is what a route

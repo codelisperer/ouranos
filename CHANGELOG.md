@@ -2223,6 +2223,12 @@ its tag.
 
 ### Added
 
+- **`hyperion/router:router` leaves out a NIL entry, so a route that exists only sometimes is
+  written in its place in the table** (#101). `(router (route :get "/" #'home) (when dev (route
+  :get "/api/dev-error" #'dev-error)) (route :get "/x/:id" #'x))` no longer needs
+  `(apply #'router ...)` with the conditional routes gathered into a list at the end. The other
+  entries keep their order, so first match still wins. An entry that is neither NIL, a route nor
+  a mount still signals `route-error`.
 - **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
   `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
   `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every
