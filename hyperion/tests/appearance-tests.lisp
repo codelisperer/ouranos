@@ -49,8 +49,20 @@ system rather than signalling."
   (let* ((store (appr:make-cookie-appearance-store))
          (headers (appr:persist-appearance store (appr:make-appearance :theme :dark
                                                                        :look :gradient))))
-    (is (equal "appearance=dark.system.gradient; Path=/; Max-Age=31536000; SameSite=Lax"
+    (is (equal "appearance=dark.system.gradient; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"
                (getf headers :set-cookie)))))
+
+(test the-cookie-store-adds-secure-only-when-asked
+  "#1116: HttpOnly always; Secure only with :secure, so an app on plain http keeps its setting."
+  (let ((appearance (appr:make-appearance :theme :light)))
+    (is (equal "appearance=light.system.system; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly; Secure"
+               (getf (appr:persist-appearance (appr:make-cookie-appearance-store :secure t)
+                                              appearance)
+                     :set-cookie)))
+    (is (null (search "Secure"
+                      (getf (appr:persist-appearance (appr:make-cookie-appearance-store)
+                                                     appearance)
+                            :set-cookie))))))
 
 (test the-cookie-store-reads-back-what-it-wrote
   (let ((store (appr:make-cookie-appearance-store :name "look")))
