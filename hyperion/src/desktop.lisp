@@ -406,9 +406,9 @@ are none, and NIL with a warning in a shipped image, which never starts a sideca
 (defvar *dialogs-available* nil
   "True while RUN-APP shows a hyperion-view window that offers native dialogs.")
 
-(defparameter +dialog-platforms+ '(:windows)
-  "The operating systems whose hyperion-view shows a dialog. Elsewhere the view answers
-{\"error\": \"unavailable\"} (#986: macOS and Linux follow in their own changes).")
+(defparameter +dialog-platforms+ '(:windows :macos)
+  "The operating systems whose hyperion-view shows a dialog: Windows since #986, macOS since #1423.
+On Linux the view answers {\"error\": \"unavailable\"} until its own change.")
 
 (defun %dialog-platform-p ()
   (and (member (cond ((uiop:os-windows-p) :windows) ((uiop:os-macosx-p) :macos) (t :linux))
@@ -425,9 +425,8 @@ window.hyperionDialog, and the app shows its own field for a pasted path instead
 (defun %dialog-arguments (dialogs)
   "The argument RUN-APP passes the launcher for DIALOGS: --dialogs when DIALOGS is true on an
 operating system whose hyperion-view shows a dialog, or none. Not passed elsewhere, because a
-hyperion-view built before #986 exits 2 on an option it does not know, so a macOS or Linux app
-with an older view would get no window for a feature that does nothing there (the hub's review
-of #999)."
+hyperion-view built before #986 exits 2 on an option it does not know, so a Linux app with an
+older view would get no window for a feature that does nothing there (the hub's review of #999)."
   (and dialogs (%dialog-platform-p) (list "--dialogs")))
 
 (defun run-app (app &key (title "App") (width 1200) (height 800)
