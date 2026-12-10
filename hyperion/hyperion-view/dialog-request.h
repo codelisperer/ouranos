@@ -88,18 +88,71 @@ inline bool dialog_pattern_ok(const std::string &pattern) {
   return true;
 }
 
+#if defined(__APPLE__)
+// On macOS, FOLDER is an absolute path written plainly: it starts with "/", and none of its
+// components is empty (no "//"), "." or "..". A trailing "/" is allowed. It is refused when it is
+// in a directory where macOS mounts a server the path itself names. The automounter's -hosts map,
+// at /net, mounts the host named by the next component when a program looks it up, and the
+// -fstab and server maps under /Network do the same for the servers listed there. Mounting a host
+// sends the user's credentials to it, which is the reason Windows refuses network paths (below).
+// Every other automounted directory, /home included, mounts only servers an administrator
+// configured, so the page cannot choose the host. The check is on the text, so it is the same
+// wherever it runs. /System/Volumes/Data/net and /System/Volumes/Data/Network are the same
+// directories as /net and /Network on macOS 10.15 and later, so they are refused too, and the
+// names are compared without case, as the default APFS volume compares them.
+//
+// A symbolic link can still lead from an allowed path into /net. hyperion-view follows the links
+// in a folder one at a time before the dialog opens, and checks each step with this rule before
+// looking it up (RESOLVE-DIALOG-FOLDER in hyperion-view.cc).
+inline bool dialog_folder_ascii_iequal(const std::string &a, const char *b) {
+  size_t n = std::strlen(b);
+  if (a.size() != n) return false;
+  for (size_t i = 0; i < n; i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+    if (x != y) return false;
+  }
+  return true;
+}
+
+inline bool dialog_folder_ok(const std::string &folder) {
+  if (folder.empty() || folder[0] != '/') return false;
+  std::vector<std::string> parts;
+  size_t start = 1;
+  while (start < folder.size()) {
+    size_t end = folder.find('/', start);
+    if (end == std::string::npos) end = folder.size();
+    std::string part = folder.substr(start, end - start);
+    if (part.empty() || part == "." || part == "..") return false;
+    parts.push_back(part);
+    start = end + 1;
+    if (end + 1 == folder.size()) break;  // a trailing "/"
+  }
+  size_t first = 0;
+  if (parts.size() >= 3 && dialog_folder_ascii_iequal(parts[0], "System") &&
+      dialog_folder_ascii_iequal(parts[1], "Volumes") && dialog_folder_ascii_iequal(parts[2], "Data"))
+    first = 3;
+  if (parts.size() > first && (dialog_folder_ascii_iequal(parts[first], "net") ||
+                               dialog_folder_ascii_iequal(parts[first], "Network")))
+    return false;
+  return true;
+}
+#else
 // FOLDER is a local drive path: a letter, a colon, then a backslash or a slash ("C:\Users",
 // "c:/data"). Anything else is refused. The dialog opens the folder with
 // SHCreateItemFromParsingName, which also accepts shell parsing names, so "\\host\share",
 // "file://host/share" and "\??\UNC\host\share" all reach a network share, and opening one makes
 // Windows send the user's credentials to that host. Allowing only a drive path is simpler to check
-// than listing every form that reaches the network.
+// than listing every form that reaches the network. Linux, which shows no dialog yet, checks a
+// folder the same way.
 inline bool dialog_folder_ok(const std::string &folder) {
   if (folder.size() < 3) return false;
   char d = folder[0];
   return ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')) && folder[1] == ':' &&
          (folder[2] == '\\' || folder[2] == '/');
 }
+#endif
 
 // ID is 1 to 9 decimal digits with no leading zero, so it can be written into a script as is.
 inline bool dialog_id_ok(const std::string &id) {
@@ -117,8 +170,9 @@ inline bool dialog_id_ok(const std::string &id) {
 // "filter-label", "filter-patterns" or "pattern". OUT->ID is set once the token and the id are
 // good, so a refusal for any later reason can still be answered.
 //
-// FOLDER must be a local drive path (DIALOG_FOLDER_OK); any other folder is refused, because the
-// forms that reach a network share would make Windows send the user's credentials to that host.
+// FOLDER must pass DIALOG_FOLDER_OK: on Windows a local drive path, because the forms that reach a
+// network share would make Windows send the user's credentials to that host; on macOS an absolute
+// path that is not in a directory where the path names the server to mount.
 inline std::string parse_dialog_request(const std::string &params,
                                         const std::string &expected_token,
                                         dialog_request *out) {

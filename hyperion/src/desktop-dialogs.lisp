@@ -50,20 +50,50 @@ refuses."
                                        (find c "_+-")))
                        (subseq pattern 2))))))
 
+(defun %dialog-folder-ok-p (folder)
+  "Whether hyperion-view accepts FOLDER on this operating system (dialog_folder_ok in
+dialog-request.h).
+
+On macOS (#1423): an absolute path with no empty, \".\" or \"..\" component, which is not under
+/net or /Network, or /System/Volumes/Data/net or /System/Volumes/Data/Network, the names compared
+without case. A path there names the server the automounter mounts when the path is looked up,
+which sends the user's credentials to it.
+
+Elsewhere: a local drive path, a letter, a colon, then a backslash or a slash. The Windows dialog
+opens FOLDER as a shell parsing name, so \\\\host\\share, file://host/share and
+\\??\\UNC\\host\\share all reach a network share, which makes Windows send the user's
+credentials to that host."
+  #+darwin
+  (and (plusp (length folder))
+       (char= (char folder 0) #\/)
+       (let* ((body (string-right-trim "/" (subseq folder 1)))
+              (parts (if (string= body "") '() (uiop:split-string body :separator "/"))))
+         (and (not (search "//" folder))
+              (notany (lambda (p) (member p '("" "." "..") :test #'string=)) parts)
+              (let ((rest (if (and (>= (length parts) 3)
+                                   (string-equal (first parts) "System")
+                                   (string-equal (second parts) "Volumes")
+                                   (string-equal (third parts) "Data"))
+                              (nthcdr 3 parts)
+                              parts)))
+                (not (and rest (member (first rest) '("net" "Network") :test #'string-equal)))))))
+  #-darwin
+  (and (>= (length folder) 3)
+       (or (char<= #\A (char folder 0) #\Z) (char<= #\a (char folder 0) #\z))
+       (char= (char folder 1) #\:)
+       (find (char folder 2) "\\/")
+       t))
+
 (defun %check-dialog-request (kind title filters folder name)
   (unless (member kind +dialog-kinds+)
     (%dialog-refuse :kind "the dialog KIND must be one of ~{~S~^, ~}, not ~S" +dialog-kinds+ kind))
   (when title (%dialog-text :title "the dialog's TITLE" title 200))
   (when folder
     (%dialog-text :folder "the dialog's FOLDER" folder 4096)
-    ;; Only a local drive path, as hyperion-view checks it (dialog_folder_ok): the dialog opens
-    ;; FOLDER as a shell parsing name, so \\host\share, file://host/share and \??\UNC\host\share
-    ;; all reach a network share, which makes Windows send the user's credentials to that host.
-    (unless (and (>= (length folder) 3)
-                 (or (char<= #\A (char folder 0) #\Z) (char<= #\a (char folder 0) #\z))
-                 (char= (char folder 1) #\:)
-                 (find (char folder 2) "\\/"))
-      (%dialog-refuse :folder "FOLDER must be a local drive path such as C:\\Users, not ~S" folder)))
+    (unless (%dialog-folder-ok-p folder)
+      (%dialog-refuse :folder #+darwin "FOLDER must be an absolute path such as /Users/me/Documents, not under /net or /Network, not ~S"
+                              #-darwin "FOLDER must be a local drive path such as C:\\Users, not ~S"
+                      folder)))
   (when name
     (unless (eq kind :save) (%dialog-refuse :name "NAME is for a :SAVE dialog only"))
     (%dialog-text :name "the dialog's NAME" name 260)
@@ -110,11 +140,15 @@ refuses."
 
 KIND is :OPEN, :OPEN-MANY, :SAVE or :FOLDER. TITLE is the dialog's title. FILTERS is a list of
 (LABEL PATTERN ...), each PATTERN \"*\" or \"*.EXT\", such as ((\"Databases\" \"*.accdb\" \"*.mdb\")
-(\"All files\" \"*\")); a :FOLDER dialog takes none. FOLDER is where it opens; without it, the
-folder last used for that KIND, else Documents. FOLDER must be a local drive path: a letter, a
-colon, then a backslash or a slash (\"C:\\\\Users\", \"c:/data\"). Anything else is refused,
-because the other forms a folder can take include ones that reach a network share, and opening
-one makes Windows send the user's credentials to that host. NAME is a :SAVE dialog's suggested file name.
+(\"All files\" \"*\")); a :FOLDER dialog takes none. On macOS an open dialog accepts the files any
+filter accepts, or any file when one is \"*\", because its panel has no list of filters; a save
+dialog adds the first filter's first extension to a name typed without one. FOLDER is where it
+opens; without it, the folder last used, else Documents. On Windows, FOLDER must be a local drive
+path: a letter, a colon, then a backslash or a slash (\"C:\\\\Users\", \"c:/data\"), because the
+other forms a folder can take include ones that reach a network share, and opening one makes
+Windows send the user's credentials to that host. On macOS it must be an absolute path that is not
+under /net or /Network, where a path names the server to mount (%DIALOG-FOLDER-OK-P). NAME is a
+:SAVE dialog's suggested file name.
 Signals an error for anything hyperion-view would refuse."
   (%check-dialog-request kind title filters folder name)
   (with-output-to-string (out)

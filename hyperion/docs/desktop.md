@@ -59,8 +59,8 @@ Hyperion **core stays webview-free** — only apps that want desktop pull the FF
   + lifecycle. (No CFFI yet — the launcher is a subprocess, not in-image FFI.)
 - Native open, save-as and folder dialogs are part of `hyperion/desktop`
   (`src/desktop-dialogs.lisp`, #986). hyperion-view shows them, owned by its window; there is no
-  CFFI in the image. See "Native file dialogs (#986)" below. Windows has them; macOS and Linux answer
-  `{error: "unavailable"}` until hyperion-view gains their backends.
+  CFFI in the image. See "Native file dialogs (#986)" below. Windows and macOS have them; Linux
+  answers `{error: "unavailable"}` until hyperion-view gains its backend.
 - Distribution (the auto-updater) is **cons's**, not here — see Open decisions.
 
 ## The core API
@@ -300,15 +300,29 @@ defines `window.hyperionDialog(request)` in the app's page. REQUEST is
 `{kind, title, folder, name, filters}`:
 
 - `kind` is `"open"`, `"open-many"`, `"save"` or `"folder"`.
-- `title` is the dialog's title, at most 200 bytes.
+- `title` is the dialog's title, at most 200 bytes. On macOS it is shown as the panel's message,
+  the line of text at its top, because a sheet has no title bar.
 - `folder` is the folder it opens in. Without it, Windows uses the folder last used for that kind
-  of dialog by this app, and the first time, Documents. It must be a local drive path: a letter, a
-  colon, then `\` or `/` (`C:\Users`, `c:/data`). Any other folder is refused. Windows opens the
-  folder as a shell parsing name, so `\\host\share`, `file://host/share` and `\??\UNC\host\share`
-  all reach a network share, and opening one makes Windows send the user's credentials to that
-  host.
+  of dialog by this app, and the first time, Documents; macOS uses the folder the panel was last in.
+  Which folders are accepted depends on the operating system, and anything else is refused:
+  - On Windows, a local drive path: a letter, a colon, then `\` or `/` (`C:\Users`, `c:/data`).
+    Windows opens the folder as a shell parsing name, so `\\host\share`, `file://host/share` and
+    `\??\UNC\host\share` all reach a network share, and opening one makes Windows send the
+    user's credentials to that host.
+  - On macOS (#1423), an absolute path with no empty, `.` or `..` component, which is not under
+    `/net` or `/Network` (or `/System/Volumes/Data/net` or `/System/Volumes/Data/Network`, the same
+    directories), the names compared without case. Under those, a path names the server the
+    automounter mounts when the path is looked up, which sends the user's credentials to it. Other
+    automounted directories, such as `/home`, mount only servers an administrator configured.
+    Before the panel opens, hyperion-view follows any symbolic links in the folder one at a time
+    and checks each step with the same rule before looking it up, so a link into `/net` is refused
+    too. A folder that is refused there, does not exist or is not a directory leaves the panel
+    where it last was, rather than failing the call.
 - `name` is the file name a save dialog suggests, with no `/` or `\`.
-- `filters` is a list of `[label, "*.ext;*.ext"]`, at most 32; a folder dialog takes none.
+- `filters` is a list of `[label, "*.ext;*.ext"]`, at most 32; a folder dialog takes none. On
+  Windows the user picks one from the dialog's list. macOS panels have no such list: an open panel
+  accepts the files any filter accepts, or any file when a filter is `"*"`, and a save panel adds
+  the first filter's first extension to a name typed without one and lets the user type another.
 
 The promise resolves to `{path}`, `{paths}` (open-many), `{cancelled: true}` or
 `{error: reason}`. Build the request in Lisp with `dialog-request-json`, or the whole button with
@@ -338,10 +352,12 @@ JSON array):
   hands it to the function the guard keeps for that id. webview.h's own reply would run in whatever
   page is on top when the dialog closes, so a page on another origin, navigated to meanwhile, could
   receive the path; this binding does not use it.
-- One dialog at a time: a second call while one is open gets `{error: "busy"}`. The dialog is
-  started by a message posted to the window, and every answer is sent with `webview_eval`.
-  webview.h's dispatch posts thread messages, which a modal loop discards, so a job or an answer
-  sent that way could be lost and leave "busy" set.
+- One dialog at a time: a second call while one is open gets `{error: "busy"}`. On Windows the
+  dialog is started by a message posted to the window, and every answer is sent with
+  `webview_eval`. webview.h's dispatch posts thread messages, which a modal loop discards, so a job
+  or an answer sent that way could be lost and leave "busy" set. On macOS the panel is started from
+  the binding, which runs on the main thread, and answered from its completion handler, also on
+  the main thread.
 - The origin is taken from the URL as written: a URL with a user name, or with its scheme's default
   port written out (`http://host:80/`), never matches `location.origin`, so its page gets no
   function. `run-app`'s own URL has neither.
@@ -349,20 +365,24 @@ JSON array):
 An app that shows third-party content in its window should still pass `:dialogs nil`.
 
 On Windows the dialog is `IFileOpenDialog` or `IFileSaveDialog`, shown from the window procedure
-rather than inside WebView2's message handler. macOS and Linux answer `{error: "unavailable"}`
-after the same checks, and `dialogs-available-p` is NIL there, so the page should show a field
-for a pasted path instead. Their dialogs come in separate changes for those platforms.
+rather than inside WebView2's message handler. On macOS (#1423) it is `NSOpenPanel` (open,
+open-many, folder) or `NSSavePanel` (save), shown as a sheet on the window with
+`beginSheetModalForWindow:completionHandler:`. Linux answers `{error: "unavailable"}` after the
+same checks, and `dialogs-available-p` is NIL there, so the page should show a field for a pasted
+path instead. Its dialog comes in a separate change.
 
 For tests, `HYPERION_VIEW_FAKE_DIALOG=1` makes every call answer `{path: "fake-path"}` three
-seconds later, from a window timer, with no dialog shown and no user-action check; hyperion-view
-says so on stderr. It is honoured only when `GITHUB_ACTIONS` is set too, so a stray variable on a
+seconds later, from a window timer on Windows and the main queue on macOS, with no dialog shown and
+no user-action check; hyperion-view says so on stderr. It is honoured only when `GITHUB_ACTIONS` is set too, so a stray variable on a
 user's machine cannot put a shipped app into fake mode.
 
 Testing without a window: `hyperion-view --dialog-request TOKEN PARAMS` prints `ok KIND ...` or
 `refuse REASON` for a call, and `hyperion-view --dialog-origin URL` prints the origin the function
-is offered to. `hyperion/view/tests` runs both on every OS. On a GitHub Actions runner it also
-starts a real window with `--dialogs --exit-after 40` and checks the frame and origin rules, the
-token refusal and the user-action refusal.
+is offered to. `hyperion/view/tests` runs both on every OS. On macOS, `hyperion-view --dialog-folder
+FOLDER` prints `ok DIRECTORY`, the directory a panel asked to open in FOLDER opens in, with its
+links followed, or `refuse`. On a GitHub Actions runner the tests also start a real window with
+`--dialogs --exit-after 40` and check the frame and origin rules, the token refusal and the
+user-action refusal, and, on Windows and macOS, the fake dialog's "busy" and where its answer goes.
 
 ## Milestones
 
@@ -371,8 +391,8 @@ token refusal and the user-action refusal.
   proven on Windows/WebView2); the **visual Coalton REPL** as the example app
   (`hyperion/examples/coalton-repl` front-end + `cons/coalton-repl` engine). Runs in a
   native window; validates window + webview + 127.0.0.1 + Hyperion + lifecycle end to end.
-- **M2** — native dialogs (Windows done in #986, shown by hyperion-view; macOS and Linux to
-  come) + single-instance + hardening.
+- **M2** — native dialogs (Windows done in #986 and macOS in #1423, shown by hyperion-view; Linux
+  to come) + single-instance + hardening.
 - **M3** — the `cons desktop` scaffold (config, launcher build, shell components).
 - **M4** — distribution: Ed25519 S3 updater + installers + release CI.
 - **M5** — a writing-assistant app, fresh on the stack (praxeon agents + this capability).

@@ -10,9 +10,11 @@
 
 (test dialog-request-json-writes-what-hyperion-view-reads
   (is (equal "{\"kind\":\"open\"}" (hyperion/desktop:dialog-request-json)))
-  (is (equal "{\"kind\":\"save\",\"title\":\"Save as\",\"folder\":\"C:\\\\Users\",\"name\":\"a.txt\",\"filters\":[[\"Text\",\"*.txt;*.md\"],[\"All files\",\"*\"]]}"
+  ;; A folder this OS accepts: a drive path on Windows and Linux, an absolute path on macOS (#1423).
+  (is (equal #-darwin "{\"kind\":\"save\",\"title\":\"Save as\",\"folder\":\"C:\\\\Users\",\"name\":\"a.txt\",\"filters\":[[\"Text\",\"*.txt;*.md\"],[\"All files\",\"*\"]]}"
+             #+darwin "{\"kind\":\"save\",\"title\":\"Save as\",\"folder\":\"/Users\",\"name\":\"a.txt\",\"filters\":[[\"Text\",\"*.txt;*.md\"],[\"All files\",\"*\"]]}"
              (hyperion/desktop:dialog-request-json
-              :kind :save :title "Save as" :folder "C:\\Users" :name "a.txt"
+              :kind :save :title "Save as" :folder #-darwin "C:\\Users" #+darwin "/Users" :name "a.txt"
               :filters '(("Text" "*.txt" "*.md") ("All files" "*")))))
   (is (equal "{\"kind\":\"open-many\"}" (hyperion/desktop:dialog-request-json :kind :open-many)))
   (is (equal "{\"kind\":\"folder\"}" (hyperion/desktop:dialog-request-json :kind :folder))))
@@ -40,12 +42,17 @@ same request (the hub's review of #999)."
     (refused :title :title (make-string 201 :initial-element #\a))
     (refused :title :title (make-string 101 :initial-element (code-char #xe9)))   ; 202 bytes
     (refused :title :title 12)
-    (refused :folder :folder (concatenate 'string "C:\\" (make-string 4094 :initial-element #\a)))
-    ;; Only a local drive path: every other form a folder can take includes ones that reach a
-    ;; network share, which would send the user's credentials to its host.
-    (dolist (folder '("\\\\server\\share" "//server/share" "/\\server" "file://host/share"
-                      "FILE:///C:/x" "\\??\\UNC\\h\\s" "\\\\?\\C:\\x" "Users\\me" "/home/me"
-                      "C:" "C:x" "1:\\x" ""))
+    (refused :folder :folder (concatenate 'string #-darwin "C:\\" #+darwin "/" (make-string #-darwin 4094 #+darwin 4096 :initial-element #\a)))   ; 4097 bytes
+    ;; Refused on every OS: a network path in each of its forms, a relative path, an empty one.
+    (dolist (folder '("\\\\server\\share" "//server/share" "file://host/share"
+                      "\\??\\UNC\\h\\s" "\\\\?\\C:\\x" "Users\\me" "C:" "C:x" "1:\\x" ""))
+      (refused :folder :folder folder))
+    ;; On Windows and Linux only a local drive path. On macOS an absolute path, written plainly,
+    ;; and not where a path names the server the automounter mounts (#1423).
+    (dolist (folder #-darwin '("/\\server" "FILE:///C:/x" "/home/me")
+                    #+darwin '("C:\\Users" "c:/data" "/net/host" "/NET/host/x" "/Network/Servers/h"
+                               "/System/Volumes/Data/net/h" "/system/volumes/data/network"
+                               "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"))
       (refused :folder :folder folder))
     (refused :pattern :filters (list (list "Odd" (format nil "*.~C" (code-char #x212A)))))   ; KELVIN SIGN
     (refused :name :kind :open :name "a.txt")
@@ -61,11 +68,19 @@ same request (the hub's review of #999)."
     (refused :filter-patterns :filters (list (cons "Many" (loop for i below 33 collect (format nil "*.e~D" i)))))
     (dolist (pattern '("*." "a.txt" "*.t t" "*.*" "*.12345678901234567"))
       (refused :pattern :filters (list (list "Odd" pattern)))))
-  (is (stringp (hyperion/desktop:dialog-request-json :folder "C:\\Users\\me" :filters '(("K" "*.K")))))
-  (is (stringp (hyperion/desktop:dialog-request-json :folder "c:/data")) "a drive path with a slash")
+  #-darwin
+  (progn
+    (is (stringp (hyperion/desktop:dialog-request-json :folder "C:\\Users\\me" :filters '(("K" "*.K")))))
+    (is (stringp (hyperion/desktop:dialog-request-json :folder "c:/data")) "a drive path with a slash"))
+  #+darwin
+  (progn
+    (is (stringp (hyperion/desktop:dialog-request-json :folder "/Users/me/" :filters '(("K" "*.K"))))
+        "an absolute path, with a trailing slash")
+    (is (stringp (hyperion/desktop:dialog-request-json :folder "/Volumes/USB/network"))
+        "a component named network that is not the first"))
   (is (stringp (hyperion/desktop:dialog-request-json
-                :folder (concatenate 'string "C:\\" (make-string 4093 :initial-element #\a))))
-      "a drive path of 4096 bytes")
+                :folder (concatenate 'string #-darwin "C:\\" #+darwin "/" (make-string #-darwin 4093 #+darwin 4095 :initial-element #\a))))
+      "a folder of 4096 bytes")
   (is (stringp (hyperion/desktop:dialog-request-json
                 :kind :save :name "a.txt" :title (make-string 200 :initial-element #\a)
                 :filters (list (cons "Many" (loop for i below 32 collect (format nil "*.e~D" i))))))
@@ -94,8 +109,8 @@ same request (the hub's review of #999)."
 (test the-launcher-is-asked-for-dialogs-only-when-run-app-wants-them
   ;; Only where the view shows a dialog: an older view elsewhere would exit 2 on the option
   ;; (the hub's review of #999).
-  (is (equal #+win32 '("--dialogs") #-win32 nil (hyperion/desktop::%dialog-arguments t)))
+  (is (equal #+(or win32 darwin) '("--dialogs") #-(or win32 darwin) nil (hyperion/desktop::%dialog-arguments t)))
   (is (null (hyperion/desktop::%dialog-arguments nil)))
-  (is (eq #+win32 t #-win32 nil (hyperion/desktop::%dialog-platform-p))
-      "only Windows shows a dialog in this change; macOS and Linux answer unavailable")
+  (is (eq #+(or win32 darwin) t #-(or win32 darwin) nil (hyperion/desktop::%dialog-platform-p))
+      "Windows (#986) and macOS (#1423) show a dialog; Linux answers unavailable")
   (is-false (hyperion/desktop:dialogs-available-p) "with no window running, the page has no dialog"))

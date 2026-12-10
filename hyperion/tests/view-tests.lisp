@@ -1262,8 +1262,11 @@ the launcher, so it runs everywhere."
 
 (test a-good-dialog-request-is-read-whole
   (with-launcher
-    (is (equal "ok save title=\"Save as\" folder=\"C:\\\\Users\" name=\"a.txt\" filter=\"Text\":*.txt;*.md filter=\"All files\":*"
-               (%dialog-request "t" "['t',1,{'kind':'save','title':'Save as','folder':'C:\\\\Users','name':'a.txt','filters':[['Text','*.txt;*.md'],['All files','*']]}]")))
+    ;; A folder this OS accepts: a drive path on Windows and Linux, an absolute path on macOS (#1423).
+    (is (equal #-darwin "ok save title=\"Save as\" folder=\"C:\\\\Users\" name=\"a.txt\" filter=\"Text\":*.txt;*.md filter=\"All files\":*"
+               #+darwin "ok save title=\"Save as\" folder=\"/Users\" name=\"a.txt\" filter=\"Text\":*.txt;*.md filter=\"All files\":*"
+               (%dialog-request "t" #-darwin "['t',1,{'kind':'save','title':'Save as','folder':'C:\\\\Users','name':'a.txt','filters':[['Text','*.txt;*.md'],['All files','*']]}]"
+                                    #+darwin "['t',1,{'kind':'save','title':'Save as','folder':'/Users','name':'a.txt','filters':[['Text','*.txt;*.md'],['All files','*']]}]")))
     (is (equal "ok open-many filter=\"Databases\":*.accdb;*.MDB"
                (%dialog-request "t" "['t',2,{'kind':'open-many','filters':[['Databases','*.accdb;*.MDB']]}]")))
     (is (equal "ok folder" (%dialog-request "t" "['t',123456789,{'kind':'folder'}]")))
@@ -1294,15 +1297,25 @@ the launcher, so it runs everywhere."
       (refused "malformed" (format nil "{'kind':'open','title':'a~Cb'}" (code-char 127)))
       (refused "title" (format nil "{'kind':'open','title':'~A'}" (make-string 201 :initial-element #\a)))
       (refused "folder" (format nil "{'kind':'open','folder':'~A'}" (make-string 4097 :initial-element #\a)))
-      ;; Only a local drive path: every other form a folder can take includes ones that reach a
-      ;; network share, which would send the user's credentials to its host.
-      (dolist (folder '("\\\\server\\share" "//server/share" "/\\server" "file://host/share"
-                        "FILE:///C:/x" "\\??\\UNC\\h\\s" "\\\\?\\C:\\x" "Users\\me" "/home/me"
-                        "C:" "C:x" "1:\\x" ""))
+      ;; Refused on every OS: a network path in each of its forms, a relative path, an empty one.
+      (dolist (folder '("\\\\server\\share" "//server/share" "file://host/share"
+                        "\\??\\UNC\\h\\s" "\\\\?\\C:\\x" "Users\\me" "C:" "C:x" "1:\\x" ""))
         (refused "folder" (format nil "{'kind':'open','folder':~A}" (%json-quote folder))))
+      ;; On Windows and Linux only a local drive path. On macOS an absolute path, written plainly,
+      ;; and not where a path names the server the automounter mounts (#1423).
+      (dolist (folder #-darwin '("/\\server" "FILE:///C:/x" "/home/me")
+                      #+darwin '("C:\\Users" "c:/data" "/net/host" "/NET/host/x" "/Network/Servers/h"
+                                 "/System/Volumes/Data/net/h" "/system/volumes/data/network"
+                                 "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"))
+        (refused "folder" (format nil "{'kind':'open','folder':~A}" (%json-quote folder))))
+      #-darwin
       (is (equal "ok open folder=\"c:/data\""
                  (%dialog-request "t" "['t',1,{'kind':'open','folder':'c:/data'}]"))
           "a drive path with a slash is accepted")
+      #+darwin
+      (is (equal "ok open folder=\"/Volumes/USB/network/\""
+                 (%dialog-request "t" "['t',1,{'kind':'open','folder':'/Volumes/USB/network/'}]"))
+          "an absolute path is accepted, with network as a later component and a trailing slash")
       (refused "name" "{'kind':'open','name':'a.txt'}")
       (refused "name" "{'kind':'save','name':'dir/a.txt'}")
       (refused "name" "{'kind':'save','name':'dir\\\\a.txt'}")
@@ -1319,6 +1332,51 @@ the launcher, so it runs everywhere."
                                          (loop for i below 33 collect (format nil "*.e~D" i))))
       (dolist (pattern '("*." "a.txt" "*.t t" "*.*" "*.txt;" "*.12345678901234567"))
         (refused "pattern" (format nil "{'kind':'open','filters':[['Odd','~A']]}" pattern))))))
+
+(test a-dialog-folder-is-resolved-through-its-links-and-refused-where-a-link-leads-to-net
+  "On macOS, before a panel opens, hyperion-view follows the symbolic links in the folder it was
+asked for one at a time, checking each step with the folder rule before looking it up, so a link
+into /net is refused without the host under it being looked up (#1423). Elsewhere --dialog-folder
+is refused."
+  (with-launcher
+    #-darwin
+    (is (eql 2 (run-launcher "--dialog-folder" "/tmp")) "--dialog-folder is for macOS only")
+    #+darwin
+    ;; A fresh directory, removed with rm -rf, which deletes a link rather than following it.
+    (let* ((dir (uiop:ensure-directory-pathname
+                 (merge-pathnames (format nil "hyperion-view-folder-~36R/"
+                                          (random (expt 2 40) (make-random-state t)))
+                                  (uiop:temporary-directory))))
+           (root nil))
+      (ensure-directories-exist dir)
+      (unwind-protect
+           (progn
+             (setf root (string-right-trim "/" (namestring (truename dir))))
+             (ensure-directories-exist (format nil "~A/real/" root))
+             (with-open-file (out (format nil "~A/file" root) :direction :output)
+               (write-string "x" out))
+             (flet ((link (name target)
+                      (uiop:run-program (list "ln" "-s" target (format nil "~A/~A" root name))))
+                    (folder (path)
+                      (string-right-trim '(#\Return #\Newline)
+                                         (nth-value 1 (run-launcher "--dialog-folder" path)))))
+               (let ((real (format nil "~A/real" root)))
+                 (link "rel" "real")
+                 (link "up" (format nil "../~A/real" (car (last (pathname-directory (truename dir))))))
+                 (link "n" "/net")
+                 (link "srv" "/Network/Servers")
+                 (link "loop1" (format nil "~A/loop2" root))
+                 (link "loop2" (format nil "~A/loop1" root))
+                 (is (equal (format nil "ok ~A" real) (folder real)) "a directory")
+                 (is (equal (format nil "ok ~A" real) (folder (format nil "~A/rel" root))) "a relative link")
+                 (is (equal (format nil "ok ~A" real) (folder (format nil "~A/up" root))) "a link through ..")
+                 (is (equal "refuse" (folder (format nil "~A/n/host" root))) "a link to /net")
+                 (is (equal "refuse" (folder (format nil "~A/srv/h" root))) "a link to /Network")
+                 (is (equal "refuse" (folder (format nil "~A/loop1" root))) "a loop of links")
+                 (is (equal "refuse" (folder (format nil "~A/file" root))) "a file")
+                 (is (equal "refuse" (folder (format nil "~A/missing" root))) "a folder that does not exist")
+                 (is (equal "refuse" (folder "/net/host")) "/net itself"))))
+        (uiop:run-program (list "rm" "-rf" (or root (namestring dir))))))))
 
 (test dialog-request-takes-a-token-and-params-and-nothing-else
   (with-launcher
@@ -1366,7 +1424,7 @@ the launcher, so it runs everywhere."
 ;;; frame from another origin, a frame from the app's own origin, and a top-level page from another
 ;;; origin have neither; and a call made outside a user action is refused. No dialog is shown.
 ;;;
-;;; The second run, on Windows only, sets HYPERION_VIEW_FAKE_DIALOG=1: a call needs no user action
+;;; The second run, on Windows and macOS, sets HYPERION_VIEW_FAKE_DIALOG=1: a call needs no user action
 ;;; and is answered {"path":"fake-path"} three seconds later, from a timer, with no dialog shown. It
 ;;; checks: a direct call to the binding with the wrong token does not start a job, so the next
 ;;; real call gets the path rather than "busy"; a second call while the first is open gets "busy";
@@ -1518,13 +1576,14 @@ top-level page only, and refuses a call made outside a user action."
                   reports (reverse (car requests)))))))))
 
 (test a-dialog-call-is-answered-once-at-a-time-and-only-to-the-apps-origin-on-a-real-window
-  "On a GitHub Actions Windows runner, with HYPERION_VIEW_FAKE_DIALOG=1: a call without the token
-starts nothing, a second call while one is open gets busy, and an answer is not delivered to a page
-on another origin. The fake dialog is a window timer, not a modal loop, so this does not show that
-a job posted while a real dialog's modal loop runs is kept; that rests on PostMessage to the window,
-which a modal loop dispatches."
-  #-win32 (skip "Only Windows answers a dialog call in this change; elsewhere every call is unavailable")
-  #+win32
+  "On a GitHub Actions Windows or macOS runner, with HYPERION_VIEW_FAKE_DIALOG=1: a call without the
+token starts nothing, a second call while one is open gets busy, and an answer is not delivered to a
+page on another origin. The fake dialog is a window timer on Windows and the main queue on macOS
+(#1423), not a modal loop or a sheet, so this does not show that a job posted while a real dialog's
+modal loop runs is kept; on Windows that rests on PostMessage to the window, which a modal loop
+dispatches."
+  #-(or win32 darwin) (skip "Linux answers every dialog call unavailable")
+  #+(or win32 darwin)
   (with-launcher
     (if (not (%real-window-allowed-p))
         (skip "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it creates a window")
