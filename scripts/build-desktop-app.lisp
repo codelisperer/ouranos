@@ -70,6 +70,7 @@
 (load (merge-pathnames "bundle-sources.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; a library that travels with its source (#429)
 (load (merge-pathnames "tree-natives.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; carrying them (#513)
 (load (merge-pathnames "missing-natives.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; a native file not found (#956)
+(load (merge-pathnames "dump-image.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; the dump, and the runtime's linked libraries (#1429)
 
 ;;; --- argv -------------------------------------------------------------------
 (defun argv-value (name &optional default)
@@ -203,32 +204,13 @@ patched runtime."
 ;;; own first-party toolchain, which the house rule allows on the BUILD path (it excludes
 ;;; third-party build drivers like patchelf, and anything on the LOAD path).
 
-(defun run-capturing (program &rest args)
-  "PROGRAM's stdout as a string, or NIL if it cannot be run."
-  (handler-case
-      (uiop:run-program (cons program args) :output :string :error-output nil)
-    (error () nil)))
-
 (defun non-system-linked-libraries (binary)
   "Absolute paths of BINARY's LC_LOAD_DYLIB entries that are not OS-provided.
 /usr/lib and /System are present on every Mac by definition (and live in the dyld shared
-cache); anything else came from the machine that built this SBCL and will not be there."
-  (let ((out (run-capturing "otool" "-L" (namestring binary)))
-        (found '()))
-    (when out
-      (with-input-from-string (in out)
-        (read-line in nil)                      ; the file's own name
-        (loop for line = (read-line in nil)
-              while line
-              do (let* ((trimmed (string-trim '(#\Space #\Tab #\Return) line))
-                        (space (position #\Space trimmed))
-                        (path (subseq trimmed 0 (or space (length trimmed)))))
-                   (when (and (plusp (length path))
-                              (eql #\/ (char path 0))
-                              (not (uiop:string-prefix-p "/usr/lib/" path))
-                              (not (uiop:string-prefix-p "/System/" path)))
-                     (pushnew path found :test #'string=))))))
-    (nreverse found)))
+cache); anything else came from the machine that built this SBCL and will not be there. The
+rule is ouranos-dump:runtime-libraries-outside-the-os, which a `cons init' project's build
+script uses too (#1429)."
+  (ouranos-dump:runtime-libraries-outside-the-os binary))
 
 (defun patch-runtime (runtime dependencies target)
   "Copy RUNTIME to TARGET with each of DEPENDENCIES repointed at @executable_path, and
@@ -801,7 +783,7 @@ nothing."
 ;;; with no way past it but a terminal; split, the .app signs ad hoc in build-dmg.sh and
 ;;; Gatekeeper offers Open Anyway. See scripts/macos-launcher.c for why the launcher exists:
 ;;; a core dumped without its runtime cannot keep the heap size or the app's own arguments.
-(load (merge-pathnames "dump-image.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))
+;;; scripts/dump-image.lisp is loaded at the top of this file.
 
 (defun %compile-macos-launcher (target heap-mb)
   "Compile scripts/macos-launcher.c to TARGET, starting the runtime with HEAP-MB megabytes.

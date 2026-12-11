@@ -57,6 +57,21 @@ its tag.
     an app that sets one for such a model stops setting it.
   - `openai-responses` is unchanged: it already sends `max_output_tokens`.
 
+- **An executable built from the `cli`, `agent` or `web` template passes `--help` and
+  `--version` to the app, and its build names any library the SBCL runtime links from outside
+  the operating system** (#1429). The `scripts/build-<name>.lisp` that `cons init` wrote for these
+  three templates called `sb-ext:save-lisp-and-die` without `:save-runtime-options`, so SBCL's
+  runtime read the command line first: `bin/<name> --help` printed SBCL's usage and
+  `bin/<name> --version` printed `SBCL 2.6.10`, and the app's `main` never ran. The script now
+  loads the Ouranos tree's `scripts/dump-image.lisp`, calls
+  `ouranos-dump:warn-about-runtime-libraries`, and dumps with `ouranos-dump:dump-executable`.
+  The warning matters on macOS with Homebrew's SBCL, whose runtime links
+  `/opt/homebrew/opt/zstd/lib/libzstd.1.dylib`: a binary dumped from it starts only on a Mac with
+  Homebrew's zstd. `ouranos-dump:runtime-libraries-outside-the-os` returns the list. An app made
+  from one of these templates before this change regenerates `scripts/build-<name>.lisp` with
+  `cons init`, or replaces its `uiop:call-image-dump-hook` and `sb-ext:save-lisp-and-die` forms
+  with the three forms at the end of the new template.
+
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit

@@ -37,7 +37,8 @@
 
 (defpackage #:ouranos-dump
   (:use #:cl)
-  (:export #:dump-executable #:dump-core #:compression-supported-p))
+  (:export #:dump-executable #:dump-core #:compression-supported-p
+           #:runtime-libraries-outside-the-os #:warn-about-runtime-libraries))
 
 (in-package #:ouranos-dump)
 
@@ -131,3 +132,66 @@ carries beside it (ADR-0014)."
            :toplevel (%toplevel entry debugger)
            :executable nil
            compression-arguments)))
+
+;;; --- the libraries the SBCL runtime links (#1429) ----------------------------------------
+;;;
+;;; A dumped executable starts with the runtime that dumped it, and the runtime's own linked
+;;; libraries are loaded before any Lisp runs. A library from outside the operating system, such
+;;; as Homebrew's /opt/homebrew/opt/zstd/lib/libzstd.1.dylib, which Homebrew's SBCL links for core
+;;; compression, makes the executable start only on machines that have that library at that path.
+;;; The desktop build carries such libraries and repoints the runtime at them (ADR-0014). A plain
+;;; executable, such as the one a `cons init' project's build script dumps, does neither, so its
+;;; build names them instead.
+
+(defparameter +os-library-prefixes+
+  '((:macos "/usr/lib/" "/System/")
+    (:linux "/lib/" "/lib32/" "/lib64/" "/usr/lib/" "/usr/lib32/" "/usr/lib64/"))
+  "For each OS, the directories its own libraries are in. On macOS, /usr/lib and /System are on
+every Mac (and in the dyld shared cache). On Linux, the distribution's directories.")
+
+(defun %libraries-outside-the-os (os text)
+  "The absolute library paths in TEXT that are not under OS's own directories, in order and
+without repeats. TEXT is the output of `otool -L' (OS :MACOS) or `ldd' (OS :LINUX) for a
+binary. The path is the text of a line, after \"=> \" in an ldd line, up to the \" (\" that starts
+the tool's own note: otool's versions, ldd's load address. A path may contain spaces."
+  (let ((prefixes (rest (assoc os +os-library-prefixes+)))
+        (found '()))
+    (with-input-from-string (in text)
+      (when (eq os :macos) (read-line in nil))   ; otool's first line is the file's own name
+      (loop for line = (read-line in nil)
+            while line
+            do (let* ((trimmed (string-trim '(#\Space #\Tab #\Return) line))
+                      (arrow (search "=> " trimmed))
+                      (from (if (eq os :linux) (if arrow (+ arrow 3) 0) 0))
+                      (rest (subseq trimmed from))
+                      (path (subseq rest 0 (or (search " (" rest :from-end t) (length rest)))))
+                 (when (and (plusp (length path))
+                            (eql #\/ (char path 0))
+                            (notany (lambda (prefix) (uiop:string-prefix-p prefix path)) prefixes))
+                   (pushnew path found :test #'string=)))))
+    (nreverse found)))
+
+(defun runtime-libraries-outside-the-os (&optional (runtime sb-ext:*runtime-pathname*))
+  "The libraries RUNTIME, by default this SBCL's runtime, links that are not the operating
+system's own, by absolute path, read with `otool -L' on macOS and `ldd' on Linux. NIL on other
+operating systems, and when the tool cannot be run."
+  (let ((os (cond ((uiop:os-macosx-p) :macos) ((uiop:os-unix-p) :linux))))
+    (when os
+      (let ((text (handler-case
+                      (uiop:run-program (if (eq os :macos)
+                                            (list "otool" "-L" (namestring runtime))
+                                            (list "ldd" (namestring runtime)))
+                                        :output :string :error-output nil)
+                    (error () nil))))
+        (and text (%libraries-outside-the-os os text))))))
+
+(defun warn-about-runtime-libraries (&key (label "dump") (stream *error-output*)
+                                          (libraries (runtime-libraries-outside-the-os)))
+  "Write a warning to STREAM, prefixed with LABEL, naming each of LIBRARIES: by default, the
+libraries this SBCL's runtime links from outside the operating system. A binary dumped from this
+SBCL starts only where each of them exists at the same path. Returns LIBRARIES."
+  (when libraries
+    (format stream "~&~A: WARNING: this SBCL's runtime links ~D librar~:@P from outside the operating system:~%~{    ~A~%~}~A: a binary dumped from it starts only on a machine that has ~:[that file~;those files~] at the same path. Use an SBCL that links none (scripts/build-sbcl.sh builds one), or ship ~:[it~;them~] with the binary.~%"
+            label (length libraries) libraries label (rest libraries) (rest libraries))
+    (finish-output stream))
+  libraries)
