@@ -1912,6 +1912,21 @@ its tag.
 
 ### Fixed
 
+- **A `--carry` or `--carry-license` path in a folder whose name has brackets is now carried,
+  and so is a library whose own file name has them** (#1145). `carry-declared-libraries` in
+  `scripts/carry-natives.lisp` gave each path from the command line to `probe-file`, which reads
+  a string as a Lisp namestring, where `[ ] * ?` are wildcards and on Linux and macOS a
+  backslash is an escape. A library in a folder named `lib [x]` stopped the desktop build with
+  a file error about a wild pathname, instead of being carried. The paths are now read as the
+  operating system's names for the files, with `uiop:parse-native-namestring`. The copy in the
+  bundle, its license under `LICENSES/`, and the file `open-carried-libraries` opens when the app
+  starts are named from the file's parts, so a library named `thing[1].dll` keeps that name,
+  and so does its directory of notices, `LICENSES/thing[1]-licenses/`. `build-desktop-app.lisp`
+  checks that each `--carry` and `--carry-license` file exists before it loads the app, and that
+  check reads the paths the same way. On Windows a drive-relative `--carry C:sqlite3.dll` is now
+  seen as the app's own SQLite, so the tree's copy is not carried beside it. A bundle that already
+  built is not affected.
+
 - **On Windows without `sha256sum` on `PATH`, `scripts/build-libuv.lisp`, `build-libgit2.lisp`,
   `build-mbedtls.lisp` and `build-sqlite.lisp` verify checksums again** (#1414). Their certutil
   fallback kept the carriage return at the end of certutil's hash line, so every download failed
@@ -5198,6 +5213,12 @@ its tag.
   "Long-running calls".
 
 ### Fixed
+
+- **aion/uv: on Windows, `make-directory` makes a path relative to a drive, such as `C:work`, in
+  that drive's current folder** (#1111). Since #1095 it put a backslash after the drive and made
+  `C:\work`, in the drive's root folder, with or without `:parents`. Before #1095 such a path
+  reached libuv unchanged. Nothing in this repository passes one; for an app that does, the
+  folder is made in the drive's current folder again, as before #1095.
 
 - **aion/fs: `make-temporary-directory` takes an `:in` folder given as a string as a native name**
   (#1103). It passed `:in` through `uiop:ensure-directory-pathname`, which parses a string as a
