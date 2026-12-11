@@ -10,8 +10,13 @@ over **CL-DBI** — **SQLite** for zero-ops dev, **PostgreSQL over the wire** fo
 After the repo-root seed (`sbcl --dynamic-space-size 4096 --script bootstrap.lisp`), from
 any REPL:
 ```lisp
-(ql:quickload :mnemosyne)   ; first load compiles Coalton (~minutes, cached; big heap)
+(ql:quickload '(:mnemosyne :mnemosyne/sqlite))   ; first load compiles Coalton (~minutes, cached; big heap)
 ```
+
+Each backend is a system of its own (#1427): `mnemosyne/sqlite` and `mnemosyne/postgres`. Load the
+ones you connect to, and name the same systems in your application's `:depends-on`. `mnemosyne`
+alone loads no database driver, and `connect` then signals `mnemosyne/conn:db-driver-not-loaded`,
+whose report names the system to add.
 
 ## Connect
 

@@ -87,7 +87,7 @@
   :description "dokimasia/mnemosyne's tests: its probes against a SQLite database, with no browser."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("dokimasia/mnemosyne" "dokimasia" "mnemosyne" "fiveam")
+  :depends-on ("dokimasia/mnemosyne" "dokimasia" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")
   :serial t
   :components ((:module "tests/mnemosyne"
                 :serial t
@@ -113,7 +113,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("dokimasia/hyperion" "dokimasia/mnemosyne" "dokimasia" "aion/cdp" "aion/fs" "hyperion"
-               "hyperion/assets" "hyperion/test-ports" "mnemosyne" "com.inuoe.jzon" "fiveam"
+               "hyperion/assets" "hyperion/test-ports" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "com.inuoe.jzon" "fiveam"
                "hyperion/server-uv") ; the server the test app runs on, as hyperion's tests use (#373)
   :serial t
   :components ((:module "tests/hyperion"
@@ -146,7 +146,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("dokimasia/examples/active-search" "dokimasia" "aion/cdp" "aion/fs"
-               "hyperion/examples/active-search-db" "mnemosyne" "com.inuoe.jzon" "fiveam")
+               "hyperion/examples/active-search-db" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "com.inuoe.jzon" "fiveam")
   :serial t
   :components ((:module "examples/active-search"
                 :serial t

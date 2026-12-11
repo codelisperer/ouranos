@@ -152,7 +152,7 @@
 
 (defparameter +systems+
   '(;; core
-    :aion :aion/csv :aion/sexp :aion/tz :aion/platform :aion/fs :aion/path :aion/clock :aion/log :aion/boundary :aion/dynamic :aion/pool :aion/interceptor :aion/signature :aion/http-client :aion/retry :cons :mnemosyne :elenchon :hyperion :praxeon
+    :aion :aion/csv :aion/sexp :aion/tz :aion/platform :aion/fs :aion/path :aion/clock :aion/log :aion/boundary :aion/dynamic :aion/pool :aion/interceptor :aion/signature :aion/http-client :aion/retry :cons :mnemosyne :mnemosyne/sqlite :mnemosyne/postgres :elenchon :hyperion :praxeon
     :hermes
     :klio
     :hades :hades/single-instance :hades/credentials :hades/notify :hades/program :hades/open
@@ -281,6 +281,9 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; The job scheduler (#689) and its database store, registered in the commit that adds
     ;; them. The store's suite runs on SQLite everywhere and on Postgres where the gate has it.
     :aion/schedule/tests :mnemosyne/jobs/tests
+    ;; The mnemosyne core in an image with no database driver (#1427), registered in the commit
+    ;; that adds it.
+    :mnemosyne/no-driver/tests
     ;; The gate's own checkers, tested against trees built to break them (#163). Here
     ;; rather than in the +CHECKERS+ block because that block must not move the check
     ;; count, and a fix for "nothing attests these work" that produces no number would be

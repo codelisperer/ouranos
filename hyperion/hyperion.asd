@@ -396,7 +396,7 @@
   :description "Tests for hyperion/list: the request can only choose among declared values, links keep other parameters, and the components' markup."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/list" "hyperion" "mnemosyne" "spinneret" "fiveam")
+  :depends-on ("hyperion/list" "hyperion" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "spinneret" "fiveam")
   :components ((:file "tests/list-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/list/tests :run-tests)))
 
@@ -413,7 +413,7 @@
   :description "Tests for hyperion/list-db against SQLite in memory, and Postgres when MNEMOSYNE_TEST_PG_URL is set."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/list-db" "hyperion/list" "mnemosyne" "fiveam")
+  :depends-on ("hyperion/list-db" "hyperion/list" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")
   :components ((:file "tests/list-db-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/list-db/tests :run-tests)))
 
@@ -452,7 +452,7 @@
   :description "Tests for hyperion/notifications-db against SQLite in memory, and Postgres when MNEMOSYNE_TEST_PG_URL is set."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/notifications-db" "hyperion/notifications" "mnemosyne" "fiveam")
+  :depends-on ("hyperion/notifications-db" "hyperion/notifications" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")
   :components ((:file "tests/notifications-db-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/notifications-db/tests :run-tests)))
 
@@ -661,7 +661,7 @@
   :description "Integration tests for the mnemosyne-backed session store (in-memory SQLite)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/session-db" "hyperion" "mnemosyne" "fiveam")  ; session-db-tests.lisp calls both
+  :depends-on ("hyperion/session-db" "hyperion" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")  ; session-db-tests.lisp calls both
   :serial t
   :components ((:file "tests/session-db-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/session-db/tests :run-tests)))
@@ -700,7 +700,7 @@
   :description "Tests for hyperion/db-connection (SQLite, and real worker threads)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/db-connection" "mnemosyne" "fiveam"   ; the tests call mnemosyne/conn: directly
+  :depends-on ("hyperion/db-connection" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam"   ; the tests call mnemosyne/conn: directly
                "aion/test-threads")                          ; and join their threads with a deadline
   :serial t
   :components ((:file "tests/db-connection-tests"))
@@ -723,7 +723,7 @@
   :description "Integration tests for the identity store (SQLite, and Postgres when MNEMOSYNE_TEST_PG_URL is set)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/auth-db" "hyperion" "mnemosyne" "fiveam" "bordeaux-threads" "aion/test-threads")  ; auth-db-tests.lisp calls mnemosyne: directly; auth-email-tests.lisp hyperion/session
+  :depends-on ("hyperion/auth-db" "hyperion" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam" "bordeaux-threads" "aion/test-threads")  ; auth-db-tests.lisp calls mnemosyne: directly; auth-email-tests.lisp hyperion/session
   ;; The Postgres tests (#371) run when MNEMOSYNE_TEST_PG_URL is set and skip, saying so, when it
   ;; is not; the rest of the suite is in-memory and file SQLite.
   :serial t
@@ -754,7 +754,7 @@
   :description "Example: active-search over a mnemosyne migration (SQLite + data-driven query)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion" "hyperion/assets" "mnemosyne" "spinneret"
+  :depends-on ("hyperion" "hyperion/assets" "mnemosyne" "mnemosyne/sqlite" "spinneret"
                "hyperion/server-uv")                  ; its server, as in active-search (#373)
   :serial t
   :components ((:module "examples/active-search-db"
