@@ -2281,6 +2281,15 @@ its tag.
 
 ### Added
 
+- **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
+  `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
+  only `dump-executable` took `:compression`, and an executable with its core inside cannot be
+  signed on macOS. `--compress` dumps a zstd-compressed core on every OS. On macOS the core stays
+  `sbcl.core`, separate from the launcher and the runtime, so `scripts/build-dmg.sh` signs the
+  .app as before. Both dump functions now refuse `:compression` on an SBCL built without core
+  compression, before anything is dumped, and `--compress` is refused at the start of the build;
+  `ouranos-dump:compression-supported-p` answers the question. `scripts/build-sbcl.sh` builds an
+  SBCL that has it.
 - **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
   `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
   `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every

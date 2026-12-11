@@ -37,7 +37,7 @@
 
 (defpackage #:ouranos-dump
   (:use #:cl)
-  (:export #:dump-executable #:dump-core))
+  (:export #:dump-executable #:dump-core #:compression-supported-p))
 
 (in-package #:ouranos-dump)
 
@@ -70,6 +70,22 @@ is there (#703). Taking it off matters for a dump made from inside bin/cons, whi
   (setf *features* (remove :ouranos-development-runner *features*))
   (when development-runner (push :ouranos-development-runner *features*)))
 
+(defun compression-supported-p ()
+  "Whether the running SBCL was built with core compression (:SB-CORE-COMPRESSION), so that
+`save-lisp-and-die' accepts :COMPRESSION."
+  (and (member :sb-core-compression *features*) t))
+
+(defun %compression-arguments (compression)
+  "The arguments that ask `save-lisp-and-die' for COMPRESSION: none when COMPRESSION is false,
+and (:COMPRESSION COMPRESSION) otherwise. Signals an error, before anything is dumped, when
+COMPRESSION is true and this SBCL has no core compression: `save-lisp-and-die' would otherwise
+fail only after the dump hooks had run, with a message that does not say how to get an SBCL that
+has it (#1428)."
+  (cond ((not compression) '())
+        ((compression-supported-p) (list :compression compression))
+        (t (error "This SBCL (~A, ~A) was built without core compression, so it cannot dump a compressed image. scripts/build-sbcl.sh builds one with --with-sb-core-compression; or dump without compression."
+                  (lisp-implementation-version) sb-ext:*runtime-pathname*))))
+
 (defun dump-executable (path entry &key compression debugger development-runner)
   "Dump this image to PATH as an executable that calls ENTRY, a function designator, when it
 starts. Does not return: `save-lisp-and-die' ends this process.
@@ -79,28 +95,39 @@ executable takes its temporary directory, its fasl cache and ASDF's configuratio
 environment it runs in rather than the one it was dumped in.
 
 COMPRESSION, when true, is passed to `save-lisp-and-die' as :COMPRESSION, for an SBCL built
-with core compression; it is not passed at all otherwise (#287).
+with core compression; it is not passed at all otherwise (#287). On an SBCL without core
+compression it signals an error before anything is dumped: see %COMPRESSION-ARGUMENTS.
 
 DEBUGGER, false by default, keeps SBCL's debugger in the image; see %TOPLEVEL (#495).
 
 DEVELOPMENT-RUNNER, false by default, marks the image as one that runs apps in development
 rather than a shipped build; only bin/cons passes it. See %MARK-DEVELOPMENT-RUNNER (#703)."
-  (%mark-development-runner development-runner)
-  (uiop:call-image-dump-hook)
-  (apply #'sb-ext:save-lisp-and-die
-         path
-         :toplevel (%toplevel entry debugger)
-         :executable t
-         :save-runtime-options t
-         (and compression (list :compression compression))))
+  (let ((compression-arguments (%compression-arguments compression)))
+    (%mark-development-runner development-runner)
+    (uiop:call-image-dump-hook)
+    (apply #'sb-ext:save-lisp-and-die
+           path
+           :toplevel (%toplevel entry debugger)
+           :executable t
+           :save-runtime-options t
+           compression-arguments)))
 
-(defun dump-core (path entry &key debugger development-runner)
+(defun dump-core (path entry &key compression debugger development-runner)
   "Dump this image to PATH as a core with no runtime in it, which calls ENTRY when it starts.
-Does not return. The same hooks as DUMP-EXECUTABLE, and the same DEBUGGER and DEVELOPMENT-RUNNER
-arguments. The heap and the command line are the launcher's to set: see this file's header."
-  (%mark-development-runner development-runner)
-  (uiop:call-image-dump-hook)
-  (sb-ext:save-lisp-and-die
-   path
-   :toplevel (%toplevel entry debugger)
-   :executable nil))
+Does not return. The same hooks as DUMP-EXECUTABLE, and the same COMPRESSION, DEBUGGER and
+DEVELOPMENT-RUNNER arguments. The heap and the command line are the launcher's to set: see this
+file's header.
+
+COMPRESSION here is what lets a macOS app be both compressed and signed (#1428). codesign cannot
+sign an executable with a core inside it, compressed or not, so the signable form is a launcher,
+a runtime and a core kept as separate files, and before this the core in that form could not be
+compressed. The runtime then needs libzstd at run time, which the desktop build
+carries beside it (ADR-0014)."
+  (let ((compression-arguments (%compression-arguments compression)))
+    (%mark-development-runner development-runner)
+    (uiop:call-image-dump-hook)
+    (apply #'sb-ext:save-lisp-and-die
+           path
+           :toplevel (%toplevel entry debugger)
+           :executable nil
+           compression-arguments)))
