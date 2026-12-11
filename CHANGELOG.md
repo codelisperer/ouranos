@@ -14,6 +14,64 @@ its tag.
 
 ### An app may have to act
 
+- **`mnemosyne` no longer loads a database driver; each backend is a system an app adds to its
+  `:depends-on`** (#1427). An app that connects to SQLite adds `"mnemosyne/sqlite"`, an app that
+  connects to Postgres adds `"mnemosyne/postgres"`, and an app that uses both adds both. No other
+  code in the app changes. The reason is the size of a delivered image: `mnemosyne` used to depend
+  on both `dbd-sqlite3` and `dbd-postgres`, so an app that only used SQLite carried the Postgres
+  client, measured at about 28 MB of heap.
+  - An app that adds neither still builds. Its first `mnemosyne/conn:connect` then signals
+    `mnemosyne/conn:db-driver-not-loaded`, a subtype of `db-error`, whose report names the system
+    to add. Its readers are `db-driver-not-loaded-backend` (`"sqlite"` or `"postgres"`) and
+    `db-driver-not-loaded-system` (`"mnemosyne/sqlite"` or `"mnemosyne/postgres"`). `connect`
+    does not let cl-dbi load the driver by name, because cl-dbi does that through ASDF, and a
+    delivered image has no ASDF source tree.
+  - The package `mnemosyne/sqlite-library` (`loaded-library`, `describe-loaded-library`) is now
+    in `mnemosyne/sqlite`, and `dbd-sqlite3` and `cffi` arrive through that system rather than
+    through `mnemosyne`. `dbd-postgres` arrives through `mnemosyne/postgres`.
+  - `mnemosyne/test-template` now depends on `mnemosyne/sqlite`, so an app's test system that
+    loads it gets SQLite without naming it.
+  - Tree systems that use a database load neither backend themselves: `hyperion/session-db`,
+    `hyperion/auth-db`, `hyperion/db-connection`, `hyperion/list-db`,
+    `hyperion/notifications-db`, `praxeon/memory-db`, `praxeon/results-db`, `praxeon/retrieval`,
+    `mnemosyne/jobs`, `dokimasia/mnemosyne` and `dokimasia/hyperion`. The app that uses them
+    chooses. Their test systems load both.
+  - `cons init NAME --template web --db sqlite` puts `"mnemosyne/sqlite"` in the new project's
+    dependencies, and `--db postgres` puts `"mnemosyne/postgres"`. A project made before this
+    change adds the line itself.
+
+- **`openai-compatible` sends its output-token limit as `max_completion_tokens` to OpenAI's own
+  API, and as `max_tokens` to every other server** (#1434). OpenAI's GPT-5 and o-series models
+  refused `max_tokens` on Chat Completions with HTTP 400 `unsupported_parameter`, so every
+  completion through `openai-compatible` failed for them. `llm:openai-request-body`, and the
+  streamed request, which sends the same body, now pick the field by the host of the provider's
+  base URL: `api.openai.com` (the list is `+max-completion-tokens-hosts+`) gets
+  `max_completion_tokens` for every model, since OpenAI's reference deprecates `max_tokens` there,
+  and Ollama, OpenRouter, Meta and any other server keep `max_tokens` as before. The `"openai"`
+  backend's default base URL is a local server, so the backend name does not decide it.
+  - `"max_completion_tokens"` is now in `+openai-built-fields+`, so `:extra-body` and
+    `PRAXEON_<IMPL>_EXTRA_BODY` cannot set it and signal `invalid-extra-body` if they try. An app
+    that added it as an extra field to reach OpenAI drops that field.
+  - A `:temperature` is still sent as given, to every model. Some of OpenAI's reasoning models
+    refuse a temperature other than the default; the service's HTTP 400 names the parameter, and
+    an app that sets one for such a model stops setting it.
+  - `openai-responses` is unchanged: it already sends `max_output_tokens`.
+
+- **An executable built from the `cli`, `agent` or `web` template passes `--help` and
+  `--version` to the app, and its build names any library the SBCL runtime links from outside
+  the operating system** (#1429). The `scripts/build-<name>.lisp` that `cons init` wrote for these
+  three templates called `sb-ext:save-lisp-and-die` without `:save-runtime-options`, so SBCL's
+  runtime read the command line first: `bin/<name> --help` printed SBCL's usage and
+  `bin/<name> --version` printed `SBCL 2.6.10`, and the app's `main` never ran. The script now
+  loads the Ouranos tree's `scripts/dump-image.lisp`, calls
+  `ouranos-dump:warn-about-runtime-libraries`, and dumps with `ouranos-dump:dump-executable`.
+  The warning matters on macOS with Homebrew's SBCL, whose runtime links
+  `/opt/homebrew/opt/zstd/lib/libzstd.1.dylib`: a binary dumped from it starts only on a Mac with
+  Homebrew's zstd. `ouranos-dump:runtime-libraries-outside-the-os` returns the list. An app made
+  from one of these templates before this change regenerates `scripts/build-<name>.lisp` with
+  `cons init`, or replaces its `uiop:call-image-dump-hook` and `sb-ext:save-lisp-and-die` forms
+  with the three forms at the end of the new template.
+
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
@@ -2238,6 +2296,15 @@ its tag.
 
 ### Added
 
+- **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
+  `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
+  only `dump-executable` took `:compression`, and an executable with its core inside cannot be
+  signed on macOS. `--compress` dumps a zstd-compressed core on every OS. On macOS the core stays
+  `sbcl.core`, separate from the launcher and the runtime, so `scripts/build-dmg.sh` signs the
+  .app as before. Both dump functions now refuse `:compression` on an SBCL built without core
+  compression, before anything is dumped, and `--compress` is refused at the start of the build;
+  `ouranos-dump:compression-supported-p` answers the question. `scripts/build-sbcl.sh` builds an
+  SBCL that has it.
 - **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
   `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
   `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every

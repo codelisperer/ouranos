@@ -125,13 +125,18 @@ TEMP and cache. This is the defect #107 measured, and it shows the fixture can s
 (test bin-cons-and-desktop-apps-dump-through-dump-executable
   "bootstrap.lisp (bin/cons), build-desktop-app.lisp (every desktop app), and the example and
 sample-app builds #287 moved (hyperion's active-search `bin' target, the contacts example,
-Elise, and #111's probe application) must dump through ouranos-dump:dump-executable, and none
+Elise, and #111's probe application), and the build script of each `cons init' template with an
+executable (#1429), must dump through ouranos-dump:dump-executable, and none
 may call save-lisp-and-die itself, so the two tests above describe what they produce."
   (dolist (file '("bootstrap.lisp" "scripts/build-desktop-app.lisp"
                   "hyperion/cons.lisp"
                   "mnemosyne/examples/contacts/scripts/build-contacts.lisp"
                   "praxeon/scripts/build-elise.lisp"
-                  "scripts/appdata-survival-probe.lisp"))
+                  "scripts/appdata-survival-probe.lisp"
+                  ;; What `cons init' writes for an executable kind (#1429).
+                  "cons/templates/agent/files/scripts/build-{{name}}.lisp"
+                  "cons/templates/cli/files/scripts/build-{{name}}.lisp"
+                  "cons/templates/web/files/scripts/build-{{name}}.lisp"))
     (let ((text (uiop:read-file-string (merge-pathnames file td-root))))
       (is (search "ouranos-dump:dump-executable" text) "~A must dump through ouranos-dump:dump-executable" file)
       (is (not (search "(sb-ext:save-lisp-and-die" text)) "~A calls save-lisp-and-die itself, so its image skips UIOP's hooks" file))))
@@ -218,8 +223,8 @@ hold other people's sources and build output."
   "Every file outside a tests/ directory that calls save-lisp-and-die must also call UIOP's
 dump hook and restore hook, so no binary the tree builds keeps its build machine's TEMP, user
 cache or ASDF translations (#107, #287). A file that dumps through ouranos-dump:dump-executable
-does not call save-lisp-and-die, so it passes; scripts/dump-image.lisp and the cons templates
-call both hooks around theirs. The text is searched, not read, so a dump written inside a
+does not call save-lisp-and-die, so it passes, as the cons templates' build scripts do since
+#1429; scripts/dump-image.lisp calls both hooks around its own. The text is searched, not read, so a dump written inside a
 string passed to a subprocess, as a cons.lisp :sh target does, is found too."
   (let ((bare (loop for path in (%tree-lisp-files)
                     for text = (uiop:read-file-string path)
@@ -244,55 +249,68 @@ read into a scratch package, which is enough to compare symbol names."
 (defun %call-named-p (form name)
   (and (consp form) (symbolp (car form)) (string= (symbol-name (car form)) name)))
 
-(defun %template-hook-order (text)
-  "(values DUMP-HOOK-FIRST RESTORE-HOOK-FIRST) for a template build script TEXT, from its forms
-rather than its characters, so a comment or a string cannot stand in for a call.
-DUMP-HOOK-FIRST: a top-level (uiop:call-image-dump-hook) comes before the top-level
-(sb-ext:save-lisp-and-die ...). RESTORE-HOOK-FIRST: the first form of that call's :toplevel
-lambda is (uiop:call-image-restore-hook), and the lambda calls main after it."
-  (let* ((forms (%template-forms text))
-         (hook (position-if (lambda (f) (%call-named-p f "CALL-IMAGE-DUMP-HOOK")) forms))
-         (dump (position-if (lambda (f) (%call-named-p f "SAVE-LISP-AND-DIE")) forms))
-         (toplevel (and dump (getf (cddr (nth dump forms)) :toplevel)))
-         (body (and (%call-named-p toplevel "LAMBDA") (cddr toplevel)))
-         (main (position-if (lambda (f) (%call-named-p f "MAIN")) body)))
-    (values (and hook dump (< hook dump) t)
-            (and body main (%call-named-p (first body) "CALL-IMAGE-RESTORE-HOOK") (> main 0) t))))
+(defun %form-mentions-p (form string)
+  "Whether FORM, a tree, contains a string that contains STRING."
+  (cond ((stringp form) (and (search string form) t))
+        ((consp form) (or (%form-mentions-p (car form) string) (%form-mentions-p (cdr form) string)))
+        (t nil)))
 
-(test cons-templates-dump-with-uiops-hooks
-  "The build script every `cons init' project gets must run UIOP's dump hook before its dump
-and the restore hook first in its toplevel (#107). A generated project cannot load
-scripts/dump-image.lisp, which lives in this tree, so each template writes the two calls
-itself, and this checks all three. The behaviour of those two calls is what the tests above
-measure."
-  ;; Order, not only presence (review of #285), and read from the forms (review of #328): a
-  ;; restore hook called after main, or a dump hook after the dump, would be found by a
-  ;; presence check, and a commented-out call before main would satisfy a check on the text.
+(defun %form-calls-p (form name)
+  "Whether FORM, a tree, contains a call to a function named NAME anywhere in it."
+  (and (consp form)
+       (or (%call-named-p form name)
+           (some (lambda (f) (%form-calls-p f name)) (remove-if-not #'consp form)))))
+
+(defun %template-dump-order (text)
+  "(values IN-ORDER NO-BARE-DUMP) for a template build script TEXT, from its forms rather than
+its characters, so a comment or a string cannot stand in for a call. IN-ORDER: there are
+top-level forms that load scripts/dump-image.lisp, call WARN-ABOUT-RUNTIME-LIBRARIES and call
+DUMP-EXECUTABLE on bin/<name>, in that order. NO-BARE-DUMP: no form calls SAVE-LISP-AND-DIE."
+  (let* ((forms (%template-forms text))
+         (load (position-if (lambda (f) (and (%call-named-p f "LOAD")
+                                             (%form-mentions-p f "scripts/dump-image.lisp")))
+                            forms))
+         (warn (position-if (lambda (f) (%call-named-p f "WARN-ABOUT-RUNTIME-LIBRARIES")) forms))
+         (dump (position-if (lambda (f) (and (%call-named-p f "DUMP-EXECUTABLE")
+                                             (equal (second f) "bin/template-app")))
+                            forms)))
+    (values (and load warn dump (< load warn dump) t)
+            (notany (lambda (f) (%form-calls-p f "SAVE-LISP-AND-DIE")) forms))))
+
+(test cons-templates-dump-through-dump-executable
+  "The build script every `cons init' project with an executable gets loads the tree's
+scripts/dump-image.lisp, warns about the libraries the runtime links from outside the
+operating system, and dumps bin/<name> through DUMP-EXECUTABLE, which passes
+:save-runtime-options and runs UIOP's hooks (#1429). It loads the file from the tree as it
+already loads scripts/tree-natives.lisp (#513). Before #1429 each template called
+save-lisp-and-die itself without :save-runtime-options, so --help and --version reached SBCL's
+runtime instead of the app."
   (dolist (template '("agent" "cli" "web"))
     (let ((file (format nil "cons/templates/~A/files/scripts/build-{{name}}.lisp" template)))
-      (multiple-value-bind (dump-ok restore-ok)
-          (%template-hook-order (uiop:read-file-string (merge-pathnames file td-root)))
-        (is-true dump-ok "~A must call uiop:call-image-dump-hook before save-lisp-and-die" file)
-        (is-true restore-ok "~A's toplevel must call uiop:call-image-restore-hook first, then main" file)))))
+      (multiple-value-bind (in-order no-bare-dump)
+          (%template-dump-order (uiop:read-file-string (merge-pathnames file td-root)))
+        (is-true in-order "~A must load dump-image.lisp, warn, then call dump-executable" file)
+        (is-true no-bare-dump "~A must not call save-lisp-and-die itself" file)))))
 
-(test template-hook-order-is-read-from-forms-not-text
-  "The control for the test above: a template whose restore hook is moved after main, with a
-commented-out call left before main, and one whose dump hook is only in a string, must fail."
+(test template-dump-order-is-read-from-forms-not-text
+  "The control for the test above: a template whose dump call is only a comment, one whose
+warning comes after the dump, and one that calls save-lisp-and-die inside a form, must fail."
   (let ((text (uiop:read-file-string
-               (merge-pathnames "cons/templates/agent/files/scripts/build-{{name}}.lisp" td-root))))
-    (is-true (nth-value 1 (%template-hook-order text)) "the unmodified template must pass")
-    (let ((moved (uiop:frob-substrings
-                  text '("             (uiop:call-image-restore-hook)
-             ({{name}}:main)))")
-                  (format nil "             ;; (uiop:call-image-restore-hook)~%             ({{name}}:main)~%             (uiop:call-image-restore-hook)))"))))
-      (is (not (equal moved text)) "the control must have changed the template")
-      (is-false (nth-value 1 (%template-hook-order moved))
-                "a restore hook after main, with a comment before it, must fail"))
-    (let ((stringed (uiop:frob-substrings text '("(uiop:call-image-dump-hook)")
-                                          "\"(uiop:call-image-dump-hook)\"")))
-      (is (not (equal stringed text)) "the control must have changed the template")
-      (is-false (nth-value 0 (%template-hook-order stringed))
-                "a dump hook that is only a string must fail"))))
+               (merge-pathnames "cons/templates/agent/files/scripts/build-{{name}}.lisp" td-root)))
+        (dump "(ouranos-dump:dump-executable \"bin/{{name}}\" '{{name}}:main)")
+        (warn "(ouranos-dump:warn-about-runtime-libraries :label \"build-{{name}}\")"))
+    (is-true (%template-dump-order text) "the unmodified template must pass")
+    (let ((commented (uiop:frob-substrings text (list dump) (format nil ";; ~A" dump))))
+      (is (not (equal commented text)) "the control must have changed the template")
+      (is-false (%template-dump-order commented) "a dump that is only a comment must fail"))
+    (let ((swapped (uiop:frob-substrings (uiop:frob-substrings text (list warn) "(progn)")
+                                         (list dump) (format nil "~A~%~A" dump warn))))
+      (is (not (equal swapped text)) "the control must have changed the template")
+      (is-false (%template-dump-order swapped) "a warning after the dump must fail"))
+    (let ((bare (uiop:frob-substrings text (list warn)
+                                      (format nil "~A~%(when nil (sb-ext:save-lisp-and-die \"bin/x\"))" warn))))
+      (is (not (equal bare text)) "the control must have changed the template")
+      (is-false (nth-value 1 (%template-dump-order bare)) "a nested save-lisp-and-die must fail"))))
 
 
 ;;; --- an unhandled error ends a dumped image (#495) --------------------------------------
@@ -377,3 +395,108 @@ the second case."
 
 (test an-unhandled-error-ends-a-core-from-dump-core
   (%check-unhandled-error-exits :core))
+
+;;; DUMP-CORE takes :COMPRESSION, as DUMP-EXECUTABLE does, so the macOS form that can be signed
+;;; can also be compressed (#1428). On an SBCL built with core compression, a compressed core and
+;;; an uncompressed one are dumped from the same image and both run; the compressed one is the
+;;; smaller. On an SBCL without it, the dump is refused with a message saying so, and writes
+;;; nothing. Both branches make three checks, so the suite's count does not depend on the SBCL.
+
+(defun %dump-printing-core (tree compression)
+  "Dump a core into TREE, through DUMP-CORE with COMPRESSION, whose entry prints a line. Returns
+(values PATH-OR-NIL DUMP-OUTPUT)."
+  (let* ((probe (merge-pathnames "prints.lisp" tree))
+         (core (merge-pathnames (format nil "prints-~:[plain~;compressed~].core" compression) tree)))
+    (%write probe (%lines "(defpackage #:dump-prints (:use #:cl))"
+                          "(in-package #:dump-prints)"
+                          "(defun main () (write-line \"dump-prints: started\") (finish-output))"))
+    (let ((output (uiop:run-program
+                   (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                         "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+                         "--eval" "(require :asdf)"
+                         "--eval" (format nil "(load ~S)" (uiop:native-namestring probe))
+                         "--eval" (format nil "(load ~S)" (uiop:native-namestring (merge-pathnames "dump-image.lisp" *scripts*)))
+                         "--eval" (format nil "(ouranos-dump:dump-core ~S 'dump-prints::main :compression ~:[nil~;t~])"
+                                          (uiop:native-namestring core) compression))
+                   :input nil :output :string :error-output :output :ignore-error-status t)))
+      (values (probe-file core) output))))
+
+(defun %run-core (core)
+  "Run CORE under this SBCL's runtime and return its output."
+  (uiop:run-program (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                          "--core" (uiop:native-namestring core) "--noinform" "--end-runtime-options")
+                    :input nil :output :string :error-output :output :ignore-error-status t))
+
+(test dump-core-compresses-on-an-sbcl-with-core-compression
+  (let ((tree (%fresh-tree)))
+    (if (member :sb-core-compression *features*)
+        (let ((compressed (%dump-printing-core tree t))
+              (plain (%dump-printing-core tree nil)))
+          (is (and compressed plain
+                   (< (with-open-file (s compressed :element-type '(unsigned-byte 8)) (file-length s))
+                      (floor (with-open-file (s plain :element-type '(unsigned-byte 8)) (file-length s)) 2)))
+              "the compressed core is less than half the size of the plain one: ~S ~S" compressed plain)
+          (is (search "dump-prints: started" (if compressed (%run-core compressed) ""))
+              "the compressed core starts")
+          (is (search "dump-prints: started" (if plain (%run-core plain) ""))
+              "control: the plain core starts"))
+        (multiple-value-bind (core output) (%dump-printing-core tree t)
+          (is (null core) "no core is written when compression is refused: ~S" core)
+          (is (search "built without core compression" output) "the refusal says why: ~A" output)
+          (is (search (lisp-implementation-version) output)
+              "and names this SBCL's version: ~A" output)))))
+
+;;; The libraries a runtime links from outside the operating system (#1429). The rule is checked
+;;; on the text otool and ldd print, so it runs on every OS; the sample lines are the shapes those
+;;; tools print. Then the warning a template build prints is checked to name each library.
+
+(defun %dump-image-call (name &rest args)
+  "Call NAME from scripts/dump-image.lisp, loading the file into this image first if needed."
+  (unless (find-package "OURANOS-DUMP")
+    (load (merge-pathnames "dump-image.lisp" *scripts*)))
+  (apply (find-symbol name "OURANOS-DUMP") args))
+
+(test runtime-libraries-outside-the-os-are-read-from-otool-and-ldd
+  (is (equal '("/opt/homebrew/opt/zstd/lib/libzstd.1.dylib")
+             (%dump-image-call
+              "%LIBRARIES-OUTSIDE-THE-OS" :macos
+              (%lines "/opt/homebrew/Cellar/sbcl/2.6.10/libexec/bin/sbcl:"
+                      "	/opt/homebrew/opt/zstd/lib/libzstd.1.dylib (compatibility version 1.0.0, current version 1.5.7)"
+                      "	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)"
+                      "	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0)")))
+      "macOS: Homebrew's libzstd, and nothing under /usr/lib or /System")
+  (is (equal '("/home/linuxbrew/.linuxbrew/lib/libzstd.so.1")
+             (%dump-image-call
+              "%LIBRARIES-OUTSIDE-THE-OS" :linux
+              (%lines "	linux-vdso.so.1 (0x00007ffd5a7f2000)"
+                      "	libzstd.so.1 => /home/linuxbrew/.linuxbrew/lib/libzstd.so.1 (0x00007f0e1c000000)"
+                      "	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0e1bf00000)"
+                      "	libz.so.1 => /usr/lib/x86_64-linux-gnu/libz.so.1 (0x00007f0e1bee0000)"
+                      "	/lib64/ld-linux-x86-64.so.2 (0x00007f0e1c200000)")))
+      "Linux: a library under /home, and nothing in the distribution's directories")
+  (is (null (%dump-image-call
+             "%LIBRARIES-OUTSIDE-THE-OS" :linux
+             (%lines "	libzstd.so.1 => /lib/x86_64-linux-gnu/libzstd.so.1 (0x1)"
+                     "	/lib64/ld-linux-x86-64.so.2 (0x2)")))
+      "control: a runtime that links only the distribution's libraries gets no warning")
+  (is (equal '("/opt/custom runtime/lib/libzstd.so.1")
+             (%dump-image-call
+              "%LIBRARIES-OUTSIDE-THE-OS" :linux
+              (%lines "	libzstd.so.1 => /opt/custom runtime/lib/libzstd.so.1 (0x1)")))
+      "Linux: a path with a space is kept whole (review of #1435)")
+  (is (equal '("/Users/someone/My Libraries/libzstd.1.dylib")
+             (%dump-image-call
+              "%LIBRARIES-OUTSIDE-THE-OS" :macos
+              (%lines "/x/sbcl:"
+                      "	/Users/someone/My Libraries/libzstd.1.dylib (compatibility version 1.0.0, current version 1.5.7)")))
+      "macOS: a path with a space is kept whole")
+  (let ((text (with-output-to-string (out)
+                (%dump-image-call "WARN-ABOUT-RUNTIME-LIBRARIES"
+                                  :label "build-demo" :stream out
+                                  :libraries '("/opt/homebrew/opt/zstd/lib/libzstd.1.dylib")))))
+    (is (search "build-demo: WARNING" text) "the warning carries the build's label: ~A" text)
+    (is (search "/opt/homebrew/opt/zstd/lib/libzstd.1.dylib" text) "and names the library: ~A" text))
+  (is (string= "" (with-output-to-string (out)
+                    (%dump-image-call "WARN-ABOUT-RUNTIME-LIBRARIES"
+                                      :label "build-demo" :stream out :libraries '())))
+      "control: no library, no warning"))

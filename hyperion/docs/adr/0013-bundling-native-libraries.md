@@ -178,7 +178,8 @@ decision by the maintainer, as the 2026-10-01 amendment says.
 **Status of this amendment:** Proposed (pending maintainer). It applies decision 3 to a library
 the tree now builds, so the code that follows it can merge while the amendment is Proposed.
 
-Every app that uses `mnemosyne` loads cl-sqlite, through `dbd-sqlite3`, and cl-sqlite opens
+Every app that uses SQLite through `mnemosyne` loads cl-sqlite, through `dbd-sqlite3` (since #1427 that
+means every app that loads `mnemosyne/sqlite`; before it, every app that loaded `mnemosyne`), and cl-sqlite opens
 `libsqlite3` when it loads. Before this amendment a bundle carried no SQLite, so a bundled app
 ran on whichever copy the user's machine had: 3.51.0 on macOS 26.6, the distribution's on
 Linux, and none at all on stock Windows (it has `winsqlite3.dll`, a different name).

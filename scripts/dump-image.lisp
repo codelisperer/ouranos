@@ -37,7 +37,8 @@
 
 (defpackage #:ouranos-dump
   (:use #:cl)
-  (:export #:dump-executable #:dump-core))
+  (:export #:dump-executable #:dump-core #:compression-supported-p
+           #:runtime-libraries-outside-the-os #:warn-about-runtime-libraries))
 
 (in-package #:ouranos-dump)
 
@@ -70,6 +71,22 @@ is there (#703). Taking it off matters for a dump made from inside bin/cons, whi
   (setf *features* (remove :ouranos-development-runner *features*))
   (when development-runner (push :ouranos-development-runner *features*)))
 
+(defun compression-supported-p ()
+  "Whether the running SBCL was built with core compression (:SB-CORE-COMPRESSION), so that
+`save-lisp-and-die' accepts :COMPRESSION."
+  (and (member :sb-core-compression *features*) t))
+
+(defun %compression-arguments (compression)
+  "The arguments that ask `save-lisp-and-die' for COMPRESSION: none when COMPRESSION is false,
+and (:COMPRESSION COMPRESSION) otherwise. Signals an error, before anything is dumped, when
+COMPRESSION is true and this SBCL has no core compression: `save-lisp-and-die' would otherwise
+fail only after the dump hooks had run, with a message that does not say how to get an SBCL that
+has it (#1428)."
+  (cond ((not compression) '())
+        ((compression-supported-p) (list :compression compression))
+        (t (error "This SBCL (~A, ~A) was built without core compression, so it cannot dump a compressed image. scripts/build-sbcl.sh builds one with --with-sb-core-compression; or dump without compression."
+                  (lisp-implementation-version) sb-ext:*runtime-pathname*))))
+
 (defun dump-executable (path entry &key compression debugger development-runner)
   "Dump this image to PATH as an executable that calls ENTRY, a function designator, when it
 starts. Does not return: `save-lisp-and-die' ends this process.
@@ -79,28 +96,102 @@ executable takes its temporary directory, its fasl cache and ASDF's configuratio
 environment it runs in rather than the one it was dumped in.
 
 COMPRESSION, when true, is passed to `save-lisp-and-die' as :COMPRESSION, for an SBCL built
-with core compression; it is not passed at all otherwise (#287).
+with core compression; it is not passed at all otherwise (#287). On an SBCL without core
+compression it signals an error before anything is dumped: see %COMPRESSION-ARGUMENTS.
 
 DEBUGGER, false by default, keeps SBCL's debugger in the image; see %TOPLEVEL (#495).
 
 DEVELOPMENT-RUNNER, false by default, marks the image as one that runs apps in development
 rather than a shipped build; only bin/cons passes it. See %MARK-DEVELOPMENT-RUNNER (#703)."
-  (%mark-development-runner development-runner)
-  (uiop:call-image-dump-hook)
-  (apply #'sb-ext:save-lisp-and-die
-         path
-         :toplevel (%toplevel entry debugger)
-         :executable t
-         :save-runtime-options t
-         (and compression (list :compression compression))))
+  (let ((compression-arguments (%compression-arguments compression)))
+    (%mark-development-runner development-runner)
+    (uiop:call-image-dump-hook)
+    (apply #'sb-ext:save-lisp-and-die
+           path
+           :toplevel (%toplevel entry debugger)
+           :executable t
+           :save-runtime-options t
+           compression-arguments)))
 
-(defun dump-core (path entry &key debugger development-runner)
+(defun dump-core (path entry &key compression debugger development-runner)
   "Dump this image to PATH as a core with no runtime in it, which calls ENTRY when it starts.
-Does not return. The same hooks as DUMP-EXECUTABLE, and the same DEBUGGER and DEVELOPMENT-RUNNER
-arguments. The heap and the command line are the launcher's to set: see this file's header."
-  (%mark-development-runner development-runner)
-  (uiop:call-image-dump-hook)
-  (sb-ext:save-lisp-and-die
-   path
-   :toplevel (%toplevel entry debugger)
-   :executable nil))
+Does not return. The same hooks as DUMP-EXECUTABLE, and the same COMPRESSION, DEBUGGER and
+DEVELOPMENT-RUNNER arguments. The heap and the command line are the launcher's to set: see this
+file's header.
+
+COMPRESSION here is what lets a macOS app be both compressed and signed (#1428). codesign cannot
+sign an executable with a core inside it, compressed or not, so the signable form is a launcher,
+a runtime and a core kept as separate files, and before this the core in that form could not be
+compressed. The runtime then needs libzstd at run time, which the desktop build
+carries beside it (ADR-0014)."
+  (let ((compression-arguments (%compression-arguments compression)))
+    (%mark-development-runner development-runner)
+    (uiop:call-image-dump-hook)
+    (apply #'sb-ext:save-lisp-and-die
+           path
+           :toplevel (%toplevel entry debugger)
+           :executable nil
+           compression-arguments)))
+
+;;; --- the libraries the SBCL runtime links (#1429) ----------------------------------------
+;;;
+;;; A dumped executable starts with the runtime that dumped it, and the runtime's own linked
+;;; libraries are loaded before any Lisp runs. A library from outside the operating system, such
+;;; as Homebrew's /opt/homebrew/opt/zstd/lib/libzstd.1.dylib, which Homebrew's SBCL links for core
+;;; compression, makes the executable start only on machines that have that library at that path.
+;;; The desktop build carries such libraries and repoints the runtime at them (ADR-0014). A plain
+;;; executable, such as the one a `cons init' project's build script dumps, does neither, so its
+;;; build names them instead.
+
+(defparameter +os-library-prefixes+
+  '((:macos "/usr/lib/" "/System/")
+    (:linux "/lib/" "/lib32/" "/lib64/" "/usr/lib/" "/usr/lib32/" "/usr/lib64/"))
+  "For each OS, the directories its own libraries are in. On macOS, /usr/lib and /System are on
+every Mac (and in the dyld shared cache). On Linux, the distribution's directories.")
+
+(defun %libraries-outside-the-os (os text)
+  "The absolute library paths in TEXT that are not under OS's own directories, in order and
+without repeats. TEXT is the output of `otool -L' (OS :MACOS) or `ldd' (OS :LINUX) for a
+binary. The path is the text of a line, after \"=> \" in an ldd line, up to the \" (\" that starts
+the tool's own note: otool's versions, ldd's load address. A path may contain spaces."
+  (let ((prefixes (rest (assoc os +os-library-prefixes+)))
+        (found '()))
+    (with-input-from-string (in text)
+      (when (eq os :macos) (read-line in nil))   ; otool's first line is the file's own name
+      (loop for line = (read-line in nil)
+            while line
+            do (let* ((trimmed (string-trim '(#\Space #\Tab #\Return) line))
+                      (arrow (search "=> " trimmed))
+                      (from (if (eq os :linux) (if arrow (+ arrow 3) 0) 0))
+                      (rest (subseq trimmed from))
+                      (path (subseq rest 0 (or (search " (" rest :from-end t) (length rest)))))
+                 (when (and (plusp (length path))
+                            (eql #\/ (char path 0))
+                            (notany (lambda (prefix) (uiop:string-prefix-p prefix path)) prefixes))
+                   (pushnew path found :test #'string=)))))
+    (nreverse found)))
+
+(defun runtime-libraries-outside-the-os (&optional (runtime sb-ext:*runtime-pathname*))
+  "The libraries RUNTIME, by default this SBCL's runtime, links that are not the operating
+system's own, by absolute path, read with `otool -L' on macOS and `ldd' on Linux. NIL on other
+operating systems, and when the tool cannot be run."
+  (let ((os (cond ((uiop:os-macosx-p) :macos) ((uiop:os-unix-p) :linux))))
+    (when os
+      (let ((text (handler-case
+                      (uiop:run-program (if (eq os :macos)
+                                            (list "otool" "-L" (namestring runtime))
+                                            (list "ldd" (namestring runtime)))
+                                        :output :string :error-output nil)
+                    (error () nil))))
+        (and text (%libraries-outside-the-os os text))))))
+
+(defun warn-about-runtime-libraries (&key (label "dump") (stream *error-output*)
+                                          (libraries (runtime-libraries-outside-the-os)))
+  "Write a warning to STREAM, prefixed with LABEL, naming each of LIBRARIES: by default, the
+libraries this SBCL's runtime links from outside the operating system. A binary dumped from this
+SBCL starts only where each of them exists at the same path. Returns LIBRARIES."
+  (when libraries
+    (format stream "~&~A: WARNING: this SBCL's runtime links ~D librar~:@P from outside the operating system:~%~{    ~A~%~}~A: a binary dumped from it starts only on a machine that has ~:[that file~;those files~] at the same path. Use an SBCL that links none (scripts/build-sbcl.sh builds one), or ship ~:[it~;them~] with the binary.~%"
+            label (length libraries) libraries label (rest libraries) (rest libraries))
+    (finish-output stream))
+  libraries)

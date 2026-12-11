@@ -96,7 +96,7 @@
   ;; praxeon and mnemosyne are named directly by the suite (praxeon/memory, praxeon/llm,
   ;; mnemosyne/conn, ...), so they are declared here rather than reached through
   ;; praxeon/memory-db (#166).
-  :depends-on ("praxeon/memory-db" "praxeon" "mnemosyne" "fiveam")
+  :depends-on ("praxeon/memory-db" "praxeon" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")
   :components ((:module "tests"
                 :components ((:file "memory-db-tests"))))
   :perform (test-op (o c) (symbol-call :praxeon/memory-db/tests '#:run-tests)))
@@ -114,7 +114,7 @@
 
 (defsystem "praxeon/results-db/tests"
   :description "praxeon/results-db on SQLite, and on Postgres when MNEMOSYNE_TEST_PG_URL is set (#319)."
-  :depends-on ("praxeon/results-db" "praxeon" "mnemosyne" "fiveam")
+  :depends-on ("praxeon/results-db" "praxeon" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")
   :components ((:module "tests" :components ((:file "results-db-tests"))))
   :perform (test-op (o c) (symbol-call :praxeon/results-db/tests '#:run-tests)))
 
@@ -176,7 +176,7 @@
 
 (defsystem "praxeon/retrieval/tests"
   :description "praxeon/retrieval against a real Postgres with pgvector, and against SQLite (#138, #369)."
-  :depends-on ("praxeon/retrieval" "praxeon" "mnemosyne" "bordeaux-threads" "aion/test-threads"
+  :depends-on ("praxeon/retrieval" "praxeon" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "bordeaux-threads" "aion/test-threads"
                "aion/log"                     ; a test reads the strategy-change log line (#316)
                "fiveam")
   :components ((:module "tests"
@@ -192,7 +192,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   ;; aion/http-client for the optional --https request (#905); praxeon already loads it.
-  :depends-on ("praxeon" "praxeon/retrieval" "mnemosyne" "aion/http-client")
+  :depends-on ("praxeon" "praxeon/retrieval" "mnemosyne" "mnemosyne/sqlite" "aion/http-client")
   :components ((:module "examples/sqlite-probe"
                 :components ((:file "app")))))
 
@@ -386,7 +386,7 @@
                "hyperion" "hyperion/desktop-ui"     ; the server and the window desktop
                "hyperion/desktop"                   ; run-app, for the native window
                "cons/coalton-repl"                  ; the Coalton REPL engine
-               "mnemosyne"                          ; the chart's SQLite query
+               "mnemosyne" "mnemosyne/sqlite"                          ; the chart's SQLite query
                "praxeon/examples/ouranos-ide/runtime" ; the editor's Coalton runtime client
                "hyperion/server-uv"                 ; the HTTP server START uses
                "aion/fs"                            ; LINK-P, for a project's paths on Windows (#1228)
@@ -410,7 +410,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon/examples/ouranos-ide" "praxeon" "hyperion" "hyperion/desktop-ui"
-               "hyperion/test-ports" "cons/coalton-repl" "mnemosyne" "dexador" "quri" "fiveam"
+               "hyperion/test-ports" "cons/coalton-repl" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "dexador" "quri" "fiveam"
                "praxeon/examples/ouranos-ide/runtime" ; the editor tests stop its runtime
                "ironclad"                     ; the SHA-256 of the committed editor bundle
                "hyperion/assets"              ; the browser test's page loads the vendored htmx
@@ -512,6 +512,9 @@
                              ;; #1373: openai-compatible's :reasoning-effort, after stream-tests,
                              ;; whose stub server and replies it uses
                              (:file "reasoning-effort-tests")
+                             ;; #1434: max_completion_tokens for OpenAI's API, after
+                             ;; stream-tests, whose stub server and replies it uses
+                             (:file "token-limit-field-tests")
                              ;; #1370: structured output on Anthropic models that refuse a
                              ;; forced tool choice, after stream-tests, whose stub server it uses
                              (:file "anthropic-structured-tests")
