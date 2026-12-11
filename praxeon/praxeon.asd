@@ -512,6 +512,9 @@
                              ;; #1373: openai-compatible's :reasoning-effort, after stream-tests,
                              ;; whose stub server and replies it uses
                              (:file "reasoning-effort-tests")
+                             ;; #1434: max_completion_tokens for OpenAI's API, after
+                             ;; stream-tests, whose stub server and replies it uses
+                             (:file "token-limit-field-tests")
                              ;; #1370: structured output on Anthropic models that refuse a
                              ;; forced tool choice, after stream-tests, whose stub server it uses
                              (:file "anthropic-structured-tests")

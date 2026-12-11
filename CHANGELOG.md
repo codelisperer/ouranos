@@ -40,6 +40,23 @@ its tag.
     dependencies, and `--db postgres` puts `"mnemosyne/postgres"`. A project made before this
     change adds the line itself.
 
+- **`openai-compatible` sends its output-token limit as `max_completion_tokens` to OpenAI's own
+  API, and as `max_tokens` to every other server** (#1434). OpenAI's GPT-5 and o-series models
+  refused `max_tokens` on Chat Completions with HTTP 400 `unsupported_parameter`, so every
+  completion through `openai-compatible` failed for them. `llm:openai-request-body`, and the
+  streamed request, which sends the same body, now pick the field by the host of the provider's
+  base URL: `api.openai.com` (the list is `+max-completion-tokens-hosts+`) gets
+  `max_completion_tokens` for every model, since OpenAI's reference deprecates `max_tokens` there,
+  and Ollama, OpenRouter, Meta and any other server keep `max_tokens` as before. The `"openai"`
+  backend's default base URL is a local server, so the backend name does not decide it.
+  - `"max_completion_tokens"` is now in `+openai-built-fields+`, so `:extra-body` and
+    `PRAXEON_<IMPL>_EXTRA_BODY` cannot set it and signal `invalid-extra-body` if they try. An app
+    that added it as an extra field to reach OpenAI drops that field.
+  - A `:temperature` is still sent as given, to every model. Some of OpenAI's reasoning models
+    refuse a temperature other than the default; the service's HTTP 400 names the parameter, and
+    an app that sets one for such a model stops setting it.
+  - `openai-responses` is unchanged: it already sends `max_output_tokens`.
+
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
