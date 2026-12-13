@@ -277,7 +277,11 @@ give it REASON as its finish reason."
   (let* ((top (first (thread-state-stack state)))
          (parent (and top (eq (frame-role top) :tool) top)))
     (unless parent
-      (%close-all tracer state :incomplete))
+      (%close-all tracer state :incomplete)
+      ;; The frames just closed ended on their own trace's clock. The stack is empty now, so
+      ;; this reads the wall clock again, and the new trace starts from a reading of its own
+      ;; (#1437).
+      (setf now (%now-ns state)))
     (let* ((agent (evt:event-get event :agent))
            (frame (%open state :turn (format nil "invoke_agent~@[ ~A~]" agent) :internal parent
                          now))

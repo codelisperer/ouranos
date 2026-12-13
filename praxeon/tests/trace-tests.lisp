@@ -238,6 +238,32 @@ a clock read at every event the span would end 5 s before it started."
           (is (<= t0 (trace:span-start first-turn))
               "the first trace kept its own reading: ~S" (trace:span-start first-turn)))))))
 
+(test a-turn-that-replaces-an-unfinished-one-takes-a-new-wall-clock-reading
+  "A :TURN-STARTED that arrives while an earlier turn is still open closes that turn as
+incomplete and starts a new trace. The new trace reads the wall clock again rather than keeping
+the old trace's reading, so a clock adjustment between them moves the new trace's times (#1437)."
+  (let* ((exporter (trace:make-memory-exporter))
+         (observe (trace:tracer-observer (trace:make-tracer :exporter exporter)))
+         (t0 1700000000000000000))
+    (%with-wall-clock (wall t0)
+      ;; The first turn is waiting on its model call. With a tool call open on top instead, the
+      ;; new turn would be a sub-agent's, a child of that call.
+      (funcall observe (list :type :turn-started :agent "first"))
+      (funcall observe (list :type :deliberating :step 1))
+      (setf wall (- t0 5000000000))
+      (funcall observe (list :type :turn-started :agent "second"))
+      (funcall observe (list :type :answer :text "done")))
+    (let* ((roots (remove-if-not (lambda (s) (null (trace:span-parent-id s)))
+                                 (trace:exported-spans exporter)))
+           (first-turn (find "invoke_agent first" roots :key #'trace:span-name :test #'equal))
+           (second-turn (find "invoke_agent second" roots :key #'trace:span-name :test #'equal)))
+      (is-true (and first-turn second-turn) "both turns were exported: ~S" roots)
+      (when (and first-turn second-turn)
+        (is (<= t0 (trace:span-start first-turn) (+ t0 1000000000))
+            "the first trace kept its own reading: ~S" (trace:span-start first-turn))
+        (is (<= (- t0 5000000000) (trace:span-start second-turn) (- t0 4000000000))
+            "the second trace starts from the moved wall clock: ~S" (trace:span-start second-turn))))))
+
 (test a-sub-agent-s-turn-is-a-child-of-the-tool-call-that-delegated-to-it
   (let* ((sub (actor:make-agent
                :name "mathematician"
