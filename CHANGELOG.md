@@ -2012,6 +2012,19 @@ its tag.
 
 ### Fixed
 
+- **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
+  longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
+  wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from
+  readings on either side of a clock step or slew. It now reads the wall clock once, when a
+  trace starts on a thread, and every timestamp in that trace is that reading plus the time
+  elapsed on `get-internal-real-time`. `span-start` and `span-end` are still Unix nanoseconds
+  and still line up with real time for a collector, to within whatever the clock was adjusted
+  by during the trace. `span-duration-ns` is now monotonic time. On one WSL2 host the wall clock
+  lost up to 5.3 ms against the monotonic clock in a 24 ms window, and a tool span came out
+  shorter than the `praxeon.tool.duration_ms` measured inside it; the trace suite's check that
+  `duration_ms` is no longer than its span failed in 21 of 300 runs there before this change and
+  in none of 300 after it. An app needs no change.
+
 - **A `--carry` or `--carry-license` path in a folder whose name has brackets is now carried,
   and so is a library whose own file name has them** (#1145). `carry-declared-libraries` in
   `scripts/carry-natives.lisp` gave each path from the command line to `probe-file`, which reads
@@ -2354,6 +2367,12 @@ its tag.
   on macOS the kernel logs the processes it kills for memory or for an invalid code signature. An
   app that matched the old message should match "was killed by signal" or "exited", which are
   unchanged, rather than "The browser was" or "The browser exited".
+- **`hyperion/router:router` leaves out a NIL entry, so a route that exists only sometimes is
+  written in its place in the table** (#101). `(router (route :get "/" #'home) (when dev (route
+  :get "/api/dev-error" #'dev-error)) (route :get "/x/:id" #'x))` no longer needs
+  `(apply #'router ...)` with the conditional routes gathered into a list at the end. The other
+  entries keep their order, so first match still wins. An entry that is neither NIL, a route nor
+  a mount still signals `route-error`.
 - **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
   `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
   `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every
