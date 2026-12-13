@@ -705,6 +705,17 @@ jobs:
           "${wrap[@]}" sbcl --dynamic-space-size 4096 --script scripts/verify-tree.lisp \
             2>&1 | tee verify.log
 
+      # #1305: on this runner a browser a test launched has been killed by signal 9 before it was
+      # ready, with nothing on its standard error, and a rerun passed. Only the kernel knows who
+      # sent the signal. When the gate's log reports a browser that ended that way, this prints
+      # the kernel's lines about killing processes since the job started, and the lines naming
+      # that browser's process id. It always succeeds; the gate step decides the job.
+      - name: What the system logged about a browser that ended early (macOS)
+        id: what-the-system-logged-about-a-browser-that-ended-early-macos
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/ci-browser-kill-log.sh verify.log
+
       # The worked example's report.txt, report.json and screenshots, laid out as
       # <case>/<row>/NN-name-viewport-scheme.png. Uploaded when the gate fails too, since that is
       # when the screenshots are most useful. A leg where the example did not run uploads nothing.
