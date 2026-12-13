@@ -35,8 +35,11 @@
 #include <bcrypt.h>    // BCryptGenRandom, for the dialog binding's token (#986)
 #include <shobjidl.h>  // IFileOpenDialog, IFileSaveDialog (#986)
 #elif defined(__APPLE__)
+#include <dispatch/dispatch.h>  // dispatch_after_f, for HYPERION_VIEW_FAKE_DIALOG (#1423)
 #include <dlfcn.h>
 #include <objc/objc-runtime.h>
+#include <sys/stat.h>  // lstat, for the folder a dialog opens in (#1423)
+#include <unistd.h>    // readlink
 #else
 #include <gtk/gtk.h>
 // Window placement on Linux goes through GTK 3, which WebKitGTK 4.x uses (#485). A GTK 4 build
@@ -1388,18 +1391,18 @@ static int exercise_placement(webview_t w, const char *path) {
 // way can be lost and leave "busy" set for good.
 //
 // HYPERION_VIEW_FAKE_DIALOG=1 is for the CI-only window tests. It skips the user-action check and
-// answers {"path":"fake-path"} three seconds after a call, from a window timer, without showing a
-// dialog, so a test can see "busy" and where the answer goes. It is honoured only when
+// answers {"path":"fake-path"} three seconds after a call, from a window timer on Windows and the
+// main queue on macOS, without showing a dialog, so a test can see "busy" and where the answer goes. It is honoured only when
 // GITHUB_ACTIONS is set too, and says so on stderr.
 //
-// Only Windows shows a dialog in this step. macOS and Linux answer {"error": "unavailable"} after
-// the same checks, and their dialogs follow in their own lanes' changes.
+// Windows and macOS show a dialog (macOS since #1423). Linux answers {"error": "unavailable"} after
+// the same checks, and its dialog follows in its own lane's change.
 
 static std::string g_dialog_token;
 static std::string g_app_origin;
 static bool g_fake_dialog = false;
-#if defined(_WIN32)
-static bool g_dialog_busy = false;  // only Windows shows a dialog in this change
+#if defined(_WIN32) || defined(__APPLE__)
+static bool g_dialog_busy = false;  // the OSes that show a dialog
 #endif
 
 // The origin of URL, as location.origin writes it: the scheme, "://", and the host with its port,
@@ -1643,6 +1646,267 @@ static LRESULT CALLBACK dialog_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 }
 #endif
 
+#if defined(__APPLE__)
+// --- the dialogs on macOS (#1423) -----------------------------------------------------------
+//
+// NSOpenPanel for open, open-many and folder, and NSSavePanel for save, each shown as a sheet on
+// this window with beginSheetModalForWindow:completionHandler:. webview.h calls the binding on the
+// main thread, from WKScriptMessageHandler, and AppKit calls the completion handler on the main
+// thread too, so the answer is sent from there with DIALOG_REPLY, like every other answer.
+//
+// What a request's fields do here:
+// - title: the panel's message, the line of text at its top. A sheet has no title bar, so
+//   setTitle: alone would show nothing.
+// - folder: the directory it opens in, once RESOLVE-DIALOG-FOLDER has followed its links; when
+//   the folder cannot be resolved or is refused there, the panel opens where it last was.
+// - name: the save panel's file name.
+// - filters: macOS has no list of filters to choose from in these panels. An open panel accepts
+//   the files any filter accepts, and any file at all when a filter is "*". For a save panel the
+//   first filter's first extension counts. When it is the usual extension of its type ("html" for
+//   web pages), the panel adds it to a name typed without one, as Windows does, and still lets the
+//   user type another (setAllowsOtherFileTypes:). A panel restricted to a type adds that type's
+//   usual extension, so for any other spelling ("htm") the panel is not restricted, and
+//   hyperion-view adds the extension to the request's name when that has none
+//   (SAVE-EXTENSION-IS-THE-TYPES).
+
+static id ns_class(const char *name) { return reinterpret_cast<id>(objc_getClass(name)); }
+
+static id ns_send(id target, const char *selector) {
+  return reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(target, sel_registerName(selector));
+}
+
+static void ns_send_bool(id target, const char *selector, bool value) {
+  reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(target, sel_registerName(selector),
+                                                         value ? YES : NO);
+}
+
+static void ns_send_id(id target, const char *selector, id value) {
+  reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(target, sel_registerName(selector), value);
+}
+
+// The file-system path of the NSURL URL, or "" when it has none.
+static std::string ns_url_path(id url) {
+  if (url == nullptr) return "";
+  id path = ns_send(url, "path");
+  if (path == nullptr) return "";
+  const char *utf8 = reinterpret_cast<const char *(*)(id, SEL)>(objc_msgSend)(
+      path, sel_registerName("UTF8String"));
+  return utf8 != nullptr ? std::string(utf8) : std::string();
+}
+
+// The directory FOLDER names, with every symbolic link in it followed, or "" when it is refused,
+// does not exist, is not a directory, or has more than 32 links in it. Each step is checked with
+// DIALOG_FOLDER_OK before it is looked up, so a link to /net/host is refused without /net/host
+// being looked up, which is what would mount it. "." and ".." in a link's target are applied as
+// written, as the kernel applies them.
+static std::string resolve_dialog_folder(const std::string &folder) {
+  if (!dialog_folder_ok(folder)) return "";
+  std::vector<std::string> pending;  // the components still to walk, the next one last
+  auto push_path = [&pending](const std::string &path) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= path.size()) {
+      size_t end = path.find('/', start);
+      if (end == std::string::npos) end = path.size();
+      parts.push_back(path.substr(start, end - start));
+      start = end + 1;
+    }
+    for (size_t i = parts.size(); i > 0; i--) pending.push_back(parts[i - 1]);
+  };
+  push_path(folder);
+  std::string done;  // the resolved path so far, "" for "/"
+  int links = 0;
+  while (!pending.empty()) {
+    std::string part = pending.back();
+    pending.pop_back();
+    if (part.empty() || part == ".") continue;
+    if (part == "..") {
+      size_t slash = done.rfind('/');
+      done = slash == std::string::npos ? "" : done.substr(0, slash);
+      continue;
+    }
+    std::string next = done + "/" + part;
+    if (!dialog_folder_ok(next)) return "";
+    struct stat st;
+    if (lstat(next.c_str(), &st) != 0) return "";
+    if (S_ISLNK(st.st_mode)) {
+      if (++links > 32) return "";
+      char target[PATH_MAX];
+      ssize_t n = readlink(next.c_str(), target, sizeof target - 1);
+      if (n <= 0) return "";
+      target[n] = '\0';
+      if (target[0] == '/') done = "";
+      push_path(target);
+      continue;
+    }
+    if (!S_ISDIR(st.st_mode)) return "";
+    done = next;
+  }
+  return done.empty() ? "/" : done;
+}
+
+// The extension of PATTERN, "*.EXT", or "" for "*".
+static std::string pattern_extension(const std::string &pattern) {
+  return pattern.size() > 2 ? pattern.substr(2) : "";
+}
+
+static bool ascii_iequal(const std::string &a, const std::string &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+    if (x != y) return false;
+  }
+  return true;
+}
+
+// The UTType for the file extension EXT, or nullptr before macOS 11, where UTType does not exist.
+static id dialog_content_type(const std::string &ext) {
+  id ut_type = ns_class("UTType");  // UniformTypeIdentifiers, which AppKit loads, macOS 11 on
+  if (ut_type == nullptr) return nullptr;
+  return reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
+      ut_type, sel_registerName("typeWithFilenameExtension:"), ns_string(ext.c_str()));
+}
+
+// Whether a save panel restricted to EXT's type adds EXT itself, spelled as EXT is: true when EXT
+// is the type's preferred extension. A save panel adds the preferred one, so "htm" would become
+// "html".
+static bool save_extension_is_the_types(const std::string &ext) {
+  id type = dialog_content_type(ext);
+  if (type == nullptr) return false;
+  std::string preferred;
+  id pref = ns_send(type, "preferredFilenameExtension");
+  if (pref != nullptr) {
+    const char *utf8 = reinterpret_cast<const char *(*)(id, SEL)>(objc_msgSend)(
+        pref, sel_registerName("UTF8String"));
+    if (utf8 != nullptr) preferred = utf8;
+  }
+  return ascii_iequal(preferred, ext);
+}
+
+// Restrict PANEL to the files R's filters accept (see the notes above).
+static void set_dialog_filters(id panel, const dialog_request &r, bool save) {
+  bool have_types = ns_class("UTType") != nullptr;
+  id types = ns_send(ns_class("NSMutableArray"), "array");
+  if (save) {
+    std::string ext;
+    if (!r.filters.empty() && !r.filters[0].patterns.empty())
+      ext = pattern_extension(r.filters[0].patterns[0]);
+    if (ext.empty()) return;
+    if (!have_types) {
+      ns_send_id(types, "addObject:", ns_string(ext.c_str()));
+      ns_send_id(panel, "setAllowedFileTypes:", types);
+    } else if (save_extension_is_the_types(ext)) {
+      ns_send_id(types, "addObject:", dialog_content_type(ext));
+      ns_send_id(panel, "setAllowedContentTypes:", types);
+    } else {
+      if (!r.name.empty() && r.name.find('.') == std::string::npos)
+        ns_send_id(panel, "setNameFieldStringValue:", ns_string((r.name + "." + ext).c_str()));
+      return;
+    }
+    ns_send_bool(panel, "setAllowsOtherFileTypes:", true);
+    return;
+  }
+  for (const dialog_filter &f : r.filters) {
+    for (const std::string &pattern : f.patterns) {
+      std::string ext = pattern_extension(pattern);
+      if (ext.empty()) return;  // "*": any file
+      id item = have_types ? dialog_content_type(ext) : ns_string(ext.c_str());
+      if (item != nullptr) ns_send_id(types, "addObject:", item);
+    }
+  }
+  unsigned long count = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(
+      types, sel_registerName("count"));
+  if (count == 0) return;
+  ns_send_id(panel, have_types ? "setAllowedContentTypes:" : "setAllowedFileTypes:", types);
+}
+
+static webview_t g_dialog_view = nullptr;
+
+static void finish_dialog(const std::string &id, const std::string &result) {
+  g_dialog_busy = false;
+  dialog_reply(g_dialog_view, id, result);
+}
+
+// HYPERION_VIEW_FAKE_DIALOG's answer, three seconds after the call, from the main queue.
+static void fake_dialog_answer(void *context) {
+  std::string *id = static_cast<std::string *>(context);
+  finish_dialog(*id, "{\"path\":\"fake-path\"}");
+  delete id;
+}
+
+// Show the panel R asks for as a sheet on this view's window. The answer is sent when the user
+// closes it.
+static void show_file_dialog(const dialog_request &r) {
+  if (g_fake_dialog) {
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * static_cast<int64_t>(NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), new std::string(r.id), fake_dialog_answer);
+    return;
+  }
+  id window = static_cast<id>(webview_get_window(g_dialog_view));
+  bool save = r.kind == "save";
+  id panel = ns_send(ns_class(save ? "NSSavePanel" : "NSOpenPanel"), save ? "savePanel" : "openPanel");
+  if (window == nullptr || panel == nullptr) {
+    finish_dialog(r.id, "{\"error\":\"failed\"}");
+    return;
+  }
+  ns_send(panel, "retain");  // released by the completion handler
+  ns_send_bool(panel, "setCanCreateDirectories:", true);
+  if (!save) {
+    bool folder = r.kind == "folder";
+    ns_send_bool(panel, "setCanChooseFiles:", !folder);
+    ns_send_bool(panel, "setCanChooseDirectories:", folder);
+    ns_send_bool(panel, "setAllowsMultipleSelection:", r.kind == "open-many");
+    ns_send_bool(panel, "setResolvesAliases:", true);
+  }
+  if (!r.title.empty()) {
+    ns_send_id(panel, "setMessage:", ns_string(r.title.c_str()));
+    ns_send_id(panel, "setTitle:", ns_string(r.title.c_str()));
+  }
+  if (!r.folder.empty()) {
+    std::string resolved = resolve_dialog_folder(r.folder);
+    if (!resolved.empty()) {
+      id url = reinterpret_cast<id (*)(id, SEL, id, BOOL)>(objc_msgSend)(
+          ns_class("NSURL"), sel_registerName("fileURLWithPath:isDirectory:"),
+          ns_string(resolved.c_str()), YES);
+      ns_send_id(panel, "setDirectoryURL:", url);
+    }
+  }
+  if (save && !r.name.empty()) ns_send_id(panel, "setNameFieldStringValue:", ns_string(r.name.c_str()));
+  if (r.kind != "folder") set_dialog_filters(panel, r, save);
+  std::string call_id = r.id;
+  bool many = r.kind == "open-many";
+  void (^handler)(long) = ^(long response) {
+    std::string result;
+    if (response != 1) {  // NSModalResponseOK
+      result = "{\"cancelled\":true}";
+    } else if (many) {
+      id urls = ns_send(panel, "URLs");
+      unsigned long count = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(
+          urls, sel_registerName("count"));
+      result = "{\"paths\":[";
+      bool first = true;
+      for (unsigned long i = 0; i < count; i++) {
+        std::string path = ns_url_path(reinterpret_cast<id (*)(id, SEL, unsigned long)>(objc_msgSend)(
+            urls, sel_registerName("objectAtIndex:"), i));
+        if (path.empty()) continue;
+        result += (first ? "" : ",") + dialog_json_quote(path);
+        first = false;
+      }
+      result += "]}";
+    } else {
+      std::string path = ns_url_path(ns_send(panel, "URL"));
+      result = path.empty() ? "{\"error\":\"failed\"}" : "{\"path\":" + dialog_json_quote(path) + "}";
+    }
+    finish_dialog(call_id, result);
+    ns_send(panel, "release");
+  };
+  reinterpret_cast<void (*)(id, SEL, id, void (^)(long))>(objc_msgSend)(
+      panel, sel_registerName("beginSheetModalForWindow:completionHandler:"), window, handler);
+}
+#endif
+
 // The native end of the binding. Every call is checked first, on every OS: the token, then the
 // call's id and the request (PARSE-DIALOG-REQUEST). A call that fails the token or the id gets no
 // answer, since there is no id to send one to.
@@ -1669,6 +1933,13 @@ static void dialog_binding(const char *seq, const char *req, void *arg) {
     g_dialog_busy = false;
     dialog_reply(w, request.id, "{\"error\":\"failed\"}");
   }
+#elif defined(__APPLE__)
+  if (g_dialog_busy) {
+    dialog_reply(w, request.id, "{\"error\":\"busy\"}");
+    return;
+  }
+  g_dialog_busy = true;
+  show_file_dialog(request);
 #else
   dialog_reply(w, request.id, "{\"error\":\"unavailable\"}");
 #endif
@@ -1704,6 +1975,8 @@ static void install_dialogs(webview_t w) {
   HWND hwnd = static_cast<HWND>(webview_get_window(w));
   g_dialog_previous_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
       hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(dialog_window_proc)));
+#elif defined(__APPLE__)
+  g_dialog_view = w;
 #endif
   webview_bind(w, "__hyperion_dialog_raw", dialog_binding, w);
   webview_init(w, dialog_guard_script().c_str());
@@ -1763,13 +2036,19 @@ static void print_usage(std::FILE *out) {
                "  --dialogs\n"
                "           give the page at URL's origin window.hyperionDialog, which shows a\n"
                "           native open, save-as or folder dialog owned by this window (#986).\n"
-               "           Windows only so far; elsewhere it answers {\"error\":\"unavailable\"}\n"
+               "           Windows and macOS; on Linux it answers {\"error\":\"unavailable\"}\n"
                "  --exit-after SECONDS\n"
                "           close the window after SECONDS, for tests\n"
                "\n"
                "  --dialog-request TOKEN PARAMS\n"
                "           print what a dialog call's PARAMS parse to, or why it is refused, with\n"
                "           no window\n"
+               "  --dialog-folder FOLDER\n"
+               "           macOS: print the directory a dialog asked to open in FOLDER opens in,\n"
+               "           with its links followed, or refuse, with no window\n"
+               "  --dialog-save-extension EXT\n"
+               "           macOS: print panel when a save panel adds the extension EXT itself, or\n"
+               "           name when hyperion-view adds it to the request's name, with no window\n"
                "  --dialog-origin URL\n"
                "           print the origin --dialogs offers the dialog to, with no window\n"
                "\n"
@@ -2100,6 +2379,40 @@ int main(int argc, char **argv) {
       }
       std::printf("\n");
       return 0;
+    } else if (std::strcmp(argv[i], "--dialog-folder") == 0) {
+      // The directory a dialog asked to open in FOLDER would open in, with no window (#1423).
+      if (i != 1 || argc != 3) {
+        std::fprintf(stderr, "hyperion-view: --dialog-folder takes FOLDER and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+#if defined(__APPLE__)
+      std::string resolved = resolve_dialog_folder(argv[2]);
+      if (resolved.empty()) {
+        std::printf("refuse\n");
+      } else {
+        std::printf("ok %s\n", resolved.c_str());
+      }
+      return 0;
+#else
+      std::fprintf(stderr, "hyperion-view: --dialog-folder is for macOS only\n");
+      return 2;
+#endif
+    } else if (std::strcmp(argv[i], "--dialog-save-extension") == 0) {
+      // Who adds a save filter's extension EXT to a bare name, with no window (#1423).
+      if (i != 1 || argc != 3) {
+        std::fprintf(stderr,
+                     "hyperion-view: --dialog-save-extension takes EXT and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+#if defined(__APPLE__)
+      std::printf("%s\n", save_extension_is_the_types(argv[2]) ? "panel" : "name");
+      return 0;
+#else
+      std::fprintf(stderr, "hyperion-view: --dialog-save-extension is for macOS only\n");
+      return 2;
+#endif
     } else if (std::strcmp(argv[i], "--dialog-origin") == 0) {
       // The origin the binding is offered to for URL, with no window (#986).
       if (i != 1 || argc != 3) {

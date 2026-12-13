@@ -508,12 +508,16 @@ function pressed(name) {
   var b = document.querySelectorAll('[data-hy-setting=' + name + '][aria-pressed=true]');
   return b.length === 1 ? b[0].value : b.length; }
 function button(name, value) { return document.querySelector('[name=' + name + '][value=' + value + ']'); }
+// The cookie is HttpOnly (#1116), so the page asks the server what the cookie it received says,
+// and records whether a script can see the cookie at all.
+function stored() { var x = new XMLHttpRequest(); x.open('GET', '/stored', false); x.send();
+  return x.responseText + (document.cookie.indexOf('appearance') >= 0 ? ',script-sees-it' : ''); }
 var steps = [
   function () { log('start-theme', root('theme')); log('start-contrast', root('contrast'));
     log('start-pressed', pressed('theme') + ',' + pressed('contrast') + ',' + pressed('look'));
     button('theme', 'dark').click(); },
   function () { log('dark-theme', root('theme')); log('dark-pressed', pressed('theme'));
-    log('dark-contrast', root('contrast')); log('dark-cookie', document.cookie);
+    log('dark-contrast', root('contrast')); log('dark-cookie', stored());
     button('theme', 'system').click(); },
   function () { log('system-theme', root('theme')); log('system-pressed', pressed('theme'));
     button('look', 'gradient').click(); },
@@ -528,7 +532,7 @@ var steps = [
       .then(function () {
         return fetch('/appearance', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
                                      body: 'contrast=normal', redirect: 'manual'}); })
-      .then(function (res) { log('plain-post', res.type); log('final-cookie', document.cookie);
+      .then(function (res) { log('plain-post', res.type); log('final-cookie', stored());
         // Two more presses while the first is in flight, made from htmx:beforeSend, which
         // fires after htmx has sent nothing yet and has disabled the buttons. Timers cannot be
         // used: headless Chrome's virtual time stands still while a request is outstanding, so
@@ -548,7 +552,7 @@ var steps = [
         setTimeout(function () {
           log('rapid', root('theme') + ',' + root('contrast') + ',' + root('look'));
           log('rapid-pressed', pressed('theme') + ',' + pressed('contrast') + ',' + pressed('look'));
-          log('rapid-cookie', document.cookie);
+          log('rapid-cookie', stored());
           log('rapid-enabled', !button('contrast', 'high').matches(':disabled'));
           log('rapid-focus', document.activeElement === button('theme', 'dark')); log('done', 'yes'); }, 1500); })
       .catch(function (e) { log('error-fetch', String(e).replace(/ /g, '_')); }); }
@@ -565,6 +569,15 @@ document.addEventListener('DOMContentLoaded', function () { setTimeout(next, 100
   "The steps the appearance page runs, logged as key=value and read back by %KIT-RESULTS.")
 
 (defparameter *appearance-store* (hyperion/appearance:make-cookie-appearance-store))
+
+(defun %stored-appearance-route ()
+  "GET /stored answers with the appearance cookie the request carried, as the store writes it.
+The pages' scripts cannot read the cookie, which is HttpOnly (#1116), so they ask this."
+  (router:route :get "/stored"
+                (lambda (env)
+                  (list 200 '(:content-type "text/plain")
+                        (list (hyperion/appearance:appearance-cookie-value
+                               (hyperion/appearance:read-appearance *appearance-store* env)))))))
 
 (defun %appearance-page (appearance)
   (spinneret:with-html-string
@@ -586,6 +599,7 @@ hyperion/kit/appearance describes: 400 for a refused form, 204 with the trigger 
     (router:to-app
      (router:router
       (assets:mount)
+      (%stored-appearance-route)
       (router:route :get "/appearance"
                     (lambda (env)
                       (%html (%appearance-page
@@ -638,7 +652,7 @@ review)."
                    (is (equal "dark" (saw "dark-theme")) "the event did not set data-theme")
                    (is (equal "dark" (saw "dark-pressed")) "aria-pressed did not move to Dark")
                    (is (equal "none" (saw "dark-contrast")) "contrast changed with the theme")
-                   (is (equal "appearance=dark.system.system" (saw "dark-cookie"))
+                   (is (equal "dark.system.system" (saw "dark-cookie"))
                        "the choice was not stored: ~S" (saw "dark-cookie"))
                    (is (equal "none" (saw "system-theme")) "System did not remove data-theme")
                    (is (equal "system" (saw "system-pressed")))
@@ -650,7 +664,7 @@ review)."
                    (is (equal "true" (saw "forged-trigger")) "a refused form sent the event")
                    (is (equal "opaqueredirect" (saw "plain-post"))
                        "a post without htmx was not redirected: ~S" (saw "plain-post"))
-                   (is (equal "appearance=system.normal.gradient" (saw "final-cookie"))
+                   (is (equal "system.normal.gradient" (saw "final-cookie"))
                        "the redirect did not store the choice: ~S" (saw "final-cookie"))
                    (is (equal "true" (saw "rapid-disabled"))
                        "the buttons were not disabled while the first press was in flight")
@@ -658,7 +672,7 @@ review)."
                        "a press made during a request had an effect: ~S" (saw "rapid"))
                    (is (equal "dark,normal,gradient" (saw "rapid-pressed"))
                        "the pressed buttons do not show the settings: ~S" (saw "rapid-pressed"))
-                   (is (equal "appearance=dark.normal.gradient" (saw "rapid-cookie"))
+                   (is (equal "dark.normal.gradient" (saw "rapid-cookie"))
                        "the page and the stored choice disagree: ~S" (saw "rapid-cookie"))
                    (is (equal "true" (saw "rapid-enabled")) "the buttons stayed disabled")
                    (is (equal "false" (saw "rapid-focus-during"))
@@ -687,6 +701,10 @@ function button(picker, name, value) {
 function pressed(picker, name) {
   var b = document.querySelectorAll('#' + picker + ' [data-hy-setting=' + name + '][aria-pressed=true]');
   return b.length === 1 ? b[0].value : b.length; }
+// The cookie is HttpOnly (#1116), so the page asks the server what the cookie it received says,
+// and records whether a script can see the cookie at all.
+function stored() { var x = new XMLHttpRequest(); x.open('GET', '/stored', false); x.send();
+  return x.responseText + (document.cookie.indexOf('appearance') >= 0 ? ',script-sees-it' : ''); }
 document.addEventListener('DOMContentLoaded', function () { setTimeout(function () {
   try {
     // From htmx:beforeSend, as in the test above: headless Chrome's timers stand still while
@@ -703,7 +721,7 @@ document.addEventListener('DOMContentLoaded', function () { setTimeout(function 
     button('picker-one', 'theme', 'dark').click();
     setTimeout(function () {
       log('settings', root('theme') + ',' + root('contrast'));
-      log('cookie', document.cookie);
+      log('cookie', stored());
       log('other-pressed', pressed('picker-two', 'theme') + ',' + pressed('picker-two', 'contrast'));
       log('focus', document.activeElement.id || document.activeElement.tagName);
       // Focus on a button of picker two while picker one is pressed without taking focus, as
@@ -740,6 +758,7 @@ appearance page's handler does otherwise."
   (router:to-app
    (router:router
     (assets:mount)
+    (%stored-appearance-route)
     (router:route :get "/two"
                   (lambda (env)
                     (%html (%two-pickers-page
@@ -784,7 +803,7 @@ the focused element is kept when it is in any picker, not only the one that sent
                        "picker two was not disabled while picker one's request was outstanding")
                    (is (equal "dark,none" (saw "settings"))
                        "the press on picker two had an effect: ~S" (saw "settings"))
-                   (is (equal "appearance=dark.system.system" (saw "cookie"))
+                   (is (equal "dark.system.system" (saw "cookie"))
                        "the stored choice is not picker one's: ~S" (saw "cookie"))
                    (is (equal "dark,system" (saw "other-pressed"))
                        "picker two does not show the stored choice: ~S" (saw "other-pressed"))

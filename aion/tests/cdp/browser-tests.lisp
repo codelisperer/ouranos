@@ -175,7 +175,12 @@ DevToolsActivePort while it ran, and the product the browser reported."
                  (is-true (search "killed by signal 9" (princ-to-string c))
                           "~A: ~A" transport c)
                  (is-true (search "wrote nothing to standard error" (princ-to-string c))
-                          "~A: ~A" transport c))))
+                          "~A: ~A" transport c)
+                 ;; The process id, which the macOS leg looks up in the kernel's log (#1305).
+                 (is-true (and (integerp (cdp:browser-exited-pid c))
+                               (search (format nil "(process ~D)" (cdp:browser-exited-pid c))
+                                       (princ-to-string c)))
+                          "~A: pid ~S in ~A" transport (cdp:browser-exited-pid c) c))))
            (let ((false (uiop:native-namestring (or (probe-file "/usr/bin/false")
                                                     (probe-file "/bin/false")))))
              (dolist (transport '(:pipe :port))

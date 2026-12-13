@@ -72,6 +72,48 @@ its tag.
   `cons init`, or replaces its `uiop:call-image-dump-hook` and `sb-ext:save-lisp-and-die` forms
   with the three forms at the end of the new template.
 
+- **The `cli` template works around clingon's tree walk, which added later sibling commands to
+  every command that has sub-commands** (#1430). The clingon in the pinned Quicklisp dist,
+  `clingon-20260101-git`, validates the command tree by `nconc`ing onto each command's own
+  sub-command list, so after `clingon:run` or `clingon:command-tree`, `app sub --help` lists
+  unrelated top-level commands. A project made with `cons init --template cli` now has, in
+  `src/<name>.lisp`, an `:around` method on `clingon.command:command-sub-commands` that returns
+  `(copy-list (call-next-method))`. An app made from the `cli` template before this change, or any
+  app that uses clingon sub-commands with this dist, adds the same method. clingon fixed this
+  upstream in commit `bdbed39`; the method can go once the Quicklisp pin is 2026-11-29 or later.
+- **hyperion/desktop: native open, save-as and folder dialogs on macOS** (#1423). On macOS,
+  `window.hyperionDialog` now shows `NSOpenPanel` (`open`, `open-many`, `folder`) or `NSSavePanel`
+  (`save`) as a sheet on the app's window, where it used to answer `{error: "unavailable"}`.
+  `hyperion/desktop:dialogs-available-p` is true there while `run-app` shows the window, and
+  `run-app` passes `--dialogs` to hyperion-view on macOS as it does on Windows. Rebuild
+  `hyperion-view` to get this: an older macOS build still answers `unavailable` while
+  `dialogs-available-p` says the page has a dialog. The panel shows `title` as its message line,
+  because a sheet has no title bar. macOS panels have no list of filters to choose from, so an open
+  panel accepts the files any filter accepts, or any file when a filter is `"*"`. A save panel adds
+  the first filter's first extension to a name typed without one when it is its file type's usual
+  extension, such as `html`; for another spelling, such as `htm`, hyperion-view adds it to the
+  request's `name` instead, because a panel restricted to the type would write `.html`. **On macOS,
+  `folder` is now an absolute path, and a drive path such as `C:\Users` is refused**:
+  `dialog-request-json` and `dialog-onclick` signal `dialog-request-refused` with reason `:folder`,
+  as hyperion-view does. A path under `/net` or `/Network` is refused too, because the automounter
+  mounts the server such a path names. So is a path whose first component, or the one after
+  `/System/Volumes/Data`, is not ASCII, because APFS folds some such names onto `net` and `Network`.
+  hyperion-view follows the folder's symbolic links before the panel opens, and leaves the panel
+  where it last was when one leads to a refused path. An app that passes a Windows folder on every
+  OS passes it on Windows only. `hyperion-view --dialog-folder FOLDER` prints where a panel asked to
+  open in FOLDER opens, and `--dialog-save-extension EXT` who adds a save filter's extension.
+  Windows and Linux are unchanged.
+- **The appearance cookie is HttpOnly, and `make-cookie-appearance-store` takes `:secure`**
+  (#1116). The `cookie-appearance-store` from `hyperion/appearance` now writes
+  `appearance=<theme>.<contrast>.<look>; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`, so a
+  page's scripts can no longer read or change it through `document.cookie`. Nothing in hyperion
+  reads it from script: the server reads it with `read-appearance`, and
+  `hyperion/kit/appearance`'s picker learns a change from the `hy-appearance` event in
+  `HX-Trigger`. An app whose own script read the `appearance` cookie must use that event or ask
+  its server instead. `(make-cookie-appearance-store :secure t)` adds `Secure`, so the browser
+  sends the cookie over https only. It is off by default, because a browser does not send a
+  Secure cookie over plain http to any host but localhost, and an app served that way would lose
+  the setting.
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit
@@ -2305,6 +2347,13 @@ its tag.
   compression, before anything is dumped, and `--compress` is refused at the start of the build;
   `ouranos-dump:compression-supported-p` answers the question. `scripts/build-sbcl.sh` builds an
   SBCL that has it.
+- **`aion/cdp:browser-exited` names the browser's process id** (#1305). The new reader
+  `browser-exited-pid` returns it, and the message now reads "The browser (process N) was killed by
+  signal 9 before it was ready." or "The browser (process N) exited with code 1 before it was
+  ready." The id lets the message be matched to an entry about that process in the system's log;
+  on macOS the kernel logs the processes it kills for memory or for an invalid code signature. An
+  app that matched the old message should match "was killed by signal" or "exited", which are
+  unchanged, rather than "The browser was" or "The browser exited".
 - **`aion/fs:reparse-kind` says which kind of link or Windows reparse point a path is: `:symlink`,
   `:junction`, `:cloud`, `:other`, or `nil` for a plain file or directory** (#1164).
   `aion/fs:file-attributes` reports `:reparse-point` and `aion/fs:link-p` is true for every
