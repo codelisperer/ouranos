@@ -162,7 +162,10 @@ attribute, which is the failure ADR-0016 rejected for streams and aion/pool refu
 (defclass pool-dispatcher ()
   ((pool :initarg :pool :reader %dispatcher-pool)
    (streams :initform (list 0) :reader %dispatcher-streams
-            :documentation "In its CAR, how many of POOL's workers open SSE streams hold now."))
+            :documentation "In its CAR, how many of POOL's workers open SSE streams hold now.")
+   (lock :initform (sb-thread:make-mutex :name "pool-dispatcher") :reader %dispatcher-lock
+         :documentation "Held while a request is checked and queued, and while a stream claims
+a worker. See %CLAIM-STREAM-WORKER for why the two must not interleave."))
   (:metaclass sb-mop:funcallable-standard-class)
   (:documentation "What POOL-DISPATCH returns: a *DISPATCH* function that also counts the
 workers its SSE streams hold (#1447)."))
@@ -172,18 +175,26 @@ workers its SSE streams hold (#1447)."))
 
 (defun %claim-stream-worker (dispatcher)
   "Count one more worker as held by an SSE stream and return T, or return NIL when streams
-already hold every worker. Called on the loop thread before the stream's head is written."
+already hold every worker. Called on the loop thread before the stream's head is written.
+
+UNDER THE DISPATCHER'S LOCK, the same lock a request holds while it is checked and queued.
+With several loops, a request on one loop could otherwise pass the check, a stream on another
+loop could then take the last worker and queue its body, and the request would be queued
+behind that body, waiting for a stream to end: the wait this check exists to prevent. With
+the lock, a request is either queued before the claim, and so ahead of the stream's body,
+which is queued after it, or checked after the claim, and refused. The lock is held for a
+counter test and one TRY-SUBMIT, which does not wait, so a loop thread never waits on it for
+long."
   (let ((cell (%dispatcher-streams dispatcher))
         (limit (pool:pool-workers (%dispatcher-pool dispatcher))))
-    (loop
-      (let ((held (car cell)))
-        (when (>= held limit)
-          (return nil))
-        (when (eql held (sb-ext:compare-and-swap (car cell) held (1+ held)))
-          (when (= (1+ held) limit)
-            (log:warn "server-uv: SSE streams hold every worker; other requests get 503"
-                      :workers limit))
-          (return t))))))
+    (when (sb-thread:with-mutex ((%dispatcher-lock dispatcher))
+            (when (< (car cell) limit)
+              (sb-ext:atomic-incf (car cell))
+              t))
+      (when (= (car cell) limit)
+        (log:warn "server-uv: SSE streams hold every worker; other requests get 503"
+                  :workers limit))
+      t)))
 
 (defun %release-stream-worker (dispatcher)
   (sb-ext:atomic-decf (car (%dispatcher-streams dispatcher))))
@@ -214,9 +225,12 @@ more open streams needs more workers (START's :WORKERS)."
     (sb-mop:set-funcallable-instance-function
      dispatcher
      (lambda (app env k)
-       (if (>= (%stream-workers-held dispatcher) (pool:pool-workers pool))
-           (funcall k *busy-response*)
-           (%pool-submit pool app env k))))
+       ;; Checked and queued under the lock a stream takes to claim a worker; see
+       ;; %CLAIM-STREAM-WORKER. K is called after the lock is released.
+       (unless (sb-thread:with-mutex ((%dispatcher-lock dispatcher))
+                 (and (< (%stream-workers-held dispatcher) (pool:pool-workers pool))
+                      (%try-submit pool app env k)))
+         (funcall k *busy-response*))))
     dispatcher))
 
 (defun %job-dispatcher (dispatcher)
@@ -229,13 +243,16 @@ the 503 is for new requests only."
         (lambda (app env k) (%pool-submit pool app env k)))
       dispatcher))
 
+(defun %try-submit (pool app env k)
+  "Queue a job on POOL that runs APP on ENV and gives K the result. NIL when POOL refuses it."
+  (pool:try-submit pool
+                   (lambda ()
+                     (funcall k (handler-case (funcall app env) (error (e) e))))))
+
 (defun %pool-submit (pool app env k)
   "Run APP on ENV on a worker of POOL and give K the result, or give K *BUSY-RESPONSE* at
 once when POOL refuses the job."
-  (unless (pool:try-submit
-           pool
-           (lambda ()
-             (funcall k (handler-case (funcall app env) (error (e) e)))))
+  (unless (%try-submit pool app env k)
     (funcall k *busy-response*)))
 
 (defvar *max-body-octets* (* 10 1024 1024)
@@ -827,7 +844,14 @@ message."
        (net:write-bytes conn (%latin1 (h1:encode-error 503)))
        nil)
       (t
-       (net:write-bytes conn (%latin1 (h1:encode-text encoded)))
+       ;; A claimed worker is given back by the body's continuation below. When the head
+       ;; write signals, that continuation is never reached, so the claim is released here.
+       (let ((written nil))
+         (unwind-protect
+              (progn (net:write-bytes conn (%latin1 (h1:encode-text encoded)))
+                     (setf written t))
+           (when (and counted (not written))
+             (%release-stream-worker dispatcher))))
        (let* ((loop* (net:connection-loop conn))
               (so (%make-stream-out :conn conn :app app :state state :loop loop*
                                     :keep-alive keep-alive
