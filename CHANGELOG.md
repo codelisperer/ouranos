@@ -14,6 +14,22 @@ its tag.
 
 ### An app may have to act
 
+- **On `hyperion/server-uv`, a request gets 503 at once when open SSE streams hold every worker,
+  instead of waiting with no answer until a stream ends** (#1447). A `text/event-stream`
+  response's body runs on a worker and does not return while the stream is open, so a server
+  can hold as many open SSE streams as it has workers: 2 by default
+  (`hyperion/server:default-workers`). Before this change, the next requests waited in the
+  pool's queue (`aion/pool`'s `*default-queue-limit*`, 256), so two browser tabs on a page with
+  one SSE stream each left the default server answering nothing else. Now
+  `hyperion/server-uv:pool-dispatch` answers `*busy-response*` (503, `Retry-After: 1`) while
+  streams hold every worker, and a new SSE stream gets 503 before its head is written. The
+  server logs "SSE streams hold every worker" at warn when the last worker is taken. An app
+  whose pages hold SSE streams open sets `:workers` to at least the number of streams it
+  expects to be open at once, plus the workers its other requests need. WebSockets are not
+  affected, because an idle one holds no worker. `pool-dispatch` now returns a funcallable
+  instance rather than a plain closure; it is still a function and is called the same way. The
+  hyperion user guide has a section, "How many SSE streams `:uv` can hold open".
+
 - **`mnemosyne` no longer loads a database driver; each backend is a system an app adds to its
   `:depends-on`** (#1427). An app that connects to SQLite adds `"mnemosyne/sqlite"`, an app that
   connects to Postgres adds `"mnemosyne/postgres"`, and an app that uses both adds both. No other

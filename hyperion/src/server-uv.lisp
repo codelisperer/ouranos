@@ -159,6 +159,35 @@ right now and the client may come back. The alternative -- queueing without boun
 something falls over -- turns a condition the operator could act on into latency nobody can
 attribute, which is the failure ADR-0016 rejected for streams and aion/pool refuses here.")
 
+(defclass pool-dispatcher ()
+  ((pool :initarg :pool :reader %dispatcher-pool)
+   (streams :initform (list 0) :reader %dispatcher-streams
+            :documentation "In its CAR, how many of POOL's workers open SSE streams hold now."))
+  (:metaclass sb-mop:funcallable-standard-class)
+  (:documentation "What POOL-DISPATCH returns: a *DISPATCH* function that also counts the
+workers its SSE streams hold (#1447)."))
+
+(defun %stream-workers-held (dispatcher)
+  (car (%dispatcher-streams dispatcher)))
+
+(defun %claim-stream-worker (dispatcher)
+  "Count one more worker as held by an SSE stream and return T, or return NIL when streams
+already hold every worker. Called on the loop thread before the stream's head is written."
+  (let ((cell (%dispatcher-streams dispatcher))
+        (limit (pool:pool-workers (%dispatcher-pool dispatcher))))
+    (loop
+      (let ((held (car cell)))
+        (when (>= held limit)
+          (return nil))
+        (when (eql held (sb-ext:compare-and-swap (car cell) held (1+ held)))
+          (when (= (1+ held) limit)
+            (log:warn "server-uv: SSE streams hold every worker; other requests get 503"
+                      :workers limit))
+          (return t))))))
+
+(defun %release-stream-worker (dispatcher)
+  (sb-ext:atomic-decf (car (%dispatcher-streams dispatcher))))
+
 (defun pool-dispatch (pool)
   "A *DISPATCH* that runs handlers on POOL instead of on the loop thread.
 
@@ -172,13 +201,42 @@ has to remember UV:SUBMIT.
 A REFUSAL IS ANSWERED, NOT DROPPED. TRY-SUBMIT returning NIL means the pool is at capacity;
 the request gets *BUSY-RESPONSE* immediately. Waiting for a slot would block the loop
 thread, which is the exact defect the pool exists to remove -- reintroduced by the
-mechanism meant to remove it."
-  (lambda (app env k)
-    (unless (pool:try-submit
-             pool
-             (lambda ()
-               (funcall k (handler-case (funcall app env) (error (e) e)))))
-      (funcall k *busy-response*))))
+mechanism meant to remove it.
+
+AN OPEN SSE STREAM HOLDS A WORKER FOR AS LONG AS IT IS OPEN (#1447), because its body never
+returns. So POOL can hold at most as many open text/event-stream responses as it has
+workers. When streams hold every worker, a request would wait in the queue until a stream
+ends, which can be hours; instead it gets *BUSY-RESPONSE* at once, and a new SSE stream gets
+503 before its head is written. A stream gives its worker back when its body returns, which
+for an endless body is the first write after the client has gone. A deployment that needs
+more open streams needs more workers (START's :WORKERS)."
+  (let ((dispatcher (make-instance 'pool-dispatcher :pool pool)))
+    (sb-mop:set-funcallable-instance-function
+     dispatcher
+     (lambda (app env k)
+       (if (>= (%stream-workers-held dispatcher) (pool:pool-workers pool))
+           (funcall k *busy-response*)
+           (%pool-submit pool app env k))))
+    dispatcher))
+
+(defun %job-dispatcher (dispatcher)
+  "DISPATCHER without the stream check, for work that belongs to a connection already being
+served: a streamed body, whose head is written, and an upgraded connection's events. Under a
+POOL-DISPATCH that work goes to the pool as before #1447, queued when every worker is busy;
+the 503 is for new requests only."
+  (if (typep dispatcher 'pool-dispatcher)
+      (let ((pool (%dispatcher-pool dispatcher)))
+        (lambda (app env k) (%pool-submit pool app env k)))
+      dispatcher))
+
+(defun %pool-submit (pool app env k)
+  "Run APP on ENV on a worker of POOL and give K the result, or give K *BUSY-RESPONSE* at
+once when POOL refuses the job."
+  (unless (pool:try-submit
+           pool
+           (lambda ()
+             (funcall k (handler-case (funcall app env) (error (e) e)))))
+    (funcall k *busy-response*)))
 
 (defvar *max-body-octets* (* 10 1024 1024)
   "Largest request body accepted, before 413. Policy, therefore here and not in the parser,
@@ -730,6 +788,10 @@ moment a refusal can still become a 500. After it, the only report available is 
 message."
   (let* ((http-1-0 (conn-state-http-1-0 state))
          (keep-alive (and keep-alive (not http-1-0)))
+         (dispatcher (%dispatcher state))
+         ;; Whether this stream counts against the workers it holds (#1447): an SSE stream
+         ;; under a POOL-DISPATCH. A finite streamed body ends on its own and is not counted.
+         (counted (and (typep dispatcher 'pool-dispatcher) (%sse-response-p headers)))
          (encoded (if http-1-0
                       (h1:encode-head-close-delimited-flat
                        status (%head-strings headers 'h1:encode-head-close-delimited-flat))
@@ -758,6 +820,12 @@ message."
        (log:warn "server-uv: streaming response refused" :reason (h1:encode-reason encoded))
        (net:write-bytes conn (%latin1 (h1:encode-error 500)))
        nil)
+      ;; AN SSE STREAM HOLDS A WORKER UNTIL IT ENDS (#1447). When streams already hold every
+      ;; worker, the body would wait in the pool's queue behind them, under a 200 head, with
+      ;; nothing ever written. Refused before the head instead, while it can still be a 503.
+      ((and counted (not (%claim-stream-worker dispatcher)))
+       (net:write-bytes conn (%latin1 (h1:encode-error 503)))
+       nil)
       (t
        (net:write-bytes conn (%latin1 (h1:encode-text encoded)))
        (let* ((loop* (net:connection-loop conn))
@@ -771,12 +839,14 @@ message."
          ;; THREAD for the life of the stream, which is fine for a short finite body and
          ;; fatal for an SSE stream that never ends. That is the M1 trade the file header
          ;; already names, at its sharpest -- a streaming app wants POOL-DISPATCH.
-         (funcall (%dispatcher state)
+         (funcall (%job-dispatcher dispatcher)
                   (lambda (ignored)
                     (declare (ignore ignored))
                     (funcall body writer))
                   nil
                   (lambda (result)
+                    (when counted
+                      (%release-stream-worker dispatcher))
                     (let ((ok (not (typep result 'condition))))
                       (unless ok
                         (log:error "server-uv: streaming body signalled"
@@ -1821,7 +1891,7 @@ reading pauses. Once the connection is closed, only the close event is left to d
 the pool may be stopping with the server, so a refusal then delivers on the loop thread."
   (let ((refused nil))
     (handler-case
-        (funcall (upgraded-dispatch u)
+        (funcall (%job-dispatcher (upgraded-dispatch u))
                  (lambda (env) (declare (ignore env)) (%upgraded-deliver u) nil)
                  nil
                  (lambda (result)

@@ -1391,6 +1391,65 @@ inline dispatcher and must stay that way, or the guard has quietly outlawed stre
   (with-server (port (stream-app "a" "b"))
     (is (= 200 (status-of (stream-get port "GET / HTTP/1.1" "Host: x"))))))
 
+;;; --- open SSE streams hold workers (#1447) -----------------------------------
+
+(defun endless-sse-app (stop)
+  "/events is an SSE stream that writes a record every 50 ms until (CAR STOP) is true or the
+client has gone; anything else answers \"pong\" at once."
+  (lambda (env)
+    (if (string= "/events" (getf env :path-info))
+        (list 200 (list :content-type "text/event-stream")
+              (lambda (writer)
+                (loop until (car stop)
+                      do (funcall writer (format nil "data: x~%~%"))
+                         (sleep 0.05))))
+        (list 200 +ok+ '("pong")))))
+
+(defun open-sse-stream (port)
+  "Open /events on PORT and read until its first record arrives. Returns the socket, still
+open, and what was read."
+  (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (ports:with-deadline (+io-timeout+ (%what "GET /events" port))
+      (sock:socket-connect s #(127 0 0 1) port)
+      (let ((st (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8))))
+        (write-sequence (sb-ext:string-to-octets (req "GET /events HTTP/1.1" "Host: x")
+                                                 :external-format :latin-1)
+                        st)
+        (force-output st)
+        (values s (read-until st "data: x"))))))
+
+(test a-request-gets-503-at-once-when-open-sse-streams-hold-every-worker
+  "An SSE body never returns, so each open stream holds a worker. With as many streams open as
+there are workers, a request used to wait in the pool's queue until a stream ended, with no
+answer at all (#1447). It now gets 503 at once, a further stream gets 503 before any head,
+and a worker comes back to the pool once a stream's client has gone."
+  (let ((stop (list nil))
+        (sockets '()))
+    (unwind-protect
+         (with-server (port (endless-sse-app stop) :workers 2)
+           (dotimes (i 2)
+             (multiple-value-bind (s got) (open-sse-stream port)
+               (push s sockets)
+               (is (and (search "200 OK" got) (search "data: x" got))
+                   "stream ~D of 2 opened and sent a record: ~S" (1+ i) got)))
+           (let* ((start (get-internal-real-time))
+                  (r (get* port "GET /ping HTTP/1.1" "Host: x"))
+                  (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+             (is (= 503 (status-of r)) "a plain request while streams hold both workers: ~S" r)
+             (is (< seconds 2) "the 503 came at once, not after a wait: ~,3F s" seconds))
+           (is (= 503 (status-of (get* port "GET /events HTTP/1.1" "Host: x")))
+               "a third stream is refused before its head is written")
+           ;; The stream's body sees the client has gone at its next write, within 50 ms, and
+           ;; its worker returns to the pool.
+           (sock:socket-close (pop sockets))
+           (let ((status (loop repeat 100
+                               for st = (status-of (get* port "GET /ping HTTP/1.1" "Host: x"))
+                               when (= 200 st) return st
+                               do (sleep 0.05))))
+             (is (eql 200 status) "a request is served once one stream has closed")))
+      (setf (car stop) t)
+      (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
+
 ;;; --- SSE end to end: feed -> records -> chunks -> socket -------------------
 
 (defun read-until (stream marker &key (limit 4096))
