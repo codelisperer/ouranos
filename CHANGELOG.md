@@ -1970,6 +1970,19 @@ its tag.
 
 ### Fixed
 
+- **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
+  longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
+  wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from
+  readings on either side of a clock step or slew. It now reads the wall clock once, when a
+  trace starts on a thread, and every timestamp in that trace is that reading plus the time
+  elapsed on `get-internal-real-time`. `span-start` and `span-end` are still Unix nanoseconds
+  and still line up with real time for a collector, to within whatever the clock was adjusted
+  by during the trace. `span-duration-ns` is now monotonic time. On one WSL2 host the wall clock
+  lost up to 5.3 ms against the monotonic clock in a 24 ms window, and a tool span came out
+  shorter than the `praxeon.tool.duration_ms` measured inside it; the trace suite's check that
+  `duration_ms` is no longer than its span failed in 21 of 300 runs there before this change and
+  in none of 300 after it. An app needs no change.
+
 - **A `--carry` or `--carry-license` path in a folder whose name has brackets is now carried,
   and so is a library whose own file name has them** (#1145). `carry-declared-libraries` in
   `scripts/carry-natives.lisp` gave each path from the command line to `probe-file`, which reads

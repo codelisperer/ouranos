@@ -33,6 +33,14 @@
 ;;;; found on the stack of the thread the event arrives on, and the observer cannot carry a
 ;;;; parent across a thread, because it is called after the thread has started. praxeon's
 ;;;; workflow runs parallel steps this way.
+;;;;
+;;;; TIMESTAMPS COME FROM ONE WALL-CLOCK READING PER TRACE (#1437). The wall clock is read once,
+;;;; when a thread with no open span gets an event, which is when a trace starts there, and every
+;;;; timestamp after that is that reading plus the time elapsed on the monotonic clock. A span
+;;;; therefore starts and ends near real time, as a collector expects, and its duration is
+;;;; monotonic time, which a clock adjustment cannot shorten or make negative. Measured on one
+;;;; WSL2 host, the wall clock lost up to 5.3 ms against the monotonic clock in a 24 ms window, so
+;;;; a tool span timed on it came out shorter than the call it contains.
 
 (in-package #:praxeon/trace)
 
@@ -41,7 +49,8 @@
 (defstruct (span (:constructor %make-span))
   "One finished or open span. TRACE-ID is 32 lower-case hex digits, SPAN-ID and PARENT-ID 16;
 PARENT-ID is NIL for a root. KIND is :INTERNAL or :CLIENT. START and END are Unix times in
-nanoseconds; END is NIL while the span is open. ATTRIBUTES is an alist of (name . value), the
+nanoseconds, from the trace's one wall-clock reading plus monotonic time (#1437); END is NIL
+while the span is open. ATTRIBUTES is an alist of (name . value), the
 names from attributes.lisp, each value a string, an integer, T or a list of strings. STATUS is
 :UNSET, :OK or :ERROR."
   (trace-id "" :type string)
@@ -72,10 +81,15 @@ an attribute that is not known is left out rather than sent empty."
           (setf (span-attributes span) (append (span-attributes span) (list (cons name value)))))))
   span)
 
-(defun %now-ns ()
-  "The current Unix time in nanoseconds, to the microsecond."
+(defun %wall-ns ()
+  "The wall clock's Unix time in nanoseconds, to the microsecond. Read once per trace; see
+%NOW-NS."
   (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
     (+ (* seconds 1000000000) (* microseconds 1000))))
+
+(defun %monotonic-ns ()
+  "The monotonic clock, GET-INTERNAL-REAL-TIME, in nanoseconds."
+  (floor (* (get-internal-real-time) 1000000000) internal-time-units-per-second))
 
 (defun %trace-id ()
   "128 bits from the OS random source, as OTLP wants a trace id. All zeros is not a valid id."
@@ -103,7 +117,23 @@ span, whose finish reason the next event sets. ID is a tool call's id."
   model provider held truncated chat last-chat)
 
 (defstruct (thread-state (:constructor %make-thread-state))
-  (stack '()))
+  "A thread's open frames, and the clock readings its trace's timestamps are counted from:
+ANCHOR-WALL from the wall clock and ANCHOR-MONOTONIC from the monotonic clock, both taken when
+the trace started (#1437)."
+  (stack '())
+  (anchor-wall 0)
+  (anchor-monotonic 0))
+
+(defun %now-ns (state)
+  "The time for an event on STATE's thread, as Unix nanoseconds. When no span is open on the
+thread a trace may be starting, so the wall clock is read and kept with the monotonic reading
+taken at the same moment. Otherwise the time is that wall reading plus the monotonic time since,
+so every timestamp within a trace moves forward with the monotonic clock (#1437)."
+  (let ((monotonic (%monotonic-ns)))
+    (when (null (thread-state-stack state))
+      (setf (thread-state-anchor-wall state) (%wall-ns)
+            (thread-state-anchor-monotonic state) monotonic))
+    (+ (thread-state-anchor-wall state) (- monotonic (thread-state-anchor-monotonic state)))))
 
 ;;; --- the tracer ------------------------------------------------------------------------------
 
@@ -398,8 +428,8 @@ give it REASON as its finish reason."
 
 (defun %record (tracer event)
   "Update TRACER's spans on this thread for EVENT."
-  (let ((state (%state tracer))
-        (now (%now-ns)))
+  (let* ((state (%state tracer))
+         (now (%now-ns state)))
     (dolist (frame (thread-state-stack state))
       (setf (frame-last-seen frame) now))
     (case (evt:event-type event)

@@ -149,8 +149,8 @@ anywhere in their OTLP JSON. NIL when there is none."
         (is (integerp (trace:span-attribute add trace:+tool-duration-ms+)))
         ;; Each message prints both numbers. duration_ms times ACT and the conversion of its
         ;; result to a string, with get-internal-real-time in the actor; the span runs from the
-        ;; :tool-call event to the :tool-result event, on get-time-of-day, so it contains the
-        ;; means. A failure with one number left the other unknown (#1383).
+        ;; :tool-call event to the :tool-result event, on the tracer's clock, one wall-clock
+        ;; reading per trace plus monotonic time (#1437), so it contains the means. A failure with one number left the other unknown (#1383).
         ;;
         ;; duration_ms is checked against the span, not against the sleep: it must lie between 0
         ;; and the span's length. A floor of 15 ms on a 20 ms sleep tested whether SBCL's SLEEP
@@ -188,6 +188,55 @@ the span keeps the event's :MS. Events are sent to the tracer's observer directl
         (is (eql 7 (trace:span-attribute tool trace:+tool-duration-ms+))
             "it keeps the event's :ms, larger than the span: ~S"
             (trace:span-attribute tool trace:+tool-duration-ms+))))))
+
+(defmacro %with-wall-clock ((variable start-ns) &body body)
+  "Run BODY with the tracer reading its wall clock from VARIABLE, a place BODY can set, which
+starts at START-NS."
+  (let ((real (gensym "REAL")))
+    `(let ((,variable ,start-ns)
+           (,real (fdefinition 'praxeon/trace::%wall-ns)))
+       (unwind-protect
+            (progn (setf (fdefinition 'praxeon/trace::%wall-ns) (lambda () ,variable))
+                   ,@body)
+         (setf (fdefinition 'praxeon/trace::%wall-ns) ,real)))))
+
+(test a-span-keeps-its-length-when-the-wall-clock-moves-backwards-during-it
+  "The span is timed on monotonic time from one wall-clock reading per trace (#1437), so moving
+the wall clock back 5 s during a tool call changes neither the span's length nor its order. On
+a clock read at every event the span would end 5 s before it started."
+  (let* ((exporter (trace:make-memory-exporter))
+         (observe (trace:tracer-observer (trace:make-tracer :exporter exporter)))
+         (t0 1700000000000000000))
+    (%with-wall-clock (wall t0)
+      (funcall observe (list :type :turn-started :agent "a"))
+      (funcall observe (list :type :tool-call :id "t1" :name "add"))
+      (setf wall (- t0 5000000000))
+      (sleep 0.02)
+      (funcall observe (list :type :tool-result :id "t1" :name "add" :ms 20 :outcome :ok))
+      (funcall observe (list :type :answer :text "5"))
+      ;; A second trace reads the wall clock again, so its times follow the clock as moved.
+      (funcall observe (list :type :turn-started :agent "a"))
+      (funcall observe (list :type :answer :text "6")))
+    (let* ((spans (trace:exported-spans exporter))
+           (tool (find "execute_tool" spans
+                       :key (lambda (s) (trace:span-attribute s trace:+operation-name+))
+                       :test #'equal))
+           (turns (remove-if-not (lambda (s) (null (trace:span-parent-id s))) spans)))
+      (is-true tool "the call got an execute_tool span: ~S" spans)
+      (is (= 2 (length turns)) "two traces: ~S" turns)
+      (when tool
+        (is (<= 15000000 (trace:span-duration-ns tool) 1000000000)
+            "the span lasts the 20 ms slept, by the monotonic clock: ~S ns"
+            (trace:span-duration-ns tool))
+        (is (<= t0 (trace:span-start tool) (+ t0 1000000000))
+            "it starts from the trace's wall reading, not the moved one: ~S" (trace:span-start tool)))
+      (when (= 2 (length turns))
+        (destructuring-bind (first-turn second-turn)
+            (sort (copy-list turns) #'> :key #'trace:span-start)
+          (is (<= (- t0 5000000000) (trace:span-start second-turn) (- t0 4000000000))
+              "the second trace starts from the moved wall clock: ~S" (trace:span-start second-turn))
+          (is (<= t0 (trace:span-start first-turn))
+              "the first trace kept its own reading: ~S" (trace:span-start first-turn)))))))
 
 (test a-sub-agent-s-turn-is-a-child-of-the-tool-call-that-delegated-to-it
   (let* ((sub (actor:make-agent
