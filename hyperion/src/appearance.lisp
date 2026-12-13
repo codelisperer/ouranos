@@ -87,13 +87,21 @@ the request returns an appearance with every setting NIL."))
 (:SET-COOKIE \"...\"), for the caller to merge into its response."))
 
 (defstruct (cookie-appearance-store (:constructor %make-cookie-appearance-store))
-  (name "appearance") (path "/") (max-age 31536000))
+  (name "appearance") (path "/") (max-age 31536000) (secure nil))
 
-(defun make-cookie-appearance-store (&key (name "appearance") (path "/") (max-age 31536000))
+(defun make-cookie-appearance-store (&key (name "appearance") (path "/") (max-age 31536000)
+                                          secure)
   "A store that keeps the appearance in one cookie, NAME (default \"appearance\"), for
 MAX-AGE seconds (default one year). The value is three words joined by dots, theme then
-contrast then look, with \"system\" for a setting left to the system: \"dark.system.flat\"."
-  (%make-cookie-appearance-store :name name :path path :max-age max-age))
+contrast then look, with \"system\" for a setting left to the system: \"dark.system.flat\".
+
+The cookie is HttpOnly, so a page's scripts cannot read or change it; the server reads it with
+READ-APPEARANCE, and HYPERION/KIT/APPEARANCE tells the page about a change through an event, not
+the cookie (#1116). SECURE true adds the Secure attribute, so the browser sends the cookie over
+https only. It is off by default, because a browser does not send a Secure cookie over plain
+http to any host but localhost, and an app served that way would lose the setting."
+  (%make-cookie-appearance-store :name name :path path :max-age max-age
+                                 :secure (and secure t)))
 
 (defun %cookie-word (value)
   (if value (string-downcase (symbol-name value)) "system"))
@@ -118,9 +126,10 @@ setting."
 
 (defmethod persist-appearance ((store cookie-appearance-store) appearance)
   (list :set-cookie
-        (format nil "~A=~A; Path=~A; Max-Age=~D; SameSite=Lax"
+        (format nil "~A=~A; Path=~A; Max-Age=~D; SameSite=Lax; HttpOnly~:[~;; Secure~]"
                 (cookie-appearance-store-name store) (appearance-cookie-value appearance)
-                (cookie-appearance-store-path store) (cookie-appearance-store-max-age store))))
+                (cookie-appearance-store-path store) (cookie-appearance-store-max-age store)
+                (cookie-appearance-store-secure store))))
 
 ;;; --- tokens -----------------------------------------------------------------
 
