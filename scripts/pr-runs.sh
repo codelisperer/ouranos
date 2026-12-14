@@ -7,7 +7,7 @@
 # refs/pull/N/merge for it, so a push to it is never tested and the checks it still shows belong
 # to an earlier head. This script reads each open pull request's head and asks for verify runs
 # on exactly that commit. A head with none is printed as NO RUN, with what to do about it; see
-# AGENTS.md, "A push to a pull request that conflicts with main gets no CI run".
+# docs/evidence.md, "A push to a pull request that conflicts with main gets no CI run".
 #
 # A head pushed in the last minute or two may have no run yet because GitHub has not queued it.
 # Run the script again before acting on a NO RUN for a head that was just pushed.

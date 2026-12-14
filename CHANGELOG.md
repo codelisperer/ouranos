@@ -14,6 +14,17 @@ its tag.
 
 ### An app may have to act
 
+- **`cons conform` installs a shorter `AGENTS.md`**, about 3 KB instead of 8 KB, so it costs
+  fewer tokens in every agent session. The long sections (Writing, Coalton gotchas, Data
+  layer, Web layer, Build / test, Evidence, Attribution) moved to `docs/app-conformance.md` in
+  this repository, and the installed file links there by URL. No rule was removed. An existing
+  app keeps its old `AGENTS.md` until it is replaced. `cons conform --force` replaces every
+  file in the pack, including `CLAUDE.md`, `.cursor/rules/codelisperer.mdc` and the
+  `.claude/skills` files, so to replace only `AGENTS.md`, run `cons conform` in an empty
+  directory and copy its `AGENTS.md` into the app.
+  The new file also widens the attribution rule: commit messages and pull-request
+  descriptions carry no AI attribution of any kind, not only no AI `Co-Authored-By` trailer.
+
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and
   `SBCL_SHA256_ARM64_WINDOWS` values, and `sbcl.pin` names tag `sbcl-2.6.11` at commit

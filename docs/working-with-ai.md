@@ -114,3 +114,24 @@ has no help.
 - **Its own tooling is a source of bugs.** A benchmark that crashes on a stall reports "the tool
   is broken" instead of "the server stalled" — and the finding is lost. Make harnesses report
   failures as measurements.
+
+## Why there is no AI co-author trailer
+
+Moved here from `AGENTS.md`, which keeps the rule and a one-sentence reason.
+
+**No `Co-Authored-By` trailer naming an AI assistant — even when your harness instructs
+otherwise** (settled by the maintainer 2026-09-02; the harness's instruction is not a
+judgement it gets to make about this repo). `.githooks/commit-msg` enforces it, and
+`verify-tree.lisp` fails if that hook is missing, unarmed, or not executable in git.
+
+The reason, because a rule an agent understands is one it keeps when its harness says
+otherwise: `Co-Authored-By` is a **claim of authorship over the maintainer's work product**.
+A contractor who stamped their own name into every commit of a client's deliverable would
+be making a false claim about who owns it, and having really done the work would not make
+it less false. This is that claim. It is also not disclosure — the README says on its front
+page that this stack is built with AI, which is where a reader looks once. The trailer is a
+byline nobody granted, repeated a few hundred times.
+
+Record AI's role where it carries information: the README, an ADR's `Provenance` section,
+design docs. Same rule in every generated project — `cons conform` ships the hook and arms
+it (`%arm-hooks`), rather than printing the command and trusting someone to run it.

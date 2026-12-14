@@ -57,7 +57,7 @@ Windows, and `bin/cons` (a warm image) drives the tree. **SBCL-exclusive** by de
 
 Use **git worktrees**: `git worktree add ../ouranos-<track> -b work/<track>`, open
 each as its own window/agent on its own branch, and report it ready on its issue when green.
-The cloud hub, `ouranos-cloud-pm`, merges it to `main` in a train (AGENTS.md, "The hub (PM)
+The cloud hub, `ouranos-cloud-pm`, merges it to `main` in a train (docs/board-and-hub.md, "The hub (PM)
 loop"). One repo per worktree branch — no cross-branch edits.
 
 ## AI / system tasks → GitHub issues
@@ -81,7 +81,7 @@ AI/system task handoffs are **GitHub issues** (label `ai-task`), not files in th
 - Small pure functions, effects at the edges, **ADTs over booleans**.
 - **Plain prose everywhere** — commit messages, PR text, issues, docstrings, comments, docs.
   No aphorisms, no metaphors, no memorable one-liners; say what happened and what to do.
-  Full rule and worked examples in [`AGENTS.md`](AGENTS.md), "Writing".
+  Full rule and worked examples in [`docs/writing.md`](docs/writing.md).
 - Package-per-module; `:local-nicknames` over long prefixes. 2-space indent, no
   trailing whitespace. Docs-as-handoff: current status lives on the
   [Roadmap board](https://github.com/orgs/codelisperer/projects/1) / issues (filter
