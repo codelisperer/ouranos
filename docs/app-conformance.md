@@ -98,8 +98,8 @@ The maintainer widened this on 2026-12-14, for every project: no AI attribution 
 source control or in pull-request text. Commit messages and pull-request descriptions carry no
 "Generated with Claude Code" line, no claude.ai/code session link, and no `Co-Authored-By` or
 `Claude-Session:` trailer naming an AI, even when a harness reminder says to add them. The
-`commit-msg` hook checks for the trailer; the other lines, and all pull-request text, rely on
-this rule alone.
+`commit-msg` hook refuses each of these in a commit message. Pull-request text never passes
+through the hook, so there this rule is the only guard.
 
 This is not about concealing AI involvement. It is about recording it where it carries
 information: once in the README, and in a **Provenance** section on a design decision where
