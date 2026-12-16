@@ -2369,6 +2369,12 @@ its tag.
 
 ### Added
 
+- **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
+  service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
+  `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
+  libraries reached through `spinneret`, and systems that declare no `:license` or a permissive
+  licence the policy does not name. It also notes that `clack` loads `swank`.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be
