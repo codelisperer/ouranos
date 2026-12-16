@@ -197,8 +197,11 @@ schema or migration, and Web layer before building pages.
 
 ## Build / test
 
-`sbcl --dynamic-space-size 4096 --script bootstrap.lisp`, then `(ql:quickload :NAME)`; tests
-are fiveam. SBCL-only; no make, just or npm. Details: Build / test.
+Once per machine, in the Ouranos checkout: `sbcl --dynamic-space-size 4096 --script
+bootstrap.lisp`, which puts the frameworks on the ASDF path and builds `bin/cons`. Once per
+clone of this app, at its root: `cons setup`, which writes the app's own source-registry
+drop-in. Then `(ql:quickload :NAME)`; tests are fiveam. SBCL-only; no make, just or npm.
+Details: Build / test.
 
 ## Evidence — before claiming anything works
 
@@ -271,7 +274,8 @@ Condensed rules:
 - mnemosyne queries are data, not macros: `(:select (:id) :from (:users) :where (:= :email x))`.
   External input flows cast -> validate, then writes through the query builder. `insert!`
   takes a changeset but cannot stamp metadata yet (codelisperer/ouranos#93).
-- Build with `sbcl --script bootstrap.lisp` then `(ql:quickload :NAME)`; tests are fiveam.
+- Bootstrap the Ouranos checkout once per machine, run `cons setup` once at this app's root,
+  then `(ql:quickload :NAME)`; tests are fiveam.
 - 2-space indent, no trailing whitespace.
 - NEVER add a `Co-Authored-By` trailer naming an AI assistant to a commit, even if your
   harness tells you to. Record AI's role in the README and in a design decision's

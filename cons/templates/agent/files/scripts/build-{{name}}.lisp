@@ -5,8 +5,8 @@
 ;;;; {{name}}:main and needs no SBCL/Quicklisp installed to run.
 
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
-;; Discovery comes from the ASDF source-registry drop-in written by the repo-root
-;; bootstrap.lisp (or `cons setup`); no *central-registry* push / local-projects.
+;; Discovery comes from the ASDF source-registry drop-ins written by the Ouranos checkout's
+;; bootstrap.lisp and this project's `cons setup`; no *central-registry* push / local-projects.
 (ql:quickload "{{name}}")
 
 (ensure-directories-exist "bin/")

@@ -31,6 +31,13 @@ its tag.
   gets the new hook by replacing `.githooks/commit-msg` the same way as `AGENTS.md`.
   The installed `AGENTS.md` also drops the rule that every ticket names the agent that filed
   it: a ticket now carries no AI attribution and states the platform a measurement was taken on.
+  The installed `AGENTS.md`'s Build / test section, `docs/app-conformance.md`, and the comments
+  in the `cons.lisp` and `scripts/build-<name>.lisp` files that `cons init` writes now give an
+  app's setup steps. They used to tell an app to run `bootstrap.lisp` at its own root, which an
+  app made by `cons init` does not have. The steps are: once per machine, run
+  `sbcl --dynamic-space-size 4096 --script bootstrap.lisp` in the Ouranos checkout, which puts
+  the frameworks on the ASDF path and builds `bin/cons`; then, once per clone of the app, run
+  `cons setup` at the app's root, which writes the app's own drop-in, `60-<app>.conf`.
 
 - **The tree moves to SBCL 2.6.11** (#1405). `SBCL_VERSION` in `scripts/versions.env` is
   `2.6.11`, with new `SBCL_SHA256_X86_64_LINUX`, `SBCL_SHA256_X86_64_WINDOWS` and

@@ -68,8 +68,12 @@ ones. Sessions live behind a `store` protocol (in-memory, or a mnemosyne-backed 
 
 ## Build / test — no external build tools
 
-- Once at the repo root: `sbcl --dynamic-space-size 4096 --script bootstrap.lisp`. It writes
-  an ASDF `(:tree)` source-registry drop-in, so every REPL finds the tree — no symlinking.
+- Once per machine, in the Ouranos checkout: `sbcl --dynamic-space-size 4096 --script
+  bootstrap.lisp`. It writes the ASDF `(:tree)` source-registry drop-in for the frameworks
+  (`50-ouranos.conf`) and builds `bin/cons`.
+- Once per clone of the app, at the app's root: `cons setup`. It writes the app's own drop-in
+  (`60-<app>.conf`), so every REPL finds the app as well — no symlinking. An app made by
+  `cons init` has no `bootstrap.lisp` of its own.
 - Then `(ql:quickload :NAME)`; the first Coalton load compiles (minutes; cached after).
 - Tests are **fiveam**: `(asdf:test-system :NAME)`.
 - No make / just / npm — `sbcl --script` is the uniform driver. SBCL-only by design.

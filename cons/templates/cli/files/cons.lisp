@@ -3,8 +3,8 @@
 ;;;; Cross-OS dev tasks: run `cons` to list them, `cons <target> KEY=VALUE` to run one.
 ;;;; Replaces the per-project Makefile -- no GNU-make dependency; identical on Linux /
 ;;;; macOS / Windows. Targets run in cons's warm image; `cons --fresh <target>` uses a
-;;;; subprocess sbcl instead. Discovery is automatic once the repo-root
-;;;; `sbcl --script bootstrap.lisp` has written the ASDF source-registry drop-in.
+;;;; subprocess sbcl instead. Discovery is automatic once the Ouranos checkout has been
+;;;; bootstrapped and `cons setup` has written this project's ASDF source-registry drop-in.
 
 (cons:project "{{name}}"
   :system "{{name}}"
