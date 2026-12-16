@@ -138,6 +138,29 @@ The backends differ in a few places worth knowing:
 - A static file is sent with its `Content-Length` by `:uv` and Hunchentoot, and chunked by
   Woo (see [Static files](#static-files--http-caching-hyperionstatic)).
 
+### How many SSE streams `:uv` can hold open
+
+On `:uv`, a Server-Sent Events response (Content-Type `text/event-stream`, such as
+`hyperion/sse:sse-response`) runs its body on a worker. The body does not return while the
+stream is open, so **each open stream holds one worker for as long as the browser keeps it
+open.** The number of SSE streams a server can hold open at once is therefore its number of
+workers: 2 by default (`hyperion/server:default-workers`), or what `:workers` says.
+
+When open streams hold every worker, the server answers every new request with 503 and
+`Retry-After: 1` at once. A stream whose request was admitted, but which finds every worker
+taken by the time its handler returns, gets the same 503 before its head is written, and its
+connection is closed (#1447). It logs a warning, "SSE streams hold every worker", when the last worker is taken.
+Before #1447 those requests waited in the pool's queue, with no answer, until a stream ended.
+A stream gives its worker back when its body returns. An endless body notices that its client
+has gone at its next write, which fails with `stream-write-failed`.
+
+A page that opens one SSE stream per browser tab needs at least as many workers as the tabs
+that will be open at once, plus the workers ordinary requests need. Set `:workers` for that.
+More workers cost some throughput on ordinary requests (#1238 measured 10 to 25% on `:uv`
+from 2 workers to 8 on one 8-CPU host). An idle WebSocket holds no worker, so this limit does
+not apply to WebSockets. Letting the event loop drive SSE the way it drives WebSockets, so
+that an open stream holds no worker either, is tracked in #1447.
+
 ## Project tooling — `cons`, not Hyperion
 
 Hyperion is a **library**. Creating, building, and running Hyperion apps is the job
