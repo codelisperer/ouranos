@@ -147,8 +147,9 @@ open.** The number of SSE streams a server can hold open at once is therefore it
 workers: 2 by default (`hyperion/server:default-workers`), or what `:workers` says.
 
 When open streams hold every worker, the server answers every new request with 503 and
-`Retry-After: 1` at once, and refuses a new SSE stream with 503 before writing its head
-(#1447). It logs a warning, "SSE streams hold every worker", when the last worker is taken.
+`Retry-After: 1` at once. A stream whose request was admitted, but which finds every worker
+taken by the time its handler returns, gets the same 503 before its head is written, and its
+connection is closed (#1447). It logs a warning, "SSE streams hold every worker", when the last worker is taken.
 Before #1447 those requests waited in the pool's queue, with no answer, until a stream ended.
 A stream gives its worker back when its body returns. An endless body notices that its client
 has gone at its next write, which fails with `stream-write-failed`.

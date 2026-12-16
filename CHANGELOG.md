@@ -22,7 +22,9 @@ its tag.
   pool's queue (`aion/pool`'s `*default-queue-limit*`, 256), so two browser tabs on a page with
   one SSE stream each left the default server answering nothing else. Now
   `hyperion/server-uv:pool-dispatch` answers `*busy-response*` (503, `Retry-After: 1`) while
-  streams hold every worker, and a new SSE stream gets 503 before its head is written. The
+  streams hold every worker. A stream whose request was admitted but which finds every worker
+  taken when its handler returns gets the same 503 before its head is written, and its
+  connection is closed. The
   server logs "SSE streams hold every worker" at warn when the last worker is taken. An app
   whose pages hold SSE streams open sets `:workers` to at least the number of streams it
   expects to be open at once, plus the workers its other requests need. WebSockets are not

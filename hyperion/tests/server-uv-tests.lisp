@@ -1436,9 +1436,10 @@ and a worker comes back to the pool once a stream's client has gone."
                   (r (get* port "GET /ping HTTP/1.1" "Host: x"))
                   (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
              (is (= 503 (status-of r)) "a plain request while streams hold both workers: ~S" r)
+             (is (equal "1" (header-of r "Retry-After")) "the 503 says when to retry: ~S" r)
              (is (< seconds 2) "the 503 came at once, not after a wait: ~,3F s" seconds))
            (is (= 503 (status-of (get* port "GET /events HTTP/1.1" "Host: x")))
-               "a third stream is refused before its head is written")
+               "a request for a third stream is refused before its handler runs")
            ;; The stream's body sees the client has gone at its next write, within 50 ms, and
            ;; its worker returns to the pool.
            (sock:socket-close (pop sockets))
@@ -1448,6 +1449,83 @@ and a worker comes back to the pool once a stream's client has gone."
                                do (sleep 0.05))))
              (is (eql 200 status) "a request is served once one stream has closed")))
       (setf (car stop) t)
+      (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
+
+(defun %await (cell what &optional (ready (lambda () (car cell))))
+  "Wait until READY, by default (CAR CELL), is true, for at most +IO-TIMEOUT+ seconds, then
+signal naming WHAT."
+  (loop with deadline = (+ (get-internal-real-time) (* +io-timeout+ internal-time-units-per-second))
+        until (funcall ready)
+        do (when (> (get-internal-real-time) deadline)
+             (error "Timed out waiting for ~A." what))
+           (sleep 0.01)))
+
+(defun %send-request (port request)
+  "Connect to PORT and send REQUEST. Returns the socket and its stream, nothing read yet."
+  (let* ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (sock:socket-connect s #(127 0 0 1) port)
+    (let ((st (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8))))
+      (write-sequence (sb-ext:string-to-octets request :external-format :latin-1) st)
+      (force-output st)
+      (values s st))))
+
+(test a-stream-whose-handler-ran-and-found-no-worker-gets-503-with-retry-after
+  "A request for a stream is admitted while a worker is free, and its handler runs. By the time
+the handler returns, other streams may have claimed every worker. That stream is refused at
+the claim, before its head is written, with the same 503 and Retry-After the dispatcher sends,
+and its connection is closed (#1447). The handlers of streams S and X are held on gates, so
+the order is fixed rather than timed: one stream is open; S's handler starts on the second
+worker; X is admitted and queued; S is released and its claim takes the last worker, which
+its head arriving shows; then X is released and its claim fails."
+  (let* ((stop (list nil)) (gate-s (list nil)) (gate-x (list nil)) (s-running (list nil))
+         (app (lambda (env)
+                (let ((path (getf env :path-info)))
+                  (cond ((string= path "/events-s")
+                         (setf (car s-running) t)
+                         (%await gate-s "gate S"))
+                        ((string= path "/events-x") (%await gate-x "gate X")))
+                  (list 200 (list :content-type "text/event-stream")
+                        (lambda (writer)
+                          (loop until (car stop)
+                                do (funcall writer (format nil "data: x~%~%"))
+                                   (sleep 0.05)))))))
+         (sockets '()))
+    (unwind-protect
+         (let* ((server (srv:start app :port 0 :workers 2))
+                (port (srv:server-port server))
+                (pool (srv::server-workers server)))
+          (unwind-protect
+           (ports:with-deadline (+io-timeout+ (%what "GET /events-x" port))
+             (push (open-sse-stream port) sockets)
+             (multiple-value-bind (socket-s stream-s)
+                 (%send-request port (req "GET /events-s HTTP/1.1" "Host: x"))
+               (push socket-s sockets)
+               ;; S's handler holds the second worker before X is sent. Sent together, the two
+               ;; can reach different loops in either order, and X's handler would take it.
+               (%await s-running "S's handler to start")
+               (multiple-value-bind (socket-x stream-x)
+                   (%send-request port (req "GET /events-x HTTP/1.1" "Host: x"))
+                 (push socket-x sockets)
+                 ;; X is admitted before S is released: both workers are busy (stream 1's
+                 ;; body and S's handler) and X's handler is the one job waiting.
+                 (%await (list nil) "X's handler to be queued"
+                         (lambda () (and (= 2 (pool:pool-busy pool))
+                                         (= 1 (pool:pool-queued pool)))))
+                 (setf (car gate-s) t)
+                 (is (search "200 OK" (read-until stream-s "200 OK"))
+                     "stream S claimed the last worker and its head was written")
+                 (setf (car gate-x) t)
+                 (let ((r (read-response stream-x)))
+                   (is (= 503 (status-of r)) "stream X found no worker at its claim: ~S" r)
+                   (is (equal "1" (header-of r "Retry-After"))
+                       "its 503 says when to retry, as the dispatcher's does: ~S" r)
+                   (is (equal "close" (header-of r "Connection"))
+                       "its connection is closed: ~S" r)
+                   (is-true (peer-closed-p stream-x) "the server closed X's connection")))))
+            (setf (car stop) t (car gate-s) t (car gate-x) t)
+            (dolist (s sockets) (ignore-errors (sock:socket-close s)))
+            (srv:stop server)))
+      (setf (car stop) t (car gate-s) t (car gate-x) t)
       (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
 
 ;;; --- SSE end to end: feed -> records -> chunks -> socket -------------------

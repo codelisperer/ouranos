@@ -839,9 +839,12 @@ message."
        nil)
       ;; AN SSE STREAM HOLDS A WORKER UNTIL IT ENDS (#1447). When streams already hold every
       ;; worker, the body would wait in the pool's queue behind them, under a 200 head, with
-      ;; nothing ever written. Refused before the head instead, while it can still be a 503.
+      ;; nothing ever written. Refused before the head instead, while it can still be a 503:
+      ;; *BUSY-RESPONSE*, with its Retry-After, as the dispatcher's own refusal sends, and the
+      ;; connection closed.
       ((and counted (not (%claim-stream-worker dispatcher)))
-       (net:write-bytes conn (%latin1 (h1:encode-error 503)))
+       (destructuring-bind (busy-status busy-headers busy-body) *busy-response*
+         (%write-response conn busy-status busy-headers (%body-pieces busy-body) nil))
        nil)
       (t
        ;; A claimed worker is given back by the body's continuation below. When the head
