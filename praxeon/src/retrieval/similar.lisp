@@ -480,9 +480,9 @@ the other."
                         (push ndcg ndcgs))))
                   (list :strategy strategy :k k :questions (length questions) :hits hits
                         :recall (if questions (/ hits (length questions)) 0)
-                        :section-recall (metrics:mean recalls)
-                        :mrr (metrics:mean ranks)
-                        :ndcg (metrics:mean ndcgs)
+                        :section-recall (metrics:mean (boundary:check-elements recalls 'double-float :function 'metrics:mean :argument 'recalls))
+                        :mrr (metrics:mean (boundary:check-elements ranks 'double-float :function 'metrics:mean :argument 'ranks))
+                        :ndcg (metrics:mean (boundary:check-elements ndcgs 'double-float :function 'metrics:mean :argument 'ndcgs))
                         :incomplete incomplete))))
 
 ;;; --- the entry point a caller searches through ----------------------------------------
