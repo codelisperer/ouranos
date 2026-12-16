@@ -61,9 +61,21 @@ gives the offsets' problem, never the text."))
                (if (< (aref starts mid) offset) (setf lo (1+ mid)) (setf hi mid))))
     lo))
 
+(defun %group-start (starts index)
+  "INDEX, moved back to the first of the tokens that start at the same offset as it. Tokens that
+share an offset encode one character between them, so a cut between them is not a cut."
+  (%lower-bound starts (aref starts index)))
+
+(defun %token-at (starts offset)
+  "The index of the first token that holds the character at OFFSET: of the tokens starting at or
+before it, the first of those that start at the last such offset. A paragraph can start inside a
+token, when the token also holds the separator before it."
+  (%group-start starts (max 0 (1- (%lower-bound starts (1+ offset))))))
+
 (defun %tokens-between (starts start end)
-  "The number of tokens that start at or after START and before END."
-  (- (%lower-bound starts end) (%lower-bound starts start)))
+  "The number of tokens that the text from START to END needs: the one holding START, and every
+one that starts after it and before END."
+  (- (%lower-bound starts end) (%token-at starts start)))
 
 ;;; --- headings ------------------------------------------------------------------
 
@@ -85,32 +97,45 @@ after at most three spaces of indentation. A closing run of # is not part of the
                (setf title (string-right-trim '(#\Space #\Tab) (subseq title 0 last-other)))))
         (values level title)))))
 
-(defun %fence-line-p (text start end)
-  "True when the line from START to END opens or closes a fenced code block (``` or ~~~)."
+(defun %fence (text start end)
+  "When the line from START to END is a code fence, its character, #\\` or #\\~, its length and
+whether anything follows the run, as three values; otherwise NIL. A fence is three or more of
+one of them after at most three spaces of indentation."
   (let ((pos (or (position #\Space text :start start :end end :test-not #'char=) end)))
-    (and (<= (- pos start) 3) (<= (+ pos 3) end)
-         (or (string= "```" text :start2 pos :end2 (+ pos 3))
-             (string= "~~~" text :start2 pos :end2 (+ pos 3))))))
+    (when (and (<= (- pos start) 3) (< pos end) (member (char text pos) '(#\` #\~)))
+      (let* ((char (char text pos))
+             (run-end (or (position char text :start pos :end end :test-not #'char=) end)))
+        (when (>= (- run-end pos) 3)
+          (values char (- run-end pos)
+                  (and (position-if-not (lambda (c) (member c '(#\Space #\Tab #\Return)))
+                                        text :start run-end :end end)
+                       t)))))))
 
 (defun %heading-parts (text)
   "TEXT split at its heading lines, as a list of (start end path), in order. Each part runs
 from a heading line to the next heading line, or to the end; a part before the first heading
 has the path NIL. PATH is the list of titles from the outermost heading to this part's own. A
 line inside a fenced code block is never a heading."
-  (let ((parts '()) (stack '()) (part-start 0) (part-path nil) (fenced nil) (pos 0)
+  ;; FENCE is NIL outside a code block, and inside one the (char . length) of its opening line.
+  ;; Only a run of the same character, at least as long, with nothing after it, closes it.
+  (let ((parts '()) (stack '()) (part-start 0) (part-path nil) (fence nil) (pos 0)
         (n (length text)))
     (loop while (< pos n) do
       (let ((eol (or (position #\Newline text :start pos) n)))
-        (cond ((%fence-line-p text pos eol) (setf fenced (not fenced)))
-              ((not fenced)
-               (multiple-value-bind (level title) (%line-heading text pos eol)
-                 (when level
-                   (when (< part-start pos) (push (list part-start pos part-path) parts))
-                   ;; STACK holds (level . title), innermost first.
-                   (setf stack (cons (cons level title)
-                                     (remove-if (lambda (entry) (>= (car entry) level)) stack))
-                         part-start pos
-                         part-path (reverse (mapcar #'cdr stack)))))))
+        (multiple-value-bind (char length trailing) (%fence text pos eol)
+          (cond (fence
+                 (when (and char (char= char (car fence)) (>= length (cdr fence)) (not trailing))
+                   (setf fence nil)))
+                (char (setf fence (cons char length)))
+                (t
+                 (multiple-value-bind (level title) (%line-heading text pos eol)
+                   (when level
+                     (when (< part-start pos) (push (list part-start pos part-path) parts))
+                     ;; STACK holds (level . title), innermost first.
+                     (setf stack (cons (cons level title)
+                                       (remove-if (lambda (entry) (>= (car entry) level)) stack))
+                           part-start pos
+                           part-path (reverse (mapcar #'cdr stack))))))))
         (setf pos (1+ eol))))
     (when (< part-start n) (push (list part-start n part-path) parts))
     (nreverse parts)))
@@ -128,13 +153,13 @@ A section of BUDGET tokens or fewer is one chunk, claiming :WHOLE-SECTION, as wi
 SECTION-CHUNKER, because it already fits the model's input. A longer section is split at its
 Markdown heading lines (# to ######, not inside a fenced code block). Each heading's text,
 heading line included, is packed into runs of whole paragraphs of at most BUDGET tokens, claiming
-:WHOLE-PARAGRAPH. A paragraph longer than BUDGET is cut into windows of BUDGET tokens, each
+:WHOLE-PARAGRAPH. A paragraph longer than BUDGET is cut into windows of at most BUDGET tokens, each
 starting BUDGET - OVERLAP tokens after the one before, claiming :WINDOW.
 
 The sub-locator is the path of headings, joined by \" > \", and \", part N\" when that heading's
 text is in more than one chunk, for example \"Scope > Exclusions, part 2\". Text before the first
 heading has no path, so its sub-locators are \"part 1\", \"part 2\" and so on, or NIL when it is
-one chunk. Each chunk's text is the section's own text from its first token to its last.
+one chunk. Each chunk's text is a piece of the section's own text, with trailing whitespace removed.
 
 The defaults, 512 and 64, are a starting point; #1460 measures them."))
 
@@ -157,15 +182,23 @@ The defaults, 512 and 64, are a starting point; #1460 measures them."))
           (model-tokenizer-id (chunker-tokenizer c)) (chunker-budget c) (chunker-overlap c)))
 
 (defun %windows (starts start end budget overlap)
-  "The (start . end) spans of the windows that cut the paragraph from START to END: BUDGET
-tokens each, each starting BUDGET - OVERLAP tokens after the one before, the last ending at END."
-  (let ((first (%lower-bound starts start))
-        (last (%lower-bound starts end))
+  "The (start . end) spans of the windows that cut the paragraph from START to END: at most
+BUDGET tokens each, each starting BUDGET - OVERLAP tokens after the one before, the last ending
+at END. A window never ends between tokens that start at the same offset; it ends before them."
+  (let ((last (%lower-bound starts end))
         (spans '()))
-    (loop for i from first by (- budget overlap)
-          do (let ((stop (+ i budget)))
-               (push (cons (aref starts i) (if (< stop last) (aref starts stop) end)) spans)
-               (when (>= stop last) (return))))
+    (loop with i = (%token-at starts start)
+          do (let ((stop (if (< (+ i budget) last) (%group-start starts (+ i budget)) last)))
+               (when (<= stop i)
+                 (error "praxeon/retrieval: the character at offset ~D needs more than ~D tokens"
+                        (aref starts i) budget))
+               (push (cons (max start (aref starts i)) (if (< stop last) (aref starts stop) end))
+                     spans)
+               (when (>= stop last) (return))
+               ;; The next window starts OVERLAP tokens before this one's end, at the start of a
+               ;; character, and always after this one's start.
+               (let ((next (%group-start starts (max (1+ i) (- stop overlap)))))
+                 (setf i (if (> next i) next stop)))))
     (nreverse spans)))
 
 (defun %part-pieces (text starts start end budget overlap)

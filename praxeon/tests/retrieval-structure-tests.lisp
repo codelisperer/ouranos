@@ -91,6 +91,35 @@
         "a fenced line, #tag, seven #s and four spaces of indent are not headings; a closing ## is not part of the title, and C# keeps its #")
     (is (= 0 (first (first parts))))))
 
+(test (a-fence-closes-only-on-a-fence-of-its-own-character-at-least-as-long :suite chunkers)
+  ;; From #1477's review: ``` inside a ```` block, ~~~ inside a ``` block, and ``` followed by
+  ;; text close nothing, so the # lines after them are still code.
+  (let ((parts (rc::%heading-parts
+                (%lines "# A" "````" "```" "# no1" "````" "## B" "```" "~~~" "# no2" "``` x"
+                        "# no3" "```" "### C"))))
+    (is (equal '(("A") ("A" "B") ("A" "B" "C")) (mapcar #'third parts)))))
+
+(defun %fixed-chunks (text starts budget overlap)
+  (rt:chunk-section (make-instance 'rt:structure-chunker
+                                   :tokenizer (make-instance '%fixed-tokenizer :starts starts)
+                                   :budget budget :overlap overlap)
+                    (sec "s" text)))
+
+(test (a-paragraph-that-starts-inside-a-token-keeps-its-first-characters :suite chunkers)
+  ;; From #1477's review: the token at 2 holds the blank line and the paragraph's "b".
+  (let ((chunks (%fixed-chunks (format nil "a~%~%bcdefghi") #(0 2 4 6 8 10) 2 0)))
+    (is (equal '("a" "bcd" "efgh" "i") (mapcar #'rt:chunk-text chunks)))
+    (is (equal '(:whole-paragraph :window :window :window) (mapcar #'rt:chunk-boundary chunks)))))
+
+(test (a-window-never-ends-between-tokens-that-start-at-the-same-offset :suite chunkers)
+  ;; From #1477's review: the two tokens at offset 1 encode the one character e-acute.
+  (let ((text (format nil "a~Cb" (code-char #xE9))))
+    (is (equal (list "a" (string (code-char #xE9)) "b")
+               (mapcar #'rt:chunk-text (%fixed-chunks text #(0 1 1 2) 2 0)))
+        "each window holds whole characters, and at most 2 tokens")
+    (signals error (%fixed-chunks text #(0 1 1 2) 1 0)
+      "a character that needs more tokens than the budget cannot be cut")))
+
 (test (text-before-the-first-heading-has-no-heading-path :suite chunkers)
   (is (equal '(nil ("A")) (mapcar #'third (rc::%heading-parts (%lines "lead" "# A" "x"))))))
 
@@ -149,6 +178,17 @@ the request bodies."
         (is (string= "structure/1:some-model:512:64"
                      (rt:chunker-id (make-instance 'rt:structure-chunker
                                                    :tokenizer tokenizer))))))))
+
+(test (octets-that-complete-a-character-and-start-the-next-advance-the-offset :suite chunkers)
+  ;; From #1477's review: "a" and the first octet of e-acute in one piece, the second octet in
+  ;; the next.
+  (multiple-value-bind (handler seen)
+      (%tokenize-server "{\"tokens\":[{\"id\":1,\"piece\":[97,195]},{\"id\":2,\"piece\":[169]}]}")
+    (declare (ignore seen))
+    (aion/test-http:with-server (s handler)
+      (is (equalp #(0 1) (rt:token-starts (rt:make-llama-server-tokenizer
+                                           (aion/test-http:server-url s "") "some-model")
+                                          (format nil "a~C" (code-char #xE9))))))))
 
 (test (llama-server-pieces-that-do-not-spell-the-text-are-refused :suite chunkers)
   (multiple-value-bind (handler seen)

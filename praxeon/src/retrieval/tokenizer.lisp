@@ -53,7 +53,8 @@ body as a string. The transport, as a generic function so a test can answer in i
                              :stay-local (tokenizer-stay-local tokenizer))
           (list (http:ensure-2xx url))))
       (http:stay-local-refused (e) (error e))
-      (error (e) (error (llm:request-failure (format nil "tokenize request to ~A failed" url) e))))))
+      (error (e)
+        (error (llm:request-failure (format nil "tokenize request to ~A failed" url) e))))))
 
 (defun %utf-8-length (lead)
   "The number of octets in the UTF-8 sequence that starts with the octet LEAD."
@@ -77,21 +78,25 @@ is the model's space prefix, and the space is not counted."
                (setf pos end))))
       (loop for piece across pieces
             do (cond
-                 ((stringp piece) (vector-push pos starts) (match piece))
+                 ((and (stringp piece) (null octets)) (vector-push pos starts) (match piece))
                  ((and (vectorp piece) (plusp (length piece))
                        (every (lambda (o) (typep o '(unsigned-byte 8))) piece))
-                  ;; Every token of a split character starts where the character does.
+                  ;; Every token of a split character starts where the character does. The
+                  ;; whole characters in OCTETS are matched as soon as they are complete, and
+                  ;; only an unfinished one is kept for the next piece.
                   (vector-push pos starts)
                   (setf octets (append octets (coerce piece 'list)))
-                  (let ((complete (loop with i = 0
-                                        while (< i (length octets))
-                                        do (incf i (%utf-8-length (nth i octets)))
-                                        finally (return (= i (length octets))))))
-                    (when complete
+                  (let ((complete
+                          (loop with i = 0
+                                while (< i (length octets))
+                                do (let ((size (%utf-8-length (nth i octets))))
+                                     (if (<= (+ i size) (length octets)) (incf i size) (return i)))
+                                finally (return i))))
+                    (when (plusp complete)
                       (match (sb-ext:octets-to-string
-                              (coerce octets '(vector (unsigned-byte 8)))
+                              (coerce (subseq octets 0 complete) '(vector (unsigned-byte 8)))
                               :external-format :utf-8))
-                      (setf octets '()))))
+                      (setf octets (nthcdr complete octets)))))
                  (t (error 'tokenizer-mismatch :url url :offset pos))))
       (unless (and (null octets) (= pos n))
         (error 'tokenizer-mismatch :url url :offset pos)))
