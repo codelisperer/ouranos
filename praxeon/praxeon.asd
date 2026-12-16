@@ -192,7 +192,8 @@
                 :components ((:file "retrieval-tests")
                              (:file "retrieval-structure-tests"
                               :depends-on ("retrieval-tests"))
-                             (:file "retrieval-tika-tests" :depends-on ("retrieval-tests"))
+                             (:file "retrieval-tika-tests"
+                              :depends-on ("retrieval-tests" "retrieval-structure-tests"))
                              (:file "retrieval-eval-tests" :depends-on ("retrieval-tests")))))
   :perform (test-op (o c) (symbol-call :praxeon/retrieval/tests '#:run-tests)))
 

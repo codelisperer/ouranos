@@ -61,6 +61,14 @@ place."))
                   ;; The count READ-SEQUENCE returns is the length; FILE-LENGTH is only a claim.
                   (subseq octets 0 read))))))
 
+(defparameter +content-keys+ '("X-TIKA:content" "tk:content")
+  "The keys under which Tika's /rmeta reply holds a document's XHTML: before Tika 4, and from 4.")
+
+(defparameter +container-exception-keys+
+  '("X-TIKA:EXCEPTION:container_exception" "tk:exception:container-exception")
+  "The keys under which Tika's /rmeta reply records that the document itself could not be
+parsed: before Tika 4, and from 4. An exception in an embedded document is not one of these.")
+
 (defmethod rc:parse-document ((parser tika-parser) content &key content-type name)
   (let* ((headers (append '(("accept" . "application/json"))
                           (list (cons "content-type" (or content-type "application/octet-stream")))
@@ -74,12 +82,23 @@ place."))
     (unless (hash-table-p first)
       (error 'praxeon/conditions:deliberation-failure
              :detail "the /rmeta/html reply from Tika carried no document"))
-    (let ((xhtml (gethash "X-TIKA:content" first))
+    (let ((exception (some (lambda (key) (gethash key first)) +container-exception-keys+)))
+      (when exception
+        ;; Tika answers 200 for a document it could not read, an encrypted one for instance,
+        ;; and records the failure here. The text it returns then is not the document's.
+        (error 'praxeon/conditions:provider-request-failed
+               :status 200
+               :detail "Tika could not parse the document; the reply's body holds its exception"
+               :body (princ-to-string exception))))
+    (let ((xhtml (some (lambda (key) (gethash key first)) +content-keys+))
           (metadata (make-hash-table :test #'equal)))
-      (maphash (lambda (k v) (unless (string= k "X-TIKA:content") (setf (gethash k metadata) v)))
+      (unless (stringp xhtml)
+        (error 'praxeon/conditions:deliberation-failure
+               :detail "the /rmeta/html reply from Tika carried no content field"))
+      (maphash (lambda (k v)
+                 (unless (member k +content-keys+ :test #'string=) (setf (gethash k metadata) v)))
                first)
-      (rc:make-parsed-document :text (if (stringp xhtml) (xhtml-text xhtml) "")
-                               :metadata metadata))))
+      (rc:make-parsed-document :text (xhtml-text xhtml) :metadata metadata))))
 
 ;;; --- XHTML to text ---------------------------------------------------------------
 
@@ -110,6 +129,23 @@ a line break from <br> is kept as a newline."
                          (mapcar (lambda (l) (string-trim " " l))
                                  (uiop:split-string out :separator '(#\Newline)))))))
 
+(defun %structural-line-p (line)
+  "True when LINE would be read as a Markdown heading or code fence: one to six # then a space
+or the end, or three or more backticks or tildes."
+  (let ((n (length line)))
+    (and (plusp n)
+         (case (char line 0)
+           (#\# (let ((hashes (or (position #\# line :test-not #'char=) n)))
+                  (and (<= hashes 6) (or (= hashes n) (member (char line hashes) '(#\Space #\Tab))))))
+           ((#\` #\~) (>= (or (position (char line 0) line :test-not #'char=) n) 3))))))
+
+(defun %escape-structure (text)
+  "TEXT with a backslash before each line that would be read as a heading or a code fence, so
+that a paragraph which starts with # or ``` stays a paragraph."
+  (format nil "~{~A~^~%~}"
+          (mapcar (lambda (line) (if (%structural-line-p line) (concatenate 'string "\\" line) line))
+                  (uiop:split-string text :separator '(#\Newline)))))
+
 (defun %fence-for (code)
   "A run of backticks longer than any run in CODE, and at least three."
   (let ((longest 0) (run 0))
@@ -120,10 +156,12 @@ a line break from <br> is kept as a newline."
 (defun xhtml-text (xhtml)
   "The text of the XHTML string XHTML, as a PARSED-DOCUMENT holds it: each h1 to h6 a Markdown
 heading line, each other block a paragraph, blocks separated by one blank line, and each <pre>
-a fenced code block whose lines are kept as they are. <head>, <script> and <style> are left out."
+a fenced code block whose lines are kept as they are. <head>, <script> and <style> are left out.
+A line of ordinary text that would be read as a heading or a fence, such as one starting with
+\"# \" or \"```\", gets a backslash in front, so the structure chunker does not split on it."
   (let ((blocks '()) (buffer (make-string-output-stream)))
     (labels ((flush ()
-               (let ((text (%squeeze (get-output-stream-string buffer))))
+               (let ((text (%escape-structure (%squeeze (get-output-stream-string buffer)))))
                  (when (plusp (length text)) (push text blocks))))
              (walk (node)
                (cond ((plump:text-node-p node) (write-string (plump:text node) buffer))

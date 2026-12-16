@@ -2373,7 +2373,12 @@ its tag.
   the parser's fields. `make-tika-parser` sends one `PUT /rmeta/html` per document and reads
   the text and the metadata from that one reply; embedded documents, such as an email's
   attachments, are left out. Code in `<pre>` becomes a fenced block, so a `#` line in it is not
-  a heading. A refusal from Tika signals `provider-request-failed`.
+  a heading, and a line of ordinary text that would read as a heading or a fence gets a
+  backslash in front. The text is read from `X-TIKA:content` or, from Tika 4, `tk:content`; a
+  reply with neither signals `deliberation-failure`. A refusal from Tika signals
+  `provider-request-failed`, and so does a 200 reply that records a container exception
+  (`X-TIKA:EXCEPTION:container_exception` or `tk:exception:container-exception`), as Tika's
+  reply for an encrypted document does.
 
 - **`evaluate-retrieval` reports `:section-recall`, `:mrr` and `:ndcg` beside `:hits` and
   `:recall`, `load-eval-questions` reads a labelled set from a JSON Lines file, and each passage
