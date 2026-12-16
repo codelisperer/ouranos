@@ -160,6 +160,11 @@
          (:text "hyperion/src/assets.lisp" "(%asset :key :bulma :version \"" "\""))
  :upstream (:npm "bulma"))
 
+(:name "htmx SSE extension" :category :asset
+ :where ((:field "hyperion/assets/vendor/ASSETS.pin" "htmx-ext-sse")
+         (:text "hyperion/src/assets.lisp" "(%asset :key :htmx-sse :version \"" "\""))
+ :upstream (:npm "htmx-ext-sse"))
+
 (:name "axe-core" :category :asset
  :where ((:field "dokimasia/vendor/ASSETS.pin" "axe-core"))
  :upstream (:npm "axe-core")

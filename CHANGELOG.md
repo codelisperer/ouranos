@@ -2369,6 +2369,17 @@ its tag.
 
 ### Added
 
+- **`hyperion/assets` vendors htmx's SSE extension, `htmx-ext-sse` 2.2.4, as `:htmx-sse`**
+  (#1479). `(hyperion/assets:url :htmx-sse)` gives its fingerprinted URL. A page that loads it
+  after htmx follows a `hyperion/sse:sse-response` stream with the attributes `hx-ext="sse"`,
+  `sse-connect`, `sse-swap` and `hx-trigger="sse:<event>"`, and no JavaScript of its own. An
+  app that wrote its own `EventSource` code, or Parenscript that calls `htmx.trigger` for each
+  event, can replace it with these attributes. The file is pinned in
+  `hyperion/assets/vendor/ASSETS.pin` and checked by `scripts/check-assets.lisp`. The hyperion
+  user guide has a section, "A page that updates itself: `hyperion/sse` with htmx's SSE
+  extension", which says how many workers a server needs for open pages, when to subscribe
+  with `:from :end`, and that each record's data is inserted as HTML.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be

@@ -512,7 +512,9 @@
                (:file "tests/notice-smoke-tests")
                ;; the unsaved-changes guard, driven through aion/cdp (#982)
                (:file "tests/unsaved-browser-tests")
-               (:file "tests/kit-browser-tests"))   ; uses the smoke page's browser helpers
+               (:file "tests/kit-browser-tests")    ; uses the smoke page's browser helpers
+               ;; htmx's SSE extension against sse-response, driven through aion/cdp (#1479)
+               (:file "tests/sse-browser-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/assets/tests :run-tests)))
 
 ;;; Durable session store, backed by mnemosyne. A separate system so hyperion core keeps
