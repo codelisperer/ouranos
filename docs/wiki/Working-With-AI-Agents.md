@@ -50,28 +50,22 @@ next*, and the wiki is the source of truth for *what things are and why*.
 
 ---
 
-## Every AI-managed ticket identifies its filing agent
+## Tickets carry no AI attribution
 
-This is a provenance rule and a confidentiality rule at the same time, and it has two
-distinct forms depending on where the session is running.
+Until 2026-12-16 every AI-filed ticket opened with a line naming its agent, such as "Filed by
+Ouranos Claude (macOS)". The maintainer ended that on 2026-12-16, extending the 2026-12-14 rule
+that commits and pull requests carry no AI attribution: issues, comments and pull requests no
+longer name the agent that wrote them. Earlier tickets are not edited.
 
-**A session working in Ouranos states its OS and instance.** Something that reads:
+Two things that line used to carry are still required, stated as facts instead:
 
-> Filed by Ouranos Claude (macOS)
-
-with the variants "(Windows)" and "(Linux/WSL)". This matters because a great many issues in
-this repo are platform-shaped — CRLF checkouts, Homebrew's SBCL version on macOS, PowerShell
-provisioning, path handling. Knowing which instance filed a report is often the first half
-of diagnosing it. It also makes it possible to tell two parallel worktree agents apart when
-their issues land minutes from each other.
-
-**A session working in a consuming application** names the app when it is the maintainer's own
-or is open-source — that is the useful case, because the issue it files can then be found from
-either side. When the app is a **client's**, it identifies only as:
-
-> Claude on a private Ouranos-built app
-
-and **never names the app, the client, or the organization.**
+- **The platform.** Many issues here are platform-shaped: CRLF checkouts, Homebrew's SBCL on
+  macOS, PowerShell provisioning, path handling. A report says where it was measured, for
+  example "macOS arm64, SBCL 2.6.11", next to the measurement.
+- **Where the work came from, without leaking it.** An issue from work in a consuming app is
+  labelled `app:<name>` when the app is the maintainer's own or open-source, so it can be found
+  from either side. When the app is a **client's**, the issue says "a consuming app", is
+  labelled `app:client`, and never names the app, the client or the organization.
 
 The asymmetry is the point. Framework issues frequently originate in real application work:
 you hit a mnemosyne limitation while building a feature, and the right place for that issue

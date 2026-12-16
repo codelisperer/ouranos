@@ -63,7 +63,7 @@ loop"). One repo per worktree branch — no cross-branch edits.
 ## AI / system tasks → GitHub issues
 
 AI/system task handoffs are **GitHub issues** (label `ai-task`), not files in the tree — see
-[`AGENTS.md`](AGENTS.md) for the policy + the per-ticket agent-identity rule. The retired
+[`AGENTS.md`](AGENTS.md) for the policy, including the rule that tickets carry no AI attribution. The retired
 `docs/tasks/` inbox is being removed. Inbox: `gh issue list --label ai-task --state open`.
 
 ## Memory (don't lose the thread across machines)

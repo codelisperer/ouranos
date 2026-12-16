@@ -160,7 +160,7 @@ The roadmap is **not** duplicated in this wiki. It lives on the board:
 
 - [Getting Started](Getting-Started.md) — prerequisites, the one-command bootstrap, and your first REPL
 - [Contributing](Contributing.md) — the DAG rule, house style, tests, worktrees
-- [Working With AI Agents](Working-With-AI-Agents.md) — the `ai-task` issue policy, agent identity, confidentiality
+- [Working With AI Agents](Working-With-AI-Agents.md) — the `ai-task` issue policy, attribution, confidentiality
 
 **The frameworks**
 

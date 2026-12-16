@@ -65,10 +65,13 @@ an `Optional` into Coalton wraps it in `aion/boundary:check-elements` or `check-
 
 - Task handoffs are GitHub issues labelled `ai-task`, never files in the tree.
   Inbox: `gh issue list --label ai-task --state open`.
-- Every AI-filed ticket names its agent: an Ouranos session by OS ("Ouranos Claude (macOS)");
-  a consuming-app session by app when it is the maintainer's own (`app:soloflow`,
-  `app:wordcrafter`, …). A **client's** app is never named anywhere in this repo — code,
-  docs, commits, issues; say "a consuming app" and label `app:client`.
+- Issues, comments and pull requests carry no AI attribution and no line naming the agent that
+  filed them (the maintainer, 2026-12-16). A report states the platform it was measured on, such
+  as "macOS arm64, SBCL 2.6.11", as part of the measurement. Earlier tickets that name an agent
+  are not edited. An issue from work in a consuming app is labelled `app:<name>` when the app is
+  the maintainer's own (`app:soloflow`, `app:wordcrafter`, …). A **client's** app is never
+  named anywhere in this repo — code, docs, commits, issues; say "a consuming app" and label
+  `app:client`.
 - Details from an app's own repository (commit hashes, build commands, paths, test output,
   checksums) stay in that repository, even for the maintainer's own apps.
 - Private names are checked by the git hooks on every commit and push; the hooks cannot see

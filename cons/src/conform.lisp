@@ -216,9 +216,10 @@ Generated with Claude Code line, no claude.ai/code session link, no `Claude-Sess
 ## Filing tasks upstream
 
 Task handoffs go to the upstream framework repo's GitHub issues (label `ai-task`), never
-files in the tree. **Every ticket names its filing agent.** From THIS app, identify only as
-`Claude on a private [framework]-built app` — never this app's or a client's name — unless
-this app is open-source, in which case naming it is fine.
+files in the tree. **A ticket carries no AI attribution and does not name the agent that filed
+it.** It states the platform a measurement was taken on. Refer to THIS app only as `a private
+[framework]-built app` — never this app's or a client's name — unless this app is open-source,
+in which case naming it is fine.
 
 ## Before proposing code
 
