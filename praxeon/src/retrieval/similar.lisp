@@ -242,7 +242,7 @@ first, with their ID and DISTANCE."
         (when *between-similar-reads* (funcall *between-similar-reads*))
         (setf pending (%pending-count corpus deriver))))
     (rc::%make-retrieval-result
-     (rc::%rows->passages corpus rows :with-distance t)
+     (rc::%rows->passages corpus rows :with-distance t :stage :vector)
      (if (plusp pending)
          (make-truncated :reason :not-embedded :pending pending)
          (make-complete)))))
@@ -283,7 +283,8 @@ the database lock."
     (loop for (index . score) in ranking
           for i below limit
           collect (let ((p (aref by-index index)))
-                    (setf (passage-score p) (coerce score 'double-float))
+                    (setf (passage-score p) (coerce score 'double-float)
+                          (passage-stage p) :reranked)
                     p))))
 
 (defgeneric retrieve-hybrid (corpus embedder query &key limit locale candidates reranker
@@ -333,7 +334,8 @@ the current tokenizer; its reason is :NOT-EMBEDDED if any chunk lacks an embeddi
              (passages (rc::%rows->passages corpus
                                             (mapcar (lambda (id) (gethash id by-id))
                                                     (subseq ids 0 n))
-                                            :scores (subseq scores 0 n))))
+                                            :scores (subseq scores 0 n)
+                                            :stage :fused)))
         (rc::%make-retrieval-result
          (if reranker
              (%rerank-passages reranker query passages limit)
@@ -342,17 +344,89 @@ the current tokenizer; its reason is :NOT-EMBEDDED if any chunk lacks an embeddi
                ((plusp not-embedded) (make-truncated :reason :not-embedded :pending not-ready))
                (t (make-truncated :reason :not-indexed :pending not-ready))))))))
 
-;;; --- measuring retrieval on an app's own questions (#316) ---------------------------------
+;;; --- measuring retrieval on an app's own questions (#316, #1460) --------------------------
 
-(defstruct (eval-question (:constructor make-eval-question (&key query document-id section-id)))
-  "A question for EVALUATE-RETRIEVAL: QUERY, and the section that answers it, named by its
-DOCUMENT-ID and SECTION-ID (in any locale)."
-  query document-id section-id)
+(defstruct (eval-question (:constructor make-eval-question
+                              (&key query document-id section-id relevant)))
+  "A question for EVALUATE-RETRIEVAL: QUERY, and the sections that answer it. RELEVANT is a list
+of (document-id . section-id), one for each section that answers it. A question with one
+answering section can name it with DOCUMENT-ID and SECTION-ID instead. A section is named in
+any locale. Relevance is by section, not by chunk, so a labelled set stays valid when the
+corpus is re-chunked."
+  query document-id section-id relevant)
 
-(defun %answers-p (passage question)
+(defun eval-question-answers (question)
+  "QUESTION's answering sections as a list of (document-id . section-id)."
+  (or (eval-question-relevant question)
+      (list (cons (eval-question-document-id question) (eval-question-section-id question)))))
+
+(defun %section-key (document-id section-id)
+  ;; One string per section, for the metrics, which compare strings. PRIN1 of the pair, so no
+  ;; character in either id can make two sections' keys the same.
+  (prin1-to-string (list document-id section-id)))
+
+(defun %passage-key (passage)
   (let ((p (passage-provenance passage)))
-    (and (equal (provenance-document-id p) (eval-question-document-id question))
-         (equal (provenance-section-id p) (eval-question-section-id question)))))
+    (%section-key (provenance-document-id p) (provenance-section-id p))))
+
+(define-condition invalid-eval-question (retrieval-error)
+  ((line :initarg :line :reader invalid-eval-question-line)
+   (problem :initarg :problem :reader invalid-eval-question-problem))
+  (:report (lambda (c s)
+             (format s "Line ~D of the labelled questions cannot be used: ~A"
+                     (invalid-eval-question-line c) (invalid-eval-question-problem c))))
+  (:documentation "A line of the file LOAD-EVAL-QUESTIONS read is not a labelled question. The
+report gives the line number and what is wrong, never the line's text."))
+
+(defun %nonempty-string-p (x) (and (stringp x) (plusp (length x))))
+
+(defun %eval-question-from-json (object line)
+  (flet ((bad (problem) (error 'invalid-eval-question :line line :problem problem)))
+    (unless (hash-table-p object) (bad "it is not a JSON object"))
+    (let ((question (gethash "question" object))
+          (relevant (gethash "relevant" object)))
+      (unless (%nonempty-string-p question) (bad "\"question\" must be a non-empty string"))
+      (unless (and (vectorp relevant) (not (stringp relevant)) (plusp (length relevant)))
+        (bad "\"relevant\" must be a non-empty array"))
+      (make-eval-question
+       :query question
+       :relevant (loop for item across relevant
+                       for i from 0
+                       collect (let ((document (and (hash-table-p item) (gethash "document" item)))
+                                     (section (and (hash-table-p item) (gethash "section" item))))
+                                 (unless (and (%nonempty-string-p document)
+                                              (%nonempty-string-p section))
+                                   (bad (format nil "\"relevant\" item ~D must be an object with non-empty \"document\" and \"section\" strings" i)))
+                                 (cons document section)))))))
+
+(defun load-eval-questions (pathname)
+  "The labelled questions in the JSON Lines file at PATHNAME, as a list of EVAL-QUESTIONs in
+the file's order. Each line that is not blank is one object:
+  {\"question\": \"...\", \"relevant\": [{\"document\": \"...\", \"section\": \"...\"}, ...]}
+naming the question and every section that answers it. A line that is not such an object
+signals INVALID-EVAL-QUESTION with its line number."
+  (with-open-file (in pathname :external-format :utf-8)
+    (loop for text = (read-line in nil)
+          for line from 1
+          while text
+          unless (every (lambda (c) (member c '(#\Space #\Tab #\Return))) text)
+            collect (%eval-question-from-json
+                     (handler-case (jzon:parse text)
+                       (error () (error 'invalid-eval-question :line line
+                                                               :problem "it is not valid JSON")))
+                     line))))
+
+(defun %question-figures (question passages k)
+  "Recall@K, reciprocal rank and nDCG@K of PASSAGES for QUESTION, as three values."
+  (let ((retrieved (boundary:check-elements (mapcar #'%passage-key passages) 'string
+                                            :function 'metrics:recall-at :argument 'retrieved))
+        (relevant (boundary:check-elements
+                   (mapcar (lambda (answer) (%section-key (car answer) (cdr answer)))
+                           (eval-question-answers question))
+                   'string :function 'metrics:recall-at :argument 'relevant)))
+    (values (metrics:recall-at k retrieved relevant)
+            (metrics:reciprocal-rank retrieved relevant)
+            (metrics:ndcg-at k retrieved relevant))))
 
 (defun %retrieve-by (strategy corpus embedder query k locale reranker)
   (ecase strategy
@@ -367,35 +441,48 @@ DOCUMENT-ID and SECTION-ID (in any locale)."
                                 (strategies (if reranker
                                                 '(:similar :keyword :hybrid :reranked)
                                                 '(:similar :keyword :hybrid))))
-  "For each of STRATEGIES, how often the section that answers a question in QUESTIONS (a list
-of EVAL-QUESTIONs) is among the top K passages (#316). Returns one plist per strategy:
-(:strategy S :k K :questions N :hits H :recall H/N :incomplete I), where RECALL is a ratio and
-INCOMPLETE counts the questions whose result was TRUNCATED, which means the corpus was not fully
-embedded or indexed when the figure was taken.
+  "For each of STRATEGIES, how well the top K passages answer QUESTIONS, a list of
+EVAL-QUESTIONs (#316, #1460). Returns one plist per strategy:
+  (:strategy S :k K :questions N :hits H :recall H/N :section-recall R :mrr M :ndcg D
+   :incomplete I)
+HITS counts the questions with at least one answering section among the top K, and RECALL is
+HITS / N. SECTION-RECALL, MRR and NDCG are the means over the questions of recall@K, reciprocal
+rank and nDCG@K (PRAXEON/RETRIEVAL/METRICS), each from 0 to 1, with a section counted once
+however many of its chunks were returned. For a question with one answering section,
+SECTION-RECALL and RECALL agree. INCOMPLETE counts the questions whose result was TRUNCATED,
+which means the corpus was not fully embedded or indexed when the figure was taken. With no
+questions, every figure is 0.
 
 The strategies are :SIMILAR (embeddings only), :KEYWORD (BM25 only), :HYBRID (both, merged)
 and :RERANKED (:HYBRID, then RERANKER), which is included by default when RERANKER is given.
 EMBEDDER is needed for every strategy but :KEYWORD. An app runs this on its own documents and questions
 before choosing a default, as the maintainer's rule on #316 requires: a cheaper configuration
-becomes the default only if its recall is at least as high.
+becomes the default only if its recall is at least as high. LOAD-EVAL-QUESTIONS reads a
+labelled set from a file.
 
 To measure what contexts add, sync the same sections into two corpora, one made with a
 :CONTEXTUALIZER and one without, run CONTEXTUALIZE-PENDING and EMBED-PENDING on both, and call
 this on each. Every strategy then searches the chunks with their contexts in one and without in
 the other."
   (loop for strategy in strategies
-        collect (let ((hits 0) (incomplete 0))
+        collect (let ((hits 0) (incomplete 0) (recalls '()) (ranks '()) (ndcgs '()))
                   (dolist (question questions)
                     (let ((result (%retrieve-by strategy corpus embedder
                                                 (eval-question-query question) k locale
                                                 reranker)))
                       (when (truncated-p (retrieval-result-completeness result))
                         (incf incomplete))
-                      (when (find-if (lambda (p) (%answers-p p question))
-                                     (retrieval-result-passages result))
-                        (incf hits))))
+                      (multiple-value-bind (recall rank ndcg)
+                          (%question-figures question (retrieval-result-passages result) k)
+                        (when (plusp recall) (incf hits))
+                        (push recall recalls)
+                        (push rank ranks)
+                        (push ndcg ndcgs))))
                   (list :strategy strategy :k k :questions (length questions) :hits hits
                         :recall (if questions (/ hits (length questions)) 0)
+                        :section-recall (metrics:mean recalls)
+                        :mrr (metrics:mean ranks)
+                        :ndcg (metrics:mean ndcgs)
                         :incomplete incomplete))))
 
 ;;; --- the entry point a caller searches through ----------------------------------------

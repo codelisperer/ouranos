@@ -61,6 +61,7 @@
    ;; keyword retrieval, BM25 (#316)
    #:tokenize #:term-counts #:register-stop-words #:*stop-words* #:+tokenizer-id+
    #:terms-table #:index-pending #:retrieve-keyword #:*bm25-k1* #:*bm25-b* #:passage-score
+   #:passage-stage
    ;; conditions
    #:retrieval-error #:invalid-section #:invalid-section-section #:invalid-section-problem
    #:embedding-width-changed #:embedding-width-changed-table
@@ -73,6 +74,12 @@
   (:local-nicknames (#:list #:coalton-library/list))
   (:documentation "Reciprocal rank fusion of ranked lists of chunk ids (#316). Pure.")
   (:export #:fused-ids #:fused-scores #:rrf-score))
+
+(cl:defpackage #:praxeon/retrieval/metrics
+  (:use #:coalton #:coalton-prelude)
+  (:local-nicknames (#:list #:coalton-library/list))
+  (:documentation "Recall@k, reciprocal rank and nDCG@k over ranked lists of ids (#1460). Pure.")
+  (:export #:recall-at #:reciprocal-rank #:ndcg-at #:mean))
 
 (cl:defpackage #:praxeon/retrieval
   (:use #:cl)
@@ -114,12 +121,14 @@
    #:passage-context #:passage-untrusted #:corpus-untrusted
    #:tokenize #:term-counts #:register-stop-words #:*stop-words* #:+tokenizer-id+
    #:terms-table #:index-pending #:retrieve-keyword #:*bm25-k1* #:*bm25-b* #:passage-score
+   #:passage-stage
    #:retrieval-error #:invalid-section #:invalid-section-section #:invalid-section-problem
    #:embedding-width-changed #:embedding-width-changed-table
    #:embedding-width-changed-stored #:embedding-width-changed-configured
    #:recreate-embedding-column)
   (:local-nicknames (#:rc #:praxeon/retrieval/corpus)
                     (#:fusion #:praxeon/retrieval/fusion)
+                    (#:metrics #:praxeon/retrieval/metrics)
                     (#:boundary #:aion/boundary)
                     (#:llm #:praxeon/llm)
                     (#:actor #:praxeon/actor)
@@ -148,6 +157,8 @@ argument.")
    #:retrieve-hybrid #:*hybrid-candidates* #:*rrf-k* #:*rerank-candidates*
    #:eval-question #:make-eval-question #:eval-question-query #:eval-question-document-id
    #:eval-question-section-id #:evaluate-retrieval
+   #:eval-question-relevant #:eval-question-answers #:load-eval-questions
+   #:invalid-eval-question #:invalid-eval-question-line #:invalid-eval-question-problem
    ;; a context for each chunk (#316)
    #:contextualizer #:make-contextualizer #:contextualizer-id #:contextualizer-provider
    #:contextualizer-instruction #:contextualizer-max-tokens #:*context-instruction*
@@ -188,6 +199,7 @@ argument.")
    #:passage-context #:passage-untrusted #:corpus-untrusted
    #:tokenize #:term-counts #:register-stop-words #:*stop-words* #:+tokenizer-id+
    #:terms-table #:index-pending #:retrieve-keyword #:*bm25-k1* #:*bm25-b* #:passage-score
+   #:passage-stage
    #:retrieval-error #:invalid-section #:invalid-section-section #:invalid-section-problem
    #:embedding-width-changed #:embedding-width-changed-table
    #:embedding-width-changed-stored #:embedding-width-changed-configured

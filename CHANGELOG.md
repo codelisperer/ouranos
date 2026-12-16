@@ -2375,6 +2375,19 @@ its tag.
   attachments, are left out. Code in `<pre>` becomes a fenced block, so a `#` line in it is not
   a heading. A refusal from Tika signals `provider-request-failed`.
 
+- **`evaluate-retrieval` reports `:section-recall`, `:mrr` and `:ndcg` beside `:hits` and
+  `:recall`, `load-eval-questions` reads a labelled set from a JSON Lines file, and each passage
+  records the step that ranked it in `passage-stage`** (#1460). The new figures are the means
+  over the questions of recall@k, reciprocal rank and nDCG@k, from the new Coalton module
+  `praxeon/retrieval/metrics` (`recall-at`, `reciprocal-rank`, `ndcg-at`, `mean`); a section
+  counts once however many of its chunks came back. `make-eval-question` takes `:relevant`, a
+  list of `(document-id . section-id)`, for a question that more than one section answers, and
+  `eval-question-answers` returns a question's sections either way. A bad line in the file
+  signals `invalid-eval-question` with its line number. `passage-stage` is `:vector`,
+  `:keyword`, `:fused` or `:reranked`, and NIL from `retrieve-exact` and `retrieve-whole`. The
+  existing keys of `evaluate-retrieval`'s plists are unchanged. The user guide describes how to
+  measure answer quality with RAGAS offline, with its telemetry off.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be
