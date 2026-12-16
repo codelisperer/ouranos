@@ -2375,8 +2375,9 @@ its tag.
   lists each use of Ironclad in the service and whether it is security-relevant. Signed grants
   (`make-ed25519-verifier`, `decode-grant-token`) are not used in a FIPS deployment, because
   Ed25519 is not an approved algorithm of the RHEL 9 OpenSSL FIPS provider (CMVP certificate
-  #5573). `aion/random` is to get a `RAND_bytes` backend for session ids, stream tickets and
-  quoting nonces.
+  #5573). `aion/random` is to get a `RAND_bytes` backend for session ids, stream tickets, CSRF
+  tokens and quoting nonces. Database authentication is an open requirement, because
+  `cl-postgres` computes SCRAM-SHA-256 with Ironclad.
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,

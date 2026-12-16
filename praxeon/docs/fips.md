@@ -36,8 +36,38 @@ What this means for each place the service makes or accepts a connection, on Lin
 | Connection | Library | Inside the FIPS boundary |
 |---|---|---|
 | Clients to the service | the proxy or ingress in front of it | yes, when the proxy runs in FIPS mode on a FIPS host |
-| The service to llama-server, Tika and Postgres in the cluster | plain HTTP, or Postgres's own protocol | no cryptography is used |
-| The service to an https URL | `aion/http-client`, which uses cl+ssl, and so the system's libssl | yes, on a FIPS host, because cl+ssl calls the system OpenSSL |
+| The service to llama-server and Tika in the cluster | plain HTTP | no cryptography is used |
+| The service to Postgres in the cluster | Postgres's own protocol, through `cl-postgres` | **not yet decided.** The transport is plaintext, but when the server requires SCRAM-SHA-256 authentication, `cl-postgres` derives and proves the password with Ironclad: PBKDF2, HMAC-SHA-256 and SHA-256 (`cl-postgres/scram.lisp` in the pinned Postmodern). Those are security-relevant operations outside the validated module. See "Database authentication" |
+| The service to an https URL | `aion/http-client`, which uses cl+ssl, and so the system's libssl | only under the conditions in "What makes OpenSSL the validated module" |
+
+### What makes OpenSSL the validated module
+
+Calling the system OpenSSL on a FIPS host is not by itself evidence that an operation used the
+validated module. Certificate #5573 applies "when operated in approved mode". For a call from the
+service to count, all of these must hold:
+- the container image carries the validated module, the RHEL 9 OpenSSL FIPS provider at the
+  certified version, and not a rebuilt or upgraded OpenSSL;
+- the OpenSSL configuration the service's process reads selects the FIPS provider as the
+  default, so that no operation falls back to the default provider;
+- the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
+
+The service checks the second condition at start through
+`aion/random/openssl:openssl-fips-enabled-p` (#1484), which reports
+`EVP_default_properties_is_fips_enabled`. The first and third are properties of the image (#1462)
+and the host, and are checked there.
+
+### Database authentication
+
+This is an open requirement. If Postgres requires SCRAM-SHA-256, the password exchange runs in
+Ironclad inside the service, and no setting changes that. The choices are:
+- authenticate in a way that needs no cryptography in the service, such as peer authentication
+  over a Unix socket when Postgres runs beside the service;
+- connect through a proxy in FIPS mode that authenticates to Postgres for the service;
+- move the SCRAM computation into OpenSSL, which means a change to `cl-postgres` or a client
+  of our own.
+
+Which one applies is the maintainer's decision. Until it is made, a FIPS deployment cannot claim
+that its database connection is inside the boundary.
 
 `aion/http-client` uses `aion/tls` only on macOS and Windows (`aion/aion.asd`, the
 `(:feature (:or :os-windows :os-macosx) "aion/tls")` lines). On Linux it does not load it.
@@ -55,7 +85,7 @@ predict, would let a party do something it is not allowed to do.
 |---|---|---|---|
 | Model manifest (#1458) | SHA-256 of each model file, checked at startup | yes: it decides which file llama-server may load | through OpenSSL's EVP interface, written as part of #1458 |
 | `praxeon/src/ceiling.lisp`, `aion/signature` | Ed25519 verification of a signed spend grant (Ironclad) | yes: it decides what an agent may spend | signed grants are not used in a FIPS deployment; see "Signed grants and random numbers" |
-| `aion/random`: session ids and stream tickets in `praxeon/src/web-session.lisp`, the quoting nonce in `praxeon/src/source.lisp` | random octets from Ironclad's `:os` generator, which reads `/dev/urandom` | yes: a session id or ticket is a bearer secret, and the nonce must not be guessable by the text it quotes | a backend that calls OpenSSL's `RAND_bytes`; see "Signed grants and random numbers" |
+| `aion/random`: session ids and stream tickets in `praxeon/src/web-session.lisp`, the quoting nonce in `praxeon/src/source.lisp`, hyperion's session ids (`hyperion/src/session.lisp`) and CSRF tokens (`hyperion/src/csrf.lisp`) | random octets from Ironclad's `:os` generator, which reads `/dev/urandom` | yes: a session id or ticket is a bearer secret, a CSRF token must not be guessable by another site, and the nonce must not be guessable by the text it quotes | a backend that calls OpenSSL's `RAND_bytes`; see "Signed grants and random numbers" |
 | `aion/random`: a held turn's id (`praxeon/src/hold.lisp`), trace and span ids (`praxeon/src/trace/tracer.lisp`), the image file name (`praxeon/src/image.lisp`), the start probe's nonce (`hyperion/src/server.lisp`), the page epoch (`praxeon/src/web.lisp`) | random octets, as above | no: each is an identifier that must be unique, and none grants access by itself. A held turn is continued only by its own principal (`wrong-principal`) | none |
 | `praxeon/src/results.lisp` | a result handle, 8 random octets from Ironclad's default generator | no: a handle finds a result only in its own conversation (`find-result`) | none |
 | `praxeon/src/retrieval/corpus.lisp` | SHA-256 of a section's text, as its fingerprint, and of a table and corpus name, as an advisory lock key (Ironclad) | no: a collision would make one section look unchanged or two corpora share a lock. Nobody outside the service chooses these inputs to gain anything | none |
