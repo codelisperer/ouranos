@@ -938,9 +938,16 @@ hnsw.iterative_scan as the session had them."
 (test a-recall-as-a-new-connections-first-statement-works-and-puts-the-setting-back
   "A new connection to an existing table, whose first statement is a similarity recall. Until
 pgvector's library is loaded, hnsw.iterative_scan does not exist and reads as NULL; the recall's
-query loads it. The recall returns the subject's rows, and the setting then reads as its default,
-off, not as strict_order (#625's review). Restoring NULL as an empty string failed here with
-\"invalid value for parameter\"."
+query loads it. The recall returns the subject's rows, and the setting then reads as the
+connection's default, pg_settings.reset_val (#625's review). Restoring NULL as an empty string
+failed here with \"invalid value for parameter\".
+
+THE DEFAULT DEPENDS ON THE PGVECTOR VERSION (#1488). It is off before 1.0 and strict_order from
+1.0, which turned iterative scans on by default. This test asserted off, and failed on a macOS leg
+that Homebrew gave pgvector 1.0.0. On 1.0 the default and the value the recall sets are the same,
+so there this test cannot tell a restore from a leak. The same restore is checked on every version
+by the planner-settings test above, through enable_indexscan, which the exact query turns off and
+which is on by default."
   (if (%sqlite-p)
       (skip "Postgres only: pgvector's settings")
       (with-store (store (make-instance 'scattered-embedder))
@@ -956,7 +963,13 @@ off, not as strict_order (#625's review). Restoring NULL as an empty string fail
                    (is (null (setting)) "precondition: the new connection has not loaded pgvector")
                    (is (= 5 (handler-case (%nearest-count fresh 20)
                               (error (e) (format t "~&recall failed: ~A~%" e) -1))))
-                   (is (equal "off" (setting)))))
+                   (let ((default (param:row-value
+                                   (first (conn:query c "SELECT reset_val AS v FROM pg_settings WHERE name = 'hnsw.iterative_scan'"))
+                                   :v)))
+                     (is (member default '("off" "relaxed_order" "strict_order") :test #'equal)
+                         "pg_settings has hnsw.iterative_scan once pgvector is loaded: ~S" default)
+                     (is (equal default (setting))
+                         "the recall put hnsw.iterative_scan back to the connection's default"))))
             (conn:disconnect c))))))
 
 ;;; --- a window's writes and its progress in one transaction (#529) -------------------------
