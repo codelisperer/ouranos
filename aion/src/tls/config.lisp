@@ -55,11 +55,15 @@ that silently vanished from the list would change what we offer without saying s
    (ciphersuites :initarg :ciphersuites :reader config-ciphersuites)
    ;; Kept reachable, because the mbedtls_ssl_config holds pointers into them.
    (holds :initarg :holds :reader %holds)
-   ;; For a config from MAKE-VERIFYING-CLIENT-CONFIG, the caller's verifier; otherwise NIL,
-   ;; and mbedTLS verifies against trusted CAs (#536).
+   ;; The caller's verifier, or NIL. For a client config from MAKE-VERIFYING-CLIENT-CONFIG it
+   ;; decides about the server's chain in place of trusted CAs (#536). For a server config made
+   ;; with :VERIFY-CLIENT it decides about the client's chain after mbedTLS has verified it
+   ;; against :CLIENT-CA (#1452).
    (verifier :initarg :verifier :initform nil :reader config-verifier)
    ;; For a server config made with :SESSION-TICKETS, its ticket context; freed with it.
-   (tickets :initform nil :accessor %tickets))
+   (tickets :initform nil :accessor %tickets)
+   ;; For a server config made with :CLIENT-CRL, the parsed CRLs; freed with it.
+   (crl :initform nil :accessor %crl))
   (:documentation "An mbedtls_ssl_config, owned by this object, for :SERVER or :CLIENT use.
 It holds references to the certificate chains and key it was made with, which must not be
 freed while it is in use."))
@@ -79,7 +83,11 @@ freed while it is in use."))
         (%ssl-conf-ciphersuites p (%suites config)))
       config)))
 
-(defun make-server-config (chain key &key session-tickets)
+(defun %check-own-pair (chain key what)
+  (unless (certificate-chain-matches-key-p chain key)
+    (error "aion/tls: the private key is not the key of the ~A it was given with" what)))
+
+(defun make-server-config (chain key &key session-tickets client-ca client-crl verify-client)
   "A server config presenting CHAIN, whose first certificate must be KEY's. Refuses a key that
 does not match the certificate, before anything is served with it.
 
@@ -91,12 +99,46 @@ signalled. Convert one with `openssl rsa -in KEY -traditional -out KEY-PKCS1' (#
 SESSION-TICKETS, a count, makes the server send that many TLS 1.3 session tickets after each
 handshake, as OpenSSL servers and CDNs do; NIL, the default, sends none. Tickets are issued but
 nothing here resumes a session from one: this exists so a client's handling of tickets can be
-tested against this tree's own server (#536)."
-  (unless (certificate-chain-matches-key-p chain key)
-    (error "aion/tls: the private key is not the key of the certificate it was given with"))
-  (let ((config (%make-config :server (list chain key))))
+tested against this tree's own server (#536).
+
+CLIENT-CA, a CERTIFICATE-CHAIN of the CA certificates that may issue client certificates, makes
+the server require one (mutual TLS, #1452). The handshake then fails with TLS-VERIFY-ERROR unless
+the client presents a certificate that verifies against those CAs, is in date, and, if it has an
+extended key usage extension, allows :CLIENT-AUTH. Without CLIENT-CA the server asks for no
+client certificate, and a client that has one connects without sending it.
+
+CLIENT-CRL, the octets of one or more certificate revocation lists in PEM or DER, issued by
+CLIENT-CA's certificates, makes a client certificate listed on one of them fail the same way.
+
+VERIFY-CLIENT is a function of one argument, the client's chain as a list of DER octet vectors,
+the leaf first. It is called once per connection, after mbedTLS has verified the chain against
+CLIENT-CA and CLIENT-CRL and never in place of that, and before ENGINE-HANDSHAKE reports :DONE. It
+accepts the client by returning true. It refuses it by returning NIL, which ENGINE-HANDSHAKE
+reports as TLS-VERIFY-ERROR, or by signalling a condition, which ENGINE-HANDSHAKE then signals.
+Until it has accepted, the engine reads and writes nothing. CERTIFICATE-SUBJECT and
+CERTIFICATE-SERIAL read the leaf.
+
+CLIENT-CRL and VERIFY-CLIENT are refused without CLIENT-CA, so no config can ask for a client
+certificate and then accept any certificate."
+  (%check-own-pair chain key "certificate")
+  (when (and client-crl (null client-ca))
+    (error "aion/tls: :CLIENT-CRL needs :CLIENT-CA, the CA certificates the client certificates are verified against"))
+  (when (and verify-client (null client-ca))
+    (error "aion/tls: :VERIFY-CLIENT needs :CLIENT-CA; it runs after the client's certificate has verified against those CA certificates, never in place of that"))
+  (when (and verify-client (not (functionp verify-client)))
+    (error "aion/tls: :VERIFY-CLIENT must be a function, not ~S" verify-client))
+  (let* ((crl (and client-crl (%make-crl client-crl)))
+         (config (handler-bind ((error (lambda (e) (declare (ignore e)) (when crl (%free-crl crl)))))
+                   (%make-config :server (list chain key client-ca crl)))))
+    (setf (%crl config) crl)
+    (setf (slot-value config 'verifier) verify-client)
     (handler-bind ((error (lambda (e) (declare (ignore e)) (free-config config))))
-      (%ssl-conf-authmode (%pointer config) +verify-none+)
+      (cond (client-ca
+             (%ssl-conf-authmode (%pointer config) +verify-required+)
+             (%ssl-conf-ca-chain (%pointer config) (%pointer client-ca)
+                                 (if crl (%pointer crl) (cffi:null-pointer))))
+            (t
+             (%ssl-conf-authmode (%pointer config) +verify-none+)))
       (%check (%ssl-conf-own-cert (%pointer config) (%pointer chain) (%pointer key))
               "mbedtls_ssl_conf_own_cert")
       (when session-tickets
@@ -107,17 +149,36 @@ tested against this tree's own server (#536)."
           (setf (%tickets config) (cffi:mem-ref out :pointer)))))
     config))
 
-(defun make-client-config (trusted)
+(defun %client-own-certificate (config own-chain own-key)
+  "Make the client CONFIG present OWN-CHAIN, signed for with OWN-KEY, when a server asks for a
+certificate. Frees CONFIG and signals if mbedTLS refuses them."
+  (when own-chain
+    (handler-bind ((error (lambda (e) (declare (ignore e)) (free-config config))))
+      (%check (%ssl-conf-own-cert (%pointer config) (%pointer own-chain) (%pointer own-key))
+              "mbedtls_ssl_conf_own_cert"))))
+
+(defun %check-client-pair (own-chain own-key)
+  (unless (eq (null own-chain) (null own-key))
+    (error "aion/tls: :OWN-CHAIN and :OWN-KEY go together; one was given without the other"))
+  (when own-chain (%check-own-pair own-chain own-key "client certificate")))
+
+(defun make-client-config (trusted &key own-chain own-key)
   "A client config that trusts the CA certificates in the CERTIFICATE-CHAIN TRUSTED and
 requires the server's certificate to verify against them. There is no option to skip
 verification: a client that does not check who it is talking to is not using TLS for the
-reason TLS exists."
-  (let ((config (%make-config :client (list trusted))))
+reason TLS exists.
+
+OWN-CHAIN, a CERTIFICATE-CHAIN whose first certificate is OWN-KEY's, is the client certificate
+presented to a server that asks for one (mutual TLS, #1452). The two go together, and a key that
+is not the certificate's is refused here."
+  (%check-client-pair own-chain own-key)
+  (let ((config (%make-config :client (list trusted own-chain own-key))))
     (%ssl-conf-authmode (%pointer config) +verify-required+)
     (%ssl-conf-ca-chain (%pointer config) (%pointer trusted) (cffi:null-pointer))
+    (%client-own-certificate config own-chain own-key)
     config))
 
-(defun make-verifying-client-config (verify)
+(defun make-verifying-client-config (verify &key own-chain own-key)
   "A client config whose decision about the server's certificate is made by VERIFY, a function
 the caller supplies, instead of by CA certificates given here. For a platform whose own trust
 store and policy should decide, such as Windows through crypt32 (#536).
@@ -133,19 +194,27 @@ has accepted, the engine reads and writes nothing.
 
 mbedTLS checks nothing about the chain itself here: it is set to verify optionally, with no CA
 certificates, so the handshake completes and VERIFY sees the chain whatever mbedTLS would have
-said. The name the server is asked for (SNI) is still the engine's HOSTNAME."
+said. The name the server is asked for (SNI) is still the engine's HOSTNAME.
+
+OWN-CHAIN and OWN-KEY are as for MAKE-CLIENT-CONFIG."
   (unless (functionp verify)
     (error "aion/tls: a verifying client config needs a function that decides about the server's certificate, not ~S" verify))
-  (let ((config (%make-config :client '())))
+  (%check-client-pair own-chain own-key)
+  (let ((config (%make-config :client (list own-chain own-key))))
     (setf (slot-value config 'verifier) verify)
     (%ssl-conf-authmode (%pointer config) +verify-optional+)
+    (%client-own-certificate config own-chain own-key)
     config))
 
 (defun free-config (config)
-  (let ((p (%pointer config)) (suites (%suites config)) (tickets (%tickets config)))
+  (let ((p (%pointer config)) (suites (%suites config)) (tickets (%tickets config))
+        (crl (%crl config)))
     (when p
       (setf (%pointer config) nil)
       (%config-free p))
+    (when crl
+      (setf (%crl config) nil)
+      (%free-crl crl))
     (when tickets
       (setf (%tickets config) nil)
       (%ticket-free tickets))
