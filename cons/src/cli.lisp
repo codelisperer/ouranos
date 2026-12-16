@@ -152,13 +152,18 @@ or to standard output (#1461). Exit 0, or 1 with the reason on standard error."
       (format *error-output* "cons sbom: name an ASDF system, as in: cons sbom praxeon/retrieval~%")
       (uiop:quit 1))
     (handler-case
-        (progn
-          (%load-sbom)
+        ;; Loading cons/sbom and finding the graph's systems can print progress or compiler
+        ;; output. All of it goes to standard error, so that `cons sbom SYSTEM > bom.json' writes
+        ;; only the JSON, which is built as a string first and written once.
+        (let ((json (let ((*standard-output* *error-output*))
+                      (%load-sbom)
+                      (with-output-to-string (s)
+                        (uiop:symbol-call :cons/sbom :write-sbom system s)))))
           (if output
               (with-open-file (out output :direction :output :if-exists :supersede
                                           :external-format :utf-8)
-                (uiop:symbol-call :cons/sbom :write-sbom system out))
-              (uiop:symbol-call :cons/sbom :write-sbom system *standard-output*))
+                (write-string json out))
+              (progn (write-string json *standard-output*) (finish-output *standard-output*)))
           (uiop:quit 0))
       (error (e)
         (format *error-output* "cons sbom: ~A~%" e)

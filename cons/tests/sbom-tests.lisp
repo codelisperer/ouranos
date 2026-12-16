@@ -187,3 +187,51 @@ ASDF searches."
   (with-sbom-fixture (app dep directory)
     (is (string= (with-output-to-string (s) (sbom:write-sbom app s))
                  (with-output-to-string (s) (sbom:write-sbom app s))))))
+
+;;; --- from review on #1485 ------------------------------------------------------------------
+
+(test a-require-that-asdf-provides-is-an-ordinary-system
+  ;; On SBCL, REQUIRE hands a name it does not supply itself to ASDF, so (:require "DEP") names
+  ;; the fixture system, which must appear as asdf:DEP and be walked, not as an SBCL contrib.
+  (with-sbom-fixture (app dep directory)
+    (%write directory (format nil "~A.asd" app)
+            (format nil "(defsystem ~S :depends-on ((:require ~S)) :components ((:file \"app\")))~%" app dep))
+    (asdf:clear-system app)
+    (let ((refs (sbom:sbom-components (sbom:sbom app))))
+      (is (member (format nil "asdf:~A" dep) refs :test #'string=))
+      (is (null (member (format nil "sbcl-contrib:~A" dep) refs :test #'string=))))))
+
+(test a-require-nobody-provides-is-an-unknown-system
+  (with-sbom-fixture (app dep directory)
+    (%write directory (format nil "~A.asd" app)
+            (format nil "(defsystem ~S :depends-on ((:require \"cons-sbom-no-such-module\")) :components ((:file \"app\")))~%" app))
+    (asdf:clear-system app)
+    (signals sbom:unknown-system (sbom:sbom app))))
+
+(test a-contrib-as-the-subject-is-described-once-and-referred-to-consistently
+  #+unix
+  (let* ((document (sbom:sbom "sb-posix"))
+         (subject (gethash "component" (gethash "metadata" document)))
+         (refs (map 'list (lambda (d) (gethash "ref" d)) (gethash "dependencies" document))))
+    (is (equal "sbcl-contrib:sb-posix" (gethash "bom-ref" subject)))
+    (is (member "sbcl-contrib:sb-posix" refs :test #'string=))
+    (is (null (member "asdf:sb-posix" refs :test #'string=)))
+    (is (null (member "sbcl-contrib:sb-posix" (sbom:sbom-components document) :test #'string=))))
+  #-unix (skip "sb-posix is a Unix contrib"))
+
+(test a-git-remote-is-published-only-as-a-uri-without-a-local-path-or-credentials
+  (flet ((pub (r) (cons/sbom::%public-remote r)))
+    (is (equal "ssh://github.com/coalton-lang/coalton.git"
+               (pub "git@github.com:coalton-lang/coalton.git")))
+    (is (equal "https://example.org/owner/repo.git"
+               (pub "https://user:token@example.org/owner/repo.git")))
+    (is (null (pub "/home/builder/private/source")))
+    (is (null (pub "file:///home/builder/private/source")))
+    (is (null (pub "../sibling")))
+    (is (null (pub "C:\\work\\source")))))
+
+(test package-url-fields-are-percent-encoded
+  (is (equal "pkg:generic/cl%2Bssl@1.0" (cons/sbom::%purl nil "cl+ssl" "1.0")))
+  (is (equal "pkg:generic/sbcl-contrib/sb-posix@2.6" (cons/sbom::%purl "sbcl-contrib" "sb-posix" "2.6")))
+  (is (equal "pkg:generic/x?download_url=http%3A%2F%2Fh%2Fa%26b%23c"
+             (cons/sbom::%purl nil "x" nil (list (cons "download_url" "http://h/a&b#c"))))))

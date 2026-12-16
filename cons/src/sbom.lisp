@@ -37,8 +37,36 @@ NIL for a (:feature …) clause that does not hold here."
         ((eq (first spec) :feature)
          (when (uiop:featurep (second spec)) (%dependency (third spec))))
         ((eq (first spec) :version) (%dependency (second spec)))
-        ((eq (first spec) :require) (list :require (asdf:coerce-name (second spec))))
+        ((eq (first spec) :require) (%required (asdf:coerce-name (second spec))))
         (t nil)))
+
+(defun %required (name)
+  "What (:require NAME) names. On SBCL, REQUIRE can hand a name to ASDF, so a name ASDF finds
+outside SBCL's own directory is an ordinary system: (:system NAME). A name SBCL supplies, from its
+own directory, is (:require NAME). Signals UNKNOWN-SYSTEM for a name neither provides."
+  (let ((system (asdf:find-system name nil)))
+    (cond ((and system (not (%in-sbcl-home-p (asdf:system-source-directory system))))
+           (list :system name))
+          ((or system (%sbcl-module-p name)) (list :require name))
+          (t (error 'unknown-system :name name)))))
+
+(defun %in-sbcl-home-p (directory)
+  "True when DIRECTORY is inside the directory of the SBCL that runs this, where SBCL keeps its
+contribs, such as sb-posix."
+  (let ((home (sb-int:sbcl-homedir-pathname)))
+    (and directory home (uiop:subpathp directory home) t)))
+
+(defun %sbcl-module-p (name)
+  "True when SBCL's own directory has a contrib called NAME, as REQUIRE looks for it."
+  (let ((home (sb-int:sbcl-homedir-pathname)))
+    (and home
+         (some (lambda (type)
+                 (probe-file (merge-pathnames (make-pathname :directory '(:relative "contrib")
+                                                             :name (string-downcase name)
+                                                             :type type)
+                                              home)))
+               '("fasl" "asd"))
+         t)))
 
 (defun %direct-dependencies (system)
   (remove nil (mapcar #'%dependency
@@ -113,11 +141,36 @@ the hex SHA-256 of the file and a newline."
     (ironclad:byte-array-to-hex-string (ironclad:produce-digest digest))))
 
 (defun %git (directory &rest args)
-  (multiple-value-bind (out err code)
-      (uiop:run-program (list* "git" "-C" (uiop:native-namestring directory) args)
-                        :output :string :error-output nil :ignore-error-status t)
-    (declare (ignore err))
-    (and (eql code 0) (string-trim '(#\Space #\Newline #\Return) out))))
+  "The output of git ARGS run in DIRECTORY, trimmed, or NIL when git fails or cannot be started,
+as on a host without git. Then the component is described as a plain directory."
+  (handler-case
+      (multiple-value-bind (out err code)
+          (uiop:run-program (list* "git" "-C" (uiop:native-namestring directory) args)
+                            :output :string :error-output nil :ignore-error-status t)
+        (declare (ignore err))
+        (and (eql code 0) (string-trim '(#\Space #\Newline #\Return) out)))
+    (error () nil)))
+
+(defun %public-remote (remote)
+  "REMOTE, a git remote URL, as a URL that can be published, or NIL.
+  - An scp-style remote, such as git@github.com:owner/repo.git, becomes
+    ssh://github.com/owner/repo.git, because the scp form is not a URI.
+  - A local remote, a path or a file: URL, is NIL, because it would publish a path on the machine
+    that built the bill of materials.
+  - Any user name or password before the host is removed."
+  (let* ((scheme-end (search "://" remote))
+         (colon (position #\: remote))
+         (slash (position #\/ remote)))
+    (cond ((and scheme-end (string-equal "file" (subseq remote 0 scheme-end))) nil)
+          (scheme-end (%without-credentials remote))
+          ;; host:path with the host before any slash, and longer than one character so that a
+          ;; Windows drive letter such as C:\ is not read as a host.
+          ((and colon (> colon 1) (or (null slash) (< colon slash)))
+           (let* ((host (subseq remote 0 colon))
+                  (at (position #\@ host :from-end t)))
+             (format nil "ssh://~A/~A" (if at (subseq host (1+ at)) host)
+                     (string-left-trim "/" (subseq remote (1+ colon))))))
+          (t nil))))
 
 (defun %without-credentials (url)
   "URL with any user name or password before its host removed."
@@ -139,9 +192,27 @@ the hex SHA-256 of the file and a newline."
 
 (defun %property (name value) (%object "name" name "value" value))
 
-(defun %purl (name version &optional qualifiers)
-  (format nil "pkg:generic/~A~@[@~A~]~@[?~A~]"
-          (substitute #\- #\/ name) version qualifiers))
+(defun %purl-encode (string)
+  "STRING percent-encoded for a package URL: every octet of its UTF-8 form except the letters,
+digits and . - _ ~ becomes %XX."
+  (with-output-to-string (out)
+    (loop for octet across (sb-ext:string-to-octets string :external-format :utf-8)
+          for c = (code-char octet)
+          do (if (or (char<= #\a c #\z) (char<= #\A c #\Z) (char<= #\0 c #\9) (find c ".-_~"))
+                 (write-char c out)
+                 (format out "%~2,'0X" octet)))))
+
+(defun %purl (namespace name version &optional qualifiers)
+  "A pkg:generic package URL. NAMESPACE, NAME, VERSION and each qualifier value are
+percent-encoded; QUALIFIERS is an alist of key and value, with keys in lower case."
+  (format nil "pkg:generic/~@[~A/~]~A~@[@~A~]~@[?~A~]"
+          (and namespace (%purl-encode namespace))
+          (%purl-encode name)
+          (and version (%purl-encode version))
+          (and qualifiers
+               (format nil "~{~A~^&~}"
+                       (mapcar (lambda (q) (format nil "~A=~A" (car q) (%purl-encode (cdr q))))
+                               (sort (copy-list qualifiers) #'string< :key #'car))))))
 
 (defun %licenses (license)
   (when (and (stringp license) (plusp (length license)))
@@ -161,7 +232,7 @@ the hex SHA-256 of the file and a newline."
      "type" "library" "bom-ref" (format nil "asdf:~A" primary) "name" primary "version" version
      "description" (asdf:system-description system)
      "licenses" (%licenses (asdf:system-license system))
-     "purl" (%purl primary version (format nil "download_url=~A" url))
+     "purl" (%purl nil primary version (list (cons "download_url" url)))
      "hashes" (coerce (remove nil (list (%object "alg" "MD5" "content" (%ql "ARCHIVE-MD5" release))
                                         (when (and archive (probe-file archive))
                                           (%object "alg" "SHA-256"
@@ -179,20 +250,21 @@ the hex SHA-256 of the file and a newline."
 (defun %tree-component (primary system directory systems)
   (let* ((top (%git directory "rev-parse" "--show-toplevel"))
          (commit (and top (%git directory "rev-parse" "HEAD")))
-         (remote (and top (%git directory "config" "--get" "remote.origin.url")))
+         (remote (and top (%public-remote
+                           (or (%git directory "config" "--get" "remote.origin.url") ""))))
          (dirty (and top (plusp (length (or (%git directory "status" "--porcelain" "--" ".") ""))))))
     (%object
      "type" "library" "bom-ref" (format nil "asdf:~A" primary) "name" primary
      "version" (asdf:component-version system)
      "description" (asdf:system-description system)
      "licenses" (%licenses (asdf:system-license system))
-     "purl" (%purl primary (asdf:component-version system))
+     "purl" (%purl nil primary (asdf:component-version system))
      "hashes" (vector (%object "alg" "SHA-256"
                                "content" (%source-files-sha256
                                           directory (%source-files primary systems))))
      "externalReferences" (when remote
                             (vector (%object "type" "vcs"
-                                             "url" (%without-credentials remote)
+                                             "url" remote
                                              "comment" (and commit (format nil "commit ~A" commit)))))
      "properties" (coerce
                    (remove nil
@@ -207,7 +279,7 @@ the hex SHA-256 of the file and a newline."
   (let ((version (lisp-implementation-version)))
     (%object "type" "library" "bom-ref" (format nil "sbcl-contrib:~A" name) "name" name
              "version" version "group" "sbcl-contrib"
-             "purl" (%purl (format nil "sbcl-contrib/~A" name) version)
+             "purl" (%purl "sbcl-contrib" name version)
              "properties" (vector (%property "cons:source" "the SBCL that ran this")))))
 
 (defun %model-component (model)
@@ -225,9 +297,7 @@ the hex SHA-256 of the file and a newline."
 (defun %contrib-p (primary)
   "True when ASDF found PRIMARY in the directory of the SBCL that runs this, where SBCL keeps its
 contribs, such as sb-posix."
-  (let ((directory (asdf:system-source-directory (%find primary)))
-        (home (sb-int:sbcl-homedir-pathname)))
-    (and directory home (uiop:subpathp directory home) t)))
+  (%in-sbcl-home-p (asdf:system-source-directory (%find primary))))
 
 (defun %ref (dependency)
   (destructuring-bind (kind name) dependency
@@ -261,7 +331,7 @@ UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
          (edges (make-hash-table :test #'equal))
          (requires '()))
     (maphash (lambda (name deps)
-               (let ((from (format nil "asdf:~A" (%primary name))))
+               (let ((from (%ref (list :system name))))
                  (push name (gethash (%primary name) by-primary))
                  (dolist (d deps)
                    (when (or (eq (first d) :require)
@@ -270,7 +340,11 @@ UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
                    (let ((to (%ref d)))
                      (unless (string= to from) (pushnew to (gethash from edges) :test #'string=))))))
              graph)
-    (let ((subject nil) (components '()))
+    ;; A contrib as ROOT is the subject, so it is not also a component.
+    (when (%contrib-p root-primary)
+      (setf requires (remove root-primary requires :test #'string=)))
+    (let ((subject (and (%contrib-p root-primary) (%require-component root-primary)))
+          (components '()))
       (maphash (lambda (primary systems)
                  (let ((c (and (not (%contrib-p primary))
                                (%primary-component primary systems))))
@@ -280,7 +354,7 @@ UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
                by-primary)
       (setf components (append components (mapcar #'%require-component requires)
                                (mapcar #'%model-component models)))
-      (let ((known (cons (format nil "asdf:~A" root-primary)
+      (let ((known (cons (%ref (list :system root-primary))
                          (mapcar (lambda (c) (gethash "bom-ref" c)) components))))
         (%object
          "bomFormat" "CycloneDX" "specVersion" "1.5" "version" 1
