@@ -62,7 +62,9 @@
                   (lambda (env) (declare (ignore env)) (%html (%sse-page :extension nil))))
     (router:route :get "/runs"
                   (lambda (env) (declare (ignore env))
-                    (%html (format nil "runs-~D" (sb-ext:atomic-incf (car *sse-runs*))))))
+                    ;; ATOMIC-INCF returns the value before the increment, so add one: the Nth
+                    ;; fetch answers runs-N.
+                    (%html (format nil "runs-~D" (1+ (sb-ext:atomic-incf (car *sse-runs*)))))))
     (router:route :get "/events"
                   (lambda (env)
                     (declare (ignore env))

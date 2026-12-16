@@ -283,7 +283,7 @@
   :perform (test-op (o c) (uiop:symbol-call :hyperion/server-uv/tests :run-tests)))
 
 (defsystem "hyperion/assets"
-  :description "Vendored htmx / Alpine.js / Bulma, embedded in the image, plus Bulma theming."
+  :description "Vendored htmx, its SSE extension, Alpine.js and Bulma, embedded in the image, plus Bulma theming."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("hyperion")
@@ -292,7 +292,8 @@
                 :components ((:static-file "ASSETS.pin")
                              (:static-file "htmx.min.js")
                              (:static-file "alpine.min.js")
-                             (:static-file "bulma.min.css")))
+                             (:static-file "bulma.min.css")
+                             (:static-file "htmx-sse.min.js")))
                ;; The tree's own component stylesheets (#489), embedded the same way.
                (:module "assets/components"
                 :components ((:static-file "calendar.css")
