@@ -31,12 +31,15 @@ requests."
                                              reply))
             seen)))
 
-(defun %tika-reply (xhtml)
+(defun %tika-reply (xhtml &key (content-key "X-TIKA:content") extra)
+  "A /rmeta/html reply: the container document, with XHTML under CONTENT-KEY (none when XHTML
+is NIL) and the key-value pairs in EXTRA, then an embedded document."
   (com.inuoe.jzon:stringify
    (vector (let ((h (make-hash-table :test #'equal)))
              (setf (gethash "Content-Type" h) "application/pdf"
-                   (gethash "dc:title" h) "T"
-                   (gethash "X-TIKA:content" h) xhtml)
+                   (gethash "dc:title" h) "T")
+             (when xhtml (setf (gethash content-key h) xhtml))
+             (loop for (k v) on extra by #'cddr do (setf (gethash k h) v))
              h)
            (let ((h (make-hash-table :test #'equal)))
              (setf (gethash "X-TIKA:content" h) "<html><body><p>embedded</p></body></html>")
@@ -93,3 +96,59 @@ requests."
       (signals cnd:deliberation-failure
         (rt:parse-document (praxeon/tika:make-tika-parser (aion/test-http:server-url s ""))
                            (make-array 1 :element-type '(unsigned-byte 8)))))))
+
+(defun %parse-reply (reply)
+  "What a TIKA-PARSER makes of a 200 answer carrying REPLY."
+  (multiple-value-bind (handler seen) (%tika-server 200 reply)
+    (declare (ignore seen))
+    (aion/test-http:with-server (s handler)
+      (rt:parse-document (praxeon/tika:make-tika-parser (aion/test-http:server-url s ""))
+                         (make-array 1 :element-type '(unsigned-byte 8))))))
+
+(test (a-tika-4-reply-is-read-from-tk-content :suite chunkers)
+  (let ((doc (%parse-reply (%tika-reply "<html><body><p>four</p></body></html>"
+                                        :content-key "tk:content"))))
+    (is (string= "four" (rt:parsed-document-text doc)))
+    (is (null (nth-value 1 (gethash "tk:content" (rt:parsed-document-metadata doc))))
+        "the content is the text, not a metadata field"))
+  (is (string= "" (rt:parsed-document-text (%parse-reply (%tika-reply ""))))
+      "an empty content field is an empty document")
+  (signals cnd:deliberation-failure (%parse-reply (%tika-reply nil))
+    "a reply with no content field is not taken for an empty document"))
+
+(test (a-200-reply-recording-a-container-exception-is-a-failed-request :suite chunkers)
+  (dolist (key '("X-TIKA:EXCEPTION:container_exception" "tk:exception:container-exception"))
+    (let ((c (handler-case
+                 (progn (%parse-reply (%tika-reply "<html><body><p>partial</p></body></html>"
+                                                   :extra (list key "org.apache.tika.exception.EncryptedDocumentException")))
+                        nil)
+               (cnd:provider-request-failed (c) c))))
+      (is (typep c 'cnd:provider-request-failed) "~A is a failure, though the status is 200" key)
+      (when c
+        (is (search "EncryptedDocumentException" (cnd:provider-request-failed-body c))))))
+  (is (string= "fine"
+               (rt:parsed-document-text
+                (%parse-reply (%tika-reply "<html><body><p>fine</p></body></html>"
+                                           :extra '("X-TIKA:EXCEPTION:embedded_exception" "x")))))
+      "control: an embedded document's exception does not fail the container"))
+
+(test (paragraph-text-that-looks-like-a-heading-or-fence-is-escaped :suite chunkers)
+  (let ((text (praxeon/tika:xhtml-text
+               (format nil "<html><body><p>```</p><h1>Scope</h1><p># example</p><p>#hashtag and ~~~~x</p><p>a<br/>## b</p><pre>```~%# kept~%```</pre></body></html>"))))
+    (is (string= (format nil "\\```~%~%# Scope~%~%\\# example~%~%#hashtag and ~~~~x~%~%a~%\\## b~%~%````~%```~%# kept~%```~%````")
+                 text)
+        "text lines are escaped; the generated heading and the code block are not")))
+
+(test (escaped-paragraph-text-does-not-change-the-structure-chunker-s-headings :suite chunkers)
+  ;; Words are tokens, so with budget 4 the section is split at its headings.
+  (let* ((text (praxeon/tika:xhtml-text
+                "<html><body><p>```</p><h1>Scope</h1><p># example</p><p>one two three</p><h2>Rest</h2><p>four five</p></body></html>"))
+         (chunks (%structure-chunks text :budget 4 :overlap 1)))
+    (is (equal '("Scope" "Scope > Rest")
+               (remove nil (remove-duplicates
+                            (mapcar (lambda (c)
+                                      (let ((l (rt:chunk-sub-locator c)))
+                                        (and l (subseq l 0 (or (search ", part" l) (length l))))))
+                                    chunks)
+                            :test #'equal)))
+        "the paragraph's ``` opens no fence and its # makes no heading")))

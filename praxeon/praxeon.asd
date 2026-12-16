@@ -191,7 +191,8 @@
                 :components ((:file "retrieval-tests")
                              (:file "retrieval-structure-tests"
                               :depends-on ("retrieval-tests"))
-                             (:file "retrieval-tika-tests" :depends-on ("retrieval-tests")))))
+                             (:file "retrieval-tika-tests"
+                              :depends-on ("retrieval-tests" "retrieval-structure-tests")))))
   :perform (test-op (o c) (symbol-call :praxeon/retrieval/tests '#:run-tests)))
 
 ;;; Apache Tika server as a document parser for praxeon/retrieval (#1457). An aux system, so an
