@@ -137,6 +137,33 @@ toolchain pins and its own upstream.sexp (#716). Exit 0, or 1 under --strict wit
       (format *error-output* "cons outdated: ~A~%" e)
       (uiop:quit 1))))
 
+(defun %load-sbom ()
+  "Load cons/sbom, which brings jzon and Ironclad, only now that `cons sbom' runs (#1461)."
+  (if (find-package "QL")
+      (uiop:symbol-call :ql :quickload :cons/sbom :silent t)
+      (asdf:load-system "cons/sbom")))
+
+(defun sbom/handler (cmd)
+  "Write a CycloneDX bill of materials for the ASDF system named on the command line, to --output
+or to standard output (#1461). Exit 0, or 1 with the reason on standard error."
+  (let ((system (first (clingon:command-arguments cmd)))
+        (output (clingon:getopt cmd :output)))
+    (unless system
+      (format *error-output* "cons sbom: name an ASDF system, as in: cons sbom praxeon/retrieval~%")
+      (uiop:quit 1))
+    (handler-case
+        (progn
+          (%load-sbom)
+          (if output
+              (with-open-file (out output :direction :output :if-exists :supersede
+                                          :external-format :utf-8)
+                (uiop:symbol-call :cons/sbom :write-sbom system out))
+              (uiop:symbol-call :cons/sbom :write-sbom system *standard-output*))
+          (uiop:quit 0))
+      (error (e)
+        (format *error-output* "cons sbom: ~A~%" e)
+        (uiop:quit 1)))))
+
 (defun db-repl/handler (cmd)
   (let ((env (or (first (clingon:command-arguments cmd)) db:*default-env*))
         (extra (rest (clingon:command-arguments cmd))))
@@ -192,6 +219,11 @@ toolchain pins and its own upstream.sexp (#716). Exit 0, or 1 under --strict wit
          :flag :description "exit 1 when anything is behind, unknown or different from its pin"
          :long-name "strict" :key :strict)))
 
+(defun sbom-options ()
+  (list (clingon:make-option
+         :string :description "write the document to this file instead of standard output"
+         :long-name "output" :key :output)))
+
 (defun subcommand (name description handler &optional options)
   (clingon:make-command :name name :description description
                         :handler handler :options (or options '())))
@@ -225,6 +257,8 @@ toolchain pins and its own upstream.sexp (#716). Exit 0, or 1 under --strict wit
                      #'db-url/handler (db-url-options))
          (subcommand "outdated" "is this app current with its framework release, toolchain and upstream.sexp? ([--online] [--strict])"
                      #'outdated/handler (outdated-options))
+         (subcommand "sbom" "write a CycloneDX bill of materials for an ASDF system (SYSTEM [--output FILE])"
+                     #'sbom/handler (sbom-options))
          (subcommand "env" "list every config key this project needs, and who needs it"
                      #'env/handler (env-options))
          (subcommand "version" "print the cons version" #'version/handler))))
@@ -232,7 +266,7 @@ toolchain pins and its own upstream.sexp (#716). Exit 0, or 1 under --strict wit
 ;;; --- dispatch: built-in commands vs. build-spec targets -------------------
 
 (defparameter *builtin-commands*
-  '("init" "template" "setup" "conform" "db-repl" "db-url" "outdated" "env" "version" "help" "-h" "--help"
+  '("init" "template" "setup" "conform" "db-repl" "db-url" "outdated" "sbom" "env" "version" "help" "-h" "--help"
     "--version")
   "First-arg tokens that select the built-in clingon surface. Anything else, inside a
 project that has a `cons.lisp`, is treated as a build-spec TARGET name.")

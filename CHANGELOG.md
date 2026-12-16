@@ -2369,6 +2369,20 @@ its tag.
 
 ### Added
 
+- **`cons sbom SYSTEM [--output FILE]` writes a CycloneDX 1.5 bill of materials for an ASDF
+  system, and `cons/sbom:sbom` returns it from Lisp** (#1461).
+  - Syft, which Iron Bank's pipeline runs, does not read ASDF systems or Quicklisp. This lists the
+    Lisp dependencies it misses.
+  - Each primary system the named system depends on becomes a component, with its `:version`
+    or Quicklisp release, its `:license`, its source and a SHA-256.
+  - A component from Quicklisp carries the dist's archive URL, archive MD5 and content SHA-1. A
+    component from another tree carries a SHA-256 over its `.asd` and component files, and that
+    tree's git remote and commit when it has them.
+  - SBCL contribs are `sbcl-contrib` components.
+  - The `:models` argument adds `machine-learning-model` components.
+  - The document has no timestamp, so the same graph gives the same bytes.
+  - The system `cons/sbom` needs `com.inuoe.jzon` and `ironclad`. Core `cons` does not load it.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be

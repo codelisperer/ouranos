@@ -79,6 +79,7 @@ cons init my-app --template web    # scaffold a project (lib | cli | web | agent
 cons init my-app --template web --db sqlite   # ... with a database (sqlite | postgres)
 cons conform                       # install the AI-conformance pack into a project
 cons outdated [--online] [--strict]   # is this app current with its framework? (below)
+cons sbom SYSTEM [--output FILE]   # a CycloneDX bill of materials for an ASDF system (below)
 cons setup                         # write this project's ASDF (:tree) drop-in, per-OS
 cons env                           # which config keys does this project need?
 cons db-repl / cons db-url         # a database session per environment
@@ -181,6 +182,42 @@ It is offline unless given `--online`, which asks the framework's remote for its
 and each `upstream.sexp` entry's upstream for its latest version. It exits 0 whatever it finds.
 `--strict` exits 1 when any line is `behind`, `unknown`, `differs`, a `problem`, or past its
 shutdown date, so an app's CI can fail on it. A `note` never counts.
+
+## `cons sbom` — a bill of materials for an ASDF system
+
+Tools that make a software bill of materials from a container image, such as Syft, do not read
+ASDF systems or Quicklisp, so the Lisp dependencies of an image built from Lisp sources are
+missing from what they produce (#1461). `cons sbom` writes them:
+
+```sh
+cons sbom praxeon/retrieval --output praxeon.cdx.json
+```
+
+The document is CycloneDX 1.5 JSON. `cons sbom` reads the system's dependency graph from ASDF
+and compiles nothing, though ASDF loads what a definition names in `:defsystem-depends-on` in
+order to read it.
+- The named system's own primary system, the name of its `.asd`, is the document's subject.
+- Every other primary system it depends on, directly or not, is a component.
+- A `(:feature …)` dependency counts only when it holds on the machine that runs the command.
+
+Each component's source and checksum depend on the directory ASDF found the system in.
+Its properties say which case applies:
+
+| `cons:source` | Version | Source | Hashes |
+|---|---|---|---|
+| `quicklisp` | the release's date and suffix, such as `20241012-git` | the dist's archive URL | the dist's published archive MD5, and a SHA-256 of the archive when it is still in the local dist; the dist's content SHA-1 is a property |
+| `git` | the system's `:version` | the checkout's `origin` URL, without any credentials, and its commit; `git:modified` says whether the system's directory had uncommitted changes | a SHA-256 over the `.asd` and every component file |
+| `directory` | the system's `:version` | none | as for `git` |
+
+The SBCL contribs a system uses, such as `sb-posix`, are components of group `sbcl-contrib`,
+with the version of the SBCL that ran the command. Each component's licence is its system's
+`:license` string as written. `dependencies` records which component depends on which. The
+document has no timestamp and no serial number, and its entries are sorted, so the same graph
+gives the same bytes.
+
+From Lisp, `(cons/sbom:sbom "SYSTEM" :models …)` returns the document as a hash table. `:models`
+is a list of plists (`:name`, `:version`, `:sha256`, `:url`, `:license`), each of which becomes a
+`machine-learning-model` component.
 
 ## `cons.lisp` — the build spec (replaces the Makefile)
 
