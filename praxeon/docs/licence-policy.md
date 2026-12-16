@@ -17,17 +17,31 @@ BSD-3-Clause) and the PostgreSQL License.
 **Excluded:** GPL and AGPL, in any version. For example, Poppler and PyMuPDF are excluded, so PDFs
 are parsed by Apache Tika (#1457), which is Apache-2.0.
 
-**LGPL, including the LLGPL that many Lisp libraries use:** allowed only when the component is
-named in this document with the reason it is needed. The table under "Findings" lists the ones
-the service's graph reaches today.
+**LGPL, including the LLGPL that many Lisp libraries use:** allowed only by an explicit
+exception. Each exception names the component and its release, the reason it is needed, and who
+approved it and when. None has been approved yet. The table under "Findings" lists the LGPL
+components the service's graph reaches today. Being listed there is not an exception.
 
 **What counts as shipping:** everything in the service image. That includes:
 - every Lisp system the service loads, with the systems they depend on;
 - the SBCL that runs them;
-- every native library and program in the image.
+- every native library and program the build adds to the image, such as libuv;
+- the packages of the base image.
 
 The bill of materials lists the Lisp systems. Syft, which Iron Bank's pipeline runs, lists the
-packages of the base image.
+packages of the image.
+
+**Open question for the maintainer: the base image's own packages.** Red Hat's UBI 9 images carry
+GPL packages. For example, UBI 9 Minimal includes `microdnf`, which is GPL-2.0-or-later. Applied
+to the whole image, the rule above would reject every UBI-based build, including the Iron Bank
+image (#1462). The choices are:
+- apply the code rules to what the build adds, and treat the base image's packages as accepted
+  with the base image;
+- remove the GPL packages the service does not need, such as the package manager, in the image
+  build, and list the rest as exceptions.
+
+Until this is ruled on, the check applies the code rules to what the build adds and reports the
+base image's GPL packages without failing on them.
 
 ## Models
 
@@ -48,6 +62,18 @@ runs the model.
 the outputs of models of PRC origin (QwQ-32B, DeepSeek R1, Qwen3). Does "built on them" cover a
 model trained on such outputs, or only a fine-tune of such a model? Until this is ruled on, the
 check treats a model trained on such outputs as excluded.
+
+**What the check needs to know about a model.** A model's licence and its base model can be read
+from its card. Whether its training data included outputs of an excluded model cannot be read
+from its weights. So each model the service may load needs a reviewed origin record:
+- who developed it, and where;
+- every model in its ancestry, each at its own revision, back to the first pretrained model;
+- what is published about its training data, including any outputs of other models used in
+  post-training;
+- who reviewed this, and when.
+
+A model whose record is missing, incomplete, or names an excluded model or origin anywhere is
+rejected. That includes a model whose licence is allowed but whose origin is unknown.
 
 ## Programs beside the service
 
@@ -106,13 +132,21 @@ but the code is loaded and ships in the image. Swank evaluates whatever its clie
 
 It needs #1458's model manifest and #1461's bill of materials, and runs in CI as follows.
 
-1. Build the service's bill of materials with `cons sbom`.
+1. Build the service's bill of materials with `cons sbom`, and read the image's package list
+   from Syft's output for the built image.
 2. Look up each component in a reviewed table that maps the component and its release to an
    SPDX licence expression. The table lives in the tree. Each entry says who read the licence
    file and when, so that the declared `:license` string is not the only evidence.
 3. Fail when a component has no entry, when its expression contains a licence that is not
-   allowed, or when it contains an LGPL licence and the component is not named in this document.
-4. Read the model manifest. Fail when a model's licence is not allowed, or when its origin or
-   base model is on the excluded list. For a fine-tune of an excluded model to be caught, each
-   manifest entry has to name its base model, which #1458's manifest does not include yet.
-5. Print each failure with the component or model and the rule it breaks.
+   allowed, or when it contains an LGPL or LLGPL licence and has no approved exception for that
+   release.
+4. Apply steps 2 and 3 to every native library and program the build adds to the image, and
+   report the base image's packages as the open question above says.
+5. Read the model manifest. Fail when a model's licence is not allowed, or when its origin record
+   is missing or incomplete, or names an excluded model or origin anywhere in its ancestry. For
+   this, each manifest entry has to point to its origin record, which #1458's manifest does not
+   include yet.
+6. Check the programs the deployment runs beside the service, such as the inference server and
+   the OCR engine, against "Programs beside the service". This needs the deployment's list of
+   programs, from #1462.
+7. Print each failure with the component, package, model or program, and the rule it breaks.
