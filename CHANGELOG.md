@@ -2365,6 +2365,16 @@ its tag.
   re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
   signal `bad-token-starts`.
 
+- **`praxeon/retrieval` has a document parser protocol, `parse-document`, and the new opt-in
+  system `praxeon/tika` implements it with Apache Tika server** (#1457). `parse-document` takes
+  a file's bytes, or a pathname, with optional `:content-type` and `:name`, and returns a
+  `parsed-document` whose `parsed-document-text` has each heading as a Markdown heading line,
+  which `structure-chunker` splits at, and whose `parsed-document-metadata` is a hash table of
+  the parser's fields. `make-tika-parser` sends one `PUT /rmeta/html` per document and reads
+  the text and the metadata from that one reply; embedded documents, such as an email's
+  attachments, are left out. Code in `<pre>` becomes a fenced block, so a `#` line in it is not
+  a heading. A refusal from Tika signals `provider-request-failed`.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be
