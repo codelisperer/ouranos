@@ -28,6 +28,9 @@
    #:chunk #:make-chunk #:chunk-text #:chunk-sub-locator #:chunk-boundary
    #:chunk-section #:chunker-id #:section-chunker
    #:paragraph-chunker #:chunker-long-section #:chunker-target
+   #:structure-chunker #:chunker-tokenizer #:chunker-budget #:chunker-overlap
+   #:model-tokenizer #:token-starts #:model-tokenizer-id
+   #:bad-token-starts #:bad-token-starts-tokenizer #:bad-token-starts-problem
    ;; the store and its corpora
    #:chunk-store #:make-chunk-store #:store-connection #:store-table #:store-dimensions
    #:ensure-schema #:check-vector-extension #:*table*
@@ -81,6 +84,9 @@
    #:chunk #:make-chunk #:chunk-text #:chunk-sub-locator #:chunk-boundary
    #:chunk-section #:chunker-id #:section-chunker
    #:paragraph-chunker #:chunker-long-section #:chunker-target
+   #:structure-chunker #:chunker-tokenizer #:chunker-budget #:chunker-overlap
+   #:model-tokenizer #:token-starts #:model-tokenizer-id
+   #:bad-token-starts #:bad-token-starts-tokenizer #:bad-token-starts-problem
    #:chunk-store #:make-chunk-store #:store-connection #:store-table #:store-dimensions
    #:ensure-schema #:check-vector-extension #:*table*
    #:corpus #:make-corpus #:corpus-name #:corpus-store #:corpus-chunker #:corpus-where
@@ -119,13 +125,19 @@
                     (#:q #:mnemosyne/query)
                     (#:cs #:mnemosyne/changeset)
                     (#:conn #:mnemosyne/conn)
-                    (#:param #:mnemosyne/param))
+                    (#:param #:mnemosyne/param)
+                    (#:http #:aion/http-client)
+                    (#:jzon #:com.inuoe.jzon))
   (:documentation "Document retrieval over corpora of an app's sections (#138). Sync and exact
 retrieval need no embedding provider; EMBED-PENDING and RETRIEVE-SIMILAR take one as an
 argument.")
   (:export
    ;; embedding and similarity
    #:embed-pending #:ingest #:retrieve-similar #:deriver-of
+   ;; a model's tokens from llama-server, for STRUCTURE-CHUNKER (#1457)
+   #:llama-server-tokenizer #:make-llama-server-tokenizer #:tokenizer-base-url
+   #:tokenizer-stay-local #:tokenize-post
+   #:tokenizer-mismatch #:tokenizer-mismatch-url #:tokenizer-mismatch-offset
    ;; the agent-facing search
    #:retrieve #:register-corpus-search #:*search-description*
    ;; hybrid retrieval and its evaluation (#316)
@@ -144,6 +156,9 @@ argument.")
    #:chunk #:make-chunk #:chunk-text #:chunk-sub-locator #:chunk-boundary
    #:chunk-section #:chunker-id #:section-chunker
    #:paragraph-chunker #:chunker-long-section #:chunker-target
+   #:structure-chunker #:chunker-tokenizer #:chunker-budget #:chunker-overlap
+   #:model-tokenizer #:token-starts #:model-tokenizer-id
+   #:bad-token-starts #:bad-token-starts-tokenizer #:bad-token-starts-problem
    #:chunk-store #:make-chunk-store #:store-connection #:store-table #:store-dimensions
    #:ensure-schema #:check-vector-extension #:*table*
    #:corpus #:make-corpus #:corpus-name #:corpus-store #:corpus-chunker #:corpus-where

@@ -162,7 +162,9 @@
   :depends-on ("praxeon" "mnemosyne" "dbi" "ironclad" "bordeaux-threads"
                "coalton"                      ; fusion.lisp is Coalton (#316)
                "aion/boundary"                ; the rankings are checked before fusion.lisp (#110)
-               "aion/log")                    ; a corpus's change of strategy is logged (#316)
+               "aion/log"                     ; a corpus's change of strategy is logged (#316)
+               "aion/http-client"             ; llama-server's /tokenize (#1457)
+               "com.inuoe.jzon")
   :serial t
   :components ((:module "src/retrieval"
                 :serial t
@@ -170,17 +172,23 @@
                              (:file "fusion")    ; reciprocal rank fusion, Coalton (#316)
                              (:file "terms")     ; the BM25 tokenizer (#316)
                              (:file "corpus")
+                             (:file "structure") ; the heading and token-budget chunker (#1457)
                              (:file "context")   ; a context for each chunk (#316)
                              (:file "similar")
+                             (:file "tokenizer") ; llama-server's /tokenize (#1457)
                              (:file "tool")))))
 
 (defsystem "praxeon/retrieval/tests"
   :description "praxeon/retrieval against a real Postgres with pgvector, and against SQLite (#138, #369)."
   :depends-on ("praxeon/retrieval" "praxeon" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "bordeaux-threads" "aion/test-threads"
                "aion/log"                     ; a test reads the strategy-change log line (#316)
+               "aion/test-http"               ; a stand-in llama-server /tokenize (#1457)
+               "com.inuoe.jzon"
                "fiveam")
   :components ((:module "tests"
-                :components ((:file "retrieval-tests"))))
+                :components ((:file "retrieval-tests")
+                             (:file "retrieval-structure-tests"
+                              :depends-on ("retrieval-tests")))))
   :perform (test-op (o c) (symbol-call :praxeon/retrieval/tests '#:run-tests)))
 
 ;;; praxeon/examples/sqlite-probe --- praxeon's SQLite retrieval, run inside a built desktop

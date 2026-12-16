@@ -2351,6 +2351,20 @@ its tag.
 
 ### Added
 
+- **`praxeon/retrieval` has `structure-chunker`, which cuts a section at its Markdown headings
+  and then into chunks that fit a token budget, counted in the embedding model's own tokens**
+  (#1457). A section within `:budget` tokens (default 512) stays one `:whole-section` chunk.
+  A longer one is split at its `#` to `######` heading lines, outside fenced code, and each
+  heading's text is packed into runs of whole paragraphs (`:whole-paragraph`); a paragraph over
+  the budget is cut into windows of `:budget` tokens overlapping by `:overlap` (default 64),
+  claiming `:window`. A chunk's sub-locator is its heading path, for example
+  `"Scope > Exclusions, part 2"`. Tokens come from a `model-tokenizer` through `token-starts`;
+  `make-llama-server-tokenizer` asks llama-server's `POST /tokenize` for them, and signals
+  `tokenizer-mismatch` when the pieces it returns do not spell the text. The chunker's id,
+  `structure/1:<tokenizer id>:<budget>:<overlap>`, changes with any setting, so a corpus is
+  re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
+  signal `bad-token-starts`.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be
