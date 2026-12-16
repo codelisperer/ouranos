@@ -32,8 +32,17 @@
     there is no long-lived state of ours to seed correctly, snapshot into a dumped image,
     or fork across.
 
+    ANOTHER SOURCE, FOR FIPS (#1484). USE-RANDOM-SOURCE replaces the OS generator with a
+    function. aion/random/openssl's USE-OPENSSL-RANDOM installs OpenSSL's RAND_bytes, which
+    on a host in FIPS mode is the validated module's DRBG. A source that fails signals
+    RANDOM-SOURCE-FAILED; nothing falls back to another source or returns fewer octets.
+
     NOT FOR SORTABLE IDS. aion/clock mints time-ordered v6 UUIDs, which are PARTLY
     PREDICTABLE BY DESIGN -- the timestamp half is monotonic and that is the whole feature.
     They must never be used as a secret, and swapping their RNG would not change that; see
     the note in aion/clock. Unpredictability and sortability are different primitives.")
-  (:export #:random-octets #:random-hex #:random-integer))
+  (:export #:random-octets #:random-hex #:random-integer
+           ;; Where the octets come from (#1484). The default is the OS generator;
+           ;; aion/random/openssl installs OpenSSL's RAND_bytes for FIPS deployments.
+           #:random-source #:use-random-source
+           #:random-source-failed #:random-source-failed-source #:random-source-failed-reason))

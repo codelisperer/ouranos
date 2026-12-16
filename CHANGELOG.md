@@ -2369,6 +2369,20 @@ its tag.
 
 ### Added
 
+- **`aion/random` can draw from OpenSSL's `RAND_bytes`, for FIPS deployments** (#1484).
+  - `(aion/random/openssl:use-openssl-random)` makes `random-octets`, `random-hex` and
+    `random-integer` draw from `RAND_bytes`. On a host in FIPS mode, that is the validated
+    module's DRBG.
+  - With `:require-fips t`, it refuses unless `openssl-fips-enabled-p` is true.
+  - It loads libcrypto when called. `AION_LIBCRYPTO` or `:library` names the file to load.
+  - The new system is `aion/random/openssl`. Nothing loads it by default, and `aion/random`
+    still needs no OpenSSL.
+  - New in `aion/random`:
+    - `random-source` names the source in use: `:os` by default.
+    - `use-random-source` installs another source.
+    - `random-source-failed` is signalled when a source fails or returns anything but the
+      octets asked for. There is no fallback to another source and no shorter result.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be

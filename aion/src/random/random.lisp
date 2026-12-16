@@ -28,14 +28,65 @@ only stops two threads racing to build one on the first call.")
       (bt:with-lock-held (*prng-lock*)
         (or *prng* (setf *prng* (crypto:make-prng :os))))))
 
+;;; --- the source the octets come from (#1484) ------------------------------------------------
+
+(define-condition random-source-failed (error)
+  ((source :initarg :source :reader random-source-failed-source)
+   (reason :initarg :reason :reader random-source-failed-reason))
+  (:report (lambda (c stream)
+             (format stream "aion/random: the random source ~S failed, so no octets were returned: ~A" (random-source-failed-source c) (random-source-failed-reason c))))
+  (:documentation "Signalled when the source RANDOM-OCTETS uses cannot produce the octets asked
+for. There is no fallback to another source and no shorter result: a caller minting a secret gets
+either the octets it asked for or this condition."))
+
+(defvar *source* :os
+  "The name of the source RANDOM-OCTETS draws from. :OS is the operating system's generator,
+through Ironclad; another name was installed by USE-RANDOM-SOURCE.")
+
+(defvar *source-function* nil
+  "NIL for the :OS source. Otherwise the function USE-RANDOM-SOURCE installed: it takes a count N
+and returns a fresh (simple-array (unsigned-byte 8) (*)) of exactly N octets, or signals
+RANDOM-SOURCE-FAILED.")
+
+(defun random-source ()
+  "The name of the source RANDOM-OCTETS draws from now: :OS, or the name given to
+USE-RANDOM-SOURCE, such as :OPENSSL from aion/random/openssl."
+  *source*)
+
+(defun use-random-source (name function)
+  "Make RANDOM-OCTETS, and so RANDOM-HEX and RANDOM-INTEGER, draw from FUNCTION, under NAME.
+FUNCTION takes a count N and returns exactly N octets as a fresh (simple-array (unsigned-byte 8)
+(*)), or signals RANDOM-SOURCE-FAILED. NAME :OS with FUNCTION NIL restores the operating system's
+generator. The change is global: every thread draws from the new source."
+  (check-type name keyword)
+  (check-type function (or null function))
+  (when (and (eq name :os) function)
+    (error "aion/random: the name :OS is the operating system's generator and takes no function"))
+  (when (and (not (eq name :os)) (null function))
+    (error "aion/random: the source ~S needs a function" name))
+  (setf *source-function* function
+        *source* name)
+  name)
+
+(defun %from-source (n)
+  (let ((octets (funcall *source-function* n)))
+    (unless (and (typep octets '(simple-array (unsigned-byte 8) (*)))
+                 (= (length octets) n))
+      (error 'random-source-failed
+             :source *source*
+             :reason (format nil "it returned ~S instead of ~D octets" (type-of octets) n)))
+    octets))
+
 (defun random-octets (n)
   "N cryptographically secure random octets, as an (unsigned-byte 8) vector.
 
-The primitive; everything else here is a rendering of it."
+The primitive; everything else here is a rendering of it. The octets come from the source
+RANDOM-SOURCE names. A source that fails, or returns anything but N octets, signals
+RANDOM-SOURCE-FAILED."
   (check-type n (integer 0 *))
-  (if (zerop n)
-      (make-array 0 :element-type '(unsigned-byte 8))
-      (crypto:random-data n (%prng))))
+  (cond ((zerop n) (make-array 0 :element-type '(unsigned-byte 8)))
+        (*source-function* (%from-source n))
+        (t (crypto:random-data n (%prng)))))
 
 (defun random-hex (bits)
   "BITS of entropy as a lowercase hex string, zero-padded to the full width.
