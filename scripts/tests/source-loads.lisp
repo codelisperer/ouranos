@@ -29,7 +29,7 @@ child reached the end of the last load."
                         "--eval" "(load (merge-pathnames \"quicklisp/setup.lisp\" (user-homedir-pathname)))"
                         "--eval" watch)
                   :output :string :error-output :output :ignore-error-status t))
-         (lines (uiop:split-string output :separator '(#\Newline))))
+         (lines (uiop:split-string output :separator '(#\Newline #\Return))))
     (values (loop for l in lines
                   when (uiop:string-prefix-p "WARN " l) collect (subseq l 5))
             (and (member "LOADED" lines :test #'string=) t)
