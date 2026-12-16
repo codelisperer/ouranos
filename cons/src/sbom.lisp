@@ -107,7 +107,14 @@ that release's installed directory; otherwise NIL."
       release)))
 
 (defun %sha256-file (path)
-  (ironclad:byte-array-to-hex-string (ironclad:digest-file :sha256 path)))
+  "The hex SHA-256 of the file at PATH.
+
+THE BUFFER IS PASSED, NOT LEFT TO IRONCLAD (#1214). Without :BUFFER, Ironclad reads the file into a
+128 KiB array allocated on the stack, and on Windows SBCL that kills the image with an access
+violation. A heap array of 64 KiB, as scripts/check-assets.lisp passes, gives the same digest."
+  (ironclad:byte-array-to-hex-string
+   (ironclad:digest-file :sha256 path
+                         :buffer (make-array 65536 :element-type '(unsigned-byte 8)))))
 
 (defun %source-files (primary systems)
   "PRIMARY's .asd and every file of a component of SYSTEMS, the systems of PRIMARY that were

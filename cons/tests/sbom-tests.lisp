@@ -72,6 +72,11 @@ ASDF searches."
 
 (defun %hex (octets) (ironclad:byte-array-to-hex-string octets))
 
+(defun %file-sha256 (path)
+  "The SHA-256 of the file at PATH, computed here and not by cons/sbom. The heap :BUFFER is
+needed on Windows, where Ironclad's default stack buffer kills the image (#1214)."
+  (ironclad:digest-file :sha256 path :buffer (make-array 65536 :element-type '(unsigned-byte 8))))
+
 (test a-dependency-added-to-a-system-appears-and-removing-it-removes-it
   (with-sbom-fixture (app dep directory)
     (let* ((document (sbom:sbom app))
@@ -117,7 +122,7 @@ ASDF searches."
                  (ironclad:update-digest
                   d (sb-ext:string-to-octets
                      (format nil "~A~C~A~%" name (code-char 0)
-                             (%hex (ironclad:digest-file :sha256 (merge-pathnames name directory))))
+                             (%hex (%file-sha256 (merge-pathnames name directory))))
                      :external-format :utf-8)))
                (%hex (ironclad:produce-digest d)))))
       (is (string= expected (%hash entry "SHA-256")))
@@ -164,7 +169,7 @@ ASDF searches."
                                                                (uiop:symbol-call :ql-dist :find-system
                                                                                  "alexandria")))))
               (when (probe-file archive)
-                (is (string= (%hex (ironclad:digest-file :sha256 archive))
+                (is (string= (%hex (%file-sha256 archive))
                              (%hash entry "SHA-256"))))))))))
 
 (test models-are-machine-learning-model-components
