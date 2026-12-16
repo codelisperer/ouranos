@@ -616,7 +616,8 @@ most 2,000 dimensions of `vector', so Voyage's 2,048 option cannot be indexed.")
 smallest of these, which can only make its batches smaller than necessary.")
 
 (defclass voyage-embeddings (remote-embedding-provider)
-  ((model :initform "voyage-4")
+  ;; voyage-4 only outside offline mode (#1455).
+  ((model :initform (%model-or-default "voyage" nil "voyage-4" '(":MODEL") "embedding model"))
    (base-url :initform *voyage-base-url*)
    (dimensions :initform *voyage-default-dimensions*))
   (:documentation "Voyage AI's /embeddings endpoint as an embedding provider.

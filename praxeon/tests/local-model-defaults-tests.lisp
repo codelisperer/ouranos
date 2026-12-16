@@ -15,26 +15,34 @@
   :in praxeon)
 (in-suite llm-local-model-defaults)
 
-(defparameter +model-variables+
-  '("PRAXEON_OFFLINE" "PRAXEON_LLM_IMPL" "PRAXEON_LLM_MODEL" "PRAXEON_LLM_BASE_URL"
-    "PRAXEON_LLM_API_KEY" "PRAXEON_EMBED_IMPL" "PRAXEON_EMBED_MODEL" "PRAXEON_EMBED_BASE_URL"
-    "PRAXEON_RERANK_IMPL" "PRAXEON_RERANK_MODEL" "PRAXEON_RERANK_API_KEY"
-    "PRAXEON_OPENAI_MODEL" "PRAXEON_OPENAI_BASE_URL" "PRAXEON_OPENAI_EMBED_MODEL"
-    "PRAXEON_OLLAMA_MODEL" "PRAXEON_OLLAMA_EMBED_MODEL" "PRAXEON_OPENROUTER_MODEL"
-    "PRAXEON_OPENROUTER_API_KEY" "PRAXEON_META_MODEL" "PRAXEON_META_API_KEY"
-    "PRAXEON_LLAMA_CPP_MODEL" "PRAXEON_LLAMA_CPP_BASE_URL" "PRAXEON_LLAMA_CPP_EMBED_MODEL"
-    "PRAXEON_ANTHROPIC_MODEL" "PRAXEON_ANTHROPIC_API_KEY" "PRAXEON_VOYAGE_API_KEY"
-    "PRAXEON_VOYAGE_EMBED_MODEL" "PRAXEON_VOYAGE_RERANK_MODEL")
-  "Every variable these tests read. Each test starts with all of them unset.")
+(defun %praxeon-variables ()
+  "The name of every PRAXEON_ variable in this process's environment."
+  (loop for entry in (sb-ext:posix-environ)
+        for name = (subseq entry 0 (or (position #\= entry) (length entry)))
+        when (and (>= (length name) 8) (string= "PRAXEON_" name :end2 8))
+          collect name))
+
+(defun %call-with-model-env (bindings thunk)
+  "Call THUNK with every PRAXEON_ variable unset except BINDINGS, a list of (NAME VALUE), and
+restore the environment after. Every variable is cleared, not a list of the ones these tests
+read, so a developer's own configuration cannot change a result (#1476's review)."
+  (if (not (%emb-env-writable-p))
+      (skip "this build cannot write the C environment uiop:getenv reads")
+      (let ((saved (mapcar (lambda (name) (cons name (uiop:getenv name))) (%praxeon-variables)))
+            (set (%emb-env-fn "SETENV"))
+            (unset (%emb-env-fn "UNSETENV")))
+        (unwind-protect
+             (progn
+               (dolist (entry saved) (funcall unset (car entry)))
+               (loop for (name value) in bindings do (funcall set name value 1))
+               (funcall thunk))
+          (dolist (name (%praxeon-variables)) (funcall unset name))
+          (dolist (entry saved) (funcall set (car entry) (cdr entry) 1))))))
 
 (defmacro with-model-env (bindings &body body)
-  "Run BODY with every variable in +MODEL-VARIABLES+ unset except BINDINGS, and restore all of
-them after."
-  `(with-emb-env ,(append (mapcar (lambda (v) (list v nil))
-                                  (set-difference +model-variables+ (mapcar #'first bindings)
-                                                  :test #'string=))
-                          bindings)
-     ,@body))
+  "Run BODY with every PRAXEON_ variable unset except BINDINGS, whose values are evaluated."
+  `(%call-with-model-env (list ,@(mapcar (lambda (b) `(list ,(first b) ,(second b))) bindings))
+                         (lambda () ,@body)))
 
 (defun %missing (thunk)
   "The MISSING-PROVIDER-SETTING THUNK signals, as (IMPL SETTING VARIABLES OFFLINE), or
@@ -164,6 +172,28 @@ them after."
     (is (eq :returned (first (%missing #'llm:make-provider-from-env))))
     (is (string= "voyage-4" (llm:embedding-model-of (llm:make-embedding-provider-from-env))))
     (is (string= "rerank-2.5" (llm:reranker-model (llm:make-reranker-from-env))))))
+
+(test offline-a-provider-made-directly-uses-no-default-model-either
+  "MAKE-INSTANCE without :MODEL is held to the same rule as the -FROM-ENV constructors, for the
+three classes that have a model of their own (#1476's review)."
+  (with-model-env (("PRAXEON_OFFLINE" "1"))
+    ;; With PRAXEON_LLM_IMPL unset the shared backend is anthropic, so PRAXEON_LLM_MODEL applies.
+    (is (equal '("anthropic" "model" (":MODEL" "PRAXEON_ANTHROPIC_MODEL" "PRAXEON_LLM_MODEL") t)
+               (%missing (lambda () (make-instance 'llm:anthropic :api-key "k")))))
+    (is (equal '("voyage" "embedding model" (":MODEL") t)
+               (%missing (lambda () (make-instance 'llm:voyage-embeddings :api-key "k")))))
+    (is (equal '("voyage" "rerank model" (":MODEL") t)
+               (%missing (lambda () (make-instance 'llm:voyage-reranker :api-key "k")))))
+    (is (string= "named" (llm:reranker-model (make-instance 'llm:voyage-reranker :api-key "k"
+                                                                                :model "named")))
+        "a model passed is used"))
+  ;; Control: without PRAXEON_OFFLINE, each keeps its vendor's default.
+  (with-model-env ()
+    (is (eq :returned (first (%missing (lambda () (make-instance 'llm:anthropic :api-key "k"))))))
+    (is (string= "voyage-4" (llm:embedding-model-of (make-instance 'llm:voyage-embeddings
+                                                                   :api-key "k"))))
+    (is (string= "rerank-2.5" (llm:reranker-model (make-instance 'llm:voyage-reranker
+                                                                 :api-key "k"))))))
 
 (test the-missing-setting-report-names-the-variables-and-says-why
   (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_LLM_IMPL" "meta") ("PRAXEON_META_API_KEY" "k"))

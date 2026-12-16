@@ -45,7 +45,10 @@ its tag.
     `http://127.0.0.1:8080/v1`, llama-server's own address) and `PRAXEON_LLAMA_CPP_API_KEY`.
   - While `PRAXEON_OFFLINE` is `1`, `true`, `yes` or `on`, a chat, embedding or rerank provider
     made without a model named for it signals `missing-provider-setting`, with `-offline` true,
-    instead of using any backend's default model. `praxeon/llm:offline-p` reads the setting.
+    instead of using any backend's default model. This holds for a provider made with
+    `make-instance` as well as one made from the environment: `anthropic`, `voyage-embeddings`
+    and `voyage-reranker` without `:model` signal too. `praxeon/llm:offline-p` reads the
+    setting.
   - An embedding or rerank backend whose name has a hyphen now reads variables with an
     underscore in its place, as chat settings already did (`%env-name`):
     `PRAXEON_LLAMA_CPP_EMBED_MODEL`, not `PRAXEON_LLAMA-CPP_EMBED_MODEL`.

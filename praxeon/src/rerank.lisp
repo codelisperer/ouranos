@@ -89,7 +89,10 @@ takes at most 1,000 documents. A model not listed here is given the smallest of 
   "Voyage's limit on documents per rerank request.")
 
 (defclass voyage-reranker (reranker)
-  ((model :initarg :model :initform "rerank-2.5" :reader reranker-model)
+  ;; rerank-2.5 only outside offline mode (#1455).
+  ((model :initarg :model
+          :initform (%model-or-default "voyage" nil "rerank-2.5" '(":MODEL") "rerank model")
+          :reader reranker-model)
    (base-url :initarg :base-url :initform *voyage-base-url* :reader reranker-base-url)
    (api-key :initarg :api-key :initform nil :reader reranker-api-key))
   (:documentation "Voyage AI's /rerank endpoint as a reranker.

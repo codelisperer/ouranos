@@ -861,7 +861,9 @@ the provider's PROVIDER-STAY-LOCAL, passed to the request (#1293)."
 ;;; --------------------------------------------------------------------------
 (defclass anthropic (provider)
   ((model :initarg :model
-          :initform (or (%env-for "anthropic" "MODEL") *default-model*)
+          ;; *DEFAULT-MODEL* only outside offline mode (#1455).
+          :initform (%model-or-default "anthropic" (%env-for "anthropic" "MODEL") *default-model*
+                                       (cons ":MODEL" (%chat-variables "anthropic" "MODEL")))
           :reader anthropic-model)
    (api-key :initarg :api-key
             :initform (%env-for "anthropic" "API_KEY")
