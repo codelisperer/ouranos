@@ -162,6 +162,7 @@
    ;; the embedding seam (#138, #150) -- a SEPARATE hierarchy, not a capability on PROVIDER
    #:embedding-provider #:embed #:embed-batch #:embed-documents #:embed-query
    #:embedding-dimensions #:embedding-model-of
+   #:set-model-file-digests #:model-file-digest
    #:embedding-max-texts #:embedding-max-tokens
    #:remote-embedding-provider #:embedding-base-url #:embedding-api-key
    #:embedding-request-body #:embedding-post

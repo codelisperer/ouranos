@@ -523,6 +523,62 @@ With per-provider vars set (step 1), switching is one line in `.env`:
 PRAXEON_LLM_IMPL=anthropic        # <-> openrouter, ollama, openai, meta
 ```
 
+### Model files checked at startup (`praxeon/models`)
+
+A deployment that runs its own models lists every model file in a manifest, and the service
+refuses to start when a file differs from what was reviewed (#1458). The reason: llama.cpp's GGUF
+parser has had repeated memory-safety advisories, so a model file is trusted input, and only a
+reviewed one may be loaded.
+
+The manifest is one s-expression. It holds plain data only, and `;` comments are allowed:
+
+```lisp
+(:model-manifest
+ (:model :role :embed
+         :model-id "granite-embedding-english-r2"   ; the id the inference server serves it under
+         :path "granite-embedding-english-r2.Q8_0.gguf"
+         :size 291123456
+         :sha256 "<64 lowercase hex digits>"
+         :source "https://huggingface.co/<org>/<repo>"
+         :revision "<the commit the file came from>"
+         :licence "Apache-2.0"
+         :origin "<developer, country>"
+         :origin-record "<path to the reviewed origin record>"
+         :width 768)                                ; an :embed model only
+ (:model :role :chat ...))
+```
+
+- `:role` is `:chat`, `:embed` or `:rerank`. Every field is required, except `:width`, which an
+  `:embed` model must have and no other may.
+- `:path` is relative to the model directory and cannot leave it.
+- `:origin-record` points to the model's reviewed origin record, which the licence check in
+  `praxeon/docs/licence-policy.md` reads.
+
+Set `PRAXEON_MODEL_MANIFEST` to the manifest's path, and `PRAXEON_MODEL_DIR` to the model
+directory if the manifest is not in it. At startup, call
+`(praxeon/models:verify-model-manifest-from-env)`. It returns NIL when no manifest is set.
+Otherwise it checks the following, in this order, and the service should not start if it signals:
+
+1. Every file under the model directory, at any depth, is listed, except the manifest itself.
+   Another file signals `praxeon/models:unlisted-model-file`.
+2. Every listed file exists and has the listed size. Otherwise it signals
+   `praxeon/models:model-file-mismatch`, with field `:missing` or `:size`.
+3. Every listed file's SHA-256 is the listed one. Otherwise `model-file-mismatch` with `:sha256`.
+   The digest is computed by the system's OpenSSL 3 through `aion/evp`, so on a host in FIPS mode
+   the FIPS provider computes it. Without libcrypto, it signals `aion/evp:evp-unavailable`; there is
+   no fallback to another hash.
+
+A malformed manifest signals `praxeon/models:model-manifest-invalid`, naming the entry and the
+field.
+
+After the check, `praxeon/retrieval:deriver-of` adds the embedding file's SHA-256 to the deriver
+recorded with each embedding, as in `granite-embedding-english-r2/768/sha256:<digest>`. So when the
+file behind a model id changes, existing embeddings are stale and `embed-pending` makes them
+again. Expect that once, the first time a corpus is embedded after a manifest is introduced.
+
+To compute a file's entry: `sha256sum <file>` and `stat -c %s <file>`, or
+`(aion/evp:file-sha256 #p"<file>")`, which returns the digest and the byte count.
+
 ### Per-agent models (roles)
 
 Model config is **not global** — each agent resolves its own provider by **role**.

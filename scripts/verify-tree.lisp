@@ -191,6 +191,8 @@
     :aion/cdp
     :praxeon/translate :praxeon/web :praxeon/web-search :praxeon/memory-db :praxeon/results-db
     :praxeon/retrieval
+    ;; The model manifest, checked at startup (#1458).
+    :praxeon/models
     ;; The chat widget's parts, which praxeon/web's page and its embed panel share (#67). It
     ;; loads here on its own, so a dependency it uses but does not declare is not hidden by
     ;; praxeon/web loading it first. Its tests are in praxeon/web/tests.
@@ -264,6 +266,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :praxeon/results-db/tests
     ;; Document retrieval (#138), registered in the commit that adds it, for the reason above.
     :praxeon/retrieval/tests
+    ;; The model manifest (#1458): a check that decides whether a model file may be loaded.
+    :praxeon/models/tests
     ;; The Claude Code report and hook (#452), registered in the commit that adds it. No check
     ;; in it calls a model, so it runs on every leg with nothing configured.
     :praxeon/claude-code/tests

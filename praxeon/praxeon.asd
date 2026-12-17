@@ -187,6 +187,33 @@
 ;;; bundle (#899). Dumped by build-desktop-app.lisp in desktop-release.yml's sqlite-probe job,
 ;;; which runs it and checks that the bundle's own pinned SQLite answered. Not a test system:
 ;;; it is only meaningful dumped, beside the library the bundle carries.
+(defsystem "praxeon/models"
+  :description "The model manifest of an offline deployment: every model file listed with its size, SHA-256, source and licence, and checked at startup (#1458)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon"
+               "aion/evp"     ; the SHA-256, computed by the system's OpenSSL (#1463)
+               "aion/sexp"    ; the manifest is read as plain data
+               "aion/log")
+  :serial t
+  :components ((:module "src/models"
+                :serial t
+                :components ((:file "packages")
+                             (:file "manifest"))))
+  :in-order-to ((test-op (test-op "praxeon/models/tests"))))
+
+(defsystem "praxeon/models/tests"
+  :description "Tests for praxeon/models: reading the manifest, the startup check in both directions, and the deriver."
+  ;; praxeon/retrieval for DERIVER-OF; no database is used. ironclad computes the manifests'
+  ;; digests, as a second implementation; sb-posix sets the environment variables.
+  :depends-on ("praxeon/models" "praxeon/retrieval" "ironclad" "sb-posix" "fiveam")
+  :serial t
+  :components ((:module "tests/models"
+                :serial t
+                :components ((:file "models-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/models/tests :run-tests)))
+
 (defsystem "praxeon/examples/sqlite-probe"
   :description "Clean-room probe: praxeon retrieval on the SQLite a desktop bundle carries (#899)."
   :author "Bob <eternal.recursion@proton.me>"

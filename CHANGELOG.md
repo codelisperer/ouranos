@@ -2369,6 +2369,25 @@ its tag.
 
 ### Added
 
+- **`praxeon/models`: a model manifest, checked at startup** (#1458). An offline deployment lists
+  every model file in an s-expression file named by `PRAXEON_MODEL_MANIFEST`, with its role, path,
+  size, SHA-256, source, revision, licence, origin and origin record. At startup,
+  `praxeon/models:verify-model-manifest-from-env` (or `verify-model-manifest`) checks each file's
+  size and SHA-256. It signals `unlisted-model-file` for a file in the model directory
+  (`PRAXEON_MODEL_DIR`, or the manifest's own directory) that the manifest does not list, and
+  `model-file-mismatch` for a missing file, a wrong size or a wrong digest. A malformed manifest
+  signals `model-manifest-invalid`.
+  - Once verified, `praxeon/retrieval:deriver-of` adds the embedding file's digest to the
+    deriver, as `<model>/<width>/sha256:<digest>`. Existing embeddings of that model are made
+    again once, the first time a corpus is embedded after a manifest is introduced. The digests
+    are in `praxeon/llm:model-file-digest`, set by `praxeon/llm:set-model-file-digests`.
+- **`aion/evp`: SHA-256 computed by the system's OpenSSL 3 libcrypto** (#1458, #1463), for a hash
+  that decides something, so that it is inside a FIPS 140-3 boundary. It exports `sha256`,
+  `file-sha256`, which reads a file in fixed-size blocks and returns the digest and the bytes
+  read, `fips-enabled-p` and `libcrypto-version`. libcrypto is loaded on the first call:
+  `libcrypto.so.3` on Linux, Homebrew's OpenSSL 3 on macOS, `libcrypto-3-x64.dll` on Windows.
+  Without it, a call signals `aion/evp:evp-unavailable`.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be

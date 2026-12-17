@@ -20,10 +20,17 @@
 
 (defun deriver-of (embedder)
   "The deriver recorded with an embedding: the model id and the width, for example
-\"voyage-4/1024\". ADR-0002 counts a changed width as a changed deriver."
-  (format nil "~A/~D"
-          (or (llm:embedding-model-of embedder) (string-downcase (type-of embedder)))
-          (llm:embedding-dimensions embedder)))
+\"voyage-4/1024\". ADR-0002 counts a changed width as a changed deriver.
+
+When a verified model manifest lists the model's file (PRAXEON/MODELS, #1458), the file's SHA-256
+follows, as in \"granite-embed/768/sha256:<64 hex digits>\", so embeddings made from another file
+under the same model id are stale and are made again."
+  (let* ((model (llm:embedding-model-of embedder))
+         (digest (llm:model-file-digest model)))
+    (format nil "~A/~D~@[/sha256:~A~]"
+            (or model (string-downcase (type-of embedder)))
+            (llm:embedding-dimensions embedder)
+            digest)))
 
 (defun %stale-clause (deriver)
   "Chunks with no current embedding from DERIVER: never embedded, embedded by another model, or
