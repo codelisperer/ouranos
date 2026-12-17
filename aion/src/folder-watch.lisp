@@ -88,10 +88,15 @@
 ;;;; pull a whole archive over a metered connection. The watcher never opens a file: it lists
 ;;;; folders and stats files. When a file settles it also reads the file's metadata to fill in
 ;;;; FOLDER-EVENT-PLACEHOLDER, so the caller can leave a placeholder unread:
-;;;;   Windows  T when its attributes include :OFFLINE, :RECALL-ON-OPEN or :RECALL-ON-DATA-ACCESS
-;;;;            (AION/FS:FILE-ATTRIBUTES, which is GetFileAttributesW and opens nothing).
+;;;;   Windows  T when its attributes include :OFFLINE, :RECALL-ON-OPEN or :RECALL-ON-DATA-ACCESS,
+;;;;            read from its folder's listing (AION/FS:DIRECTORY-ENTRY-ATTRIBUTES, which opens
+;;;;            nothing), since Windows reports RECALL_ON_OPEN only there. A symbolic link or
+;;;;            other reparse point that is not a cloud file gives :UNKNOWN: its attributes are
+;;;;            its own, and the stat that settled it followed it to a target this does not check
+;;;;            (Copilot's review of #1515).
 ;;;;   macOS    T when its stat flags include SF_DATALESS, which File Provider clients set on a
-;;;;            file whose data is not on disk.
+;;;;            file whose data is not on disk. The stat follows a link, so a link to such a file
+;;;;            gives T.
 ;;;;   Linux    :UNKNOWN. On-demand sync clients there are FUSE mounts, each with its own
 ;;;;            convention, and the kernel reports nothing common to them.
 ;;;; It is NIL when the check ran and found an ordinary file, and :UNKNOWN when the check failed.
@@ -224,9 +229,9 @@ header)."
   "The function %STATE stats a path with. For a test only, which sets it globally, since %STATE
 runs on the loop thread, to make a stat fail as a file held open by another program does.")
 
-(defvar *%file-attributes* #'aion/fs:file-attributes
-  "The function %PLACEHOLDER asks for a path's Windows attributes with. For a test only, which
-sets it globally, to give a file the attributes a sync client sets on a placeholder.")
+(defvar *%file-attributes* #'aion/fs:directory-entry-attributes
+  "The function %PLACEHOLDER asks for a path's Windows attributes and reparse tag with. For a test
+only, which sets it globally, to give a file the attributes a sync client sets on a placeholder.")
 
 (defconstant +sf-dataless+ #x40000000
   "The macOS stat flag for a file whose data is not on disk (sys/stat.h, SF_DATALESS).")
@@ -239,9 +244,12 @@ sets it globally, to give a file the attributes a sync client sets on a placehol
 and :UNKNOWN when this OS gives no way to tell or the check fails. Opens nothing."
   (handler-case
       (cond ((uiop:os-windows-p)
-             (and (intersection +placeholder-attributes+
-                                (funcall *%file-attributes* (%native fw name)))
-                  t))
+             (multiple-value-bind (attributes tag) (funcall *%file-attributes* (%native fw name))
+               (cond ((and (member :reparse-point attributes)
+                           (not (eq :cloud (aion/fs:reparse-tag-kind tag))))
+                      :unknown)
+                     ((intersection +placeholder-attributes+ attributes) t)
+                     (t nil))))
             ((uiop:os-macosx-p)
              (logtest +sf-dataless+ (uv:file-info-flags (funcall *%file-info* (%native fw name)))))
             (t :unknown))

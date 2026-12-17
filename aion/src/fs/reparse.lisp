@@ -82,9 +82,9 @@ nFileSizeLow, dwReserved0, dwReserved1, cFileName[260] and cAlternateFileName[14
     "The byte offset of dwReserved0 in WIN32_FIND_DATAW: 4 for dwFileAttributes, 24 for the three
 FILETIMEs, and 8 for the two halves of the file size.")
 
-  (defun %find-reparse-tag (native)
-    "dwReserved0 from FindFirstFileW for NATIVE, a native path without a trailing separator, or
-the Windows error code as the second value when FindFirstFileW fails."
+  (defun %find-data (native)
+    "dwFileAttributes and dwReserved0 from FindFirstFileW for NATIVE, a native path without a
+trailing separator, or NIL, NIL and the Windows error code when FindFirstFileW fails."
     (let ((data (sb-alien:make-alien (sb-alien:unsigned 8) +find-data-size+)))
       (unwind-protect
            (let ((handle (sb-alien:alien-funcall
@@ -94,13 +94,21 @@ the Windows error code as the second value when FindFirstFileW fails."
                                                            sb-alien:system-area-pointer))
                           native (sb-alien:alien-sap data))))
              (if (= handle +invalid-handle-value+)
-                 (values nil (%last-error))
+                 (values nil nil (%last-error))
                  (progn
                    (sb-alien:alien-funcall
                     (sb-alien:extern-alien "FindClose" (function sb-alien:int (sb-alien:unsigned 64)))
                     handle)
-                   (sb-sys:sap-ref-32 (sb-alien:alien-sap data) +find-data-reserved0-offset+))))
-        (sb-alien:free-alien data)))))
+                   (values (sb-sys:sap-ref-32 (sb-alien:alien-sap data) 0)
+                           (sb-sys:sap-ref-32 (sb-alien:alien-sap data)
+                                              +find-data-reserved0-offset+)))))
+        (sb-alien:free-alien data))))
+
+  (defun %find-reparse-tag (native)
+    "dwReserved0 from FindFirstFileW for NATIVE, a native path without a trailing separator, or
+the Windows error code as the second value when FindFirstFileW fails."
+    (multiple-value-bind (attributes tag code) (%find-data native)
+      (if attributes (values tag nil) (values nil code)))))
 
 (defun reparse-tag (path)
   "The Windows reparse tag of PATH itself, as an integer, or NIL when PATH is not a reparse
@@ -158,3 +166,27 @@ LINK-P and DELETE-TREE are not affected: they treat every reparse point, a cloud
 included, as a link."
   #+win32 (reparse-tag-kind (reparse-tag path))
   #-win32 (and (= (%posix-kind path) #o120000) :symlink))
+
+(defun directory-entry-attributes (path)
+  "The Windows attributes of PATH as its folder's listing gives them, in the keywords and order
+of FILE-ATTRIBUTES, and as a second value its reparse tag, or NIL when PATH is not a reparse
+point. A link is described itself, not its target.
+
+FILE-ATTRIBUTES asks GetFileAttributesW, and Windows documents FILE_ATTRIBUTE_RECALL_ON_OPEN as
+appearing only in a folder's listing, so only this function can report :RECALL-ON-OPEN, which a
+cloud sync client sets on a placeholder that is downloaded when it is opened (#996, step 4). It
+reads the entry with FindFirstFileW, which opens nothing, so asking about a placeholder does not
+make the sync client download it.
+
+PATH is a pathname, or a string, which is used as the native path without being parsed. Signals
+FILE-ATTRIBUTES-ERROR, with the Windows error code, when Windows cannot answer. Windows only:
+elsewhere it signals an error, since these attributes do not exist there."
+  #+win32
+  (multiple-value-bind (attributes tag code) (%find-data (%entry-name path))
+    (if attributes
+        (values (%attribute-names attributes)
+                (and (logtest attributes +file-attribute-reparse-point+) tag))
+        (error 'file-attributes-error :pathname path :code code)))
+  #-win32
+  (error "aion/fs:directory-entry-attributes is a Windows query; ~A has no Windows attributes here"
+         path))

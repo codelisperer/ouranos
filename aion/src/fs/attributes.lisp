@@ -26,7 +26,9 @@ example because it does not exist (error 2) or a directory on its way does not (
     ;; Set by a cloud sync client such as OneDrive on the files it manages (#996, step 4). A file
     ;; with :RECALL-ON-OPEN or :RECALL-ON-DATA-ACCESS is a placeholder: opening it, or reading
     ;; its data, makes the client download it. :PINNED is "always keep on this device" and
-    ;; :UNPINNED is "free up space".
+    ;; :UNPINNED is "free up space". Windows documents :RECALL-ON-OPEN as appearing only in a
+    ;; folder's listing, so only DIRECTORY-ENTRY-ATTRIBUTES reports it (Copilot's review of
+    ;; #1515).
     (#x40000 . :recall-on-open) (#x80000 . :pinned) (#x100000 . :unpinned)
     (#x400000 . :recall-on-data-access))
   "Windows FILE_ATTRIBUTE_* bits and the keyword FILE-ATTRIBUTES reports for each.")
@@ -42,7 +44,9 @@ example because it does not exist (error 2) or a directory on its way does not (
 :OFFLINE :NOT-CONTENT-INDEXED :ENCRYPTED :RECALL-ON-OPEN :PINNED :UNPINNED :RECALL-ON-DATA-ACCESS.
 A plain file with no attribute set gives NIL. The last four are set by cloud sync clients: a file
 with :RECALL-ON-OPEN or :RECALL-ON-DATA-ACCESS is a placeholder whose data is downloaded when it
-is opened or read. Asking for the attributes opens nothing and downloads nothing.
+is opened or read. Windows documents :RECALL-ON-OPEN as appearing only in a folder's listing, so
+this function, which asks GetFileAttributesW, does not report it; DIRECTORY-ENTRY-ATTRIBUTES
+does. Asking for the attributes opens nothing and downloads nothing.
 
 PATH is a pathname, or a string, which is used as the native path without being parsed, so
 names with [ ] and non-ASCII characters are passed through as they are. A link is described

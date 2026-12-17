@@ -946,10 +946,12 @@ GetFileAttributesW path is tested without a sync client."
 
 (defun %placeholders-reported (&key mode)
   "Watch a folder holding plain.txt, cloud.txt, offline.txt (with FILE_ATTRIBUTE_OFFLINE set on
-Windows) and broken.txt, report them all, then remove plain.txt. The hooks make cloud.txt look
-like a placeholder: on Windows its attributes gain :RECALL-ON-DATA-ACCESS, which no ordinary
-program can set, and on macOS its stat flags gain SF_DATALESS, which chflags cannot set. Asking
-for broken.txt's attributes fails, which only Windows does. Returns each event as (KIND NAME PLACEHOLDER), sorted by name, removals
+Windows), linked.txt and broken.txt, report them all, then remove plain.txt. The hooks make
+cloud.txt look like a placeholder: on Windows it becomes a cloud reparse point with
+:RECALL-ON-OPEN, which no ordinary program can set and which Windows reports only in a folder's
+listing, and on macOS its stat flags gain SF_DATALESS, which chflags cannot set. On Windows
+linked.txt becomes a symbolic link, whose own attributes say nothing about its target. Asking for
+broken.txt's attributes fails, which only Windows does. Returns each event as (KIND NAME PLACEHOLDER), sorted by name, removals
 last."
   (let ((attributes-original fw::*%file-attributes*)
         (stat-original fw::*%file-info*))
@@ -961,7 +963,12 @@ last."
                      (cond ((named-p path "broken.txt")
                             (error 'aion/fs:file-attributes-error :pathname path :code 5))
                            ((named-p path "cloud.txt")
-                            (append (funcall attributes-original path) '(:recall-on-data-access)))
+                            (values (append '(:reparse-point) (funcall attributes-original path)
+                                            '(:recall-on-open))
+                                    #x9000001A))
+                           ((named-p path "linked.txt")
+                            (values (cons :reparse-point (funcall attributes-original path))
+                                    #xA000000C))
                            (t (funcall attributes-original path))))
                    fw::*%file-info*
                    (lambda (path)
@@ -977,7 +984,8 @@ last."
                                                 :report-existing t
                                                 :setup (lambda (d)
                                                          (dolist (n '("plain.txt" "cloud.txt"
-                                                                      "offline.txt" "broken.txt"))
+                                                                      "offline.txt" "linked.txt"
+                                                                      "broken.txt"))
                                                            (%write d n "data"))
                                                          #+win32 (%set-offline
                                                                   (merge-pathnames "offline.txt" d)))
@@ -988,9 +996,9 @@ last."
                                                                       (fw:folder-event-name e)
                                                                       (fw:folder-event-placeholder e))
                                                                 seen))))
-                 (%wait events (lambda (e) (= 4 (length e))))
+                 (%wait events (lambda (e) (= 5 (length e))))
                  (delete-file (merge-pathnames "plain.txt" dir))
-                 (%wait events (lambda (e) (= 5 (length e)))))
+                 (%wait events (lambda (e) (= 6 (length e)))))
                (sb-thread:with-mutex (lock)
                  (let ((all (reverse seen)))
                    (append (sort (remove :removed all :key #'first) #'string< :key #'second)
@@ -1000,20 +1008,22 @@ last."
 
 (defun %expected-placeholders ()
   (cond ((uiop:os-windows-p)
-         '((:settled "broken.txt" :unknown) (:settled "cloud.txt" t)
+         '((:settled "broken.txt" :unknown) (:settled "cloud.txt" t) (:settled "linked.txt" :unknown)
            (:settled "offline.txt" t) (:settled "plain.txt" nil) (:removed "plain.txt" :unknown)))
         ((uiop:os-macosx-p)
-         '((:settled "broken.txt" nil) (:settled "cloud.txt" t)
+         '((:settled "broken.txt" nil) (:settled "cloud.txt" t) (:settled "linked.txt" nil)
            (:settled "offline.txt" nil) (:settled "plain.txt" nil) (:removed "plain.txt" :unknown)))
         (t
          '((:settled "broken.txt" :unknown) (:settled "cloud.txt" :unknown)
-           (:settled "offline.txt" :unknown) (:settled "plain.txt" :unknown)
+           (:settled "linked.txt" :unknown) (:settled "offline.txt" :unknown)
+           (:settled "plain.txt" :unknown)
            (:removed "plain.txt" :unknown)))))
 
 (test a-settled-file-says-whether-it-is-a-placeholder
   "PLACEHOLDER is T for a file whose data a sync client has not downloaded, NIL for an ordinary
 file, and :UNKNOWN where the OS gives no way to tell (Linux), where the check failed, and for a
-removal. offline.txt has the real FILE_ATTRIBUTE_OFFLINE on Windows."
+removal, and on Windows for a symbolic link. offline.txt has the real FILE_ATTRIBUTE_OFFLINE on
+Windows, read through the real directory-listing query."
   (let ((seen (%placeholders-reported)))
     (is (equal (%expected-placeholders) seen) "~S" seen)))
 
