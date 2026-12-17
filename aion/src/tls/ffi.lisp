@@ -27,6 +27,7 @@
 (defconstant +err-bad-protocol-version+ (- #x6E80))
 (defconstant +err-no-client-certificate+ (- #x7480))
 (defconstant +err-bad-certificate+ (- #x7A00))
+(defconstant +err-unrecognized-name+ (- #x7800))
 ;;; mbedtls_ssl_protocol_version
 (defconstant +tls-1.2+ #x0303 "TLS 1.2, as mbedTLS encodes a protocol version.")
 (defconstant +tls-1.3+ #x0304 "TLS 1.3, as mbedTLS encodes a protocol version.")
@@ -118,6 +119,10 @@
 (cffi:defcfun ("mbedtls_ssl_conf_alpn_protocols" %ssl-conf-alpn-protocols) :int
   (conf :pointer) (protos :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_alpn_protocol" %ssl-get-alpn-protocol) :pointer (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_conf_sni" %ssl-conf-sni) :void
+  (conf :pointer) (f-sni :pointer) (p-sni :pointer))
+(cffi:defcfun ("mbedtls_ssl_set_hs_own_cert" %ssl-set-hs-own-cert) :int
+  (ssl :pointer) (crt :pointer) (key :pointer))
 
 (cffi:defcfun ("mbedtls_x509_crt_parse" %x509-crt-parse) :int
   (crt :pointer) (buf :pointer) (len :size))

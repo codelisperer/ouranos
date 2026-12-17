@@ -36,7 +36,10 @@
    (peer-closed :initform nil :accessor %peer-closed)
    (hostname :initarg :hostname :initform nil :reader %hostname)
    ;; For a config with a verifier: T once it has accepted the peer's chain (#536, #1452).
-   (verified :initform nil :accessor %verified))
+   (verified :initform nil :accessor %verified)
+   ;; A condition the config's server-name function signalled, held until ENGINE-HANDSHAKE can
+   ;; signal it outside mbedTLS's frames (#125).
+   (server-name-condition :initform nil :accessor %server-name-condition))
   (:documentation "One TLS connection, client or server by its config, over memory buffers."))
 
 (cffi:defcallback %bio-send :int ((context :pointer) (buf :pointer) (len :size))
@@ -64,6 +67,48 @@
                 (when (= (%in-start engine) (fill-pointer in))
                   (setf (fill-pointer in) 0 (%in-start engine) 0))
                 n))))))
+
+;;; --- choosing a certificate by the name the client asks for (SNI, #125) ------------------
+
+(defvar *running-engine* nil
+  "The engine whose mbedtls_ssl_handshake or mbedtls_ssl_read is running on this thread. The
+server-name callback runs inside one of those calls, on the same thread, and finds its engine
+here.")
+
+(defun %sni-name (name len)
+  "The LEN octets at NAME as a string, one character per octet. A host name in SNI is ASCII
+(RFC 6066 section 3); any other octet becomes the character with that code, so it cannot match
+an ASCII name."
+  (let ((s (make-string len)))
+    (dotimes (i len s)
+      (setf (char s i) (code-char (cffi:mem-aref name :unsigned-char i))))))
+
+(defun %choose-certificate (engine ssl name)
+  "Ask ENGINE's config's server-name function about NAME and act on the answer. Returns 0 to go
+on with the handshake, or a non-zero value to end it with the unrecognized_name alert."
+  (multiple-value-bind (chain key) (funcall (%server-name (%config engine)) name)
+    (cond ((null chain) 0)
+          ((eq chain :refuse) -1)
+          ((and (typep chain 'certificate-chain) (typep key 'private-key)
+                (%pointer chain) (%pointer key))
+           (let ((code (%ssl-set-hs-own-cert ssl (%pointer chain) (%pointer key))))
+             (if (zerop code) 0 (%check code "mbedtls_ssl_set_hs_own_cert"))))
+          (t (error "aion/tls: a server-name function must return a certificate chain and its key, NIL or :REFUSE, not ~S and ~S"
+                    chain key)))))
+
+(cffi:defcallback %server-name-callback :int
+    ((p :pointer) (ssl :pointer) (name :pointer) (len :size))
+  (declare (ignore p))
+  (let ((engine *running-engine*))
+    (if (or (null engine) (null (%ssl engine)) (not (cffi:pointer-eq ssl (%ssl engine))))
+        -1
+        ;; Nothing may unwind through mbedTLS's frames, which would leave the context
+        ;; half-updated. A condition is kept on the engine, and ENGINE-HANDSHAKE signals it
+        ;; once mbedTLS has returned.
+        (handler-case (%choose-certificate engine ssl (%sni-name name len))
+          (serious-condition (c)
+            (setf (%server-name-condition engine) c)
+            -1)))))
 
 ;;; --- making and freeing ----------------------------------------------------------------
 
@@ -159,9 +204,13 @@ extended key usage does not allow its use (measured for #1452). All three are TL
 finished, or :WANT-READ when it needs more from the peer. Either way, send
 ENGINE-TAKE-OUTPUT afterwards. Signals TLS-ERROR, or TLS-VERIFY-ERROR, if it fails; the
 alert telling the peer so is then in the output."
-  (let ((code (%ssl-handshake (%ssl engine))))
+  (let ((code (let ((*running-engine* engine)) (%ssl-handshake (%ssl engine)))))
     (cond ((zerop code) (%run-verifier engine) :done)
           ((or (= code +err-want-read+) (= code +err-want-write+)) :want-read)
+          ((%server-name-condition engine)
+           (let ((c (%server-name-condition engine)))
+             (setf (%server-name-condition engine) nil)
+             (error c)))
           (t (error (%handshake-error engine code))))))
 
 (defun engine-peer-certificate-chain-der (engine)
@@ -229,7 +278,7 @@ a whole record has not arrived yet, or :EOF once the peer has sent close_notify.
       (loop with idle = 0
             do
         (let* ((before (%in-start engine))
-               (n (%ssl-read (%ssl engine) buf 16384)))
+               (n (let ((*running-engine* engine)) (%ssl-read (%ssl engine) buf 16384))))
           (cond ((plusp n)
                  (dotimes (i n) (vector-push-extend (cffi:mem-aref buf :unsigned-char i) result)))
                 ;; WANT-READ does not always mean the fed ciphertext is used up. A TLS 1.3 server

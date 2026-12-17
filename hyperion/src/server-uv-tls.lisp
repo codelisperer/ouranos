@@ -24,6 +24,10 @@
 ;;;; - A set made with :CLIENT-CA requires every client to present a certificate issued by one
 ;;;;   of those CAs (mutual TLS, aion/tls's :CLIENT-CA, #1452). The request's env then carries
 ;;;;   the client's leaf certificate and its subject, so the app can tell who connected.
+;;;; - A set made with :NAMES presents each entry's certificate to a client that asks for one of
+;;;;   its names (SNI), through aion/tls's :SERVER-NAME. A client whose name matches no entry gets
+;;;;   the default certificate, or with :SNI-UNKNOWN :REFUSE the unrecognized_name alert, and is
+;;;;   counted; the name itself is never logged or kept.
 
 (cl:defpackage #:hyperion/server-uv/tls
   (:use #:cl)
@@ -69,6 +73,7 @@ update."
   (failures 0 :type sb-ext:word)
   (timeouts 0 :type sb-ext:word)
   (record-failures 0 :type sb-ext:word)
+  (unknown-names 0 :type sb-ext:word)
   (live 0 :type sb-ext:word))
 
 (defclass certificate-set ()
@@ -78,8 +83,12 @@ update."
    ;; The CA certificates client certificates are verified against, or NIL when the server
    ;; asks for none. The config points at it, so it is freed after the config.
    (client-ca :initarg :client-ca :initform nil :accessor %client-ca)
+   ;; The certificates chosen by the name a client asks for (SNI): a list of %NAMED entries.
+   ;; The config points at their chains and keys, so they are freed after the config.
+   (named :initarg :named :initform nil :accessor %named)
+   (sni-unknown :initarg :sni-unknown :initform :default :reader %sni-unknown)
    (record :initarg :record :reader %record)
-   (counts :initform (make-%counts) :reader %counts))
+   (counts :initarg :counts :initform (make-%counts) :reader %counts))
   (:documentation "A certificate chain, its private key and the server config made from them,
 with a record of where they came from. Made by MAKE-CERTIFICATE-SET. A server given one with
 :TLS owns it, and STOP frees it."))
@@ -145,7 +154,132 @@ A string is refused rather than guessed at: it could be a path or a PEM text."
     (error 'certificate-set-error
            :reason (format nil ":verify-client must be a function, not a ~(~A~)" (type-of verify-client)))))
 
+;;; A certificate chain and its key, checked against each other and against the clock, with a
+;;; record of where they came from. The default certificate and each named one are loaded the
+;;; same way.
+
+(defun %load-pair (certificate key password now)
+  "Read CERTIFICATE and KEY, parse them, and check that the key is the leaf's and that the leaf
+has not expired before NOW. Returns the chain, the private key and a plist recording where they
+came from and the leaf's fingerprint and validity. Frees what it made if a check fails, and
+overwrites the key octets it read with zeros once mbedTLS has parsed them."
+  (multiple-value-bind (cert-octets cert-source) (%certificate-octets certificate)
+    (multiple-value-bind (key-octets key-source) (%key-octets key)
+      (let ((chain nil) (private nil))
+        (handler-bind ((error (lambda (e)
+                                (declare (ignore e))
+                                (when private (tls:free-private-key private))
+                                (when chain (tls:free-certificate-chain chain)))))
+          (setf chain (tls:make-certificate-chain cert-octets))
+          (unwind-protect (setf private (tls:make-private-key key-octets :password password))
+            (fill key-octets 0))
+          (unless (tls:certificate-chain-matches-key-p chain private)
+            (error 'certificate-set-error
+                   :reason "the private key is not the key of the leaf certificate"))
+          (let ((leaf (tls:certificate-chain-der chain)))
+            (multiple-value-bind (not-before not-after) (tls:certificate-validity leaf)
+              (when (< not-after now)
+                (error 'certificate-set-error
+                       :reason (format nil "the leaf certificate expired at ~A"
+                                       (%iso-time not-after))))
+              (values chain private
+                      (list :certificate-source cert-source
+                            :certificate-sha256 (%sha256 cert-octets)
+                            :leaf-sha256 (%sha256 leaf)
+                            :not-before (%iso-time not-before)
+                            :not-after (%iso-time not-after)
+                            :key-source key-source)))))))))
+
+;;; Names for SNI. A name is a host name in lower case, or a wildcard of the form *.example.com
+;;; that stands for exactly one more label on the left, as RFC 6125 section 6.4.3 allows. A
+;;; wildcard needs two labels after the asterisk, so *.com is refused. An IP
+;;; address is refused, because RFC 6066 does not allow one in SNI and so no client sends one.
+
+(defstruct (%named (:constructor %make-named (names chain key record)))
+  names chain key record)
+
+(defun %host-label-p (label)
+  (and (< 0 (length label) 64)
+       (every (lambda (c) (or (char<= #\a c #\z) (char<= #\0 c #\9) (char= c #\-))) label)
+       (char/= #\- (char label 0))
+       (char/= #\- (char label (1- (length label))))))
+
+(defun %check-name (name)
+  "NAME in lower case, or a CERTIFICATE-SET-ERROR saying why it cannot be matched by SNI."
+  (unless (stringp name)
+    (error 'certificate-set-error
+           :reason (format nil "a name must be a string, not a ~(~A~)" (type-of name))))
+  (let* ((lower (string-downcase name))
+         (labels (uiop:split-string lower :separator ".")))
+    (when (tls:ip-literal-p lower)
+      (error 'certificate-set-error
+             :reason (format nil "~A is an IP address, which a client never sends as SNI" name)))
+    (unless (and (<= (length lower) 253)
+                 (if (string= (first labels) "*")
+                     (and (>= (length labels) 3) (every #'%host-label-p (rest labels)))
+                     (every #'%host-label-p labels)))
+      (error 'certificate-set-error
+             :reason (format nil "~A is not a host name, or a wildcard such as *.example.com" name)))
+    lower))
+
+(defun %load-named (entries now)
+  "Load each entry of :NAMES, as a list of %NAMED. Frees every one already loaded if a later
+one is refused."
+  (let ((loaded '()) (seen (make-hash-table :test 'equal)))
+    (handler-bind ((error (lambda (e)
+                            (declare (ignore e))
+                            (dolist (n loaded) (%free-named n)))))
+      (dolist (entry entries (nreverse loaded))
+        (unless (and (consp entry)
+                     (or (stringp (first entry)) (consp (first entry)))
+                     (ignore-errors (evenp (length (rest entry))))
+                     (loop for k in (rest entry) by #'cddr
+                           always (member k '(:certificate :key :password))))
+          (error 'certificate-set-error
+                 :reason "each entry of :names is (NAMES :certificate C :key K), where NAMES is a host name or a list of them, optionally with :password"))
+        (destructuring-bind (names &key certificate key password) entry
+          (let ((names (mapcar #'%check-name (if (listp names) names (list names)))))
+            (when (null names)
+              (error 'certificate-set-error :reason "an entry of :names lists no names"))
+            (dolist (name names)
+              (when (gethash name seen)
+                (error 'certificate-set-error
+                       :reason (format nil "~A is named by two entries of :names" name)))
+              (setf (gethash name seen) t))
+            (unless (and certificate key)
+              (error 'certificate-set-error
+                     :reason (format nil "the entry for ~A needs both :certificate and :key" (first names))))
+            (multiple-value-bind (chain private record) (%load-pair certificate key password now)
+              (push (%make-named names chain private (list* :names names record)) loaded))))))))
+
+(defun %free-named (named)
+  (let ((chain (%named-chain named)) (key (%named-key named)))
+    (setf (%named-chain named) nil (%named-key named) nil)
+    (when chain (tls:free-certificate-chain chain))
+    (when key (tls:free-private-key key))))
+
+(defun %find-named (named name)
+  "The entry of NAMED whose names include NAME, in lower case, exactly or by a wildcard for its
+first label; NIL if none does."
+  (or (find name named :key #'%named-names :test (lambda (n names) (member n names :test #'string=)))
+      (let ((dot (position #\. name)))
+        (and dot (plusp dot)
+             (let ((wild (concatenate 'string "*" (subseq name dot))))
+               (find wild named :key #'%named-names
+                                :test (lambda (n names) (member n names :test #'string=))))))))
+
+(defun %server-name-function (named sni-unknown counts)
+  "The :SERVER-NAME function for aion/tls: the chain and key of the entry of NAMED that NAME
+matches; otherwise, counted in COUNTS, NIL for the default certificate or :REFUSE, as
+SNI-UNKNOWN says."
+  (lambda (name)
+    (let ((entry (%find-named named (string-downcase name))))
+      (cond (entry (values (%named-chain entry) (%named-key entry)))
+            (t (sb-ext:atomic-incf (%counts-unknown-names counts))
+               (if (eq sni-unknown :refuse) :refuse nil))))))
+
 (defun make-certificate-set (&key certificate key password client-ca client-crl verify-client
+                                  names (sni-unknown :default)
                                   (now (get-universal-time)))
   "A CERTIFICATE-SET for HYPERION/SERVER-UV:START's :TLS.
 
@@ -175,60 +309,79 @@ first. It is called after the chain has verified against CLIENT-CA and CLIENT-CR
 connection, on the connection's loop thread, so it must not block. It accepts the client by
 returning true. Returning NIL, or signalling an error, refuses it: the client is sent a
 bad_certificate alert and the connection is ended. CLIENT-CRL and VERIFY-CLIENT are refused
-without CLIENT-CA."
+without CLIENT-CA.
+
+NAMES gives other certificates, each presented to a client that asks for one of its names in
+its ClientHello (SNI, RFC 6066). It is a list of entries (NAMES :CERTIFICATE C :KEY K
+:PASSWORD P), where NAMES is a host name or a list of them, and C, K and P are as for
+CERTIFICATE, KEY and PASSWORD. A name is matched without regard to case. A wildcard such as
+*.example.com matches one more label on the left, so it matches a.example.com and not
+example.com or a.b.example.com. A name given exactly wins over a wildcard. Each entry is checked
+as the default certificate is, and a name in two entries, an IP address, or a string that is not
+a host name is refused. Whether a certificate is valid for the names it is listed under is not
+checked here; a client that checks the name refuses one that is not.
+
+A client that sends no name gets CERTIFICATE. A client whose name matches no entry is counted
+in the report's :UNKNOWN-NAMES, and SNI-UNKNOWN decides what it gets: :DEFAULT, the default,
+presents CERTIFICATE, as most servers do; :REFUSE ends the handshake with the unrecognized_name
+alert, which is counted and logged as a failed handshake. Under :REFUSE a name is known only if
+an entry of NAMES lists it, so the names CERTIFICATE itself is for are refused unless an entry
+lists them too, with the same files if need be. :REFUSE is refused without NAMES. The names a
+client asked for are never logged or recorded."
   (%check-client-options client-ca client-crl verify-client)
-  (multiple-value-bind (cert-octets cert-source) (%certificate-octets certificate)
-    (multiple-value-bind (key-octets key-source) (%key-octets key)
-      (let ((chain nil) (private nil) (config nil) (ca nil)
-            (ca-octets nil) (ca-source nil) (crl-octets (and client-crl (%crl-octets client-crl))))
-        (when client-ca
-          (multiple-value-setq (ca-octets ca-source) (%certificate-octets client-ca)))
-        (handler-bind ((error (lambda (e)
-                                (declare (ignore e))
-                                (when config (tls:free-config config))
-                                (when ca (tls:free-certificate-chain ca))
-                                (when private (tls:free-private-key private))
-                                (when chain (tls:free-certificate-chain chain)))))
-          (setf chain (tls:make-certificate-chain cert-octets))
-          (when ca-octets
-            (setf ca (tls:make-certificate-chain ca-octets)))
-          (unwind-protect (setf private (tls:make-private-key key-octets :password password))
-            (fill key-octets 0))
-          (unless (tls:certificate-chain-matches-key-p chain private)
-            (error 'certificate-set-error
-                   :reason "the private key is not the key of the leaf certificate"))
-          (let ((leaf (tls:certificate-chain-der chain)))
-            (multiple-value-bind (not-before not-after) (tls:certificate-validity leaf)
-              (when (< not-after now)
-                (error 'certificate-set-error
-                       :reason (format nil "the leaf certificate expired at ~A"
-                                       (%iso-time not-after))))
-              (setf config (tls:make-server-config chain private :alpn +alpn-protocols+
-                                                                 :client-ca ca
-                                                                 :client-crl crl-octets
-                                                                 :verify-client verify-client))
-              (make-instance 'certificate-set
-                             :config config :chain chain :key private :client-ca ca
-                             :record (list :certificate-source cert-source
-                                           :certificate-sha256 (%sha256 cert-octets)
-                                           :leaf-sha256 (%sha256 leaf)
-                                           :not-before (%iso-time not-before)
-                                           :not-after (%iso-time not-after)
-                                           :key-source key-source
-                                           :client-certificates (if ca :required :none)
+  (unless (member sni-unknown '(:default :refuse))
+    (error 'certificate-set-error
+           :reason (format nil ":sni-unknown must be :default or :refuse, not ~S" sni-unknown)))
+  (unless (listp names)
+    (error 'certificate-set-error :reason ":names must be a list of entries"))
+  (when (and (eq sni-unknown :refuse) (null names))
+    (error 'certificate-set-error
+           :reason ":sni-unknown :refuse needs :names; without them every client that sends a name would be refused"))
+  (let ((chain nil) (private nil) (record nil) (named '()) (config nil) (ca nil)
+        (ca-octets nil) (ca-source nil) (crl-octets (and client-crl (%crl-octets client-crl)))
+        (counts (make-%counts)))
+    (when client-ca
+      (multiple-value-setq (ca-octets ca-source) (%certificate-octets client-ca)))
+    (handler-bind ((error (lambda (e)
+                            (declare (ignore e))
+                            (when config (tls:free-config config))
+                            (when ca (tls:free-certificate-chain ca))
+                            (dolist (n named) (%free-named n))
+                            (when private (tls:free-private-key private))
+                            (when chain (tls:free-certificate-chain chain)))))
+      (multiple-value-setq (chain private record) (%load-pair certificate key password now))
+      (setf named (%load-named names now))
+      (when ca-octets
+        (setf ca (tls:make-certificate-chain ca-octets)))
+      (setf config (tls:make-server-config
+                    chain private :alpn +alpn-protocols+
+                                  :client-ca ca
+                                  :client-crl crl-octets
+                                  :verify-client verify-client
+                                  :server-name (and named
+                                                    (%server-name-function named sni-unknown counts))))
+      (make-instance 'certificate-set
+                     :config config :chain chain :key private :client-ca ca
+                     :named named :sni-unknown sni-unknown :counts counts
+                     :record (append record
+                                     (list :client-certificates (if ca :required :none)
                                            :client-ca-source ca-source
                                            :client-ca-sha256 (and ca-octets (%sha256 ca-octets))
                                            :client-crl-sha256 (and crl-octets (%sha256 crl-octets))
-                                           :verify-client (and verify-client t))))))))))
+                                           :verify-client (and verify-client t)
+                                           :names (mapcar #'%named-record named)
+                                           :sni-unknown sni-unknown))))))
 
 (defun free-certificate-set (set)
-  "Free SET's config, then its client CA certificates, chain and key, because the config points
-at the other three. Idempotent. Only for a set no server owns: STOP frees the one a server was
+  "Free SET's config, then its client CA certificates, its named certificates and keys, and its
+chain and key, because the config points at all of them. Idempotent. Only for a set no server owns: STOP frees the one a server was
 given."
-  (let ((config (%config set)) (chain (%chain set)) (key (%key set)) (ca (%client-ca set)))
-    (setf (%config set) nil (%chain set) nil (%key set) nil (%client-ca set) nil)
+  (let ((config (%config set)) (chain (%chain set)) (key (%key set)) (ca (%client-ca set))
+        (named (%named set)))
+    (setf (%config set) nil (%chain set) nil (%key set) nil (%client-ca set) nil (%named set) nil)
     (when config (tls:free-config config))
     (when ca (tls:free-certificate-chain ca))
+    (dolist (n named) (%free-named n))
     (when chain (tls:free-certificate-chain chain))
     (when key (tls:free-private-key key)))
   (values))
@@ -240,7 +393,13 @@ certificates (:CLIENT-CERTIFICATES :REQUIRED or :NONE) with the SHA-256 of the c
 octets it read and whether it has a :VERIFY-CLIENT function, the protocols it accepts,
 how many handshakes have completed, failed and timed out on it, how many connections ended
 because a record failed after the handshake, and how many connections use it now. Nothing in it
-is key material."
+is key material.
+
+:NAMES lists the certificates chosen by SNI, one plist per entry of MAKE-CERTIFICATE-SET's
+:NAMES, with its :NAMES in lower case and the same provenance keys as the default certificate.
+:SNI-UNKNOWN is :DEFAULT or :REFUSE, and :UNKNOWN-NAMES counts the handshakes whose name matched
+no entry. A set without :NAMES never asks, so its count stays 0. The names clients asked for are
+not kept."
   (let ((counts (%counts set)))
     (append (%record set)
             (list :alpn +alpn-protocols+
@@ -248,6 +407,7 @@ is key material."
                   :handshake-failures (%counts-failures counts)
                   :handshake-timeouts (%counts-timeouts counts)
                   :record-failures (%counts-record-failures counts)
+                  :unknown-names (%counts-unknown-names counts)
                   :live-connections (%counts-live counts)))))
 
 (defun server-tls-report (server)
