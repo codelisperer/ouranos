@@ -2477,6 +2477,68 @@ its tag.
   extension", which says how many workers a server needs for open pages, when to subscribe
   with `:from :end`, and that each record's data is inserted as HTML.
 
+- **hyperion/server-uv serves HTTPS with one certificate: `start` takes `:tls`** (#125). Load the
+  opt-in system `hyperion/server-uv/tls`, make a set with
+  `hyperion/server-uv/tls:make-certificate-set`, and pass it as `:tls`:
+  - **The certificate and the key.** `:certificate` is a pathname or octets, PEM or DER. `:key` is
+    a pathname, octets, or an `aion/secret:secret` holding the PEM text, such as
+    `hades/credentials:fetch-credential` returns. A DER key is given as a pathname or octets.
+  - **Refusals.** A key that is not the leaf certificate's key, or a leaf that has expired, is
+    refused with `certificate-set-error`, which says why.
+  - **Ownership.** The server owns the set once `start` returns, and `stop` frees it.
+  - **Protocol.** TLS 1.2 is the minimum and 1.3 is enabled, renegotiation is off, and ALPN
+    accepts only `http/1.1`.
+  - **Handshake timeout.** A handshake that has not finished within
+    `*handshake-timeout-ms*` (10000; read when `start` is called) ends the connection. Once the
+    handshake finishes, the server's idle clock (`*keep-alive-timeout-ms*`) starts, so a client
+    that finishes the handshake and sends no request is closed like an idle keep-alive one.
+  - **Failures after the handshake.** A record the server cannot decrypt ends the connection
+    after the alert is sent, or after `*handshake-timeout-ms*` when the alert cannot be sent
+    because the client has stopped reading and earlier writes are still queued.
+  - **Closing.** A client's close_notify is answered with the server's close_notify before the
+    connection closes.
+  - **Logging.** A failed handshake is logged at info with the count of failures, mbedTLS's
+    description of the error and the remote address, never certificate or key material. A
+    record that fails after the handshake is logged the same way, with its own count.
+  - **Report.** `server-tls-report` returns where the certificate and key came from, the SHA-256
+    of the certificate file and of the leaf, the leaf's validity, the counts of completed,
+    failed and timed-out handshakes, and `:record-failures`, the count of connections ended by
+    a record that failed after the handshake.
+  - **Client certificates (mutual TLS, over #1452's `aion/tls`).** `make-certificate-set` takes
+    `:client-ca`, the CA certificates that may issue client certificates, as a pathname or
+    octets. With it the server requires every client to present a certificate that verifies
+    against them; a client without one is refused at the handshake, counted and logged, and the
+    app is not called. `:client-crl` (a pathname or octets) refuses certificates listed on it.
+    `:verify-client`, a function of the client's chain (DER octet vectors, the leaf first), runs
+    after those checks on the connection's loop thread and admits the client by returning true;
+    returning NIL or signalling refuses it. `:client-crl` and `:verify-client` are refused
+    without `:client-ca`. The report adds `:client-certificates` (`:required` or `:none`),
+    `:client-ca-source`, `:client-ca-sha256`, `:client-crl-sha256` and `:verify-client`.
+  - **The env of a request served over TLS** has `:url-scheme "https"`, and
+    `:tls-client-certificate` (the client's leaf certificate as DER octets) and
+    `:tls-client-subject` (its subject, such as `"CN=device one, O=Example"`), which are NIL when
+    the set has no `:client-ca`. `aion/tls:certificate-serial` reads the serial from the DER. A
+    server without `:tls` adds none of these keys, as before.
+  - **New in `aion/tls`:**
+    - `make-server-config` and `make-client-config` take `:alpn`, read back with
+      `config-alpn`;
+    - `engine-alpn-protocol` returns the protocol a handshake agreed on;
+    - `certificate-validity` reads a certificate's dates from its DER;
+    - every config turns renegotiation off explicitly.
+  - **For other transports.** `hyperion/server-uv` exports its transport protocol:
+    - the class `transport`;
+    - `transport-write`, `transport-receive`, `transport-saturated-p`,
+      `transport-shutdown-write`, `transport-free`, `transport-attach` and `transport-env`.
+      `transport-receive` returns an empty vector to say that the connection is ready for a
+      request, which starts the server's idle clock;
+    - `server-tls`.
+
+- **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).
+  Nothing in `aion/uv/net` reads or sets it. `hyperion/server-uv` keeps each connection's
+  transport there: every octet the server sends or receives now goes through that transport,
+  which for a server without TLS passes the bytes to `aion/uv/net` unchanged. This is the first
+  step towards `:tls` on `hyperion/server-uv:start`; a server's behaviour does not change.
+
 - **`aion/tls` supports mutual TLS: a server can require a client certificate, and a client can
   present one** (#1452).
   - `make-server-config` takes `:client-ca`, a `certificate-chain` of the CA certificates that may
@@ -2587,6 +2649,7 @@ its tag.
   transport there: every octet the server sends or receives now goes through that transport,
   which for a server without TLS passes the bytes to `aion/uv/net` unchanged. This is the first
   step towards `:tls` on `hyperion/server-uv:start`; a server's behaviour does not change.
+
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,

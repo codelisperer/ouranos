@@ -1,0 +1,727 @@
+;;;; server-uv-tls-tests.lisp --- HTTPS in hyperion/server-uv, over real sockets (#125).
+;;;;
+;;;; Every success here has a refusal beside it that differs in one thing, because a test that
+;;;; checks only that a request worked cannot tell TLS from plaintext on the same port. The
+;;;; certificates are made in each run by aion/tls, in a directory that has never existed
+;;;; before, so nothing in the tree expires and no private key is committed. The client is
+;;;; aion/tls's blocking stream over an sb-bsd-sockets connection, and one test uses curl,
+;;;; which is not mbedTLS, so a disagreement between our server and another client can show.
+
+(cl:defpackage #:hyperion/server-uv/tls/tests
+  (:use #:cl #:fiveam)
+  (:local-nicknames (#:srv #:hyperion/server-uv)
+                    (#:https #:hyperion/server-uv/tls)
+                    (#:tls #:aion/tls)
+                    (#:secret #:aion/secret)
+                    (#:sock #:sb-bsd-sockets)
+                    (#:ports #:hyperion/test-ports))
+  (:export #:run-tests))
+
+(cl:in-package #:hyperion/server-uv/tls/tests)
+
+(def-suite server-uv-tls :description "HTTPS in hyperion/server-uv (#125).")
+(in-suite server-uv-tls)
+
+(defun run-tests ()
+  "Run the suite; return T on success (for asdf:test-system)."
+  (run! 'server-uv-tls))
+
+(defparameter +io-timeout+ 10)
+
+;;; --- certificates ----------------------------------------------------------------------
+
+(defstruct (pki (:constructor %make-pki) (:copier nil))
+  "A CA, a server certificate for localhost and 127.0.0.1 that it signed, a second CA that
+signed nothing, and where they were written."
+  dir ca-pem other-ca-pem cert-path key-path cert-pem key-pem)
+
+(defun %write-octets (path octets)
+  (with-open-file (out path :direction :output :element-type '(unsigned-byte 8)
+                            :if-exists :supersede)
+    (write-sequence octets out))
+  path)
+
+(defun make-pki (&key (not-after (+ (get-universal-time) (* 30 86400)))
+                      (not-before (- (get-universal-time) 3600)))
+  "A fresh PKI in a directory of its own."
+  (let* ((dir (aion/fs:make-temporary-directory "uv-tls"))
+         (ca-key (tls:generate-private-key))
+         (other-key (tls:generate-private-key))
+         (server-key (tls:generate-private-key)))
+    (unwind-protect
+         (let* ((ca-pem (tls:issue-certificate :subject "CN=Test CA" :subject-key ca-key :ca t))
+                (other-pem (tls:issue-certificate :subject "CN=Other CA" :subject-key other-key :ca t))
+                (cert-pem (tls:issue-certificate :subject "CN=localhost" :subject-key server-key
+                                                 :issuer "CN=Test CA" :issuer-key ca-key
+                                                 :dns-name "localhost" :ipv4 #(127 0 0 1)
+                                                 :not-before not-before :not-after not-after))
+                (key-pem (tls:private-key-pem server-key)))
+           (%make-pki :dir dir :ca-pem ca-pem :other-ca-pem other-pem
+                     :cert-pem cert-pem :key-pem key-pem
+                     :cert-path (%write-octets (merge-pathnames "server.pem" dir) cert-pem)
+                     :key-path (%write-octets (merge-pathnames "server.key" dir) key-pem)))
+      (tls:free-private-key ca-key)
+      (tls:free-private-key other-key)
+      (tls:free-private-key server-key))))
+
+(defun %sha256 (octets)
+  (ironclad:byte-array-to-hex-string
+   (ironclad:digest-sequence :sha256 (coerce octets '(simple-array (unsigned-byte 8) (*))))))
+
+(defun %leaf-der (pem)
+  (let ((chain (tls:make-certificate-chain pem)))
+    (unwind-protect (tls:certificate-chain-der chain)
+      (tls:free-certificate-chain chain))))
+
+;;; --- the server and the client ----------------------------------------------------------
+
+(defun %app (env)
+  (declare (ignore env))
+  (list 200 '(:content-type "text/plain") (list "hello over tls")))
+
+(defmacro with-https-server ((server port set &key (app '#'%app)) &body body)
+  "Start APP, %APP by default, with :TLS SET on an ephemeral port, and always stop it. STOP
+frees SET."
+  `(let* ((,server (srv:start ,app :port 0 :tls ,set))
+          (,port (srv:server-port ,server)))
+     (unwind-protect (progn ,@body)
+       (srv:stop ,server))))
+
+(defun %connect (port)
+  (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (sock:socket-connect s #(127 0 0 1) port)
+    (values s (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8)))))
+
+(defun %read-all (stream)
+  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+    (loop for b = (read-byte stream nil nil) while b do (vector-push-extend b out))
+    (sb-ext:octets-to-string (coerce out '(simple-array (unsigned-byte 8) (*)))
+                             :external-format :latin-1)))
+
+(defparameter +request+
+  (format nil "GET / HTTP/1.1~C~CHost: localhost~C~CConnection: close~C~C~C~C"
+          #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline))
+
+(defun https-get (port trusted-pem &key (hostname "localhost") alpn own-cert-pem own-key)
+  "GET / over TLS, trusting the CA certificates in TRUSTED-PEM, and presenting OWN-CERT-PEM with
+the private key OWN-KEY when they are given and the server asks. Returns (values RESPONSE-TEXT
+PEER-CERTIFICATE-DER ALPN-PROTOCOL). Signals the handshake's TLS-ERROR."
+  (let ((trusted (tls:make-certificate-chain trusted-pem))
+        (own (and own-cert-pem (tls:make-certificate-chain own-cert-pem))))
+    (unwind-protect
+         (let ((config (tls:make-client-config trusted :alpn alpn :own-chain own :own-key own-key)))
+           (unwind-protect
+                (multiple-value-bind (socket stream) (%connect port)
+                  (unwind-protect
+                       (ports:with-deadline (+io-timeout+ "an HTTPS GET")
+                         (let* ((tls-stream (tls:make-tls-stream stream config :hostname hostname))
+                                (engine (tls:tls-stream-engine tls-stream)))
+                           (write-sequence (sb-ext:string-to-octets +request+ :external-format :latin-1)
+                                           tls-stream)
+                           (force-output tls-stream)
+                           (let ((peer (tls:engine-peer-certificate-der engine))
+                                 (protocol (tls:engine-alpn-protocol engine))
+                                 (text (%read-all tls-stream)))
+                             (ignore-errors (close tls-stream))
+                             (values text peer protocol))))
+                    (ignore-errors (sock:socket-close socket))))
+             (tls:free-config config)))
+      (when own (tls:free-certificate-chain own))
+      (tls:free-certificate-chain trusted))))
+
+(defun %raw-exchange (port octets)
+  "Send OCTETS on a new plain TCP connection and return everything the server sends back until
+it closes, as octets."
+  (multiple-value-bind (socket stream) (%connect port)
+    (unwind-protect
+         (ports:with-deadline (+io-timeout+ "a raw exchange")
+           (write-sequence octets stream)
+           (force-output stream)
+           (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+             (handler-case (loop for b = (read-byte stream nil nil) while b do (vector-push-extend b out))
+               (stream-error () nil))
+             (coerce out '(simple-array (unsigned-byte 8) (*)))))
+      (ignore-errors (sock:socket-close socket)))))
+
+(defun %wait-until (predicate &key (seconds +io-timeout+))
+  (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
+        for result = (funcall predicate)
+        until (or result (> (get-internal-real-time) deadline))
+        do (sleep 0.01)
+        finally (return result)))
+
+(defun %report-value (server key)
+  (getf (https:server-tls-report server) key))
+
+;;; --- the tests -------------------------------------------------------------------------
+
+(test a-client-that-trusts-the-ca-gets-the-page-over-tls
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (multiple-value-bind (text peer protocol)
+          (https-get port (pki-ca-pem pki) :alpn '("h2" "http/1.1"))
+        (is (search "200" text) "the status: ~S" text)
+        (is (search "hello over tls" text) "the body: ~S" text)
+        (is (equal "http/1.1" protocol) "ALPN chose http/1.1 from h2 and http/1.1: ~S" protocol)
+        (is (equalp (%leaf-der (pki-cert-pem pki)) peer) "the client received our certificate"))
+      (is (%wait-until (lambda () (= 1 (%report-value server :handshakes))))
+          "one handshake completed: ~S" (https:server-tls-report server)))))
+
+(test a-client-that-trusts-another-ca-is-refused-at-verification
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (let ((e (handler-case (progn (https-get port (pki-other-ca-pem pki)) nil)
+                 (tls:tls-error (e) e)
+                 (ports:no-response (e) e))))
+        (is (typep e 'tls:tls-verify-error)
+            "a certificate-verification failure, not a timeout or another error: ~A" e))
+      (is (search "200" (https-get port (pki-ca-pem pki)))
+          "control: the same server answers a client that trusts its CA"))))
+
+(test a-client-asking-for-another-name-is-refused
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (is (typep (handler-case (progn (https-get port (pki-ca-pem pki) :hostname "elsewhere.test") nil)
+                   (tls:tls-error (e) e))
+                 'tls:tls-verify-error)
+          "the certificate names localhost, not elsewhere.test"))))
+
+(test plaintext-http-to-the-tls-port-gets-no-http-response
+  "The control without which TLS cannot be told apart from plaintext on the same port: an HTTP
+request in the clear gets no HTTP response, and the handshake failure is counted."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (let* ((reply (%raw-exchange port (sb-ext:string-to-octets +request+ :external-format :latin-1)))
+             (text (sb-ext:octets-to-string reply :external-format :latin-1)))
+        (is (null (search "HTTP/1.1" text)) "no HTTP response: ~S" text)
+        ;; IS-TRUE, not IS: IS evaluates each argument of the form to report it, and (AREF
+        ;; REPLY 0) on an empty reply is an error rather than a false.
+        (is-true (or (zerop (length reply)) (= #x15 (aref reply 0)))
+                 "nothing, or a TLS alert record: ~S" reply))
+      (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+          "the failure is counted: ~S" (https:server-tls-report server)))
+    (let ((plain (srv:start #'%app :port 0)))
+      (unwind-protect
+           (is (search "HTTP/1.1 200"
+                       (sb-ext:octets-to-string
+                        (%raw-exchange (srv:server-port plain)
+                                       (sb-ext:string-to-octets +request+ :external-format :latin-1))
+                        :external-format :latin-1))
+               "control: the same request to a server without TLS is answered")
+        (srv:stop plain)))))
+
+(defun %tls-1.1-client-hello ()
+  "A ClientHello offering TLS 1.1 and nothing later, written out by hand as in aion/tls's tests,
+because no client we have can offer TLS 1.1."
+  (let* ((body (concatenate '(vector (unsigned-byte 8))
+                            #(#x03 #x02)
+                            (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7)
+                            #(#x00)
+                            #(#x00 #x02 #xC0 #x09)
+                            #(#x01 #x00)))
+         (n (length body))
+         (handshake (concatenate '(vector (unsigned-byte 8))
+                                 (vector 1 0 (ash n -8) (logand n #xff)) body))
+         (m (length handshake)))
+    (concatenate '(vector (unsigned-byte 8))
+                 (vector #x16 #x03 #x01 (ash m -8) (logand m #xff)) handshake)))
+
+(test a-client-offering-only-tls-1.1-is-refused-with-an-alert
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (let ((reply (%raw-exchange port (%tls-1.1-client-hello))))
+        (is-true (and (plusp (length reply)) (= #x15 (aref reply 0)))
+                 "the server answers with an alert record: ~S" reply))
+      (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+          "and counts the failure"))))
+
+(test a-client-offering-only-h2-is-refused
+  "ALPN accepts http/1.1 only, so a client that offers h2 and nothing else is refused. The
+control is the first test, where a client offering h2 and http/1.1 gets http/1.1."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (is (typep (handler-case (progn (https-get port (pki-ca-pem pki) :alpn '("h2")) nil)
+                   (tls:tls-error (e) e))
+                 'tls:tls-error)))))
+
+(test the-report-says-which-certificate-the-server-loaded
+  "Provenance (#125's acceptance): the fingerprint of the certificate the client received equals
+the one SERVER-TLS-REPORT gives and the SHA-256 of the leaf in the file the test wrote, and the
+report names that file."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (multiple-value-bind (text peer) (https-get port (pki-ca-pem pki))
+        (declare (ignore text))
+        (let ((report (https:server-tls-report server)))
+          (is (equal (%sha256 peer) (getf report :leaf-sha256)) "received = reported: ~S" report)
+          (is (equal (%sha256 (%leaf-der (pki-cert-pem pki))) (getf report :leaf-sha256))
+              "reported = the leaf the test wrote")
+          (is (equal (%sha256 (pki-cert-pem pki)) (getf report :certificate-sha256))
+              "the octets read are the file's")
+          (is (equal (uiop:native-namestring (truename (pki-cert-path pki)))
+                     (getf report :certificate-source))
+              "the source is the file: ~S" (getf report :certificate-source))
+          (is (equal (uiop:native-namestring (truename (pki-key-path pki)))
+                     (getf report :key-source))))))))
+
+(test a-key-given-as-a-secret-serves-and-is-never-printed
+  (let* ((pki (make-pki))
+         (key-text (sb-ext:octets-to-string (pki-key-pem pki) :external-format :utf-8))
+         (set (https:make-certificate-set :certificate (pki-cert-pem pki)
+                                          :key (secret:make-secret key-text))))
+    (with-https-server (server port set)
+      (is (search "200" (https-get port (pki-ca-pem pki))))
+      (let ((report (https:server-tls-report server)))
+        (is (equal "secret" (getf report :key-source)))
+        (is (equal "octets" (getf report :certificate-source)))
+        (is (null (search "PRIVATE KEY" (format nil "~S ~S" set report)))
+            "neither the set's printed form nor the report holds the key")))))
+
+(test a-mismatched-or-expired-certificate-set-is-refused-with-its-reason
+  (let* ((pki (make-pki))
+         (other (make-pki))
+         (old (make-pki :not-before (- (get-universal-time) (* 3 86400))
+                        :not-after (- (get-universal-time) 86400))))
+    (let ((e (handler-case (progn (https:make-certificate-set :certificate (pki-cert-path pki)
+                                                              :key (pki-key-path other))
+                                  nil)
+               (https:certificate-set-error (e) e))))
+      (is (and e (search "not the key" (https:certificate-set-error-reason e)))
+          "a key from another certificate: ~A" e))
+    (let ((e (handler-case (progn (https:make-certificate-set :certificate (pki-cert-path old)
+                                                              :key (pki-key-path old))
+                                  nil)
+               (https:certificate-set-error (e) e))))
+      (is (and e (search "expired" (https:certificate-set-error-reason e)))
+          "an expired leaf: ~A" e))
+    (let ((set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+      (is (typep set 'https:certificate-set) "control: the matching, current pair is accepted")
+      (https:free-certificate-set set))))
+
+(test a-client-that-sends-nothing-is-closed-at-the-handshake-timeout
+  "The hub's ruling on #125: a client that connects and sends nothing cannot hold a connection
+open. With the handshake timeout at 300 ms, the server closes such a connection in well under
+the 5 s keep-alive timeout, and counts it. The control is the same silent client on a server
+without TLS, whose connection is still open after a second. The keep-alive timeout is left at
+its default, because it is read on the loop thread, where a binding here is not seen."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)))
+         (https:*handshake-timeout-ms* 300))
+    (is (= 5000 srv:*keep-alive-timeout-ms*) "the keep-alive timeout this test is measured against")
+    (with-https-server (server port set)
+      (multiple-value-bind (socket stream) (%connect port)
+        (unwind-protect
+             (let ((start (get-internal-real-time)))
+               (is (null (ports:with-deadline (5 "a silent TLS client")
+                           (handler-case (read-byte stream nil nil) (stream-error () nil))))
+                   "the server closed the connection")
+               (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 4)
+                   "within the handshake timeout, not the keep-alive timeout"))
+          (ignore-errors (sock:socket-close socket))))
+      (is (%wait-until (lambda () (= 1 (%report-value server :handshake-timeouts))))
+          "the timeout is counted: ~S" (https:server-tls-report server))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections))))
+          "and its engine freed"))
+    (let ((plain (srv:start #'%app :port 0)))
+      (unwind-protect
+           (multiple-value-bind (socket stream) (%connect (srv:server-port plain))
+             (unwind-protect
+                  (is (typep (handler-case (ports:with-deadline (1 "a silent plain client")
+                                             (read-byte stream nil nil))
+                               (ports:no-response (e) e))
+                             'ports:no-response)
+                      "control: without TLS the silent connection is still open after a second")
+               (ignore-errors (sock:socket-close socket))))
+        (srv:stop plain)))))
+
+(test every-engine-is-freed-when-its-connection-ends
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (dotimes (i 5) (https-get port (pki-ca-pem pki)))
+      (ignore-errors (https-get port (pki-other-ca-pem pki)))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections))))
+          "no engine is left after six connections end: ~S" (https:server-tls-report server))
+      (is (= 5 (%report-value server :handshakes)))
+      (is (= 1 (%report-value server :handshake-failures))))))
+
+(test a-failed-handshake-is-logged-without-certificate-or-key-material
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)))
+         (out (make-string-output-stream)))
+    (unwind-protect
+         (progn
+           (aion/log:setup :env :prod :level :info :stream out)
+           (with-https-server (server port set)
+             (%raw-exchange port (%tls-1.1-client-hello))
+             (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))))
+      (aion/log:setup :env :dev :level :warn :stream *standard-output*))
+    (let ((text (get-output-stream-string out)))
+      (is (search "handshake failed" text) "the failure is logged: ~A" text)
+      (is (search "\"failures\":1" text) "with its count: ~A" text)
+      (is (search "127.0.0.1" text) "and the remote address: ~A" text)
+      (is (null (search "BEGIN" text)) "no PEM: ~A" text)
+      (is (null (search (subseq (%sha256 (%leaf-der (pki-cert-pem pki))) 0 16) text))
+          "and nothing from the certificate"))))
+
+;;; --- a client that is not mbedTLS ------------------------------------------------------
+
+(defun %curl ()
+  (let ((exe (if (uiop:os-windows-p) "curl.exe" "curl")))
+    (and (ignore-errors (zerop (nth-value 2 (uiop:run-program (list exe "--version")
+                                                               :ignore-error-status t))))
+         exe)))
+
+(test curl-completes-a-request-with-the-test-ca
+  "Every other check here has mbedTLS on both ends, and a producer checking its own output
+cannot find a disagreement with a different consumer. curl, given the test CA with --cacert,
+gets the page; given the other CA, it is refused."
+  (let ((curl (%curl)))
+    (if (null curl)
+        (skip "curl is not on this machine, so no client but mbedTLS was tried")
+        (let* ((pki (make-pki))
+               (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)))
+               (ca (%write-octets (merge-pathnames "ca.pem" (pki-dir pki)) (pki-ca-pem pki)))
+               (other (%write-octets (merge-pathnames "other.pem" (pki-dir pki)) (pki-other-ca-pem pki))))
+          (with-https-server (server port set)
+            (flet ((curl (cafile)
+                     (multiple-value-bind (out err code)
+                         ;; Windows' curl uses Schannel, which by default also asks whether
+                         ;; the certificate was revoked, and a test CA publishes no revocation
+                         ;; list, so the answer is "unknown" and curl refuses (exit 60, measured
+                         ;; here). --ssl-no-revoke skips only that question; the chain is still
+                         ;; verified against --cacert.
+                         (uiop:run-program (append (list curl "-sS" "--max-time" "10"
+                                                         "--cacert" (uiop:native-namestring cafile))
+                                                   (when (uiop:os-windows-p) (list "--ssl-no-revoke"))
+                                                   (list (format nil "https://localhost:~D/" port)))
+                                           :output :string :error-output :string
+                                           :ignore-error-status t)
+                       (values out err code))))
+              (multiple-value-bind (out err code) (curl ca)
+                (is (and (eql 0 code) (search "hello over tls" out))
+                    "curl with the test CA: exit ~A, ~S, ~S" code out err))
+              (multiple-value-bind (out err code) (curl other)
+                (is (not (eql 0 code))
+                    "control: curl with the other CA is refused: exit ~A, ~S, ~S" code out err))))))))
+
+;;; --- client certificates (mutual TLS, #1452) --------------------------------------------
+
+(defstruct (client-pki (:constructor %make-client-pki) (:copier nil))
+  "A CA that issues client certificates, written to CA-PATH, with its key; a client certificate
+it issued, with serial #(7 7 7), for the subject \"CN=device one,O=uv tls tests\"; a second one
+it issued, for \"CN=device two\"; and a client certificate from a CA the server does not trust."
+  ca-key ca-pem ca-path one-key one-pem two-key two-pem stranger-key stranger-pem)
+
+(defun make-client-pki (dir)
+  (let* ((ca-key (tls:generate-private-key))
+         (ca-pem (tls:issue-certificate :subject "CN=Client CA" :subject-key ca-key :ca t))
+         (stranger-ca-key (tls:generate-private-key))
+         (one-key (tls:generate-private-key))
+         (two-key (tls:generate-private-key))
+         (stranger-key (tls:generate-private-key)))
+    (unwind-protect
+         (flet ((client (subject key &key (issuer "CN=Client CA") (issuer-key ca-key) serial)
+                  (apply #'tls:issue-certificate :subject subject :subject-key key
+                         :issuer issuer :issuer-key issuer-key
+                         :extended-key-usage '(:client-auth)
+                         (and serial (list :serial serial)))))
+           (%make-client-pki
+            :ca-key ca-key :ca-pem ca-pem
+            :ca-path (%write-octets (merge-pathnames "client-ca.pem" dir) ca-pem)
+            :one-key one-key :one-pem (client "CN=device one,O=uv tls tests" one-key :serial #(7 7 7))
+            :two-key two-key :two-pem (client "CN=device two" two-key)
+            :stranger-key stranger-key
+            :stranger-pem (client "CN=device one,O=uv tls tests" stranger-key
+                                  :issuer "CN=Client CA" :issuer-key stranger-ca-key)))
+      (tls:free-private-key stranger-ca-key))))
+
+(defun free-client-pki (c)
+  (dolist (k (list (client-pki-ca-key c) (client-pki-one-key c) (client-pki-two-key c)
+                   (client-pki-stranger-key c)))
+    (tls:free-private-key k)))
+
+(defmacro with-pkis ((pki cpki) &body body)
+  `(let* ((,pki (make-pki))
+          (,cpki (make-client-pki (pki-dir ,pki))))
+     (unwind-protect (progn ,@body)
+       (free-client-pki ,cpki))))
+
+(defun %who-app (env)
+  "Answers with what the env says about the connection: the scheme and the client's subject."
+  (list 200 '(:content-type "text/plain")
+        (list (format nil "scheme=~A subject=~A certificate=~A"
+                      (getf env :url-scheme) (getf env :tls-client-subject)
+                      (let ((der (getf env :tls-client-certificate)))
+                        (if der (%sha256 der) "none"))))))
+
+(defun %mutual-set (pki cpki &rest keys)
+  (apply #'https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)
+         :client-ca (client-pki-ca-path cpki) keys))
+
+(defun %refused-p (thunk)
+  "Whether THUNK, a client request, failed with a TLS error rather than being answered. Returns
+the response text as a second value when it was answered."
+  (handler-case (values nil (funcall thunk))
+    (tls:tls-error () t)
+    (end-of-file () t)
+    (stream-error () t)))
+
+(test a-server-with-a-client-ca-admits-a-client-certificate-from-it-and-the-app-reads-the-subject
+  "#125 with #1452: :CLIENT-CA makes the server require a client certificate. A client presenting
+one the client CA issued is answered, and the env carries the certificate and its subject. The
+control is the same client without a certificate, which is refused before the app is called."
+  (with-pkis (pki cpki)
+    (let ((calls 0))
+      (with-https-server (server port (%mutual-set pki cpki)
+                          :app (lambda (env) (incf calls) (%who-app env)))
+        (let ((text (https-get port (pki-ca-pem pki) :own-cert-pem (client-pki-one-pem cpki)
+                                                     :own-key (client-pki-one-key cpki))))
+          (is (search "subject=CN=device one, O=uv tls tests" text) "the subject: ~S" text)
+          (is (search "scheme=https" text) "the scheme: ~S" text)
+          (is (search (format nil "certificate=~A" (%sha256 (%leaf-der (client-pki-one-pem cpki))))
+                      text)
+              "the certificate in the env is the one the client presented: ~S" text))
+        (is (= 1 calls) "the app was called for the admitted client")
+        (is (%refused-p (lambda () (https-get port (pki-ca-pem pki))))
+            "a client with no certificate is refused")
+        (is (= 1 calls) "the app was not called for the refused client")
+        (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+            "the refusal is counted: ~S" (https:server-tls-report server))
+        (is (eq :required (%report-value server :client-certificates)))))))
+
+(test a-client-certificate-from-another-ca-is-refused-and-one-from-the-client-ca-is-not
+  "The two clients present certificates with the same subject, from different CAs."
+  (with-pkis (pki cpki)
+    (with-https-server (server port (%mutual-set pki cpki) :app #'%who-app)
+      (is (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                            :own-cert-pem (client-pki-stranger-pem cpki)
+                                            :own-key (client-pki-stranger-key cpki))))
+          "a certificate from a CA the server does not trust is refused")
+      (multiple-value-bind (refused text)
+          (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                            :own-cert-pem (client-pki-one-pem cpki)
+                                            :own-key (client-pki-one-key cpki))))
+        (is (not refused) "control: the client CA's certificate is admitted")
+        (is (search "device one" (or text "")) "the response: ~S" text)))))
+
+(test without-a-client-ca-the-server-asks-for-no-certificate-and-the-env-has-none
+  "A server made without :CLIENT-CA answers a client that has a certificate, does not receive
+it, and the env says so. The scheme is still https."
+  (with-pkis (pki cpki)
+    (let ((set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+      (with-https-server (server port set :app #'%who-app)
+        (let ((text (https-get port (pki-ca-pem pki) :own-cert-pem (client-pki-one-pem cpki)
+                                                     :own-key (client-pki-one-key cpki))))
+          (is (search "scheme=https subject=NIL certificate=none" text) "the env: ~S" text))
+        (is (eq :none (%report-value server :client-certificates)))
+        (is (null (%report-value server :client-ca-sha256)))))))
+
+(test verify-client-decides-after-the-ca-check-and-a-signalling-one-refuses-without-stopping-the-server
+  "A :VERIFY-CLIENT that admits device one and refuses device two by returning NIL, then one that
+signals for device two. After each refusal the next client is still served, which shows the
+signalled error did not escape into the server's read callback."
+  (with-pkis (pki cpki)
+    (flet ((get-as (port pem key)
+             (%refused-p (lambda () (https-get port (pki-ca-pem pki) :own-cert-pem pem :own-key key)))))
+      (let ((seen '()))
+        (with-https-server (server port (%mutual-set pki cpki
+                                                     :verify-client
+                                                     (lambda (chain)
+                                                       (let ((subject (tls:certificate-subject (first chain))))
+                                                         (push subject seen)
+                                                         (search "device one" subject))))
+                            :app #'%who-app)
+          (is (not (get-as port (client-pki-one-pem cpki) (client-pki-one-key cpki)))
+              "the function admits device one")
+          (is (get-as port (client-pki-two-pem cpki) (client-pki-two-key cpki))
+              "the function refuses device two by returning NIL")
+          (is (not (get-as port (client-pki-one-pem cpki) (client-pki-one-key cpki)))
+              "device one is still admitted after the refusal")
+          (is (eq t (%report-value server :verify-client)))
+          (is (= 3 (length seen)) "the function was called once per client: ~S" seen)
+          (is (get-as port (client-pki-stranger-pem cpki) (client-pki-stranger-key cpki))
+              "a certificate from another CA is refused")
+          (is (= 3 (length seen)) "before the function was called: ~S" seen)))
+      (with-https-server (server port (%mutual-set pki cpki
+                                                   :verify-client
+                                                   (lambda (chain)
+                                                     (when (search "device two"
+                                                                   (tls:certificate-subject (first chain)))
+                                                       (error "device two is not allowed"))
+                                                     t))
+                          :app #'%who-app)
+        (is (get-as port (client-pki-two-pem cpki) (client-pki-two-key cpki))
+            "a function that signals refuses device two")
+        (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+            "the refusal is counted: ~S" (https:server-tls-report server))
+        (is (not (get-as port (client-pki-one-pem cpki) (client-pki-one-key cpki)))
+            "the server goes on serving: device one is admitted after it")))))
+
+(test a-client-certificate-on-the-client-crl-is-refused-and-one-not-on-it-is-not
+  "Device one's serial is #(7 7 7). The control is a CRL from the same CA listing another serial."
+  (with-pkis (pki cpki)
+    (flet ((get-one (crl)
+             (with-https-server (server port (%mutual-set pki cpki :client-crl crl) :app #'%who-app)
+               (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                                 :own-cert-pem (client-pki-one-pem cpki)
+                                                 :own-key (client-pki-one-key cpki)))))))
+      (is (not (get-one (aion/tls/tests::issue-crl (client-pki-ca-pem cpki) (client-pki-ca-key cpki)
+                                                    (list #(9 9 9)))))
+          "a CRL that lists another serial changes nothing")
+      (is (get-one (aion/tls/tests::issue-crl (client-pki-ca-pem cpki) (client-pki-ca-key cpki)
+                                               (list #(7 7 7))))
+          "a CRL that lists device one's serial refuses it"))))
+
+(test client-certificate-options-without-a-client-ca-are-refused-with-the-reason
+  (let ((pki (make-pki)))
+    (flet ((reason (&rest keys)
+             (handler-case (progn (https:free-certificate-set
+                                   (apply #'https:make-certificate-set :certificate (pki-cert-path pki)
+                                          :key (pki-key-path pki) keys))
+                                  nil)
+               (https:certificate-set-error (e) (https:certificate-set-error-reason e)))))
+      (is (search ":client-crl needs :client-ca" (or (reason :client-crl #(1 2 3)) "")))
+      (is (search ":verify-client needs :client-ca" (or (reason :verify-client (constantly t)) "")))
+      (is (null (reason)) "control: the same set without them is made"))
+    (let ((cpki (make-client-pki (pki-dir pki))))
+      (unwind-protect
+           (is (search ":verify-client must be a function"
+                       (or (handler-case (progn (https:free-certificate-set
+                                                 (%mutual-set pki cpki :verify-client t))
+                                                nil)
+                             (https:certificate-set-error (e) (https:certificate-set-error-reason e)))
+                           "")))
+        (free-client-pki cpki)))))
+
+(test the-report-names-the-client-ca-it-read
+  (with-pkis (pki cpki)
+    (let ((set (%mutual-set pki cpki)))
+      (unwind-protect
+           (let ((report (https:certificate-set-report set)))
+             (is (equal (%sha256 (client-pki-ca-pem cpki)) (getf report :client-ca-sha256)))
+             (is (equal (uiop:native-namestring (truename (client-pki-ca-path cpki)))
+                        (getf report :client-ca-source)))
+             (is (null (getf report :client-crl-sha256)))
+             (is (null (getf report :verify-client))))
+        (https:free-certificate-set set)))))
+
+;;; --- after the handshake: silence, close_notify, and a bad record ----------------------
+
+(defmacro with-tls-client ((engine raw) port trusted-pem &body body)
+  "Connect to PORT and finish a TLS handshake trusting TRUSTED-PEM, then run BODY with ENGINE
+bound to the client's engine and RAW to the plain TCP stream under it, so BODY can write and
+read records itself. Always closes the socket and frees what it made."
+  (let ((trusted (gensym "TRUSTED")) (config (gensym "CONFIG")) (socket (gensym "SOCKET"))
+        (tls (gensym "TLS")))
+    `(let ((,trusted (tls:make-certificate-chain ,trusted-pem)))
+       (unwind-protect
+            (let ((,config (tls:make-client-config ,trusted)))
+              (unwind-protect
+                   (multiple-value-bind (,socket ,raw) (%connect ,port)
+                     (unwind-protect
+                          (let* ((,tls (ports:with-deadline (+io-timeout+ "a TLS handshake")
+                                         (tls:make-tls-stream ,raw ,config :hostname "localhost"
+                                                                           :close-underlying nil)))
+                                 (,engine (tls:tls-stream-engine ,tls)))
+                            (declare (ignorable ,engine))
+                            (unwind-protect (progn ,@body)
+                              (ignore-errors (tls:free-engine ,engine))))
+                       (ignore-errors (sock:socket-close ,socket))))
+                (tls:free-config ,config)))
+         (tls:free-certificate-chain ,trusted)))))
+
+(defun %drain-raw (stream seconds what)
+  "Every octet STREAM delivers until the server closes it, waiting at most SECONDS."
+  (ports:with-deadline (seconds what)
+    (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+      (handler-case (loop for b = (read-byte stream nil nil) while b do (vector-push-extend b out))
+        (stream-error () nil))
+      (coerce out '(simple-array (unsigned-byte 8) (*))))))
+
+(test a-client-that-finishes-the-handshake-and-sends-nothing-is-closed-at-the-keep-alive-timeout
+  "The handshake timer stops when the handshake finishes, so the server's idle clock has to start
+then. Without it, a client that never sends a request would hold its connection and its engine
+with no deadline. The keep-alive timeout is left at its default of 5 s, for the reason given in
+the handshake-timeout test above."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (is (= 5000 srv:*keep-alive-timeout-ms*) "the keep-alive timeout this test is measured against")
+    (with-https-server (server port set)
+      (with-tls-client (engine raw) port (pki-ca-pem pki)
+        (let ((start (get-internal-real-time)))
+          (is (typep (handler-case (%drain-raw raw 9 "a silent client after its handshake")
+                       (ports:no-response (e) e))
+                     '(simple-array (unsigned-byte 8) (*)))
+              "the server closed the connection")
+          (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 8)
+              "at the keep-alive timeout")))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections))))
+          "and its engine was freed: ~S" (https:server-tls-report server)))))
+
+(test a-client-close-notify-is-answered-with-the-server-close-notify
+  "A client that ends the connection cleanly gets the server's close_notify back, so it can tell
+a clean end from a truncated one. The client reads it as :EOF from ENGINE-READ; a bare TCP end
+reads as no data at all."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (with-tls-client (engine raw) port (pki-ca-pem pki)
+        (tls:engine-close-notify engine)
+        (write-sequence (tls:engine-take-output engine) raw)
+        (force-output raw)
+        (let ((back (%drain-raw raw +io-timeout+ "the server's answer to close_notify")))
+          (is (plusp (length back)) "the server sent something before it closed")
+          (tls:engine-feed engine back)
+          (let ((read (handler-case (tls:engine-read engine) (error (e) e))))
+            (is (eq :eof read) "the client read the server's close_notify: ~S" read))))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections)))))
+      (is (zerop (%report-value server :record-failures))))))
+
+(defparameter +large-body-octets+ (* 32 1024 1024)
+  "Larger than the loopback socket buffers on the hosts measured, so that a client that does not
+read leaves most of a response this size queued on the server.")
+
+(defun %large-app (env)
+  (declare (ignore env))
+  (list 200 '(:content-type "application/octet-stream")
+        (list (make-array +large-body-octets+ :element-type '(unsigned-byte 8) :initial-element 97))))
+
+(test a-bad-record-after-the-handshake-ends-the-connection-even-with-writes-queued
+  "A client asks for a large response, does not read it, and then sends a record the server
+cannot decrypt. The server ends the connection within its TLS timeout, although its shutdown
+cannot complete while the response is still queued, and counts a record failure, not a
+handshake failure. Only the Linux run tests the deadline: with the deadline removed this test
+failed on Linux and passed on Windows, where the shutdown completed 0.27 s after the bad record
+with the response still unread. The counts are tested on every host."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)))
+         (https:*handshake-timeout-ms* 300))
+    (with-https-server (server port set :app #'%large-app)
+      (with-tls-client (engine raw) port (pki-ca-pem pki)
+        (tls:engine-write engine (sb-ext:string-to-octets
+                                  (format nil "GET / HTTP/1.1~C~CHost: localhost~C~C~C~C"
+                                          #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+                                  :external-format :latin-1))
+        (write-sequence (tls:engine-take-output engine) raw)
+        (force-output raw)
+        (sleep 1)
+        ;; An application-data record of 32 octets that no key decrypts.
+        (write-sequence (concatenate '(vector (unsigned-byte 8))
+                                     #(#x17 #x03 #x03 #x00 #x20)
+                                     (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                        raw)
+        (force-output raw)
+        (is (%wait-until (lambda () (= 1 (%report-value server :record-failures))) :seconds 5)
+            "the bad record is counted: ~S" (https:server-tls-report server))
+        (is (%wait-until (lambda () (zerop (%report-value server :live-connections))) :seconds 3)
+            "the connection ended while the client still held it: ~S"
+            (https:server-tls-report server))
+        (is (zerop (%report-value server :handshake-failures)) "not as a handshake failure")))))
