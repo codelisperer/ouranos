@@ -2519,9 +2519,31 @@ its tag.
     `:tls-client-subject` (its subject, such as `"CN=device one, O=Example"`), which are NIL when
     the set has no `:client-ca`. `aion/tls:certificate-serial` reads the serial from the DER. A
     server without `:tls` adds none of these keys, as before.
+  - **A certificate for each name a client asks for (SNI).** `make-certificate-set` takes
+    `:names`, a list of entries `(names :certificate C :key K :password P)`, where `names` is a
+    host name or a list of them and C, K and P are as for the default certificate. A client
+    whose ClientHello names one of them gets that entry's certificate. Names match without
+    regard to case, a name given exactly wins over a wildcard, and a wildcard such as
+    `*.example.com` covers one more label, so it matches `a.example.com` and not `example.com`
+    or `a.b.example.com`. A client that sends no name, such as one connecting by IP address,
+    gets the default certificate. `:sni-unknown` decides what a client whose name matches no
+    entry gets: `:default`, the default, serves the default certificate; `:refuse` ends the
+    handshake with the unrecognized_name alert, counted and logged as a failed handshake. Under
+    `:refuse`, list the default certificate's own names in an entry too, or they are refused.
+    Each entry is checked like the default certificate, and a name in two entries, an IP
+    address, a wildcard with fewer than two labels after it, or `:sni-unknown :refuse` without
+    `:names` is refused with `certificate-set-error`. The report adds `:names`, one plist per
+    entry with its names and the same provenance keys as the default certificate,
+    `:sni-unknown`, and `:unknown-names`, the count of handshakes whose name matched no entry.
+    The names clients ask for are never logged or kept.
   - **New in `aion/tls`:**
     - `make-server-config` and `make-client-config` take `:alpn`, read back with
       `config-alpn`;
+    - `make-server-config` takes `:server-name`, a function of the name a client asks for in
+      its ClientHello that returns a certificate chain and its key to present for that
+      handshake, NIL for the config's own, or `:refuse` to end the handshake with the
+      unrecognized_name alert. It is called once per handshake, also when a TLS 1.3
+      HelloRetryRequest makes the client send a second ClientHello;
     - `engine-alpn-protocol` returns the protocol a handshake agreed on;
     - `certificate-validity` reads a certificate's dates from its DER;
     - every config turns renegotiation off explicitly.

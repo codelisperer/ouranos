@@ -102,14 +102,22 @@ frees SET."
   (format nil "GET / HTTP/1.1~C~CHost: localhost~C~CConnection: close~C~C~C~C"
           #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline))
 
-(defun https-get (port trusted-pem &key (hostname "localhost") alpn own-cert-pem own-key)
+(defun %accept-any-chain (chain hostname)
+  (declare (ignore chain hostname))
+  t)
+
+(defun https-get (port trusted-pem &key (hostname "localhost") alpn own-cert-pem own-key accept-any)
   "GET / over TLS, trusting the CA certificates in TRUSTED-PEM, and presenting OWN-CERT-PEM with
-the private key OWN-KEY when they are given and the server asks. Returns (values RESPONSE-TEXT
+the private key OWN-KEY when they are given and the server asks. ACCEPT-ANY true makes the client
+accept whatever certificate the server presents, so a test can see which one that was, and makes
+an IP address as HOSTNAME send no name at all. Returns (values RESPONSE-TEXT
 PEER-CERTIFICATE-DER ALPN-PROTOCOL). Signals the handshake's TLS-ERROR."
   (let ((trusted (tls:make-certificate-chain trusted-pem))
         (own (and own-cert-pem (tls:make-certificate-chain own-cert-pem))))
     (unwind-protect
-         (let ((config (tls:make-client-config trusted :alpn alpn :own-chain own :own-key own-key)))
+         (let ((config (if accept-any
+                           (tls:make-verifying-client-config #'%accept-any-chain)
+                           (tls:make-client-config trusted :alpn alpn :own-chain own :own-key own-key))))
            (unwind-protect
                 (multiple-value-bind (socket stream) (%connect port)
                   (unwind-protect
@@ -398,7 +406,7 @@ gets the page; given the other CA, it is refused."
                          ;; list, so the answer is "unknown" and curl refuses (exit 60, measured
                          ;; here). --ssl-no-revoke skips only that question; the chain is still
                          ;; verified against --cacert.
-                         (uiop:run-program (append (list curl "-sS" "--max-time" "10"
+                         (uiop:run-program (append (list curl "-sS" "--max-time" "10" "--noproxy" "*"
                                                          "--cacert" (uiop:native-namestring cafile))
                                                    (when (uiop:os-windows-p) (list "--ssl-no-revoke"))
                                                    (list (format nil "https://localhost:~D/" port)))
@@ -725,3 +733,179 @@ with the response still unread. The counts are tested on every host."
             "the connection ended while the client still held it: ~S"
             (https:server-tls-report server))
         (is (zerop (%report-value server :handshake-failures)) "not as a handshake failure")))))
+
+;;; --- the certificate chosen by the name the client asks for (SNI, #125) -------------------
+
+(defstruct (sni-pki (:constructor %make-sni-pki) (:copier nil))
+  "A PKI as MAKE-PKI makes, plus certificates its CA signed for a.test, b.test and *.wild.test,
+each written to files of its own. FILES is an alist of (NAME CERT-PATH KEY-PATH CERT-PEM)."
+  pki files)
+
+(defun make-sni-pki ()
+  (let* ((pki (make-pki))
+         (ca-key (tls:generate-private-key))
+         (ca-pem (tls:issue-certificate :subject "CN=SNI test CA" :subject-key ca-key :ca t)))
+    ;; MAKE-PKI does not keep its CA's key, so the named certificates have a CA of their own,
+    ;; and the PKI's CA-PEM becomes both CAs, so one trusted list verifies every certificate here.
+    (setf (pki-ca-pem pki) (concatenate '(vector (unsigned-byte 8)) (pki-ca-pem pki) ca-pem))
+    (unwind-protect
+         (%make-sni-pki
+          :pki pki
+          :files (loop for name in '("a.test" "b.test" "*.wild.test")
+                       for file in '("a" "b" "wild")
+                       collect (let* ((key (tls:generate-private-key))
+                                      (pem (tls:issue-certificate :subject (format nil "CN=~A" name)
+                                                                  :subject-key key
+                                                                  :issuer "CN=SNI test CA"
+                                                                  :issuer-key ca-key
+                                                                  :dns-name name)))
+                                 (unwind-protect
+                                      (list name
+                                            (%write-octets (merge-pathnames (format nil "~A.pem" file) (pki-dir pki)) pem)
+                                            (%write-octets (merge-pathnames (format nil "~A.key" file) (pki-dir pki))
+                                                           (tls:private-key-pem key))
+                                            pem)
+                                   (tls:free-private-key key)))))
+      (tls:free-private-key ca-key))))
+
+(defun %sni-file (sni name)
+  (rest (assoc name (sni-pki-files sni) :test #'string=)))
+
+(defun %sni-set (sni &rest keys)
+  "A certificate set presenting the localhost certificate by default and each of SNI's named
+certificates for its name, plus KEYS."
+  (let ((pki (sni-pki-pki sni)))
+    (apply #'https:make-certificate-set
+           :certificate (pki-cert-path pki) :key (pki-key-path pki)
+           :names (loop for (name cert key) in (sni-pki-files sni)
+                        collect (list name :certificate cert :key key))
+           keys)))
+
+(defun %peer-for (port sni hostname &rest keys)
+  "The leaf certificate's DER the server presented to a client asking for HOSTNAME."
+  (nth-value 1 (apply #'https-get port (pki-ca-pem (sni-pki-pki sni)) :hostname hostname keys)))
+
+(test each-name-gets-its-own-certificate-and-a-wildcard-covers-one-label
+  "Checked by the leaf the client received, with a client that verifies the certificate against
+the name, so a wrong certificate would also fail the handshake."
+  (let* ((sni (make-sni-pki)) (set (%sni-set sni)))
+    (with-https-server (server port set)
+      (is (equalp (%leaf-der (third (%sni-file sni "a.test"))) (%peer-for port sni "a.test")))
+      (is (equalp (%leaf-der (third (%sni-file sni "b.test"))) (%peer-for port sni "b.test")))
+      (is (equalp (%leaf-der (third (%sni-file sni "*.wild.test"))) (%peer-for port sni "x.wild.test"))
+          "*.wild.test covers x.wild.test")
+      (is (equalp (%leaf-der (third (%sni-file sni "a.test"))) (%peer-for port sni "A.Test"))
+          "names are matched without regard to case")
+      (is (equalp (%leaf-der (pki-cert-pem (sni-pki-pki sni))) (%peer-for port sni "localhost"))
+          "control: a name no entry lists gets the default certificate")
+      (is (equalp (%leaf-der (pki-cert-pem (sni-pki-pki sni)))
+                  (%peer-for port sni "y.x.wild.test" :accept-any t))
+          "*.wild.test does not cover two labels")
+      (is (= 2 (%report-value server :unknown-names))
+          "localhost and y.x.wild.test are counted as unknown: ~S" (https:server-tls-report server)))))
+
+(test a-client-that-sends-no-name-gets-the-default-and-is-not-counted
+  (let* ((sni (make-sni-pki)) (set (%sni-set sni :sni-unknown :refuse)))
+    (with-https-server (server port set)
+      (is (equalp (%leaf-der (pki-cert-pem (sni-pki-pki sni)))
+                  (%peer-for port sni "127.0.0.1" :accept-any t))
+          "an IP address is sent as no name, and gets the default even under :refuse")
+      (is (zerop (%report-value server :unknown-names)))
+      (is (zerop (%report-value server :handshake-failures))))))
+
+(test under-refuse-an-unknown-name-is-refused-counted-and-not-logged
+  (let* ((sni (make-sni-pki)) (set (%sni-set sni :sni-unknown :refuse))
+         (out (make-string-output-stream)))
+    (unwind-protect
+         (progn
+           (aion/log:setup :env :prod :level :info :stream out)
+           (with-https-server (server port set)
+             (let ((e (handler-case (progn (%peer-for port sni "c.test" :accept-any t) nil)
+                        (tls:tls-error (e) e)
+                        (ports:no-response (e) e))))
+               (is (and (typep e 'tls:tls-error) (not (typep e 'tls:tls-verify-error)))
+                   "the client is told by an alert, not left to time out or fail verification: ~A" e))
+             (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+                 "the refusal is counted as a failed handshake: ~S" (https:server-tls-report server))
+             (is (= 1 (%report-value server :unknown-names)))
+             (is (eq :refuse (%report-value server :sni-unknown)))
+             (is (equalp (%leaf-der (third (%sni-file sni "b.test"))) (%peer-for port sni "b.test"))
+                 "control: a listed name is still served under :refuse")))
+      (aion/log:setup :env :dev :level :warn :stream *standard-output*))
+    (let ((text (get-output-stream-string out)))
+      (is (search "handshake failed" text) "the refusal is logged: ~A" text)
+      (is (null (search "c.test" text)) "without the name the client asked for: ~A" text))))
+
+(test the-report-says-which-certificate-each-name-loaded
+  (let* ((sni (make-sni-pki)) (set (%sni-set sni)))
+    (with-https-server (server port set)
+      (let ((peer (%peer-for port sni "b.test"))
+            (named (%report-value server :names)))
+        (is (= 3 (length named)) "three entries: ~S" named)
+        (let ((b (find "b.test" named :key (lambda (e) (first (getf e :names))) :test #'string=)))
+          (destructuring-bind (cert-path key-path pem) (%sni-file sni "b.test")
+            (is (equal (%sha256 peer) (getf b :leaf-sha256)) "received = reported: ~S" b)
+            (is (equal (%sha256 pem) (getf b :certificate-sha256)) "the octets read are the file's")
+            (is (equal (uiop:native-namestring (truename cert-path)) (getf b :certificate-source)))
+            (is (equal (uiop:native-namestring (truename key-path)) (getf b :key-source)))))
+        (is (eq :default (%report-value server :sni-unknown)))))))
+
+(test certificate-sets-with-names-that-cannot-work-are-refused-with-the-reason
+  (let* ((sni (make-sni-pki))
+         (pki (sni-pki-pki sni)))
+    (destructuring-bind (a-cert a-key a-pem) (%sni-file sni "a.test")
+      (declare (ignore a-pem))
+      (flet ((reason (&rest keys)
+               (handler-case (progn (https:free-certificate-set
+                                     (apply #'https:make-certificate-set
+                                            :certificate (pki-cert-path pki) :key (pki-key-path pki) keys))
+                                    nil)
+                 (https:certificate-set-error (e) (https:certificate-set-error-reason e)))))
+        (is (search "two entries" (or (reason :names `(("a.test" :certificate ,a-cert :key ,a-key)
+                                                       ("A.TEST" :certificate ,a-cert :key ,a-key)))
+                                      "")))
+        (is (search "IP address" (or (reason :names `(("127.0.0.1" :certificate ,a-cert :key ,a-key))) "")))
+        (is (search "not a host name" (or (reason :names `(("*.test" :certificate ,a-cert :key ,a-key))) ""))
+            "a wildcard needs two labels after it")
+        (is (search "not a host name" (or (reason :names `(("a..test" :certificate ,a-cert :key ,a-key))) "")))
+        (is (search "not the key" (or (reason :names `(("a.test" :certificate ,a-cert
+                                                                 :key ,(pki-key-path pki))))
+                                      ""))
+            "an entry's key is checked against its certificate")
+        (is (search "needs both" (or (reason :names `(("a.test" :certificate ,a-cert))) "")))
+        (is (search "needs :names" (or (reason :sni-unknown :refuse) "")))
+        (is (search ":sni-unknown must be" (or (reason :sni-unknown :drop) "")))
+        (is (search "each entry" (or (reason :names `(("a.test" "intranet" :certificate ,a-cert :key ,a-key)))
+                                     ""))
+            "names not gathered into one list leave an odd keyword list")
+        (is (null (reason :names `((("a.test" "intranet") :certificate ,a-cert :key ,a-key))
+                          :sni-unknown :refuse))
+            "control: a list of names, one of them a single label, is accepted")))))
+
+(test curl-asking-for-a-name-gets-that-names-certificate
+  "A client that is not mbedTLS sends its name and verifies the answer against it: curl asking
+for a.test, with the name resolved to this server, completes only if the server chose a.test's
+certificate, because the default one names localhost. Under :refuse, curl asking for c.test is
+refused."
+  (let ((curl (%curl)))
+    (if (null curl)
+        (skip "curl is not on this machine, so no client but mbedTLS was tried")
+        (let* ((sni (make-sni-pki))
+               (pki (sni-pki-pki sni))
+               (set (%sni-set sni :sni-unknown :refuse))
+               (ca (%write-octets (merge-pathnames "cas.pem" (pki-dir pki)) (pki-ca-pem pki))))
+          (with-https-server (server port set)
+            (flet ((curl (name)
+                     (uiop:run-program (append (list curl "-sS" "--max-time" "10" "--noproxy" "*"
+                                                     "--cacert" (uiop:native-namestring ca)
+                                                     "--resolve" (format nil "~A:~D:127.0.0.1" name port))
+                                               (when (uiop:os-windows-p) (list "--ssl-no-revoke"))
+                                               (list (format nil "https://~A:~D/" name port)))
+                                       :output :string :error-output :string
+                                       :ignore-error-status t)))
+              (multiple-value-bind (out err code) (curl "a.test")
+                (is (and (eql 0 code) (search "hello over tls" out))
+                    "curl asking for a.test: exit ~A, ~S, ~S" code out err))
+              (multiple-value-bind (out err code) (curl "c.test")
+                (is (not (eql 0 code))
+                    "control: curl asking for c.test is refused: exit ~A, ~S, ~S" code out err))))))))

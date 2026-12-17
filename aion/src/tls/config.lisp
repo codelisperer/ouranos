@@ -60,6 +60,9 @@ that silently vanished from the list would change what we offer without saying s
    ;; with :VERIFY-CLIENT it decides about the client's chain after mbedTLS has verified it
    ;; against :CLIENT-CA (#1452).
    (verifier :initarg :verifier :initform nil :reader config-verifier)
+   ;; For a server config made with :SERVER-NAME, the function that chooses the certificate for
+   ;; the name a client asks for (SNI), or NIL (#125).
+   (server-name :initform nil :reader %server-name)
    ;; For a server config made with :SESSION-TICKETS, its ticket context; freed with it.
    (tickets :initform nil :accessor %tickets)
    ;; For a server config made with :CLIENT-CRL, the parsed CRLs; freed with it.
@@ -122,7 +125,8 @@ alert, as RFC 7301 requires."
             do (cffi:foreign-string-free p))
       (cffi:foreign-free array))))
 
-(defun make-server-config (chain key &key session-tickets client-ca client-crl verify-client alpn)
+(defun make-server-config (chain key &key session-tickets client-ca client-crl verify-client alpn
+                                          server-name)
   "A server config presenting CHAIN, whose first certificate must be KEY's. Refuses a key that
 does not match the certificate, before anything is served with it.
 
@@ -157,7 +161,23 @@ CLIENT-CRL and VERIFY-CLIENT are refused without CLIENT-CA, so no config can ask
 certificate and then accept any certificate.
 
 ALPN, a list of protocol names such as (\"http/1.1\"), is what the server accepts when a
-client offers application protocols (#125). A client that offers none is not affected."
+client offers application protocols (#125). A client that offers none is not affected.
+
+SERVER-NAME is a function of one argument that chooses the certificate for the host name a client
+asks for in its ClientHello (SNI, RFC 6066), for a server that serves several names with separate
+certificates (#125). It is called once per handshake in which the client sends a name, also
+when a TLS 1.3 HelloRetryRequest makes the client send a second ClientHello, during
+ENGINE-HANDSHAKE and on its thread, with the name as a string exactly as the client sent it, so
+it must not block. It returns one of:
+- a CERTIFICATE-CHAIN and its PRIVATE-KEY, as two values, to present that chain for this
+  handshake. Both must stay unfreed for as long as any engine under this config can still be
+  handshaking, and the key must be the chain's leaf's, which is not checked here;
+- NIL, to present CHAIN and KEY, as for a client that sends no name;
+- :REFUSE, to end the handshake. The client is sent the unrecognized_name alert, and
+  ENGINE-HANDSHAKE signals TLS-ERROR with the code of mbedTLS's MBEDTLS_ERR_SSL_UNRECOGNIZED_NAME.
+A condition it signals also ends the handshake with that alert, and ENGINE-HANDSHAKE then
+signals the condition itself. A client that sends no name gets CHAIN and KEY and the function is
+not called."
   (%check-own-pair chain key "certificate")
   (when (and client-crl (null client-ca))
     (error "aion/tls: :CLIENT-CRL needs :CLIENT-CA, the CA certificates the client certificates are verified against"))
@@ -165,6 +185,8 @@ client offers application protocols (#125). A client that offers none is not aff
     (error "aion/tls: :VERIFY-CLIENT needs :CLIENT-CA; it runs after the client's certificate has verified against those CA certificates, never in place of that"))
   (when (and verify-client (not (functionp verify-client)))
     (error "aion/tls: :VERIFY-CLIENT must be a function, not ~S" verify-client))
+  (when (and server-name (not (functionp server-name)))
+    (error "aion/tls: :SERVER-NAME must be a function, not ~S" server-name))
   (let* ((crl (and client-crl (%make-crl client-crl)))
          (config (handler-bind ((error (lambda (e) (declare (ignore e)) (when crl (%free-crl crl)))))
                    (%make-config :server (list chain key client-ca crl)))))
@@ -180,6 +202,9 @@ client offers application protocols (#125). A client that offers none is not aff
       (%check (%ssl-conf-own-cert (%pointer config) (%pointer chain) (%pointer key))
               "mbedtls_ssl_conf_own_cert")
       (%set-alpn config alpn)
+      (when server-name
+        (setf (slot-value config 'server-name) server-name)
+        (%ssl-conf-sni (%pointer config) (cffi:callback %server-name-callback) (cffi:null-pointer)))
       (when session-tickets
         (check-type session-tickets (integer 1 16))
         (cffi:with-foreign-object (out :pointer)
