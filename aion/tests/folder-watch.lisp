@@ -928,3 +928,104 @@ again (Copilot's review of #1512)."
              (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :mode :poll :interval 0)))
       (uv:close-loop loop)
       (ignore-errors (aion/fs:delete-tree dir)))))
+
+;;; --- placeholders (#996, step 4) ---------------------------------------------------------
+
+#+win32
+(defun %set-offline (path)
+  "Add FILE_ATTRIBUTE_OFFLINE to the file at PATH, which any program may set, so the real
+GetFileAttributesW path is tested without a sync client."
+  (let ((native (uiop:native-namestring path)))
+    (assert (/= 0 (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "SetFileAttributesW"
+                                          (function sb-alien:int
+                                                    (sb-alien:c-string :external-format :utf-16le)
+                                                    (sb-alien:unsigned 32)))
+                   native
+                   (logior #x1000 (aion/fs::%attributes native)))))))
+
+(defun %placeholders-reported (&key mode)
+  "Watch a folder holding plain.txt, cloud.txt, offline.txt (with FILE_ATTRIBUTE_OFFLINE set on
+Windows) and broken.txt, report them all, then remove plain.txt. The hooks make cloud.txt look
+like a placeholder: on Windows its attributes gain :RECALL-ON-DATA-ACCESS, which no ordinary
+program can set, and on macOS its stat flags gain SF_DATALESS, which chflags cannot set. Asking
+for broken.txt's attributes fails, which only Windows does. Returns each event as (KIND NAME PLACEHOLDER), sorted by name, removals
+last."
+  (let ((attributes-original fw::*%file-attributes*)
+        (stat-original fw::*%file-info*))
+    (flet ((named-p (path name) (string= name (car (last (%path-parts path))))))
+      (unwind-protect
+           (progn
+             (setf fw::*%file-attributes*
+                   (lambda (path)
+                     (cond ((named-p path "broken.txt")
+                            (error 'aion/fs:file-attributes-error :pathname path :code 5))
+                           ((named-p path "cloud.txt")
+                            (append (funcall attributes-original path) '(:recall-on-data-access)))
+                           (t (funcall attributes-original path))))
+                   fw::*%file-info*
+                   (lambda (path)
+                     (let ((info (funcall stat-original path)))
+                       (if (named-p path "cloud.txt")
+                           (let ((copy (copy-structure info)))
+                             (setf (uv:file-info-flags copy)
+                                   (logior fw::+sf-dataless+ (uv:file-info-flags info)))
+                             copy)
+                           info))))
+             (let ((seen '()) (lock (sb-thread:make-mutex :name "placeholders")))
+               (with-watched-folder (dir events :mode (or mode :watch) :interval +poll-interval+
+                                                :report-existing t
+                                                :setup (lambda (d)
+                                                         (dolist (n '("plain.txt" "cloud.txt"
+                                                                      "offline.txt" "broken.txt"))
+                                                           (%write d n "data"))
+                                                         #+win32 (%set-offline
+                                                                  (merge-pathnames "offline.txt" d)))
+                                                :also (lambda (e fw)
+                                                        (declare (ignore fw))
+                                                        (sb-thread:with-mutex (lock)
+                                                          (push (list (fw:folder-event-kind e)
+                                                                      (fw:folder-event-name e)
+                                                                      (fw:folder-event-placeholder e))
+                                                                seen))))
+                 (%wait events (lambda (e) (= 4 (length e))))
+                 (delete-file (merge-pathnames "plain.txt" dir))
+                 (%wait events (lambda (e) (= 5 (length e)))))
+               (sb-thread:with-mutex (lock)
+                 (let ((all (reverse seen)))
+                   (append (sort (remove :removed all :key #'first) #'string< :key #'second)
+                           (remove :settled all :key #'first))))))
+        (setf fw::*%file-attributes* attributes-original
+              fw::*%file-info* stat-original)))))
+
+(defun %expected-placeholders ()
+  (cond ((uiop:os-windows-p)
+         '((:settled "broken.txt" :unknown) (:settled "cloud.txt" t)
+           (:settled "offline.txt" t) (:settled "plain.txt" nil) (:removed "plain.txt" :unknown)))
+        ((uiop:os-macosx-p)
+         '((:settled "broken.txt" nil) (:settled "cloud.txt" t)
+           (:settled "offline.txt" nil) (:settled "plain.txt" nil) (:removed "plain.txt" :unknown)))
+        (t
+         '((:settled "broken.txt" :unknown) (:settled "cloud.txt" :unknown)
+           (:settled "offline.txt" :unknown) (:settled "plain.txt" :unknown)
+           (:removed "plain.txt" :unknown)))))
+
+(test a-settled-file-says-whether-it-is-a-placeholder
+  "PLACEHOLDER is T for a file whose data a sync client has not downloaded, NIL for an ordinary
+file, and :UNKNOWN where the OS gives no way to tell (Linux), where the check failed, and for a
+removal. offline.txt has the real FILE_ATTRIBUTE_OFFLINE on Windows."
+  (let ((seen (%placeholders-reported)))
+    (is (equal (%expected-placeholders) seen) "~S" seen)))
+
+(test a-polled-file-says-whether-it-is-a-placeholder
+  (let ((seen (%placeholders-reported :mode :poll)))
+    (is (equal (%expected-placeholders) seen) "~S" seen)))
+
+(test the-placeholder-attributes-are-the-cloud-and-offline-bits
+  "The two recall bits cannot be set by an ordinary program, so their decoding is checked here
+against the values in the Windows headers: FILE_ATTRIBUTE_RECALL_ON_OPEN #x40000,
+FILE_ATTRIBUTE_PINNED #x80000, FILE_ATTRIBUTE_UNPINNED #x100000,
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS #x400000."
+  (is (equal '(:offline :recall-on-open :pinned :unpinned :recall-on-data-access)
+             (aion/fs::%attribute-names #x5C1000)))
+  (is (subsetp fw::+placeholder-attributes+ (aion/fs::%attribute-names #x441000))))
