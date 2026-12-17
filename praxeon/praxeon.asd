@@ -185,6 +185,7 @@
   :depends-on ("praxeon/retrieval" "praxeon" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "bordeaux-threads" "aion/test-threads"
                "aion/log"                     ; a test reads the strategy-change log line (#316)
                "aion/test-http"               ; stand-in llama-server and Tika servers (#1457)
+               "aion/http-client"             ; a test names STAY-LOCAL-REFUSED (train 113's review)
                "com.inuoe.jzon"
                "praxeon/tika"                 ; the Tika parser's tests (#1457)
                "fiveam")

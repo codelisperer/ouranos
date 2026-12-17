@@ -152,3 +152,60 @@ is NIL) and the key-value pairs in EXTRA, then an embedded document."
                                     chunks)
                             :test #'equal)))
         "the paragraph's ``` opens no fence and its # makes no heading")))
+
+(defun %redirect-everything (location)
+  "A handler answering every request with a 307 to LOCATION."
+  (lambda (request stream)
+    (declare (ignore request))
+    (aion/test-http:write-response stream 307 `(("Location" . ,location)) "")))
+
+(test (the-tokenizer-and-tika-follow-no-redirect-from-a-local-server :suite chunkers)
+  "llama-server's /tokenize and Tika each receive the text, so each request is made as a
+provider's is (#1341, train 113's review). A local server answers every request with a 307: to a
+host off the machine, to a second local server, and to a path on itself whose query names a host
+off the machine. For the tokenizer and for Tika, with :STAY-LOCAL off and on, the server receives
+one request and the second local server none. The 307 is PROVIDER-REQUEST-FAILED, except that the
+redirect off the machine with :STAY-LOCAL T is STAY-LOCAL-REFUSED.
+
+Control: before the change both made the request with only :STAY-LOCAL, and the same-origin 307
+was followed until the client stopped, so the server received 6 requests per call, with
+:STAY-LOCAL off and on; those 4 checks failed and the others passed."
+  (aion/test-http:with-server (target (lambda (request stream)
+                                        (declare (ignore request))
+                                        (aion/test-http:write-response
+                                         stream 200 '(("Content-Type" . "application/json"))
+                                         "{\"tokens\":[]}")))
+    (loop for (where location) in `(("a host off the machine" "https://elsewhere.example.invalid/x")
+                                    ("a second local server" ,(aion/test-http:server-url target "/x"))
+                                    ("a path on the same server"
+                                     "/x?next=https://elsewhere.example.invalid/"))
+          do (dolist (stay-local '(nil t))
+               (aion/test-http:with-server (s (%redirect-everything location))
+                 (let ((url (aion/test-http:server-url s "")))
+                   (loop for (name . call)
+                           in (list (cons "the tokenizer"
+                                          (lambda ()
+                                            (rt:token-starts (rt:make-llama-server-tokenizer
+                                                              url "some-model" :stay-local stay-local)
+                                                             "Hi")))
+                                    (cons "Tika"
+                                          (lambda ()
+                                            (rt:parse-document
+                                             (praxeon/tika:make-tika-parser url :stay-local stay-local)
+                                             (make-array 1 :element-type '(unsigned-byte 8))))))
+                         do (let* ((before (length (aion/test-http:server-requests s)))
+                                   (condition (handler-case (progn (funcall call) nil)
+                                                (error (e) e)))
+                                   (received (- (length (aion/test-http:server-requests s)) before)))
+                              (if (and stay-local (string= where "a host off the machine"))
+                                  (is (typep condition 'aion/http-client:stay-local-refused)
+                                      "~A, 307 to ~A, stay-local T: refused: ~S" name where condition)
+                                  (is (typep condition 'cnd:provider-request-failed)
+                                      "~A, 307 to ~A, stay-local ~A: the 307 is the answer: ~S"
+                                      name where stay-local condition))
+                              (is (= 1 received)
+                                  "~A, 307 to ~A, stay-local ~A: the server received ~D requests"
+                                  name where stay-local received)))))))
+    (is (= 0 (length (aion/test-http:server-requests target)))
+        "the second local server received ~D requests"
+        (length (aion/test-http:server-requests target)))))

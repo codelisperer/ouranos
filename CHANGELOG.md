@@ -16,7 +16,9 @@ its tag.
 
 - **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
   whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
-  embedding and image providers. Before, such a provider followed a redirect to another path or
+  embedding and image providers, the llama-server tokenizer
+  (`praxeon/retrieval:make-llama-server-tokenizer`), which sends a section's text, and the Tika
+  parser (`praxeon/tika:make-tika-parser`), which sends the whole document. Before, such a provider followed a redirect to another path or
   another loopback port, re-sending the request body, and sent an `https` request to `localhost`
   through `HTTPS_PROXY`, unless it was made with `:stay-local t`.
   - A `3xx` from a local server now signals `praxeon/conditions:provider-request-failed`. An app

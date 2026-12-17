@@ -39,15 +39,19 @@ reply's body as a string. The transport, as a generic function so a test can ans
 place."))
 
 (defmethod tika-put ((parser tika-parser) path headers octets)
-  (let ((url (concatenate 'string (tika-base-url parser) path)))
+  ;; The request carries the whole document, so it is made as a provider's is (#1341): at a
+  ;; loopback URL it uses no proxy and follows no redirect, and with STAY-LOCAL a redirect off
+  ;; the machine signals STAY-LOCAL-REFUSED.
+  (let ((url (concatenate 'string (tika-base-url parser) path))
+        (stay-local (tika-stay-local parser)))
     (handler-case
         (http:response-body
          (http:send-request
-          (http:make-request :method :put :url url :headers headers :content octets
-                             :connect-timeout llm:*connect-timeout*
-                             :read-timeout llm:*read-timeout*
-                             :stay-local (tika-stay-local parser))
-          (list (http:ensure-2xx url))))
+          (apply #'http:make-request :method :put :url url :headers headers :content octets
+                                     :connect-timeout llm:*connect-timeout*
+                                     :read-timeout llm:*read-timeout*
+                                     (llm:local-request-arguments url stay-local))
+          (list (http:ensure-2xx url) (llm:stay-local-redirect-interceptor url stay-local))))
       (http:stay-local-refused (e) (error e))
       (error (e)
         (error (llm:request-failure (format nil "Tika request to ~A failed" url) e))))))

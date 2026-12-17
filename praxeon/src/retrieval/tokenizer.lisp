@@ -41,17 +41,21 @@ body as a string. The transport, as a generic function so a test can answer in i
   (concatenate 'string (tokenizer-base-url tokenizer) "/tokenize"))
 
 (defmethod tokenize-post ((tokenizer llama-server-tokenizer) body)
-  (let ((url (%tokenize-url tokenizer)))
+  ;; The request carries the section's text, so it is made as a provider's is (#1341): at a
+  ;; loopback URL it uses no proxy and follows no redirect, and with STAY-LOCAL a redirect off
+  ;; the machine signals STAY-LOCAL-REFUSED.
+  (let ((url (%tokenize-url tokenizer))
+        (stay-local (tokenizer-stay-local tokenizer)))
     (handler-case
         (http:response-body
          (http:send-request
-          (http:make-request :method :post :url url
-                             :headers '(("content-type" . "application/json"))
-                             :content body
-                             :connect-timeout llm:*connect-timeout*
-                             :read-timeout llm:*read-timeout*
-                             :stay-local (tokenizer-stay-local tokenizer))
-          (list (http:ensure-2xx url))))
+          (apply #'http:make-request :method :post :url url
+                                     :headers '(("content-type" . "application/json"))
+                                     :content body
+                                     :connect-timeout llm:*connect-timeout*
+                                     :read-timeout llm:*read-timeout*
+                                     (llm:local-request-arguments url stay-local))
+          (list (http:ensure-2xx url) (llm:stay-local-redirect-interceptor url stay-local))))
       (http:stay-local-refused (e) (error e))
       (error (e)
         (error (llm:request-failure (format nil "tokenize request to ~A failed" url) e))))))
