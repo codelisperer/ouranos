@@ -2175,7 +2175,6 @@ its tag.
   one. On x86-64 Linux, no answer or an unexpected status still makes a different version
   `MISSING`; a 404 there is still a `WARN`, as before.
 
-
 - **hyperion/server: on Windows, `port-answering-p` and START's readiness probe return within
   their timeout** (#1265). Before this, a connect on Windows ran to the end whatever the timeout:
   `port-answering-p` took about 2.05 s for a free loopback port with its 0.5 s default, and about
@@ -2455,6 +2454,20 @@ its tag.
   - The mbedTLS library must be rebuilt (`sbcl --script scripts/build-mbedtls.lisp --force`),
     because the C in `aion/src/tls/c/ouranos_tls.c` gained functions and `aion/tls:+shim-version+`
     is now 4. The loader refuses a library built from the old file.
+
+- **`praxeon/retrieval` has `structure-chunker`, which cuts a section at its Markdown headings
+  and then into chunks that fit a token budget, counted in the embedding model's own tokens**
+  (#1457). A section within `:budget` tokens (default 512) stays one `:whole-section` chunk.
+  A longer one is split at its `#` to `######` heading lines, outside fenced code, and each
+  heading's text is packed into runs of whole paragraphs (`:whole-paragraph`); a paragraph over
+  the budget is cut into windows of `:budget` tokens overlapping by `:overlap` (default 64),
+  claiming `:window`. A chunk's sub-locator is its heading path, for example
+  `"Scope > Exclusions, part 2"`. Tokens come from a `model-tokenizer` through `token-starts`;
+  `make-llama-server-tokenizer` asks llama-server's `POST /tokenize` for them, and signals
+  `tokenizer-mismatch` when the pieces it returns do not spell the text. The chunker's id,
+  `structure/1:<tokenizer id>:<budget>:<overlap>`, changes with any setting, so a corpus is
+  re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
+  signal `bad-token-starts`.
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
@@ -7161,7 +7174,6 @@ Changes since `v0.1.3`. The tag is on `b68ccd4`.
   `Origin: http://127.0.0.1` without the default port. Origins are compared after
   `normalise-origin`, which drops `:80` for http and `:443` for https, and the Host check accepts
   the host with or without the default port. (#302 review)
-
 
 ## v0.1.3 — 2026-09-27
 
