@@ -84,8 +84,10 @@ its tag.
     `+openai-compatible-impls+` is NIL, and `%default-base-url`, `make-openai-from-env`,
     `make-openai-embeddings-from-env` and the `openai-compatible-embeddings` class no longer fall
     back to Ollama's address. vLLM is served as `openai` with its own `PRAXEON_LLM_BASE_URL`;
-  - `ollama` still defaults to `http://localhost:11434/v1`, and `openrouter`, `meta`,
-    `openai-responses`, Anthropic and Voyage keep their own default addresses and models.
+  - `ollama` still defaults to `http://localhost:11434/v1`, and `openrouter` still defaults to
+    `https://openrouter.ai/api/v1`, but neither has a default model any more. `meta`,
+    `openai-responses`, Anthropic and Voyage keep both their default addresses and their default
+    models.
 
   An app that relied on a default sets `PRAXEON_<IMPL>_MODEL` or `PRAXEON_LLM_MODEL` for chat,
   `PRAXEON_EMBED_MODEL` or `PRAXEON_<IMPL>_EMBED_MODEL` for embeddings, and
