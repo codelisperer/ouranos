@@ -2453,8 +2453,8 @@ its tag.
   `praxeon/models:verify-model-manifest-from-env` (or `verify-model-manifest`) checks each file's
   size and SHA-256. It signals `unlisted-model-file` for a file in the model directory
   (`PRAXEON_MODEL_DIR`, or the manifest's own directory) that the manifest does not list, and
-  `model-file-mismatch` for a missing file, a wrong size or a wrong digest. A malformed manifest
-  signals `model-manifest-invalid`.
+  `model-file-mismatch` for a missing file, a wrong size or a wrong digest. A malformed manifest,
+  or one followed by anything but comments and whitespace, signals `model-manifest-invalid`.
   - Once verified, `praxeon/retrieval:deriver-of` adds the embedding file's digest to the
     deriver, as `<model>/<width>/sha256:<digest>`. Existing embeddings of that model are made
     again once, the first time a corpus is embedded after a manifest is introduced. The digests

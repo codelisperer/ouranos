@@ -153,6 +153,17 @@ drive, no backslash, and no empty, . or .. component."
          :origin-record (field :origin-record)
          :width (let ((w (field :width))) (if (eq w '%absent) nil w)))))))
 
+(defun %manifest-text (path)
+  "The text of the manifest at PATH, up to one character more than SEXP:*MAX-INPUT*. READ-DATA is
+given the text as a string, not the stream, because only for a string does it refuse text after
+the datum: from a stream it reads one datum and stops, so a manifest followed by another form
+was accepted (train 114's review). A file longer than the limit is cut one character past it,
+and READ-DATA then refuses it as too long, as it did when it read the stream."
+  (with-open-file (in path :external-format :utf-8)
+    (let* ((buffer (make-string (1+ sexp:*max-input*)))
+           (count (read-sequence buffer in)))
+      (subseq buffer 0 count))))
+
 (defun read-model-manifest (path &key directory)
   "Read the model manifest at PATH and return it. Its PATHs are relative to DIRECTORY, or to the
 manifest's own directory when DIRECTORY is NIL. Signals MODEL-MANIFEST-INVALID when the file
@@ -162,8 +173,7 @@ entries name the same path or the same model id. Nothing is hashed here."
          (directory (uiop:ensure-directory-pathname
                      (or directory (uiop:pathname-directory-pathname path))))
          (datum (handler-case
-                    (with-open-file (in path :external-format :utf-8)
-                      (sexp:read-data in :comments :skip :intern-keywords :existing))
+                    (sexp:read-data (%manifest-text path) :comments :skip :intern-keywords :existing)
                   (sexp:unsafe-data (e) (%invalid path nil nil "~A" e))
                   (file-error (e) (%invalid path nil nil "~A" e)))))
     (unless (and (consp datum) (eq :model-manifest (first datum)) (consp (rest datum))

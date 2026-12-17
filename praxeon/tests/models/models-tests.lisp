@@ -178,6 +178,27 @@ are refused for the manifest as a whole, and nothing in them is evaluated."
             "~A" text))
       (is (null (probe-file marker)) "the #. form was not evaluated"))))
 
+(test text-after-the-manifest-is-refused
+  "A whole, valid manifest followed by a second form, a stray closing parenthesis or other text is
+refused for the manifest as a whole; a comment and blank lines after it are not (train 114's
+review). Before, the manifest was read from the stream, which stops after the first datum, so
+each of the three was accepted."
+  (with-model-directory (dir)
+    (let* ((path (%good-directory dir))
+           (good (uiop:read-file-string path :external-format :utf-8)))
+      (flet ((with-tail (tail)
+               (with-open-file (out path :direction :output :if-exists :supersede
+                                         :external-format :utf-8)
+                 (write-string good out)
+                 (write-string tail out))))
+        (dolist (tail (list (format nil "(:model-manifest)~%") (format nil ")~%") "trailing words"))
+          (with-tail tail)
+          (is (equal '(:invalid nil nil) (%refusal (lambda () (models:read-model-manifest path))))
+              "followed by ~S" tail))
+        (with-tail (format nil "~%; a closing comment~%~%"))
+        (is (eq :returned (first (%refusal (lambda () (models:read-model-manifest path)))))
+            "a comment and blank lines after the manifest are allowed")))))
+
 ;;; --- verifying ----------------------------------------------------------------------------
 
 (test a-directory-that-matches-its-manifest-is-verified-and-its-digests-recorded
