@@ -94,6 +94,17 @@ or (:RETURNED value)."
          (loop for (name . value) in ,old
                do (if value (sb-posix:setenv name value 1) (sb-posix:unsetenv name)))))))
 
+(defun %libcrypto-p ()
+  (handler-case (progn (aion/evp:libcrypto-version) t)
+    (aion/evp:evp-unavailable () nil)))
+
+(defmacro with-libcrypto (&body body)
+  "Run BODY, which hashes model files through AION/EVP. Where libcrypto is missing, skip it, except
+on Linux, where the offline service runs and aion/evp's own suite requires the library."
+  `(if (or (member :linux *features*) (%libcrypto-p))
+       (progn ,@body)
+       (skip "libcrypto (OpenSSL 3) is not installed on this host, so no model file can be hashed")))
+
 ;;; --- reading ------------------------------------------------------------------------------
 
 (test a-manifest-is-read-with-each-field
@@ -152,14 +163,15 @@ in every case, so the second entry is the one named."
                  (subseq entry end))))
 
 (test a-manifest-that-is-not-plain-data-is-refused
-  "A read-time evaluation form, an empty manifest and a file that is not a manifest are refused
-for the manifest as a whole, and nothing in them is evaluated."
+  "A read-time evaluation form, an empty manifest, a dotted list and a file that is not a manifest
+are refused for the manifest as a whole, and nothing in them is evaluated."
   (with-model-directory (dir)
     (let ((path (merge-pathnames "manifest.sexp" dir))
           (marker (merge-pathnames "evaluated" dir)))
       (dolist (text (list (format nil "(:model-manifest #.(with-open-file (s ~S :direction :output)))"
                                   (namestring marker))
                           "(:model-manifest)"
+                          "(:model-manifest . 1)"
                           "(:something-else (:model))"))
         (with-open-file (out path :direction :output :if-exists :supersede) (write-string text out))
         (is (equal '(:invalid nil nil) (%refusal (lambda () (models:read-model-manifest path))))
@@ -170,18 +182,20 @@ for the manifest as a whole, and nothing in them is evaluated."
 
 (test a-directory-that-matches-its-manifest-is-verified-and-its-digests-recorded
   (llm:set-model-file-digests '())
-  (with-model-directory (dir)
-    (let ((outcome (%refusal (lambda () (models:verify-model-manifest (%good-directory dir))))))
-      (is (eq :returned (first outcome)) "~S" outcome)
-      (is (equal (%sha256 *chat*) (llm:model-file-digest "granite")))
-      (is (equal (%sha256 *embed*) (llm:model-file-digest "granite-embed")))
-      (is (null (llm:model-file-digest "not-listed")))))
+  (with-libcrypto
+    (with-model-directory (dir)
+      (let ((outcome (%refusal (lambda () (models:verify-model-manifest (%good-directory dir))))))
+        (is (eq :returned (first outcome)) "~S" outcome)
+        (is (equal (%sha256 *chat*) (llm:model-file-digest "granite")))
+        (is (equal (%sha256 *embed*) (llm:model-file-digest "granite-embed")))
+        (is (null (llm:model-file-digest "not-listed"))))))
   (llm:set-model-file-digests '()))
 
 (test a-changed-byte-a-changed-size-or-a-missing-file-stops-the-check
   "Each fault after the manifest was written is refused, and no digest is recorded. Controls: the
 same directory before the fault is verified."
-  (dolist (fault '(:sha256 :size :missing))
+  (with-libcrypto
+   (dolist (fault '(:sha256 :size :missing))
     (llm:set-model-file-digests '())
     (with-model-directory (dir)
       (let ((manifest (%good-directory dir)))
@@ -196,17 +210,18 @@ same directory before the fault is verified."
           (:missing (delete-file (merge-pathnames "embed.gguf" dir))))
         (is (equal (list :mismatch fault)
                    (%refusal (lambda () (models:verify-model-manifest manifest)))))
-        (is (null (llm:model-file-digest "granite")) "~S: no digest recorded" fault)))))
+        (is (null (llm:model-file-digest "granite")) "~S: no digest recorded" fault))))))
 
 (test a-file-the-manifest-does-not-list-stops-the-check
   "A file in a subdirectory that the manifest does not list is refused, before anything is hashed.
 The manifest itself is not counted. Control: without the extra file the directory is verified."
-  (with-model-directory (dir)
-    (let ((manifest (%good-directory dir)))
-      (is (eq :returned (first (%refusal (lambda () (models:verify-model-manifest manifest))))))
-      (%write-bytes dir "chat/extra.gguf" (%bytes 10 3))
-      (is (equal '(:unlisted "extra.gguf")
-                 (%refusal (lambda () (models:verify-model-manifest manifest)))))))
+  (with-libcrypto
+    (with-model-directory (dir)
+      (let ((manifest (%good-directory dir)))
+        (is (eq :returned (first (%refusal (lambda () (models:verify-model-manifest manifest))))))
+        (%write-bytes dir "chat/extra.gguf" (%bytes 10 3))
+        (is (equal '(:unlisted "extra.gguf")
+                   (%refusal (lambda () (models:verify-model-manifest manifest))))))))
   (llm:set-model-file-digests '()))
 
 (test verify-model-manifest-from-env-reads-the-two-settings
@@ -214,7 +229,8 @@ The manifest itself is not counted. Control: without the extra file the director
 naming the directory the paths are relative to, so the manifest can sit elsewhere."
   (with-env (("PRAXEON_MODEL_MANIFEST" nil) ("PRAXEON_MODEL_DIR" nil))
     (is (null (models:verify-model-manifest-from-env))))
-  (with-model-directory (models-dir)
+  (with-libcrypto
+   (with-model-directory (models-dir)
     (with-model-directory (manifest-dir)
       (%write-bytes models-dir "embed.gguf" *embed*)
       (let ((manifest (%write-manifest manifest-dir
@@ -227,7 +243,7 @@ naming the directory the paths are relative to, so the manifest can sit elsewher
         (with-env (("PRAXEON_MODEL_MANIFEST" (uiop:native-namestring manifest))
                    ("PRAXEON_MODEL_DIR" nil))
           (is (equal '(:mismatch :missing) (%refusal #'models:verify-model-manifest-from-env))
-              "control: without PRAXEON_MODEL_DIR the paths are relative to the manifest, where there is no file")))))
+              "control: without PRAXEON_MODEL_DIR the paths are relative to the manifest, where there is no file"))))))
   (llm:set-model-file-digests '()))
 
 ;;; --- the deriver --------------------------------------------------------------------------
@@ -257,7 +273,8 @@ refused as unlisted. Control: a file that really is unlisted is still refused th
 Skipped on Windows, where making a symbolic link needs a privilege."
   #+(or win32 windows) (skip "symbolic links need a privilege on Windows")
   #-(or win32 windows)
-  (with-model-directory (base)
+  (with-libcrypto
+   (with-model-directory (base)
     (let* ((real (merge-pathnames "real/" base))
            (link (merge-pathnames "link/" base)))
       (ensure-directories-exist real)
@@ -270,5 +287,32 @@ Skipped on Windows, where making a symbolic link needs a privilege."
             (%refusal (lambda () (models:verify-model-manifest manifest))))
         (%write-bytes real "stray.bin" (%bytes 3 4))
         (is (equal '(:unlisted "stray.bin")
-                   (%refusal (lambda () (models:verify-model-manifest manifest))))))))
+                   (%refusal (lambda () (models:verify-model-manifest manifest)))))))))
+  (llm:set-model-file-digests '()))
+
+(test a-listed-symbolic-link-is-verified-and-a-second-unlisted-link-is-refused
+  "A model directory whose listed entry is a symbolic link to a file stored elsewhere, as when the
+files sit in a shared cache: the entry is verified, through the link, against the target's bytes.
+A second link to the same file, under a name the manifest does not list, is refused as unlisted,
+because the manifest lists entries by name (Copilot's review of #1496). Skipped on Windows, where
+making a symbolic link needs a privilege."
+  #+(or win32 windows) (skip "symbolic links need a privilege on Windows")
+  #-(or win32 windows)
+  (with-libcrypto
+   (with-model-directory (base)
+    (let ((cache (merge-pathnames "cache/" base))
+          (models-dir (merge-pathnames "models/" base)))
+      (ensure-directories-exist models-dir)
+      (let ((target (%write-bytes cache "blob-1" *embed*)))
+        (sb-posix:symlink (uiop:native-namestring target)
+                          (uiop:native-namestring (merge-pathnames "embed.gguf" models-dir)))
+        (let ((manifest (%write-manifest models-dir
+                                         (list (%entry :embed "granite-embed" "embed.gguf" *embed*)))))
+          (is (eq :returned (first (%refusal (lambda () (models:verify-model-manifest manifest)))))
+              "the listed link is verified: ~S"
+              (%refusal (lambda () (models:verify-model-manifest manifest))))
+          (sb-posix:symlink (uiop:native-namestring target)
+                            (uiop:native-namestring (merge-pathnames "alias.gguf" models-dir)))
+          (is (equal '(:unlisted "alias.gguf")
+                     (%refusal (lambda () (models:verify-model-manifest manifest))))))))))
   (llm:set-model-file-digests '()))

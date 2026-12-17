@@ -166,7 +166,8 @@ entries name the same path or the same model id. Nothing is hashed here."
                       (sexp:read-data in :comments :skip :intern-keywords :existing))
                   (sexp:unsafe-data (e) (%invalid path nil nil "~A" e))
                   (file-error (e) (%invalid path nil nil "~A" e)))))
-    (unless (and (consp datum) (eq :model-manifest (first datum)) (rest datum))
+    (unless (and (consp datum) (eq :model-manifest (first datum)) (consp (rest datum))
+                 (ignore-errors (list-length datum)))
       (%invalid path nil nil "the file is not a (:MODEL-MANIFEST (:MODEL ...) ...) list with at least one model"))
     (let ((models (loop for form in (rest datum)
                         for index from 1
@@ -182,15 +183,23 @@ entries name the same path or the same model id. Nothing is hashed here."
 
 ;;; --- verifying ----------------------------------------------------------------------------
 
+(defun %entry-name (path)
+  "PATH with its directory resolved to a truename and its own name kept, so that one directory
+entry has one name however the directory was reached. On macOS the temporary directory is under
+/var, a link to /private/var, and a model directory can be named through a link too. The entry's
+own name is not resolved: a listed symbolic link to a model file stored elsewhere is the listed
+entry, and a second, unlisted link to the same file is still a different entry."
+  (let ((dir (probe-file (uiop:pathname-directory-pathname path))))
+    (if dir (merge-pathnames (file-namestring path) dir) path)))
+
 (defun %files-under (directory)
-  "Every file under DIRECTORY, at any depth, as truenames, so they compare equal to PROBE-FILE's
-answers for the listed files. UIOP:DIRECTORY-FILES does not resolve symbolic links, and on macOS
-the temporary directory is under /var, a link to /private/var, so without this a listed file
-would be named two ways and read as unlisted. A symbolic link to a file counts as a file."
+  "Every directory entry under DIRECTORY, at any depth, that is not a directory, named by
+%ENTRY-NAME. UIOP:DIRECTORY-FILES does not resolve symbolic links, so a link is listed by its own
+name."
   (let ((files '()))
     (uiop:collect-sub*directories directory t t
                                   (lambda (dir) (setf files (append (uiop:directory-files dir) files))))
-    (mapcar (lambda (file) (or (probe-file file) file)) files)))
+    (mapcar #'%entry-name files)))
 
 (defun verify-model-manifest (manifest)
   "Check the model files MANIFEST lists, then record their digests, and return MANIFEST. MANIFEST is
@@ -209,9 +218,8 @@ When all hold, each entry's model id and digest go to PRAXEON/LLM:SET-MODEL-FILE
 replaces what an earlier call recorded. When any fails, nothing is recorded. Signals
 AION/EVP:EVP-UNAVAILABLE when libcrypto cannot be loaded."
   (let* ((manifest (if (manifest-p manifest) manifest (read-model-manifest manifest)))
-         (listed (mapcar (lambda (m) (or (probe-file (model-file m)) (model-file m)))
-                         (manifest-models manifest)))
-         (manifest-file (probe-file (manifest-path manifest))))
+         (listed (mapcar (lambda (m) (%entry-name (model-file m))) (manifest-models manifest)))
+         (manifest-file (%entry-name (manifest-path manifest))))
     (dolist (file (%files-under (manifest-directory manifest)))
       (unless (or (equal file manifest-file) (member file listed :test #'equal))
         (error 'unlisted-model-file :file (uiop:native-namestring file))))
