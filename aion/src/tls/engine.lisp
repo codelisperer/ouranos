@@ -35,7 +35,7 @@
         :accessor %out)
    (peer-closed :initform nil :accessor %peer-closed)
    (hostname :initarg :hostname :initform nil :reader %hostname)
-   ;; For a config with a verifier: T once it has accepted the server's chain (#536).
+   ;; For a config with a verifier: T once it has accepted the peer's chain (#536, #1452).
    (verified :initform nil :accessor %verified))
   (:documentation "One TLS connection, client or server by its config, over memory buffers."))
 
@@ -134,9 +134,17 @@ vector, possibly empty. The caller must send it, in order."
 
 (defun %handshake-error (engine code)
   "The condition for a handshake that failed with CODE: TLS-VERIFY-ERROR when the peer's
-certificate did not verify, with mbedTLS's own description of why, else TLS-ERROR."
+certificate did not verify, with mbedTLS's own description of why, else TLS-ERROR.
+
+mbedTLS 4.1.1 fails a handshake over the peer's certificate with one of three codes, and sets
+verification flags with each: X509_CERT_VERIFY_FAILED for a chain that does not verify;
+SSL_NO_CLIENT_CERTIFICATE, with BADCERT_MISSING, on a server that requires a client certificate
+and got none; and SSL_BAD_CERTIFICATE, with BADCERT_EXT_KEY_USAGE, for a certificate whose
+extended key usage does not allow its use (measured for #1452). All three are TLS-VERIFY-ERROR."
   (let ((flags (%ssl-get-verify-result (%ssl engine))))
-    (if (and (= code +err-x509-cert-verify-failed+) (plusp flags))
+    (if (and (member code (list +err-x509-cert-verify-failed+ +err-no-client-certificate+
+                                +err-bad-certificate+))
+             (plusp flags))
         (make-condition 'tls-verify-error
                         :code code :operation "mbedtls_ssl_handshake" :flags flags
                         :description (cffi:with-foreign-object (buf :char 512)
@@ -163,24 +171,47 @@ it presented none."
         until (cffi:null-pointer-p crt)
         collect (%crt-pointer-der crt)))
 
+(defun %peer-word (engine)
+  "\"server\" for a client engine, whose peer is a server, and \"client\" for a server engine."
+  (if (eq (config-endpoint (%config engine)) :client) "server" "client"))
+
+(defun %send-refusal-alert (engine)
+  "Queue a fatal bad_certificate alert in ENGINE's output. The verifier runs after mbedTLS has
+finished the handshake, so mbedTLS has sent the peer no alert of its own, and a peer that is not
+told waits for data that never comes (#1452). Its result is ignored: the refusal being reported
+matters more than whether the alert could be written."
+  (ignore-errors
+   (%ssl-send-alert-message (%ssl engine) +alert-level-fatal+ +alert-bad-certificate+)))
+
 (defun %run-verifier (engine)
-  "Once per engine whose config has a verifier: give it the peer's chain and the hostname, and
-mark the engine verified only when it accepts. A condition it signals goes to the caller."
+  "Once per engine whose config has a verifier: give it the peer's chain, and on a client the
+hostname too, and mark the engine verified only when it accepts. A condition it signals goes to
+the caller. When it refuses, either way, a fatal alert for the peer is in the output."
   (let ((verify (config-verifier (%config engine))))
     (when (and verify (not (%verified engine)))
-      (let ((chain (engine-peer-certificate-chain-der engine)))
-        (unless (and chain (funcall verify chain (%hostname engine)))
+      (let* ((chain (engine-peer-certificate-chain-der engine))
+             (accepted nil))
+        (unwind-protect
+             (setf accepted (and chain
+                                 (if (eq (config-endpoint (%config engine)) :client)
+                                     (funcall verify chain (%hostname engine))
+                                     (funcall verify chain))))
+          (unless accepted (%send-refusal-alert engine)))
+        (unless accepted
           (error 'tls-verify-error
                  :code 0 :operation "the caller's certificate verifier" :flags 0
                  :description (if chain
-                                  "the verifier refused the server's certificate chain"
-                                  "the server presented no certificate"))))
+                                  (format nil "the verifier refused the ~A's certificate chain"
+                                          (%peer-word engine))
+                                  (format nil "the ~A presented no certificate"
+                                          (%peer-word engine))))))
       (setf (%verified engine) t))))
 
 (defun %require-verified (engine)
   (when (and (config-verifier (%config engine)) (not (%verified engine)))
     (error 'tls-error :code 0 :operation "aion/tls"
-                      :description "the server's certificate has not been accepted by the verifier")))
+                      :description (format nil "the ~A's certificate has not been accepted by the verifier"
+                                           (%peer-word engine)))))
 
 (defun engine-handshake-done-p (engine)
   (plusp (%handshake-over (%ssl engine))))

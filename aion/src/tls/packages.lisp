@@ -27,7 +27,8 @@
    #:free-private-key
    #:certificate-chain #:make-certificate-chain #:certificate-chain-der
    #:certificate-chain-matches-key-p #:free-certificate-chain
-   #:issue-certificate
+   #:issue-certificate #:certificate-subject #:certificate-serial
+   #:certificate-allows-usage-p
    ;; configurations
    #:config #:make-server-config #:make-client-config #:make-verifying-client-config #:config-verifier #:free-config
    #:config-endpoint #:config-ciphersuites
