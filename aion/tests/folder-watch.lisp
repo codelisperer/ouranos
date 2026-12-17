@@ -585,3 +585,100 @@ tick's events through, and then stop a timer already closed."
     (dolist (name '("a.txt" "b.txt" "c.txt")) (%write dir name name))
     (sleep (* 4 +settle+))
     (is (= 1 (length (funcall events))) "one event, then stopped: ~S" (funcall events))))
+
+;;; --- subfolders, with one watch each on Linux (#996, step 2) -----------------------------
+
+(defun %subwatch-names (watcher)
+  "The subfolders WATCHER has a watch of its own on, sorted, read on the loop thread. Empty on
+macOS and Windows, whose watch is recursive."
+  (let ((names '()))
+    (%on-loop (lambda ()
+                (maphash (lambda (prefix w) (declare (ignore w)) (push prefix names))
+                         (aion/folder-watch::folder-watcher-subwatches watcher))))
+    (sort names #'string<)))
+
+(defun %per-folder-p ()
+  (not (or (uiop:os-macosx-p) (uiop:os-windows-p))))
+
+(test a-file-written-later-in-a-subfolder-made-after-the-watch-started-is-reported
+  "The subfolder's creation is reported by the watch on its parent, which scans it. The second
+file is written after that scan, so only a watch on the subfolder itself can report it; on Linux
+that is the watch this step adds."
+  (with-watched-folder (dir events)
+    (%write dir "made/first.txt" "1")
+    (%wait events (lambda (e) (%settled e "made/first.txt")))
+    (sleep (* 2 +settle+))
+    (%write dir "made/second.txt" "22")
+    (let ((seen (%wait events (lambda (e) (%settled e "made/second.txt")))))
+      (is (equal '((:settled "made/first.txt" 1) (:settled "made/second.txt" 2)) seen) "~S" seen))
+    (when (%per-folder-p)
+      (is (equal '("made/") (%subwatch-names *watcher*))))))
+
+(test a-folder-tree-made-and-filled-at-once-is-watched-at-every-depth
+  "mkdir -p and a write straight after: the deepest folder can be filled before any watch on it
+exists, which the scan after each watch is added covers. A later write at each depth is then
+reported by that depth's watch."
+  (with-watched-folder (dir events)
+    (%write dir "a/b/c/deep.txt" "deep")
+    (%wait events (lambda (e) (%settled e "a/b/c/deep.txt")))
+    (sleep (* 2 +settle+))
+    (dolist (name '("a/one.txt" "a/b/two.txt" "a/b/c/three.txt"))
+      (%write dir name name))
+    (let ((seen (%wait events (lambda (e) (= 4 (length e))))))
+      (is (equal '("a/b/c/deep.txt" "a/b/c/three.txt" "a/b/two.txt" "a/one.txt")
+                 (sort (mapcar #'second seen) #'string<))
+          "~S" seen))
+    (when (%per-folder-p)
+      (is (equal '("a/" "a/b/" "a/b/c/") (%subwatch-names *watcher*))))))
+
+(test subfolders-that-exist-at-the-start-are-watched
+  (with-watched-folder (dir events :setup (lambda (d) (%write d "old/er/x.txt" "x")))
+    (when (%per-folder-p)
+      (is (equal '("old/" "old/er/") (%subwatch-names *watcher*))))
+    (%write dir "old/er/y.txt" "yy")
+    (let ((seen (%wait events (lambda (e) (%settled e "old/er/y.txt")))))
+      (is (equal '((:settled "old/er/y.txt" 2)) seen) "~S" seen))))
+
+(test an-ignored-subfolder-gets-no-watch
+  (with-watched-folder (dir events :setup (lambda (d)
+                                            (%write d ".dropbox.cache/part" "p")
+                                            (%write d "kept/k.txt" "k")))
+    (when (%per-folder-p)
+      (is (equal '("kept/") (%subwatch-names *watcher*))))
+    (%write dir ".dropbox.cache/more" "m")
+    (%write dir "kept/l.txt" "l")
+    (let ((seen (%wait events (lambda (e) (%settled e "kept/l.txt")))))
+      (sleep (* 2 +settle+))
+      (setf seen (funcall events))
+      (is (equal '((:settled "kept/l.txt" 1)) seen) "~S" seen))))
+
+(test a-deleted-or-renamed-subfolder-has-its-watches-closed-and-the-new-name-is-watched
+  (with-watched-folder (dir events :setup (lambda (d)
+                                            (%write d "gone/inner/x.txt" "x")
+                                            (%write d "sub/a.txt" "a")))
+    (when (%per-folder-p)
+      (is (equal '("gone/" "gone/inner/" "sub/") (%subwatch-names *watcher*))))
+    (aion/fs:delete-tree (merge-pathnames "gone/" dir))
+    (uv:rename-path (%native dir "sub") (%native dir "moved"))
+    (sleep (* 3 +settle+))
+    (when (%per-folder-p)
+      (is (equal '("moved/") (%subwatch-names *watcher*))
+          "the deleted tree's watches and the old name's are closed"))
+    (%write dir "moved/new.txt" "new")
+    (let ((seen (%wait events (lambda (e) (%settled e "moved/new.txt")))))
+      (is (%settled seen "moved/new.txt") "a write under the new name is reported by it: ~S" seen)
+      (is (null (%settled seen "sub/new.txt")) "and not under the old name: ~S" seen))))
+
+(test stopping-the-watch-closes-every-subfolder-watch
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (%write dir "p/q/r.txt" "r")
+           (let ((watcher (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :settle +settle+)))
+             (is (= (if (%per-folder-p) 2 0)
+                    (hash-table-count (aion/folder-watch::folder-watcher-subwatches watcher))))
+             (fw:stop-folder-watch watcher)
+             (is (zerop (hash-table-count (aion/folder-watch::folder-watcher-subwatches watcher))))))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
