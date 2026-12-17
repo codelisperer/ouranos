@@ -165,7 +165,8 @@ client offers application protocols (#125). A client that offers none is not aff
 
 SERVER-NAME is a function of one argument that chooses the certificate for the host name a client
 asks for in its ClientHello (SNI, RFC 6066), for a server that serves several names with separate
-certificates (#125). It is called once per handshake in which the client sends a name, during
+certificates (#125). It is called once per handshake in which the client sends a name, also
+when a TLS 1.3 HelloRetryRequest makes the client send a second ClientHello, during
 ENGINE-HANDSHAKE and on its thread, with the name as a string exactly as the client sent it, so
 it must not block. It returns one of:
 - a CERTIFICATE-CHAIN and its PRIVATE-KEY, as two values, to present that chain for this

@@ -406,7 +406,7 @@ gets the page; given the other CA, it is refused."
                          ;; list, so the answer is "unknown" and curl refuses (exit 60, measured
                          ;; here). --ssl-no-revoke skips only that question; the chain is still
                          ;; verified against --cacert.
-                         (uiop:run-program (append (list curl "-sS" "--max-time" "10"
+                         (uiop:run-program (append (list curl "-sS" "--max-time" "10" "--noproxy" "*"
                                                          "--cacert" (uiop:native-namestring cafile))
                                                    (when (uiop:os-windows-p) (list "--ssl-no-revoke"))
                                                    (list (format nil "https://localhost:~D/" port)))
@@ -896,7 +896,7 @@ refused."
                (ca (%write-octets (merge-pathnames "cas.pem" (pki-dir pki)) (pki-ca-pem pki))))
           (with-https-server (server port set)
             (flet ((curl (name)
-                     (uiop:run-program (append (list curl "-sS" "--max-time" "10"
+                     (uiop:run-program (append (list curl "-sS" "--max-time" "10" "--noproxy" "*"
                                                      "--cacert" (uiop:native-namestring ca)
                                                      "--resolve" (format nil "~A:~D:127.0.0.1" name port))
                                                (when (uiop:os-windows-p) (list "--ssl-no-revoke"))

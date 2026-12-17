@@ -2434,7 +2434,8 @@ its tag.
     - `make-server-config` takes `:server-name`, a function of the name a client asks for in
       its ClientHello that returns a certificate chain and its key to present for that
       handshake, NIL for the config's own, or `:refuse` to end the handshake with the
-      unrecognized_name alert;
+      unrecognized_name alert. It is called once per handshake, also when a TLS 1.3
+      HelloRetryRequest makes the client send a second ClientHello;
     - `engine-alpn-protocol` returns the protocol a handshake agreed on;
     - `certificate-validity` reads a certificate's dates from its DER;
     - every config turns renegotiation off explicitly.

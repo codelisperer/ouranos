@@ -39,7 +39,12 @@
    (verified :initform nil :accessor %verified)
    ;; A condition the config's server-name function signalled, held until ENGINE-HANDSHAKE can
    ;; signal it outside mbedTLS's frames (#125).
-   (server-name-condition :initform nil :accessor %server-name-condition))
+   (server-name-condition :initform nil :accessor %server-name-condition)
+   ;; The name the server-name callback was first given in this handshake, and what it
+   ;; returned to mbedTLS, as (NAME . CODE). A TLS 1.3 HelloRetryRequest makes mbedTLS run the
+   ;; callback again for the second ClientHello; the cached answer is returned instead of
+   ;; calling the server-name function twice (#125).
+   (server-name-answer :initform nil :accessor %server-name-answer))
   (:documentation "One TLS connection, client or server by its config, over memory buffers."))
 
 (cffi:defcallback %bio-send :int ((context :pointer) (buf :pointer) (len :size))
@@ -102,13 +107,26 @@ on with the handshake, or a non-zero value to end it with the unrecognized_name 
   (let ((engine *running-engine*))
     (if (or (null engine) (null (%ssl engine)) (not (cffi:pointer-eq ssl (%ssl engine))))
         -1
-        ;; Nothing may unwind through mbedTLS's frames, which would leave the context
-        ;; half-updated. A condition is kept on the engine, and ENGINE-HANDSHAKE signals it
-        ;; once mbedTLS has returned.
-        (handler-case (%choose-certificate engine ssl (%sni-name name len))
-          (serious-condition (c)
-            (setf (%server-name-condition engine) c)
-            -1)))))
+        (let ((name (%sni-name name len))
+              (answer (%server-name-answer engine)))
+          (cond
+            ;; The second ClientHello after a HelloRetryRequest. The certificate chosen the
+            ;; first time is still in the handshake's list (mbedtls_ssl_set_hs_own_cert keeps
+            ;; it until the handshake ends), so the earlier code is all that is needed. RFC
+            ;; 8446 section 4.1.2 lets the second ClientHello change only a few named
+            ;; extensions, and server_name is not one of them, so a different name is refused.
+            (answer (if (string= name (car answer)) (cdr answer) -1))
+            (t
+             (let ((code
+                     ;; Nothing may unwind through mbedTLS's frames, which would leave the
+                     ;; context half-updated. A condition is kept on the engine, and
+                     ;; ENGINE-HANDSHAKE signals it once mbedTLS has returned.
+                     (handler-case (%choose-certificate engine ssl name)
+                       (serious-condition (c)
+                         (setf (%server-name-condition engine) c)
+                         -1))))
+               (setf (%server-name-answer engine) (cons name code))
+               code)))))))
 
 ;;; --- making and freeing ----------------------------------------------------------------
 

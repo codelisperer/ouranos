@@ -869,6 +869,27 @@ DER, and the function sees each name as the client sent it."
         (tls:free-config trusting)))
     (is (equal '("b.test" "a.test") (car calls)) "the function was given ~S" (car calls))))
 
+(test a-hello-retry-request-does-not-call-the-server-name-function-twice
+  "The server accepts only secp384r1 for key exchange, and the mbedTLS client's first key share is
+x25519, so the server answers the first ClientHello with a HelloRetryRequest and mbedTLS runs the
+SNI callback again for the second one. The function is still called once, and the client still
+gets a.test's certificate."
+  (%with-sni-config (config calls pairs #'%by-name)
+    ;; mbedtls_ssl_conf_groups keeps the pointer, so the list lives as long as the config.
+    (let ((groups (cffi:foreign-alloc :uint16 :initial-contents '(#x0018 0)))
+          (trusting (client-config)))
+      (unwind-protect
+           (progn
+             (cffi:foreign-funcall "mbedtls_ssl_conf_groups"
+                                   :pointer (aion/tls::%pointer config) :pointer groups :void)
+             (let ((received (%connect config trusting "a.test")))
+               (is (equalp (tls:certificate-chain-der (second (assoc "a.test" pairs :test #'string=)))
+                           received)
+                   "received ~A" received)))
+        (tls:free-config trusting)
+        (cffi:foreign-free groups)))
+    (is (equal '("a.test") (car calls)) "the function was given ~S" (car calls))))
+
 (defun %leaf-der-of-pem (pem)
   (let ((chain (tls:make-certificate-chain pem)))
     (unwind-protect (tls:certificate-chain-der chain) (tls:free-certificate-chain chain))))
