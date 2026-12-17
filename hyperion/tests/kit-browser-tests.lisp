@@ -542,6 +542,14 @@ var steps = [
           if (!first) { return; }
           first = false;
           log('rapid-disabled', button('contrast', 'high').matches(':disabled'));
+          // Disabling the fieldset makes Chrome move focus from the pressed button to the
+          // body, but when it does so is up to Chrome: on most runs focus had moved by this
+          // event, and on some macOS runs it had not (#1478). An animation frame cannot be
+          // waited for, because it does not always run while the request is outstanding. So
+          // the button is blurred here, which leaves focus on the body as Chrome does. The
+          // picker has already kept the button, at htmx:beforeRequest, so the check after the
+          // request still shows the picker putting focus back.
+          button('theme', 'dark').blur();
           log('rapid-focus-during', document.activeElement === button('theme', 'dark'));
           button('contrast', 'high').click(); button('look', 'flat').click(); });
         // Focused first, as a keyboard press would leave it, so the test can see where focus
@@ -676,8 +684,8 @@ review)."
                        "the page and the stored choice disagree: ~S" (saw "rapid-cookie"))
                    (is (equal "true" (saw "rapid-enabled")) "the buttons stayed disabled")
                    (is (equal "false" (saw "rapid-focus-during"))
-                       "disabling the buttons left focus on the pressed one, so the focus check
-below cannot see the restore: ~S" (saw "rapid-focus-during"))
+                       "focus was still on the pressed button after it was blurred, so the
+focus check below cannot see the restore: ~S" (saw "rapid-focus-during"))
                    (is (equal "true" (saw "rapid-focus"))
                        "focus did not return to the pressed button after the request")))
             (ignore-errors (hyperion/server:stop handler))
