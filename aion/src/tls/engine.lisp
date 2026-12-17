@@ -175,17 +175,29 @@ it presented none."
   "\"server\" for a client engine, whose peer is a server, and \"client\" for a server engine."
   (if (eq (config-endpoint (%config engine)) :client) "server" "client"))
 
+(defun %send-refusal-alert (engine)
+  "Queue a fatal bad_certificate alert in ENGINE's output. The verifier runs after mbedTLS has
+finished the handshake, so mbedTLS has sent the peer no alert of its own, and a peer that is not
+told waits for data that never comes (#1452). Its result is ignored: the refusal being reported
+matters more than whether the alert could be written."
+  (ignore-errors
+   (%ssl-send-alert-message (%ssl engine) +alert-level-fatal+ +alert-bad-certificate+)))
+
 (defun %run-verifier (engine)
   "Once per engine whose config has a verifier: give it the peer's chain, and on a client the
 hostname too, and mark the engine verified only when it accepts. A condition it signals goes to
-the caller."
+the caller. When it refuses, either way, a fatal alert for the peer is in the output."
   (let ((verify (config-verifier (%config engine))))
     (when (and verify (not (%verified engine)))
-      (let ((chain (engine-peer-certificate-chain-der engine)))
-        (unless (and chain
-                     (if (eq (config-endpoint (%config engine)) :client)
-                         (funcall verify chain (%hostname engine))
-                         (funcall verify chain)))
+      (let* ((chain (engine-peer-certificate-chain-der engine))
+             (accepted nil))
+        (unwind-protect
+             (setf accepted (and chain
+                                 (if (eq (config-endpoint (%config engine)) :client)
+                                     (funcall verify chain (%hostname engine))
+                                     (funcall verify chain))))
+          (unless accepted (%send-refusal-alert engine)))
+        (unless accepted
           (error 'tls-verify-error
                  :code 0 :operation "the caller's certificate verifier" :flags 0
                  :description (if chain

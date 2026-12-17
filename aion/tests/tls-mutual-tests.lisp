@@ -70,10 +70,20 @@ CERT-PEM is NIL."
 
 (defun refused-on-both-ends (client server)
   "Run the handshake between CLIENT and SERVER, expecting the server to refuse the client.
-Returns two values: the condition the server signalled (NIL if it signalled none), and what the
-client got when it then tried to read: a condition, or the octets it read."
-  (let ((server-error (handler-case (progn (handshake client server) nil)
-                        (tls:tls-error (e) e))))
+Returns two values: the condition the server's ENGINE-HANDSHAKE signalled (NIL if the handshake
+finished without one), and what the client got when it then tried to read: a condition, or the
+octets it read. Only the server's failures are caught here. A failure on the client's side
+before the server has refused goes to the test, which then fails, because it would mean the
+client gave up first and the server's refusal was never tested."
+  (let ((server-error
+          (loop repeat 50
+                do (let ((c (tls:engine-handshake client)))
+                     (move client server)
+                     (let ((s (handler-case (tls:engine-handshake server)
+                                (error (e) (return e)))))
+                       (move server client)
+                       (when (and (eq c :done) (eq s :done)) (return nil))))
+                finally (error "the handshake did not finish in 50 rounds"))))
     ;; The alert the server wrote when it refused is still in its output.
     (move server client)
     (values server-error
@@ -248,12 +258,15 @@ a certificate's serial, as CERTIFICATE-SERIAL returns them) as revoked."
 
 (test the-server-s-function-refusing-refuses-the-client
   (with-mutual-engines (c s (mutual-client-config) (mutual-server-config :verify-client (constantly nil)))
-    (let ((e (handler-case (progn (handshake c s) nil) (tls:tls-error (e) e))))
-      (is (typep e 'tls:tls-verify-error) "NIL from the function is a verify error, got ~S" e))
-    ;; Whatever the handshake's last step produced is set aside; what matters is that nothing
-    ;; is read or written after the refusal.
+    (multiple-value-bind (server-error client-result) (refused-on-both-ends c s)
+      (is (typep server-error 'tls:tls-verify-error) "NIL from the function is a verify error, got ~S"
+          server-error)
+      ;; The function runs after mbedTLS has finished the handshake, so the alert telling the
+      ;; client is aion/tls's own. Without it the client reads nothing and waits.
+      (is (typep client-result 'tls:tls-error)
+          "and the client is told, rather than reading nothing, got ~S" client-result))
+    ;; Nothing is read or written after the refusal.
     (tls:engine-take-output s)
-    (tls:engine-write c (octets "secret"))
     (move c s)
     (signals tls:tls-error (tls:engine-read s))
     (signals tls:tls-error (tls:engine-write s (octets "no")))
@@ -262,7 +275,9 @@ a certificate's serial, as CERTIFICATE-SERIAL returns them) as revoked."
                         (mutual-server-config :verify-client (lambda (chain)
                                                                (declare (ignore chain))
                                                                (error 'not-this-client))))
-    (signals not-this-client (handshake c s))))
+    (multiple-value-bind (server-error client-result) (refused-on-both-ends c s)
+      (is (typep server-error 'not-this-client) "the function's own condition, got ~S" server-error)
+      (is (typep client-result 'tls:tls-error) "and the client is told, got ~S" client-result))))
 
 (test a-server-without-client-ca-asks-for-no-certificate
   (with-mutual-engines (c s (mutual-client-config) (server-config))
@@ -282,7 +297,10 @@ a certificate's serial, as CERTIFICATE-SERIAL returns them) as revoked."
     (signals error (tls:make-client-config trusted :own-chain client-chain))
     (signals error (tls:make-client-config trusted :own-key (getf (client-pki) :key)))
     (signals error (tls:make-client-config trusted :own-chain client-chain :own-key key))
-    (signals error (tls:make-verifying-client-config (constantly t) :own-chain client-chain :own-key key))
+    ;; A verifying client cannot present a certificate at all, even a matching one: its verifier
+    ;; runs only after the certificate would have been sent.
+    (signals error (tls:make-verifying-client-config (constantly t) :own-chain client-chain
+                                                     :own-key (getf (client-pki) :key)))
     ;; Controls: the same arguments, complete and matching, are accepted.
     (is (typep (tls:make-client-config trusted :own-chain client-chain :own-key (getf (client-pki) :key))
                'tls:config))

@@ -338,6 +338,11 @@ the default, writes no such extension, which allows every usage.
 For tests and for an operator's own CA. It writes only what those need: version 3, SHA-256,
 basic constraints, key usage, subject alternative names and extended key usage."
   (ensure-loaded)
+  ;; Checked before the writer is allocated: an error between %X509WRITE-NEW and the
+  ;; UNWIND-PROTECT below would leak the writer, which the Lisp GC cannot free.
+  (dolist (usage extended-key-usage)
+    (unless (member usage '(:server-auth :client-auth))
+      (error "aion/tls: an extended key usage must be :SERVER-AUTH or :CLIENT-AUTH, not ~S" usage)))
   (let ((ctx (%x509write-new))
         (issuer (or issuer subject))
         (issuer-key (or issuer-key subject-key))
@@ -346,9 +351,6 @@ basic constraints, key usage, subject alternative names and extended key usage."
         ;; to be unpredictable.
         (serial (copy-seq (or serial (aion/random:random-octets 16))))
         (op "issue-certificate"))
-    (dolist (usage extended-key-usage)
-      (unless (member usage '(:server-auth :client-auth))
-        (error "aion/tls: an extended key usage must be :SERVER-AUTH or :CLIENT-AUTH, not ~S" usage)))
     (when (cffi:null-pointer-p ctx) (error "aion/tls: out of memory allocating a certificate writer"))
     (unwind-protect
          (progn

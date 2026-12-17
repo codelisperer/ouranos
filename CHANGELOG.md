@@ -2361,20 +2361,25 @@ its tag.
     and `:verify-client`, a function of the client's chain (a list of DER octet vectors, the leaf
     first) that runs after the CA and CRL checks and accepts by returning true. Both are refused
     without `:client-ca`.
-  - `make-client-config` and `make-verifying-client-config` take `:own-chain` and `:own-key`, the
-    certificate and key the client presents. They must be given together, and a key that is not
-    the certificate's is refused.
+  - `make-client-config` takes `:own-chain` and `:own-key`, the certificate and key the client
+    presents. They must be given together, and a key that is not the certificate's is refused.
+    `make-verifying-client-config` cannot present a client certificate: its verifier runs after
+    the handshake, when the certificate would already have gone to a server the verifier might
+    then refuse.
   - New functions: `certificate-subject` (the subject name as a string, such as
     `"CN=client one, O=aion tests"`) and `certificate-serial` (the serial's octets), both on one
     DER certificate such as an element of `engine-peer-certificate-chain-der`; and
     `certificate-allows-usage-p`, which reads a certificate's extended key usage.
   - `issue-certificate` takes `:extended-key-usage`, a list of `:server-auth` and `:client-auth`.
     Without it no extended key usage extension is written, as before.
-  - Two changes to existing behaviour. A CA certificate from `issue-certificate :ca t` now also
+  - Three changes to existing behaviour. A CA certificate from `issue-certificate :ca t` now also
     has the cRLSign key usage, because mbedTLS refuses a CRL signed by a CA without it. And
     `engine-handshake` now signals `tls-verify-error`, a subtype of `tls-error`, rather than plain
     `tls-error` when a server got no client certificate or a certificate's extended key usage does
-    not allow its use; a handler for `tls-error` still catches both.
+    not allow its use; a handler for `tls-error` still catches both. And when the function of a
+    `make-verifying-client-config` or the server's `:verify-client` refuses a chain, the engine's
+    output now holds a fatal bad_certificate alert, so the peer's next read fails instead of
+    waiting for data.
   - The mbedTLS library must be rebuilt (`sbcl --script scripts/build-mbedtls.lisp --force`),
     because the C in `aion/src/tls/c/ouranos_tls.c` gained functions and `aion/tls:+shim-version+`
     is now 4. The loader refuses a library built from the old file.

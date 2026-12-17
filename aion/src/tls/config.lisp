@@ -178,7 +178,7 @@ is not the certificate's is refused here."
     (%client-own-certificate config own-chain own-key)
     config))
 
-(defun make-verifying-client-config (verify &key own-chain own-key)
+(defun make-verifying-client-config (verify)
   "A client config whose decision about the server's certificate is made by VERIFY, a function
 the caller supplies, instead of by CA certificates given here. For a platform whose own trust
 store and policy should decide, such as Windows through crypt32 (#536).
@@ -196,14 +196,15 @@ mbedTLS checks nothing about the chain itself here: it is set to verify optional
 certificates, so the handshake completes and VERIFY sees the chain whatever mbedTLS would have
 said. The name the server is asked for (SNI) is still the engine's HOSTNAME.
 
-OWN-CHAIN and OWN-KEY are as for MAKE-CLIENT-CONFIG."
+This config cannot present a client certificate. VERIFY runs after mbedTLS has finished the
+handshake, and by then a client certificate would already have been sent, so a server that
+VERIFY refuses would still have learnt the client's identity. MAKE-CLIENT-CONFIG can present
+one, because mbedTLS checks the server against its CA certificates before sending it (#1452)."
   (unless (functionp verify)
     (error "aion/tls: a verifying client config needs a function that decides about the server's certificate, not ~S" verify))
-  (%check-client-pair own-chain own-key)
-  (let ((config (%make-config :client (list own-chain own-key))))
+  (let ((config (%make-config :client '())))
     (setf (slot-value config 'verifier) verify)
     (%ssl-conf-authmode (%pointer config) +verify-optional+)
-    (%client-own-certificate config own-chain own-key)
     config))
 
 (defun free-config (config)

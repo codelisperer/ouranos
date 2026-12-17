@@ -105,6 +105,10 @@
 (cffi:defcfun ("mbedtls_ssl_check_pending" %ssl-check-pending) :int (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_write" %ssl-write) :int (ssl :pointer) (buf :pointer) (len :size))
 (cffi:defcfun ("mbedtls_ssl_close_notify" %ssl-close-notify) :int (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_send_alert_message" %ssl-send-alert-message) :int
+  (ssl :pointer) (level :unsigned-char) (message :unsigned-char))
+(defconstant +alert-level-fatal+ 2)
+(defconstant +alert-bad-certificate+ 42)
 (cffi:defcfun ("mbedtls_ssl_get_verify_result" %ssl-get-verify-result) :uint32 (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_peer_cert" %ssl-get-peer-cert) :pointer (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_ciphersuite" %ssl-get-ciphersuite) :string (ssl :pointer))
