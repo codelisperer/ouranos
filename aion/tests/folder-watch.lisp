@@ -787,6 +787,13 @@ made to fail with EACCES during one rescan."
                                    (not (uv:handle-info-closing h))))
                  (uv:loop-handles loop)))
 
+(defun %timers (loop)
+  "All of LOOP's timer handles, active or not. A test that checks cleanup asserts each one is
+closing before it closes the loop, since UV:CLOSE-LOOP would close a leaked one itself, and a
+timer that was made but never started is not active, so %LIVE cannot see it leak (Copilot's
+review of #1512)."
+  (remove :timer (uv:loop-handles loop) :key #'uv:handle-info-kind :test-not #'eq))
+
 (test polling-makes-no-filesystem-watch-and-stop-closes-its-timer
   "With :MODE :POLL nothing on the loop is a filesystem watch, so the polling tests below cannot
 pass through one. The poll timer is running, and STOP-FOLDER-WATCH closes it."
@@ -803,7 +810,9 @@ pass through one. The poll timer is running, and STOP-FOLDER-WATCH closes it."
              (is (zerop (hash-table-count (fw::folder-watcher-subwatches watcher))))
              (is (= 1 (length (%live :timer loop))) "the poll timer runs: ~S" (uv:loop-handles loop))
              (fw:stop-folder-watch watcher)
-             (is (null (%live :timer loop)) "and is closed by stop: ~S" (uv:loop-handles loop))))
+             (let ((timers (%timers loop)))
+               (is (= 2 (length timers)) "the poll timer and the settle timer: ~S" timers)
+               (is (every #'uv:handle-info-closing timers) "stop closes both: ~S" timers))))
       (uv:close-loop loop)
       (ignore-errors (aion/fs:delete-tree dir)))))
 
@@ -866,6 +875,34 @@ periods; free.txt, outside it, is written meanwhile and settles."
         (setf fw::*%list-directory* list-original
               fw::*%file-info* stat-original)))))
 
+(test polling-reports-a-changed-file-in-a-folder-that-cannot-be-listed
+  "While held/ cannot be listed, its files can still be statted, as when a share refuses to list
+a folder for a while. A poll does not see held/x.txt, so it stats it, and a change to it is
+reported while the listing still fails. Putting it in the pending table as missing instead would
+restart its quiet period at every poll, and it would not be reported until the listing works
+again (Copilot's review of #1512)."
+  (let ((list-original fw::*%list-directory*)
+        (until nil))
+    (unwind-protect
+         (progn
+           (setf fw::*%list-directory*
+                 (lambda (path)
+                   (if (and until (< (get-internal-real-time) until)
+                            (member "held" (%path-parts path) :test #'string=))
+                       (error 'uv:permission-denied :code -13 :name "EACCES"
+                                                    :message "not listable now"
+                                                    :operation :list-directory :path path)
+                       (funcall list-original path))))
+           (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                            :setup (lambda (d) (%write d "held/x.txt" "x")))
+             (setf until (+ (get-internal-real-time) (* 4 internal-time-units-per-second)))
+             (sleep (* 2 +poll-interval+))
+             (%write dir "held/x.txt" "xxx")
+             (let ((seen (%wait events (lambda (e) (%settled e "held/x.txt")) :timeout 3)))
+               (is (< (get-internal-real-time) until) "reported while held/ cannot be listed")
+               (is (equal '((:settled "held/x.txt" 3)) seen) "~S" seen))))
+      (setf fw::*%list-directory* list-original))))
+
 (test polling-a-folder-that-does-not-exist-signals-and-leaves-nothing
   (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
         (loop (uv:make-loop)))
@@ -874,7 +911,9 @@ periods; free.txt, outside it, is written meanwhile and settles."
            (signals uv:file-not-found
              (fw:watch-folder loop (merge-pathnames "absent/" dir) (lambda (e) (declare (ignore e)))
                               :mode :poll :interval +poll-interval+))
-           (is (null (%live :timer loop)) "no timer left: ~S" (uv:loop-handles loop)))
+           (let ((timers (%timers loop)))
+             (is (= 1 (length timers)) "the settle timer was made before the error: ~S" timers)
+             (is (every #'uv:handle-info-closing timers) "and is closing: ~S" timers)))
       (uv:close-loop loop)
       (ignore-errors (aion/fs:delete-tree dir)))))
 

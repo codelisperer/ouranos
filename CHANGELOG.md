@@ -3399,8 +3399,9 @@ its tag.
   default, so a change is reported between `:settle` and `:interval` plus `:settle` seconds after
   it is made. Use it for a folder on a network share, a FUSE mount or another path whose watch
   registers and then reports nothing. Each poll lists every folder and stats every file that is
-  not ignored. A file a poll cannot see because its folder refused the listing for a moment is
-  not reported removed unless a stat of it also says it does not exist. Polling is never chosen
+  not ignored. A file a poll cannot see because its folder refused the listing is statted
+  instead: it is reported removed only if the stat says it does not exist, and a change to it is
+  still reported. Polling is never chosen
   automatically; the header of `aion/src/folder-watch.lisp` says why. A folder that does not
   exist signals `aion/uv:file-not-found` in both modes.
 

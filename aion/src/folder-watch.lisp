@@ -68,10 +68,10 @@
 ;;;; folder every INTERVAL seconds, as a raw event with no filename does, and the files found
 ;;;; settle and are reported exactly as above. Each poll lists every folder and stats every file
 ;;;; that is not ignored, so its cost grows with the size of the tree; INTERVAL sets the trade
-;;;; between that cost and how soon a change is seen. A file in a folder that cannot be listed
-;;;; during a poll, as on a share that refuses a request for a moment, is reported removed only
-;;;; if a stat of the file then says it does not exist; a stat that fails in another way keeps
-;;;; it pending, as above.
+;;;; between that cost and how soon a change is seen. A reported file in a folder that cannot be
+;;;; listed during a poll, as on a share that refuses a request for a moment, is statted instead:
+;;;; it is reported removed only if the stat says it does not exist, a change to it is reported as
+;;;; usual, and a stat that fails in another way keeps it pending, as above.
 ;;;;
 ;;;; Polling is used only when the caller asks for it. On network shares, some FUSE mounts and
 ;;;; virtualised paths, a watch registers and then never reports anything, without an error. On
@@ -408,9 +408,12 @@ error from the caller's function cannot leave the table half changed."
 (defun %rescan (fw)
   "A raw event with no filename, or a poll: something under the folder may have changed. Every
 file whose state differs from what was last reported, and every reported file now missing, goes
-in the pending table, without restarting the quiet period of one already there unchanged. A file
-in a folder that could not be listed is not seen, so it goes in the table as missing; %TICK stats
-it before reporting it removed, and finds it there, or cannot read it and keeps it pending."
+in the pending table, without restarting the quiet period of one already there unchanged. A
+reported file the scan did not see, because it is gone or because its folder could not be listed,
+is statted, and goes in the table with what the stat found: :MISSING, its size and time, or
+:UNKNOWN when it cannot be read. Putting it in as :MISSING without the stat would restart its
+quiet period at every poll while its folder cannot be listed, since %TICK then finds it there, so
+a changed file in that folder would never be reported (Copilot's review of #1512)."
   (let ((seen (%table))
         (reported (folder-watcher-reported fw))
         (stale '()))
@@ -427,7 +430,7 @@ it before reporting it removed, and finds it there, or cannot read it and keeps 
                 (setf (gethash name seen) t)
                 (%consider fw name (%state fw name))))
     (maphash (lambda (name state) (declare (ignore state))
-               (unless (gethash name seen) (%consider fw name :missing)))
+               (unless (gethash name seen) (%consider fw name (%state fw name))))
              reported)))
 
 (defun %on-raw-event (fw events filename &optional (prefix ""))
