@@ -588,10 +588,11 @@ host and the setting. Its `offline-host-refused-reason` says why:
 - `:proxy`: the host is listed but is not loopback, and `HTTPS_PROXY` or `HTTP_PROXY` is set and
   would carry the request. The request would reach the proxy, which is not on the list. Unset the
   proxy for this process.
-- `:unparseable`: the URL has no host that can be checked.
+- `:unparseable`: the URL has no host that can be checked, or a provider that sends over HTTP was
+  made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
-environment or with `make-instance`. So a missing or mistyped base URL fails at startup, not on
+environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
 the first request. It runs again for each request, which catches a provider made before
 `PRAXEON_OFFLINE` was turned on. While offline, a request to an allowed host follows no redirect,
 so it reaches only the host that was checked. The refusal is not a `provider-request-failed`, so

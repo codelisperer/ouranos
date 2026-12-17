@@ -171,8 +171,14 @@ have been seen. The control is skipped where localhost. does not resolve."
       (aion/test-http:with-server (s (%redirecting-server location-for))
         (with-model-env (("PRAXEON_OFFLINE" "1"))
           (loop for (name . call) in (subseq (%stay-local-calls (aion/test-http:server-url s "/v1")) 0 3)
-                do (let ((outcome (%outcome call)))
-                     (is (eq :signalled (first outcome)) "~A: the call fails: ~S" name outcome)))
+                do (let* ((before (length (aion/test-http:server-requests s)))
+                          (outcome (%outcome call)))
+                     (is (eq :signalled (first outcome)) "~A: the call fails: ~S" name outcome)
+                     ;; The provider reached its own server and received the 307, so the failure
+                     ;; is the 307 and not an error before any request (#1500's review).
+                     (is (= 1 (- (length (aion/test-http:server-requests s)) before))
+                         "~A: the provider's server received ~D requests" name
+                         (- (length (aion/test-http:server-requests s)) before))))
           (is (= 0 (length (aion/test-http:server-requests target)))
               "the target received ~D requests" (length (aion/test-http:server-requests target))))
         (if (null (ignore-errors (usocket:get-hosts-by-name "localhost.")))
@@ -184,6 +190,74 @@ have been seen. The control is skipped where localhost. does not resolve."
               (is (= 200 (aion/http-client:response-status response))
                   "control: a plain request follows the 307 to the target")
               (is (= 1 (length (aion/test-http:server-requests target))))))))))
+
+;;; The check a pull request's review asked for (#1500): a provider at a listed host that is not
+;;; loopback, sending to a real server, and that server answering with a redirect.
+(test offline-a-provider-at-a-listed-host-follows-no-redirect
+  "While PRAXEON_OFFLINE is on, a provider at a listed host that is not loopback by its spelling
+receives a redirect and does not follow it. The host is localhost. (with the trailing dot), listed
+in PRAXEON_OFFLINE_HOSTS, so the requests reach a local server through a name the check treats as
+a remote one. The server answers each /v1/ request with a 307 to another path on itself, which
+answers 200. The redirect stays on the same origin because aion/http-client never follows a
+request that has a body to another origin (#1139), whatever PRAXEON_OFFLINE says, so a same-origin
+redirect is the one offline mode changes.
+
+Offline, each of an embedding, a completion and a streamed completion reaches the server once and
+fails on the 307. Control: with PRAXEON_OFFLINE off, the embedding and the completion each reach
+the server twice, the second time at the redirected path. A streamed completion follows no
+redirect in either mode, so it is not in the control. Skipped where localhost. does not resolve."
+  (if (null (ignore-errors (usocket:get-hosts-by-name "localhost.")))
+      (skip "localhost. does not resolve here, so a provider cannot reach a local server by that name")
+      (let ((port nil))
+        (aion/test-http:with-server (s (%redirecting-server
+                                        (lambda (path) (format nil "http://localhost.:~D/moved~A" port path))))
+          (setf port (aion/test-http:server-port s))
+          (let ((base (format nil "http://localhost.:~D/v1" port))
+                (received (lambda () (length (aion/test-http:server-requests s)))))
+            (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" "localhost."))
+              (loop for (name . call) in (subseq (%stay-local-calls base) 0 3)
+                    do (let* ((before (funcall received))
+                              (outcome (%outcome call)))
+                         (is (eq :signalled (first outcome)) "~A: the call fails on the 307: ~S" name outcome)
+                         (is (not (typep (second outcome) 'cnd:offline-host-refused))
+                             "~A: localhost. is listed, so the host is not refused: ~S" name outcome)
+                         (is (= 1 (- (funcall received) before))
+                             "offline, ~A: the server received ~D requests" name (- (funcall received) before)))))
+            (with-model-env ()
+              (loop for (name . call) in (subseq (%stay-local-calls base) 0 2)
+                    do (let ((before (funcall received)))
+                         (%outcome call)
+                         (is (= 2 (- (funcall received) before))
+                             "control, ~A: with offline off the server received ~D requests, the 307 and the path it named"
+                             name (- (funcall received) before))))))))))
+
+(test offline-a-provider-that-sends-over-http-with-no-url-is-refused-when-made
+  "A provider that sends over HTTP and is made with no URL is refused while PRAXEON_OFFLINE is on,
+as :UNPARSEABLE, instead of being taken for a provider with no endpoint (#1500's review). The
+condition's report says what is wrong. A provider that does not send over HTTP answers NIL as
+LLM:PROVIDER-URL's second value and is not checked. Control: with PRAXEON_OFFLINE off the same
+providers are made."
+  (let ((makers (list (cons "openai-compatible"
+                            (lambda () (make-instance 'llm:openai-compatible :model "m" :base-url nil)))
+                      (cons "openai-images"
+                            (lambda () (make-instance 'praxeon/image::openai-images :api-key "k"
+                                                                                   :base-url nil)))
+                      (cons "google-images"
+                            (lambda () (make-instance 'praxeon/image::google-images :api-key "k"
+                                                                                   :base-url nil))))))
+    (with-model-env (("PRAXEON_OFFLINE" "1"))
+      (loop for (name . make) in makers
+            do (is (equal '(:unparseable nil) (%offline-refusal make)) "~A with no URL" name))
+      (let ((report (handler-case (progn (llm:check-offline-url nil) "")
+                      (cnd:offline-host-refused (c) (princ-to-string c)))))
+        (is (search "PRAXEON_OFFLINE_HOSTS" report) "the :UNPARSEABLE report says what is wrong: ~S"
+            report)))
+    (is (equal '(nil nil) (multiple-value-list (llm:provider-url (make-instance 'standard-object))))
+        "an object that does not send over HTTP answers NIL and NIL")
+    (with-model-env ()
+      (loop for (name . make) in makers
+            do (is (eq :returned (first (%offline-refusal make))) "control: ~A is made offline-off"
+                   name)))))
 
 (test offline-a-fallback-chain-does-not-pass-on-a-refused-provider
   "An app falls back to its next provider on PROVIDER-REQUEST-FAILED. The first provider was made

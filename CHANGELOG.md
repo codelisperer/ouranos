@@ -19,7 +19,10 @@ its tag.
   condition `praxeon/conditions:offline-host-refused`, when the provider is made and again for
   each request.
   - The check covers every chat, embedding, rerank and image provider, whether made from the
-    environment or with `make-instance`. An offline deployment whose providers use in-cluster
+    environment or with `make-instance`, and the Tika parser (`praxeon/tika:make-tika-parser`)
+    and the llama-server tokenizer (`praxeon/retrieval:make-llama-server-tokenizer`). A provider
+    that sends over HTTP and is made with no URL, such as `:base-url nil`, is refused with reason
+    `:unparseable`. An offline deployment whose providers use in-cluster
     service names lists them in `PRAXEON_OFFLINE_HOSTS`, comma-separated. Entries are compared
     with the host exactly, ignoring case.
   - While offline, a listed host that is not loopback is refused, with reason `:proxy`, when
@@ -28,7 +31,8 @@ its tag.
   - The refusal is not a `provider-request-failed`, so a fallback to another provider does not
     happen.
   - New exports: `praxeon/llm:check-offline-url`, `praxeon/llm:offline-hosts`,
-    `praxeon/llm:provider-url`, and the readers `offline-host-refused-host`,
+    `praxeon/llm:provider-url`, which returns the URL and whether the provider sends over HTTP
+    at all, and the readers `offline-host-refused-host`,
     `offline-host-refused-url` and `offline-host-refused-reason`.
   - Nothing changes while `PRAXEON_OFFLINE` is off.
 

@@ -284,13 +284,14 @@ setting is required only because offline mode is on."))
           (format s "PRAXEON_OFFLINE is on, and a proxy is configured (HTTPS_PROXY or HTTP_PROXY), so a request to ~A would go to the proxy, which is not on the list of allowed hosts. Unset the proxy for this process, or use a loopback address for this service."
                   host))
          (:unparseable
-          "PRAXEON_OFFLINE is on, and a provider's URL does not parse as an http or https URL with a host, so it cannot be checked against PRAXEON_OFFLINE_HOSTS and no request is sent to it.")))))
+          (format s "PRAXEON_OFFLINE is on, and a provider that sends over HTTP has no URL, or one that does not parse as an http or https URL with a host, so it cannot be checked against PRAXEON_OFFLINE_HOSTS and no request is sent to it. Give the provider its base URL."))))))
   (:documentation "Signalled while PRAXEON_OFFLINE is on, when a provider is made or a request is
 about to be sent, and the URL's host is not allowed (#1459). The allowed hosts are loopback ones,
 which are always allowed, and the names in PRAXEON_OFFLINE_HOSTS. HOST is the URL's host, or NIL
 when the URL does not parse. URL is the URL, kept for a handler and not printed, because a URL
 can carry a credential. REASON is :NOT-ALLOWED, :PROXY when the host is allowed but not loopback
-and a proxy is configured, so the request would reach the proxy, or :UNPARSEABLE.
+and a proxy is configured, so the request would reach the proxy, or :UNPARSEABLE when a provider
+that sends over HTTP has no URL or one that does not parse.
 
 It is not a PROVIDER-REQUEST-FAILED, so code that falls back to another provider on a failed
 request does not fall back on it: the refusal means the configuration was wrong."))

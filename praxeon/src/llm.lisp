@@ -307,10 +307,13 @@ machine treats NIL as not on this machine.")
   (:method ((provider t)) nil))
 
 (defgeneric provider-url (provider)
-  (:documentation "The base URL PROVIDER's requests are built from, as text, or NIL when it sends
-none, such as a provider that runs in this process. Used to check the URL while PRAXEON_OFFLINE is
-on (#1459), before it is parsed, so a URL that does not parse is refused rather than skipped.")
-  (:method ((provider t)) nil))
+  (:documentation "Two values: the base URL PROVIDER's requests are built from, as text or NIL, and
+whether PROVIDER sends over HTTP at all. A provider that runs in this process answers NIL and NIL.
+A provider that sends over HTTP answers T as the second value even when its URL is NIL, so a
+missing URL is refused while PRAXEON_OFFLINE is on instead of being taken for a provider with no
+endpoint (#1459, #1500's review). Used to check the URL before it is parsed, so a URL that does
+not parse is refused rather than skipped.")
+  (:method ((provider t)) (values nil nil)))
 
 (defun endpoint-loopback-p (endpoint)
   "True when ENDPOINT's host is this machine by its spelling: localhost, an address in
@@ -988,7 +991,7 @@ there is no subscription-billed path here.)
 EXTRA-BODY is fields added to every request body, a string of JSON or a hash-table, read from
 PRAXEON_ANTHROPIC_EXTRA_BODY when not passed (#1172). See *EXTRA-BODY*."))
 
-(defmethod provider-url ((p anthropic)) (anthropic-endpoint p))
+(defmethod provider-url ((p anthropic)) (values (anthropic-endpoint p) t))
 
 (defmethod provider-endpoint ((p anthropic))
   (parse-endpoint (anthropic-endpoint p)))
@@ -1858,7 +1861,7 @@ LABEL; a STAY-LOCAL refusal is signalled as itself (#1293)."
 (defun %oai-chat-url (p)
   (concatenate 'string (oai-base-url p) "/chat/completions"))
 
-(defmethod provider-url ((p openai-connection)) (oai-base-url p))
+(defmethod provider-url ((p openai-connection)) (values (oai-base-url p) t))
 
 (defmethod provider-endpoint ((p openai-connection))
   (parse-endpoint (oai-base-url p)))
@@ -2678,11 +2681,12 @@ no name is resolved."
 
 (defun %check-offline-provider (p)
   "CHECK-OFFLINE-URL for where provider P sends, when PRAXEON_OFFLINE is on (#1459). A provider
-whose endpoint is not known, such as one that runs in this process, is not checked. A URL that
-does not parse is refused by CHECK-OFFLINE-URL."
+that does not send over HTTP, such as one that runs in this process, is not checked (PROVIDER-URL's
+second value). One that does is checked even when its URL is NIL, so CHECK-OFFLINE-URL refuses a
+missing URL as :UNPARSEABLE, as it refuses one that does not parse."
   (when (offline-p)
-    (let ((url (provider-url p)))
-      (when url (check-offline-url url))))
+    (multiple-value-bind (url http) (provider-url p)
+      (when http (check-offline-url url))))
   p)
 
 ;;; Each kind of provider is checked when it is made, after every INITIALIZE-INSTANCE method has

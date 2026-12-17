@@ -87,7 +87,7 @@ AION/HTTP-CLIENT:STAY-LOCAL-REFUSED, signalled as itself and not as a provider f
 neither is set. PRAXEON_IMAGE_API_KEY is the OpenAI provider's and is not read here."
   (or (%getenv "PRAXEON_GOOGLE_API_KEY") (%getenv "GEMINI_API_KEY")))
 
-(defmethod llm:provider-url ((p google-images)) (google-images-base-url p))
+(defmethod llm:provider-url ((p google-images)) (values (google-images-base-url p) t))
 
 (defun make-google-images (&key (api-key nil api-key-p) model base-url read-timeout stay-local)
   "A GOOGLE-IMAGES provider. An API-KEY that is given is used, NIL included; the environment is

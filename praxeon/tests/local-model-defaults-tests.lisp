@@ -25,7 +25,10 @@
 (defun %call-with-model-env (bindings thunk)
   "Call THUNK with every PRAXEON_ variable unset except BINDINGS, a list of (NAME VALUE), and
 restore the environment after. Every variable is cleared, not a list of the ones these tests
-read, so a developer's own configuration cannot change a result (#1476's review)."
+read, so a developer's own configuration cannot change a result (#1476's review). For the same
+reason THUNK runs with no proxy: dexador reads HTTPS_PROXY and HTTP_PROXY when it loads, and while
+PRAXEON_OFFLINE is on a proxy makes a listed host that is not loopback refused (#1459). A test
+about the proxy binds DEXADOR.UTIL:*DEFAULT-PROXY* itself, inside this."
   (if (not (%emb-env-writable-p))
       (skip "this build cannot write the C environment uiop:getenv reads")
       (let ((saved (mapcar (lambda (name) (cons name (uiop:getenv name))) (%praxeon-variables)))
@@ -35,7 +38,8 @@ read, so a developer's own configuration cannot change a result (#1476's review)
              (progn
                (dolist (entry saved) (funcall unset (car entry)))
                (loop for (name value) in bindings do (funcall set name value 1))
-               (funcall thunk))
+               (let ((dexador.util:*default-proxy* nil))
+                 (funcall thunk)))
           (dolist (name (%praxeon-variables)) (funcall unset name))
           (dolist (entry saved) (funcall set (car entry) (cdr entry) 1))))))
 

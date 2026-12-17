@@ -28,6 +28,11 @@
   (:documentation "The Tika server at BASE-URL. STAY-LOCAL is passed to each request, as with
 an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
 
+;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is: a host that is not
+;; allowed is refused here instead of at the first document.
+(defmethod initialize-instance :after ((parser tika-parser) &key)
+  (llm:check-offline-url (tika-base-url parser)))
+
 (defun make-tika-parser (base-url &key stay-local)
   "A TIKA-PARSER for the server at BASE-URL, for example \"http://127.0.0.1:9998\"."
   (check-type base-url string)
@@ -52,7 +57,10 @@ place."))
                                      :read-timeout llm:*read-timeout*
                                      (llm:local-request-arguments url stay-local))
           (list (http:ensure-2xx url) (llm:stay-local-redirect-interceptor url stay-local))))
+      ;; Both are signalled as themselves, not as a failed request: the second is the offline
+      ;; refusal (#1459), and wrapping it would put the URL it leaves out into the message.
       (http:stay-local-refused (e) (error e))
+      (praxeon/conditions:offline-host-refused (e) (error e))
       (error (e)
         (error (llm:request-failure (format nil "Tika request to ~A failed" url) e))))))
 

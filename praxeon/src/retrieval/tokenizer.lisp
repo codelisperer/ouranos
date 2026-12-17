@@ -25,6 +25,10 @@ report gives the offset where they part, never the text."))
 the reply, so the app says which model it started the server with. STAY-LOCAL is passed to the
 request, as with an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
 
+;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is.
+(defmethod initialize-instance :after ((tokenizer llama-server-tokenizer) &key)
+  (llm:check-offline-url (tokenizer-base-url tokenizer)))
+
 (defun make-llama-server-tokenizer (base-url id &key stay-local)
   "A LLAMA-SERVER-TOKENIZER for the server at BASE-URL, for example \"http://127.0.0.1:8080\",
 whose model is named ID."
@@ -56,7 +60,10 @@ body as a string. The transport, as a generic function so a test can answer in i
                                      :read-timeout llm:*read-timeout*
                                      (llm:local-request-arguments url stay-local))
           (list (http:ensure-2xx url) (llm:stay-local-redirect-interceptor url stay-local))))
+      ;; Both are signalled as themselves, not as a failed request: the second is the offline
+      ;; refusal (#1459), and wrapping it would put the URL it leaves out into the message.
       (http:stay-local-refused (e) (error e))
+      (praxeon/conditions:offline-host-refused (e) (error e))
       (error (e)
         (error (llm:request-failure (format nil "tokenize request to ~A failed" url) e))))))
 
