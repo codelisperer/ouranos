@@ -110,19 +110,30 @@ parsed: before Tika 4, and from 4. An exception in an embedded document is not o
     "blockquote" "figure" "figcaption" "address" "body" "html")
   "Elements that end the paragraph before them and start a new one.")
 
+(defparameter +cell-break+ (code-char 31)
+  "The character XHTML-TEXT writes at each edge of a table cell, td or th, and %SQUEEZE turns
+into \" | \" between two cells' text.")
+
 (defun %squeeze (text)
   "TEXT with each run of spaces, tabs, carriage returns and newlines made one space, trimmed;
-a line break from <br> is kept as a newline."
+a line break from <br> is kept as a newline.
+
+A +CELL-BREAK+ between two pieces of text on one line becomes \" | \", so the cells of a table
+row stay apart: <td>Basic</td><td>10</td> is \"Basic | 10\", not \"Basic10\", which a keyword
+search for Basic would not match (#1457's review). One at the start or end of a line is dropped."
   (let ((out (with-output-to-string (o)
-               (loop with space = nil
+               (loop with space = nil and cell = nil and column = 0
                      for c across text
                      do (cond ((member c '(#\Space #\Tab #\Return #\Newline #\No-break_space))
                                (setf space t))
+                              ((char= c +cell-break+) (setf cell t))
                               ((char= c #\Page)          ; <br>, kept as a line break
-                               (setf space nil)
+                               (setf space nil cell nil column 0)
                                (write-char #\Newline o))
-                              (t (when space (write-char #\Space o))
-                                 (setf space nil)
+                              (t (cond ((and cell (plusp column)) (write-string " | " o))
+                                       ((and space (plusp column)) (write-char #\Space o)))
+                                 (setf space nil cell nil)
+                                 (incf column)
                                  (write-char c o)))))))
     (string-trim '(#\Space #\Newline)
                  (format nil "~{~A~^~%~}"
@@ -185,6 +196,10 @@ A line of ordinary text that would be read as a heading or a fence, such as one 
                                       (fence (%fence-for code)))
                                  (when (plusp (length code))
                                    (push (format nil "~A~%~A~%~A" fence code fence) blocks))))
+                              ((member tag '("td" "th") :test #'string=)
+                               (write-char +cell-break+ buffer)
+                               (loop for child across (plump:children node) do (walk child))
+                               (write-char +cell-break+ buffer))
                               ((member tag +blocks+ :test #'string=)
                                (flush)
                                (loop for child across (plump:children node) do (walk child))

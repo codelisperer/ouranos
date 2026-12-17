@@ -21,6 +21,15 @@ continues.</p><h2>Exclusions</h2><ul><li>one</li><li>two</li></ul><p>a<br/>b</p>
   (is (string= (format nil "````~%```~%x~%```~%````")
                (praxeon/tika:xhtml-text (format nil "<html><body><pre>```~%x~%```</pre></body></html>")))))
 
+(test (table-cells-are-kept-apart-in-a-row :suite chunkers)
+  "From #1457's review. Each row is one paragraph and its cells are separated by \" | \", so
+\"Basic\" is a word of its own. An empty cell adds no separator, and a cell's own spaces stay as
+one space."
+  (let ((text (praxeon/tika:xhtml-text
+               "<html><body><table><tr><th>Plan</th><th>Seats</th></tr><tr><td>Basic</td><td>10</td></tr><tr><td>Pro plan</td><td></td><td> 50 </td></tr></table></body></html>")))
+    (is (string= (format nil "Plan | Seats~%~%Basic | 10~%~%Pro plan | 50") text))
+    (is (search "Basic " text) "Basic is followed by a space, not by 10")))
+
 (defun %tika-server (status reply)
   "A handler answering every request with STATUS and REPLY, and a cons whose car collects the
 requests."
