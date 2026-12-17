@@ -102,8 +102,9 @@ size and MD5 listed there. Quicklisp downloads nothing else under /archive/."
                (source (merge-pathnames name dir))
                (target (merge-pathnames file)))
           (unless (probe-file source)
+            ;; The directory as the setting spells it, which is what a person looks for.
             (error "OURANOS_SOURCES_DIR is set, so nothing is downloaded, and ~A is not in ~A. Quicklisp asked for ~A."
-                   name (namestring dir) url))
+                   name (sb-ext:posix-getenv "OURANOS_SOURCES_DIR") url))
           (ensure-directories-exist target)
           (copy-bytes source target)
           (check-archive url target)

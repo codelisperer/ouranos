@@ -160,6 +160,6 @@ Skipped when this image has no Quicklisp, because the file is only ever loaded b
                                             (funcall fetch "http://beta.quicklisp.org/archive/gone/2024-01-01/gone-1.tgz"
                                                      (merge-pathnames "archives/gone-1.tgz" out))))))
                    (is (and text (search "gone-1.tgz" text)
-                            (search (namestring sources) text))
+                            (search (uiop:native-namestring sources) text))
                        "a missing file is named, with the directory: ~S" text))
                  (is (equal (list archive-url) calls) "set: nothing was downloaded")))))))))
