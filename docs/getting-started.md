@@ -58,6 +58,38 @@ end, so an exit of 0 means the machine really is provisioned and `bootstrap.lisp
 genuinely the next step. This whole sequence is exercised on an operating system that has
 none of it by [`scripts/verify-clean-machine.sh`](../scripts/verify-clean-machine.sh).
 
+**A build with no network (Linux).** A build that may not download anything, such as an image
+build for a registry that allows only declared resources, takes every file from one directory
+(#1469). Fill the directory once, on a Linux machine that has network and has run `setup.sh`:
+
+```sh
+sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp /path/to/sources
+```
+
+It downloads, checks and keeps, under the name each step looks for:
+- the SBCL tarball;
+- Quicklisp's client files and the pinned dist's index files;
+- the Quicklisp release archives this tree needs, and no others;
+- Coalton at the pinned commit, as a git bundle;
+- the libuv, mbedTLS, libgit2 and SQLite source tarballs.
+
+It also writes `SHA256SUMS`, which lists every file with its SHA-256, and that list is what an
+image build declares. Then, on the machine with no network:
+
+```sh
+OURANOS_SOURCES_DIR=/path/to/sources ./scripts/setup.sh
+sbcl --dynamic-space-size 4096 --script bootstrap.lisp
+```
+
+With `OURANOS_SOURCES_DIR` set:
+- `setup.sh` and the native build scripts take each file from the directory and download
+  nothing. A file that is not there stops the build with a message naming it.
+- Each file is checked against its pin, exactly as a download is.
+- Quicklisp gets its files the same way. `setup.sh` puts
+  `scripts/quicklisp-sources-dir.lisp` into Quicklisp's `local-init/`, so bootstrap and the gate
+  get their Quicklisp files from the directory too.
+- `setup.sh` installs no system packages, so install libsqlite3 and a C compiler beforehand.
+
 | | What | Why it is pinned |
 |---|---|---|
 | **SBCL** | the implementation | Version in `scripts/versions.env`. SBCL-only by design |

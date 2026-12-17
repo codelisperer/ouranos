@@ -2412,6 +2412,24 @@ its tag.
 
 ### Added
 
+- **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
+  scripts and Quicklisp take every file from one directory and download nothing** (#1469).
+  `scripts/offline-sources.lisp DIR`, run once on a machine with network, fills the directory:
+  - the SBCL tarball;
+  - Quicklisp's client and the pinned dist's index files;
+  - the Quicklisp release archives the tree needs;
+  - Coalton at the pinned commit, as a git bundle;
+  - the libuv, mbedTLS, libgit2 and SQLite source tarballs.
+
+  It writes `SHA256SUMS`, which lists every file with its SHA-256. With the setting set, a missing
+  file stops the build with a message naming it, and each file is checked against its pin as a
+  download is. `setup.sh` installs no system packages in this mode. It also puts
+  `scripts/quicklisp-sources-dir.lisp` into Quicklisp's `local-init/`, so later Quicklisp
+  downloads, including bootstrap's and the gate's, come from the directory too. While the setting
+  is unset, that file lets Quicklisp download as before. `scripts/versions.env` gains
+  `QUICKLISP_CLIENT_VERSION`, `QUICKLISP_CLIENT_INFO_SHA256`, `QUICKLISP_DISTINFO_SHA256`,
+  `QUICKLISP_RELEASES_SHA256` and `QUICKLISP_SYSTEMS_SHA256`. When unset, nothing changes.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL

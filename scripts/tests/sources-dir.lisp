@@ -1,0 +1,165 @@
+;;;; sources-dir.lisp --- an offline build takes each file from OURANOS_SOURCES_DIR (#1469).
+;;;;
+;;;; scripts/sources-dir.lisp is what the native build scripts call, and
+;;;; scripts/quicklisp-sources-dir.lisp is what setup.sh puts into Quicklisp's local-init/.
+;;;; These tests load both by path, as their users do. The Quicklisp file is loaded with
+;;;; Quicklisp's download table and home directory bound to a stand-in for the test, so the
+;;;; image's own Quicklisp is not changed.
+
+(in-package #:checkers/tests)
+
+;;; FiveAM's current suite does not carry over from one file to the next (see dump-image.lisp).
+(in-suite checkers)
+
+;;; At compile time too: the tests below name the package it defines.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (load (merge-pathnames "sources-dir.lisp" *scripts*)))
+
+(defun %call-with-sources-dir (value thunk)
+  "Call THUNK with OURANOS_SOURCES_DIR set to VALUE, or unset when VALUE is NIL, and put the
+setting back afterwards."
+  (let ((saved (uiop:getenv "OURANOS_SOURCES_DIR")))
+    (flet ((put (v)
+             (if v
+                 (setf (uiop:getenv "OURANOS_SOURCES_DIR") v)
+                 (uiop:symbol-call :sb-posix :unsetenv "OURANOS_SOURCES_DIR"))))
+      (unwind-protect (progn (put value) (funcall thunk))
+        (put saved)))))
+
+(defun %write-octets (file octets)
+  (ensure-directories-exist file)
+  (with-open-file (out file :element-type '(unsigned-byte 8) :direction :output
+                            :if-exists :supersede)
+    (write-sequence octets out))
+  file)
+
+(defun %read-octets (file)
+  (with-open-file (in file :element-type '(unsigned-byte 8))
+    (let* ((octets (make-array (file-length in) :element-type '(unsigned-byte 8)))
+           (read (read-sequence octets in)))
+      (subseq octets 0 read))))
+
+(defun %error-text (thunk)
+  "The report of the error THUNK signals, or NIL when it signals none."
+  (handler-case (progn (funcall thunk) nil)
+    (error (e) (princ-to-string e))))
+
+(test a-native-build-takes-its-tarball-from-the-sources-dir
+  "#1469: with OURANOS_SOURCES_DIR unset or empty, TAKE-FROM-SOURCES-DIR returns NIL and the
+build script downloads as before. Set, it copies the named file to the destination, and a file
+that is not there, or a setting naming no directory, is an error naming the file and the
+directory, so nothing falls back to downloading."
+  (let* ((dir (%fresh-tree))
+         (sources (merge-pathnames "sources/" dir))
+         (octets (coerce #(1 2 3 250) '(vector (unsigned-byte 8))))
+         (target (merge-pathnames "vendor/lib-1.0.tar.gz" dir)))
+    (%write-octets (merge-pathnames "lib-1.0.tar.gz" sources) octets)
+    (dolist (value (list nil ""))
+      (%call-with-sources-dir
+       value
+       (lambda ()
+         (is (null (sources-dir:take-from-sources-dir "lib-1.0.tar.gz" target))
+             "setting ~S: the caller downloads" value)
+         (is (null (probe-file target)) "setting ~S: nothing was copied" value))))
+    (%call-with-sources-dir
+     (uiop:native-namestring sources)
+     (lambda ()
+       (is (eq t (sources-dir:take-from-sources-dir "lib-1.0.tar.gz" target)))
+       (is (equalp octets (%read-octets target)) "the copy has the file's bytes")
+       (let ((text (%error-text (lambda ()
+                                  (sources-dir:take-from-sources-dir
+                                   "other-2.0.tar.gz" (merge-pathnames "vendor/other.tar.gz" dir))))))
+         (is (and text (search "other-2.0.tar.gz" text)
+                  (search (uiop:native-namestring sources) text))
+             "a missing file is named, with the directory: ~S" text))))
+    (let ((nowhere (uiop:native-namestring (merge-pathnames "no-such-dir/" dir))))
+      (%call-with-sources-dir
+       nowhere
+       (lambda ()
+         (let ((text (%error-text (lambda ()
+                                    (sources-dir:take-from-sources-dir "lib-1.0.tar.gz" target)))))
+           (is (and text (search "no-such-dir" text))
+               "a setting that names no directory is an error naming it: ~S" text)))))))
+
+(defun %md5-hex (octets)
+  (ironclad:byte-array-to-hex-string (ironclad:digest-sequence :md5 octets)))
+
+(test quicklisp-takes-its-downloads-from-the-sources-dir
+  "#1469: scripts/quicklisp-sources-dir.lisp puts a download function in front of Quicklisp's.
+While OURANOS_SOURCES_DIR is unset it calls Quicklisp's own function. Set, it copies the file
+named by the URL's last segment and returns its path as the second value, as Quicklisp's
+does; a missing file is an error naming it and the directory. A release archive is checked
+against the size and MD5 releases.txt lists: a different file is refused and deleted, and an
+archive releases.txt does not list is refused.
+
+Skipped when this image has no Quicklisp, because the file is only ever loaded by Quicklisp."
+  (let ((table (and (find-package "QL-HTTP")
+                    (find-symbol "*FETCH-SCHEME-FUNCTIONS*" "QL-HTTP")))
+        (home (and (find-package "QL") (find-symbol "*QUICKLISP-HOME*" "QL"))))
+    (if (not (and table home))
+        (skip "no Quicklisp in this image")
+        (let* ((dir (%fresh-tree))
+               (ql-home (merge-pathnames "quicklisp/" dir))
+               (sources (merge-pathnames "sources/" dir))
+               (archive (coerce #(31 139 8 0 7 7 7) '(vector (unsigned-byte 8))))
+               (archive-url "http://beta.quicklisp.org/archive/proj/2024-01-01/proj-1.tgz")
+               (calls '())
+               (stand-in (lambda (url file &rest options)
+                           (declare (ignore file options))
+                           (push url calls)
+                           :downloaded)))
+          (%write-octets (merge-pathnames "proj-1.tgz" sources) archive)
+          (%write-octets (merge-pathnames "wrong-1.tgz" sources) (subseq archive 1))
+          (%write-octets (merge-pathnames "distinfo.txt" sources)
+                         (map '(vector (unsigned-byte 8)) #'char-code "name: quicklisp"))
+          (with-open-file (out (ensure-directories-exist
+                                (merge-pathnames "dists/quicklisp/releases.txt" ql-home))
+                               :direction :output)
+            (format out "# project url size file-md5 content-sha1 prefix [system-file1..system-fileN]~%")
+            (format out "proj ~A ~D ~A 0 proj-1 proj.asd~%" archive-url (length archive) (%md5-hex archive))
+            (format out "wrong http://beta.quicklisp.org/archive/wrong/2024-01-01/wrong-1.tgz ~D ~A 0 wrong-1 wrong.asd~%"
+                    (length archive) (%md5-hex archive)))
+          (progv (list table home) (list (list (cons "http" stand-in)) ql-home)
+            (load (merge-pathnames "quicklisp-sources-dir.lisp" *scripts*))
+            ;; The file keeps the function it found in a DEFVAR, which an earlier load in this
+            ;; image would already have set.
+            (setf (symbol-value (find-symbol "*QUICKLISP-HTTP-FETCH*" "OURANOS-SOURCES-DIR"))
+                  stand-in)
+            (let ((fetch (cdr (assoc "http" (symbol-value table) :test #'equal)))
+                  (out (merge-pathnames "out/" dir)))
+              (is (not (eq fetch stand-in)) "the file put its function in front")
+              (%call-with-sources-dir
+               nil
+               (lambda ()
+                 (is (eq :downloaded (funcall fetch archive-url (merge-pathnames "a.tgz" out))))
+                 (is (equal (list archive-url) calls) "unset: Quicklisp's own function ran")))
+              (%call-with-sources-dir
+               (uiop:native-namestring sources)
+               (lambda ()
+                 (let* ((target (merge-pathnames "distinfo.txt" out))
+                        (returned (nth-value 1 (funcall fetch "http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt"
+                                                        target))))
+                   (is (and returned (equal (probe-file target) returned))
+                       "the second value is the file's path, as Quicklisp's function returns it: ~S"
+                       returned))
+                 (let ((target (merge-pathnames "archives/proj-1.tgz" out)))
+                   (funcall fetch archive-url target)
+                   (is (equalp archive (%read-octets target)) "a listed archive with its size and MD5"))
+                 (let* ((target (merge-pathnames "archives/wrong-1.tgz" out))
+                        (text (%error-text (lambda ()
+                                             (funcall fetch "http://beta.quicklisp.org/archive/wrong/2024-01-01/wrong-1.tgz"
+                                                      target)))))
+                   (is (and text (search "does not match" text)) "a different file is refused: ~S" text)
+                   (is (null (probe-file target)) "and deleted"))
+                 (let ((text (%error-text (lambda ()
+                                            (funcall fetch "http://beta.quicklisp.org/archive/other/2024-01-01/proj-1.tgz"
+                                                     (merge-pathnames "archives/x.tgz" out))))))
+                   (is (and text (search "is not listed" text))
+                       "an archive releases.txt does not list is refused: ~S" text))
+                 (let ((text (%error-text (lambda ()
+                                            (funcall fetch "http://beta.quicklisp.org/archive/gone/2024-01-01/gone-1.tgz"
+                                                     (merge-pathnames "archives/gone-1.tgz" out))))))
+                   (is (and text (search "gone-1.tgz" text)
+                            (search (namestring sources) text))
+                       "a missing file is named, with the directory: ~S" text))
+                 (is (equal (list archive-url) calls) "set: nothing was downloaded")))))))))

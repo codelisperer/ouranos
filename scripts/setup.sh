@@ -10,6 +10,8 @@
 #                     SHA-256 for this machine, or setup stops before unpacking it (#1216).
 #   ./scripts/setup.sh --use-installed-sbcl   never download or install SBCL: use the one
 #                     installed, and stop unless its --version is exactly the pinned version.
+#   OURANOS_SOURCES_DIR=DIR ./scripts/setup.sh   download nothing: take every file from DIR,
+#                     which scripts/offline-sources.lisp fills (#1469, Linux).
 #
 # Installs, all at the versions pinned in scripts/versions.env:
 #   1. SBCL      -- Linux: the official binary tarball, into $SBCL_PREFIX (no sudo).
@@ -80,6 +82,20 @@ ql_home="${QUICKLISP_HOME:-$HOME/quicklisp}"
 coalton_dir="${COALTON_DIR:-$HOME/common-lisp/coalton}"
 os=$(uname -s)
 
+# An offline build (#1469). When OURANOS_SOURCES_DIR names a directory, setup takes every file
+# it would download from that directory, by the file's own name, and downloads nothing: not
+# SBCL, not Quicklisp, its dist or its releases, not Coalton, and not the native libraries'
+# sources, because the native build scripts read the same setting. It installs no system
+# packages either; it reports the ones that are missing. A file that is not in the directory
+# stops setup with a message naming it, and each file is checked against its pin as a
+# downloaded one is. scripts/offline-sources.lisp fills the directory on a machine with network.
+sources_dir="${OURANOS_SOURCES_DIR:-}"
+if [ -n "$sources_dir" ]; then
+  [ -d "$sources_dir" ] || { echo "setup.sh: OURANOS_SOURCES_DIR names $sources_dir, which is not a directory" >&2; exit 1; }
+  sources_dir=$(cd "$sources_dir" && pwd)
+  OURANOS_SOURCES_DIR=$sources_dir; export OURANOS_SOURCES_DIR
+fi
+
 info() { printf '==> %s\n' "$1"; }
 note() { printf '    %s\n' "$1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -132,12 +148,25 @@ need_scratch() { [ -n "$scratch" ] || scratch=$(mktemp -d); }
 # tell a reader on a fresh machine which of three downloads just died.
 fetch() {
   _url=$1; _out=$2; _what=$3
+  if [ -n "$sources_dir" ]; then take_from_sources_dir "${_url##*/}" "$_out" "$_what"; return 0; fi
   curl -fsSL --retry 6 --retry-delay 2 --retry-all-errors \
        --connect-timeout 20 --max-time 900 -o "$_out" "$_url" \
     || { echo "setup.sh: downloading $_what failed (curl exit $?)" >&2
          echo "         $_url" >&2
          echo "         a transient mirror failure is the usual cause -- re-run setup.sh" >&2
          exit 1; }
+}
+
+# Copy the file called NAME from OURANOS_SOURCES_DIR to OUT, or stop naming it. The caller
+# checks it against its pin, as it would a download.
+take_from_sources_dir() {
+  _name=$1; _out=$2; _what=$3
+  if [ ! -f "$sources_dir/$_name" ]; then
+    echo "setup.sh: OURANOS_SOURCES_DIR is set, so nothing is downloaded, and $_name ($_what) is not in $sources_dir" >&2
+    exit 1
+  fi
+  cp "$sources_dir/$_name" "$_out"
+  note "$_what: taken from OURANOS_SOURCES_DIR"
 }
 
 # The SHA-256 of a file, as lowercase hex. sha256sum on Linux, shasum on macOS.
@@ -150,7 +179,7 @@ sha256_of() {
 # On a mismatch, or when there is no pin for it, delete the file and stop: a download that
 # cannot be checked is not run.
 verify_sha256() {
-  _file=$1; _want=$2; _what=$3
+  _file=$1; _want=$2; _what=$3; _from=${4:-scripts/versions.env}
   if [ -z "$_want" ]; then
     rm -f "$_file"
     echo "setup.sh: no pinned SHA-256 for $_what in scripts/versions.env -- refusing to use it unchecked" >&2
@@ -160,7 +189,7 @@ verify_sha256() {
   if [ "$_got" != "$_want" ]; then
     rm -f "$_file"
     echo "setup.sh: $_what does not match its pinned SHA-256 -- deleted, not used" >&2
-    echo "         expected $_want  (scripts/versions.env)" >&2
+    echo "         expected $_want  ($_from)" >&2
     echo "         got      $_got" >&2
     exit 1
   fi
@@ -192,6 +221,9 @@ linux_sbcl_url() {
 pinned_linux_binary_missing() {
   linux_binary_answer=missing
   linux_sbcl_url || return 0
+  # Offline, nothing is asked. Whether the tarball is in OURANOS_SOURCES_DIR is what counts,
+  # and fetch reports that by name.
+  if [ -n "$sources_dir" ]; then linux_binary_answer=published; return 1; fi
   _code=$(curl -sIL -o /dev/null -w '%{http_code}' --retry 3 --retry-delay 2 \
                --connect-timeout 20 --max-time 60 "$url" 2>/dev/null || true)
   case "$_code" in
@@ -345,6 +377,10 @@ ensure_lib() {
   case "$os" in
     Linux)
       if ldconfig -p 2>/dev/null | grep -q "$_pat"; then note "$_apt present"; return 0; fi
+      if [ -n "$sources_dir" ]; then
+        note "$_apt missing, and OURANOS_SOURCES_DIR is set, so setup installs no packages -- install $_apt first ($_why)"
+        return 0
+      fi
       ensure_root || {
         note "$_apt missing and this shell cannot get root -- run: sudo apt install $_apt  ($_why)"
         return 0
@@ -382,6 +418,7 @@ export_sbcl_env() {
 
 # --- 2. Quicklisp -----------------------------------------------------------
 install_quicklisp() {
+  if [ -n "$sources_dir" ]; then install_quicklisp_offline; return 0; fi
   info "installing Quicklisp -> $ql_home"
   need_scratch
   fetch https://beta.quicklisp.org/quicklisp.lisp "$scratch/quicklisp.lisp" "quicklisp.lisp"
@@ -389,6 +426,63 @@ install_quicklisp() {
   sbcl --non-interactive --no-userinit --load "$scratch/quicklisp.lisp" \
        --eval "(quicklisp-quickstart:install :path \"$ql_home/\")" >/dev/null
   register_quicklisp_in_init_file
+}
+
+# The file name and SHA-256 of each file client-info.sexp lists, one "NAME SHA256" line each:
+# quicklisp.tar, setup.lisp and asdf.lisp.
+client_info_files() {
+  sbcl --noinform --non-interactive --no-sysinit --no-userinit --eval "(let ((info (with-open-file (in \"$1\") (let ((*read-eval* nil)) (read in))))) (dolist (key '(:client-tar :setup :asdf)) (let* ((part (getf info key)) (url (getf part :url))) (format t \"~A ~A~%\" (subseq url (1+ (position #\\/ url :from-end t))) (getf part :sha256)))))"
+}
+
+# Quicklisp without its installer, which downloads the client (#1469). quicklisp.lisp unpacks
+# quicklisp.tar into the Quicklisp directory and puts setup.lisp, asdf.lisp and
+# client-info.sexp beside it, and that is what this does, from OURANOS_SOURCES_DIR. The client
+# is the one QUICKLISP_CLIENT_VERSION names: client-info.sexp is checked against its pin, and
+# the other three files against the SHA-256 client-info.sexp gives for each. Creating dists/
+# stops setup.lisp from installing the newest dist the first time it loads; pin_quicklisp_dist
+# installs the pinned one instead.
+install_quicklisp_offline() {
+  info "installing Quicklisp client $QUICKLISP_CLIENT_VERSION from OURANOS_SOURCES_DIR -> $ql_home"
+  need_scratch
+  take_from_sources_dir client-info.sexp "$scratch/client-info.sexp" "Quicklisp's client-info.sexp"
+  verify_sha256 "$scratch/client-info.sexp" "${QUICKLISP_CLIENT_INFO_SHA256:-}" "Quicklisp's client-info.sexp"
+  client_info_files "$scratch/client-info.sexp" > "$scratch/client-files" \
+    && [ "$(wc -l < "$scratch/client-files")" -eq 3 ] || {
+      echo "setup.sh: could not read the three file names and SHA-256s from Quicklisp's client-info.sexp" >&2
+      exit 1
+    }
+  while read -r _name _sha; do
+    take_from_sources_dir "$_name" "$scratch/$_name" "Quicklisp's $_name"
+    verify_sha256 "$scratch/$_name" "$_sha" "Quicklisp's $_name" "client-info.sexp"
+  done < "$scratch/client-files"
+  mkdir -p "$ql_home/dists"
+  tar -xf "$scratch/quicklisp.tar" -C "$ql_home"
+  cp "$scratch/setup.lisp" "$scratch/asdf.lisp" "$scratch/client-info.sexp" "$ql_home/"
+  install_quicklisp_hook
+  register_quicklisp_in_init_file
+}
+
+# Put scripts/quicklisp-sources-dir.lisp into Quicklisp's local-init/, which every process that
+# loads Quicklisp loads. While OURANOS_SOURCES_DIR is set it gives Quicklisp each file from
+# there instead of downloading it, and checks each release archive against releases.txt.
+# While it is unset, Quicklisp downloads as before.
+install_quicklisp_hook() {
+  mkdir -p "$ql_home/local-init"
+  cp "$here/quicklisp-sources-dir.lisp" "$ql_home/local-init/ouranos-sources-dir.lisp"
+  note "Quicklisp takes its downloads from OURANOS_SOURCES_DIR ($ql_home/local-init/ouranos-sources-dir.lisp)"
+}
+
+# Check the pinned dist's three index files in OURANOS_SOURCES_DIR against their pins before
+# Quicklisp reads any of them. Each is copied first, because verify_sha256 deletes a file that
+# does not match, and the directory is not this script's to change.
+verify_quicklisp_index_files() {
+  need_scratch
+  for _pair in "distinfo.txt:${QUICKLISP_DISTINFO_SHA256:-}" "releases.txt:${QUICKLISP_RELEASES_SHA256:-}" \
+               "systems.txt:${QUICKLISP_SYSTEMS_SHA256:-}"; do
+    _name=${_pair%%:*}
+    take_from_sources_dir "$_name" "$scratch/$_name" "the Quicklisp dist's $_name"
+    verify_sha256 "$scratch/$_name" "${_pair#*:}" "the Quicklisp dist's $_name"
+  done
 }
 
 # Whether a plain `sbcl`, which reads the developer's own init files, starts with Quicklisp
@@ -447,12 +541,23 @@ pin_quicklisp_dist() {
   current=$(awk -F': *' '/^version:/{print $2}' "$ql_home/dists/quicklisp/distinfo.txt" 2>/dev/null || echo '')
   [ "$current" = "$QUICKLISP_DIST" ] && { note "Quicklisp dist $current (pinned)"; return 0; }
   info "pinning Quicklisp dist $current -> $QUICKLISP_DIST"
+  [ -z "$sources_dir" ] || verify_quicklisp_index_files
   sbcl --non-interactive --no-userinit --load "$ql_home/setup.lisp" \
        --eval "(ql-dist:install-dist \"http://beta.quicklisp.org/dist/quicklisp/$QUICKLISP_DIST/distinfo.txt\" :replace t :prompt nil)" >/dev/null
 }
 
 # --- 3. Coalton -------------------------------------------------------------
 install_coalton() {
+  # Offline, Coalton comes from a git bundle of the pinned commit, so git itself checks that the
+  # commit coalton.pin names is the one checked out.
+  _source="$COALTON_REPO"
+  if [ -n "$sources_dir" ]; then
+    _source="$sources_dir/coalton-$COALTON_REF.bundle"
+    if [ ! -f "$_source" ]; then
+      echo "setup.sh: OURANOS_SOURCES_DIR is set, so nothing is downloaded, and coalton-$COALTON_REF.bundle (Coalton at the pinned commit) is not in $sources_dir" >&2
+      exit 1
+    fi
+  fi
   if [ -d "$coalton_dir/.git" ]; then
     # coalton.pin carries a SHORT sha, so compare RESOLVED commit ids -- a string compare
     # against HEAD's full sha never matches and would re-checkout on every run.
@@ -460,11 +565,15 @@ install_coalton() {
     want=$(git -C "$coalton_dir" rev-parse "$COALTON_REF^{commit}" 2>/dev/null || echo "")
     if [ -n "$want" ] && [ "$current" = "$want" ]; then note "Coalton already at the pinned $COALTON_REF"; return 0; fi
     info "fetching Coalton -> $COALTON_REF"
-    git -C "$coalton_dir" fetch --quiet origin
+    if [ -n "$sources_dir" ]; then git -C "$coalton_dir" fetch --quiet "$_source"
+    else git -C "$coalton_dir" fetch --quiet origin; fi
   else
-    info "cloning Coalton from $COALTON_REPO -> $coalton_dir"
+    info "cloning Coalton from $_source -> $coalton_dir"
     mkdir -p "$(dirname "$coalton_dir")"
-    git clone --quiet "$COALTON_REPO" "$coalton_dir"
+    git clone --quiet "$_source" "$coalton_dir"
+    # A clone from the bundle names the bundle as origin. Name the repository coalton.pin
+    # declares instead, so a later setup with network fetches from there.
+    [ -z "$sources_dir" ] || git -C "$coalton_dir" remote set-url origin "$COALTON_REPO"
   fi
   # A checkout pointing at a different remote than the pin declares will fetch shas that do
   # not exist there (or, worse, DIFFERENT commits with the same short prefix). Say so.
@@ -540,6 +649,7 @@ need_c_compiler() {
 # root the prerequisite check has already stopped setup with the command to run.
 ensure_c_compiler() {
   have_c_compiler && return 0
+  [ -z "$sources_dir" ] || return 0   # offline: no packages; the doctor names the compiler
   { [ "$os" = "Linux" ] && ensure_root; } || return 0
   info "installing a C compiler (to build libuv)"
   # shellcheck disable=SC2086  # $as_root is a command prefix, empty when we are root
@@ -575,6 +685,7 @@ build_libuv() {
 
 # --- report / act -----------------------------------------------------------
 info "Ouranos setup on $os ($(uname -m)) -- pins: SBCL $SBCL_VERSION, QL dist $QUICKLISP_DIST, Coalton $COALTON_REF"
+[ -z "$sources_dir" ] || note "offline: every file comes from OURANOS_SOURCES_DIR=$sources_dir, and nothing is downloaded"
 
 # THE DOCTOR, as a function, because it is now called TWICE: for `--check', and again at
 # the END of an install to verify that the install actually worked.
@@ -590,7 +701,7 @@ info "Ouranos setup on $os ($(uname -m)) -- pins: SBCL $SBCL_VERSION, QL dist $Q
 # Returns 0 when the machine is provisioned, 1 otherwise. Never exits: the caller decides.
 run_doctor() {
   missing=0
-  have curl || need "curl" "your package manager (apt install curl / brew install curl)"
+  [ -n "$sources_dir" ] || have curl || need "curl" "your package manager (apt install curl / brew install curl)"
   have git  || need "git"  "apt install git   |  brew install git"
   have tar  || need "tar"  "apt install tar"
   # Linux only: the SBCL tarball is bz2-compressed and tar needs the bzip2 binary for it.
@@ -681,7 +792,7 @@ fi
 # always reported the whole list in one pass; there was no reason for the install path to
 # be worse at it than the doctor standing beside it.
 missing=0
-have curl || need "curl" "apt install curl   |  brew install curl"
+[ -n "$sources_dir" ] || have curl || need "curl" "apt install curl   |  brew install curl"
 have git  || need "git"  "apt install git    |  brew install git"
 have tar  || need "tar"  "apt install tar"
 if [ "$os" = "Linux" ] && ! have bzip2; then need "bzip2 (to unpack the SBCL tarball)" "apt install bzip2"; fi
@@ -689,7 +800,7 @@ if [ "$os" = "Linux" ] && ! have bzip2; then need "bzip2 (to unpack the SBCL tar
 # before setup has installed anything. On Linux with root setup installs one itself below, as
 # it does libsqlite3, so it is only missing when root is not available.
 if [ "$with_uv" -eq 1 ] && ! have_c_compiler; then
-  if [ "$os" = "Linux" ] && ensure_root; then :
+  if [ "$os" = "Linux" ] && [ -z "$sources_dir" ] && ensure_root; then :
   else need_c_compiler; fi
 fi
 [ "$missing" -eq 0 ] || {
@@ -738,6 +849,7 @@ fi
 export_sbcl_env
 install_system_libs
 [ -f "$ql_home/setup.lisp" ] || install_quicklisp
+[ -z "$sources_dir" ] || install_quicklisp_hook
 pin_quicklisp_dist
 install_coalton
 install_coalton_deps
