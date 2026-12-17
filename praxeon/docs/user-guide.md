@@ -1280,16 +1280,65 @@ once. Each passage's `passage-score` is its fused score, higher being better; `p
 is NIL. The result is `truncated` while any chunk lacks an embedding or its terms.
 
 To choose between them on the app's own documents, `evaluate-retrieval` takes a list of
-`make-eval-question`s, each a query and the section that answers it, and reports for each
-strategy (`:similar`, `:keyword`, `:hybrid`) how often that section is in the top `:k`:
+`make-eval-question`s, each a query and the sections that answer it, and reports figures for
+each strategy (`:similar`, `:keyword`, `:hybrid`) over the top `:k` passages:
 
 ```lisp
 (praxeon/retrieval:evaluate-retrieval *terms* *embedder*
   (list (praxeon/retrieval:make-eval-question :query "error TS-999" :document-id "doc-7"
                                               :section-id "4.2"))
   :k 20 :locale "en")
-;; => ((:strategy :similar :k 20 :questions 1 :hits 0 :recall 0 :incomplete 0) ...)
+;; => ((:strategy :similar :k 20 :questions 1 :hits 0 :recall 0 :section-recall 0.0d0
+;;      :mrr 0.0d0 :ndcg 0.0d0 :incomplete 0) ...)
 ```
+
+- `:hits` counts the questions with at least one answering section in the top `:k`, and
+  `:recall` is `:hits` over `:questions`.
+- `:section-recall`, `:mrr` and `:ndcg` (#1460) are the means over the questions of recall@k,
+  reciprocal rank and nDCG@k, each from 0 to 1. They are computed by
+  `praxeon/retrieval/metrics`, which is Coalton. A section counts once, however many of its
+  chunks were returned.
+- `:incomplete` counts the questions whose result was `truncated`. Such a figure was taken
+  before the corpus was fully embedded or indexed.
+
+**A labelled set in a file (#1460).** `load-eval-questions` reads a JSON Lines file, one
+question per line, naming every section that answers it:
+
+```json
+{"question": "when is my payout sent", "relevant": [{"document": "handbook", "section": "payouts"}, {"document": "handbook", "section": "disputes"}]}
+```
+
+Blank lines are skipped. A line that is not such an object signals `invalid-eval-question`,
+which gives the line number and not the line's text. Relevance is by section, not by chunk, so
+a labelled set stays valid when the corpus is re-chunked, for example while a chunker's settings
+are being tuned. `praxeon/tests/fixtures/retrieval-eval/questions.jsonl` is a small example,
+and the tests assert each strategy's figures on it.
+
+Every ranked passage records the step that ranked it in `passage-stage`:
+- `:vector` from `retrieve-similar`;
+- `:keyword` from `retrieve-keyword`;
+- `:fused` from `retrieve-hybrid`;
+- `:reranked` when a reranker ordered the result.
+
+`retrieve-exact` and `retrieve-whole` do not rank, and their passages say NIL.
+
+**Answer quality is a separate, offline measurement.** The figures above are about retrieval:
+whether the right sections come back. Whether the model's answer is faithful to them, and
+relevant to the question, is judged by a model, and a model judge's scores vary between runs,
+so it is not part of CI. The plan in #1460 is to run RAGAS periodically against a local
+OpenAI-compatible server as the judge, for example llama.cpp's `llama-server`, with nothing
+leaving the machine:
+
+- Set `RAGAS_DO_NOT_TRACK=true`, which turns off RAGAS's usage telemetry.
+- Point the judge and the embeddings at the local server's base URL, not at a hosted API.
+- Where the models are already on disk, `HF_HUB_OFFLINE=1` stops Hugging Face libraries from
+  looking for updates.
+- Feed it the questions from the labelled set, the passages `retrieve` returned for each, and
+  the agent's answers. Keep the scores with the run's date, the model names and the corpus's
+  chunker id, so that two runs can be compared.
+
+This has not been run in this repository yet. The settings to pass a judge model to RAGAS differ
+between RAGAS versions, so take them from the documentation of the version installed.
 
 `passage->ctx-item` turns a passage into a context item, and takes a function that writes the
 text the model reads, so the app decides how a citation looks.

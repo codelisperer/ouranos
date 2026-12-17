@@ -170,6 +170,7 @@
                 :serial t
                 :components ((:file "packages")
                              (:file "fusion")    ; reciprocal rank fusion, Coalton (#316)
+                             (:file "metrics")   ; recall@k, MRR and nDCG@k, Coalton (#1460)
                              (:file "terms")     ; the BM25 tokenizer (#316)
                              (:file "corpus")
                              (:file "structure") ; the heading and token-budget chunker (#1457)
@@ -192,7 +193,8 @@
                              (:file "retrieval-structure-tests"
                               :depends-on ("retrieval-tests"))
                              (:file "retrieval-tika-tests"
-                              :depends-on ("retrieval-tests" "retrieval-structure-tests")))))
+                              :depends-on ("retrieval-tests" "retrieval-structure-tests"))
+                             (:file "retrieval-eval-tests" :depends-on ("retrieval-tests")))))
   :perform (test-op (o c) (symbol-call :praxeon/retrieval/tests '#:run-tests)))
 
 ;;; Apache Tika server as a document parser for praxeon/retrieval (#1457). An aux system, so an
