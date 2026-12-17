@@ -183,12 +183,14 @@ entries name the same path or the same model id. Nothing is hashed here."
 ;;; --- verifying ----------------------------------------------------------------------------
 
 (defun %files-under (directory)
-  "Every file under DIRECTORY, at any depth, as truenames. A symbolic link to a file counts as a
-file."
+  "Every file under DIRECTORY, at any depth, as truenames, so they compare equal to PROBE-FILE's
+answers for the listed files. UIOP:DIRECTORY-FILES does not resolve symbolic links, and on macOS
+the temporary directory is under /var, a link to /private/var, so without this a listed file
+would be named two ways and read as unlisted. A symbolic link to a file counts as a file."
   (let ((files '()))
     (uiop:collect-sub*directories directory t t
                                   (lambda (dir) (setf files (append (uiop:directory-files dir) files))))
-    files))
+    (mapcar (lambda (file) (or (probe-file file) file)) files)))
 
 (defun verify-model-manifest (manifest)
   "Check the model files MANIFEST lists, then record their digests, and return MANIFEST. MANIFEST is

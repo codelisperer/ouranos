@@ -207,7 +207,7 @@
   :description "Tests for praxeon/models: reading the manifest, the startup check in both directions, and the deriver."
   ;; praxeon/retrieval for DERIVER-OF; no database is used. ironclad computes the manifests'
   ;; digests, as a second implementation; sb-posix sets the environment variables.
-  :depends-on ("praxeon/models" "praxeon/retrieval" "ironclad" "sb-posix" "fiveam")
+  :depends-on ("praxeon" "praxeon/models" "praxeon/retrieval" "ironclad" "sb-posix" "fiveam")
   :serial t
   :components ((:module "tests/models"
                 :serial t

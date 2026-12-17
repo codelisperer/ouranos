@@ -249,3 +249,26 @@ manifest the deriver is the model and the width, as before."
                     (retrieval:deriver-of embedder)))
         "another file under the same model id gives another deriver")
     (llm:set-model-file-digests '())))
+
+(test a-model-directory-reached-through-a-symbolic-link-is-verified
+  "The model directory is named by a path through a symbolic link, as macOS's temporary directory
+is: /var is a link to /private/var. Each file must still be recognised as the listed one, not
+refused as unlisted. Control: a file that really is unlisted is still refused through the link.
+Skipped on Windows, where making a symbolic link needs a privilege."
+  #+(or win32 windows) (skip "symbolic links need a privilege on Windows")
+  #-(or win32 windows)
+  (with-model-directory (base)
+    (let* ((real (merge-pathnames "real/" base))
+           (link (merge-pathnames "link/" base)))
+      (ensure-directories-exist real)
+      (sb-posix:symlink (uiop:native-namestring (uiop:ensure-directory-pathname real))
+                        (string-right-trim "/" (uiop:native-namestring link)))
+      (%good-directory real)
+      (let ((manifest (merge-pathnames "manifest.sexp" link)))
+        (is (eq :returned (first (%refusal (lambda () (models:verify-model-manifest manifest)))))
+            "verified through the link: ~S"
+            (%refusal (lambda () (models:verify-model-manifest manifest))))
+        (%write-bytes real "stray.bin" (%bytes 3 4))
+        (is (equal '(:unlisted "stray.bin")
+                   (%refusal (lambda () (models:verify-model-manifest manifest))))))))
+  (llm:set-model-file-digests '()))
