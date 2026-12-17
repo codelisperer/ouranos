@@ -2563,7 +2563,10 @@ its tag.
   Ed25519 is not an approved algorithm of the RHEL 9 OpenSSL FIPS provider (CMVP certificate
   #5573). `aion/random` is to get a `RAND_bytes` backend for session ids, stream tickets, CSRF
   tokens and quoting nonces. Database authentication is an open requirement, because
-  `cl-postgres` computes SCRAM-SHA-256 with Ironclad.
+  `cl-postgres` computes SCRAM-SHA-256 with Ironclad. Two safeguards are planned and not yet
+  in the service: a check at startup that OpenSSL selects the FIPS provider (#1484), which a
+  deployment does for now by calling `aion/evp:fips-enabled-p`, and a refusal of outbound calls
+  at runtime (#1459), which a deployment's egress rules provide for now.
 
 - **`cons sbom SYSTEM [--output FILE]` writes a CycloneDX 1.5 bill of materials for an ASDF
   system, and `cons/sbom:sbom` returns it from Lisp** (#1461).
