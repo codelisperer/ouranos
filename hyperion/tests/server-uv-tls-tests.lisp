@@ -909,3 +909,173 @@ refused."
               (multiple-value-bind (out err code) (curl "c.test")
                 (is (not (eql 0 code))
                     "control: curl asking for c.test is refused: exit ~A, ~S, ~S" code out err))))))))
+
+;;; --- reloading the certificates of a running server (#125) -----------------------------
+
+(defun %read-response (stream)
+  "Read one HTTP/1.1 response from STREAM, which must carry a Content-Length, and return its
+status line and its body as strings, leaving the connection open for the next request."
+  (let ((head (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+    (loop until (and (>= (length head) 4)
+                     (equalp (subseq head (- (length head) 4)) #(13 10 13 10)))
+          do (let ((b (read-byte stream nil nil)))
+               (unless b (error "the connection ended inside a response's head"))
+               (vector-push-extend b head)))
+    (let* ((text (sb-ext:octets-to-string (coerce head '(simple-array (unsigned-byte 8) (*)))
+                                          :external-format :latin-1))
+           (at (search "content-length:" text :test #'char-equal))
+           (length (and at (parse-integer text :start (+ at 15) :junk-allowed t)))
+           (body (make-array (or length 0) :element-type '(unsigned-byte 8))))
+      (unless length (error "the response has no Content-Length: ~S" text))
+      (read-sequence body stream)
+      (values (subseq text 0 (search (coerce '(#\Return #\Newline) 'string) text))
+              (sb-ext:octets-to-string body :external-format :latin-1)))))
+
+(defparameter +keep-alive-request+
+  (format nil "GET / HTTP/1.1~C~CHost: localhost~C~C~C~C"
+          #\Return #\Newline #\Return #\Newline #\Return #\Newline))
+
+(defun %request-on (tls-stream)
+  "Send a keep-alive GET on TLS-STREAM and return the response's status line and body."
+  (write-sequence (sb-ext:string-to-octets +keep-alive-request+ :external-format :latin-1) tls-stream)
+  (force-output tls-stream)
+  (ports:with-deadline (+io-timeout+ "a response on a kept-alive connection")
+    (%read-response tls-stream)))
+
+(defun %set-freed-p (set)
+  "True once SET's mbedTLS state has been freed."
+  (null (https::%config set)))
+
+(defun %live-engines ()
+  (sb-thread:with-mutex (aion/tls::*engines-lock*) (hash-table-count aion/tls::*engines*)))
+
+(test a-reload-serves-new-connections-the-new-set-and-frees-the-old-one-after-its-last-connection
+  "Two PKIs with different CAs, so a client that trusts only one of them can tell which
+certificate it was given. A connection opened before the reload completes two more requests on
+the certificate it was accepted with; a new connection is given the new certificate, and a
+client trusting only the old CA is refused; the old set is freed only when the old connection
+ends, and the new one at STOP, with the count of live engines back where it started."
+  (let* ((engines-before (%live-engines))
+         (one (make-pki)) (two (make-pki))
+         (first-set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one)))
+         (second-set (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two))))
+    (with-https-server (server port first-set)
+      (let ((trusted (tls:make-certificate-chain (pki-ca-pem one))))
+        (unwind-protect
+             (let ((config (tls:make-client-config trusted)))
+               (unwind-protect
+                    (multiple-value-bind (socket stream) (%connect port)
+                      (unwind-protect
+                           (let ((old (ports:with-deadline (+io-timeout+ "a TLS handshake")
+                                        (tls:make-tls-stream stream config :hostname "localhost"))))
+                             (is (search "200" (%request-on old)) "the first request")
+                             (is (eq second-set (https:reload-certificates server second-set)))
+                             (multiple-value-bind (status body) (%request-on old)
+                               (is (and (search "200" status) (string= "hello over tls" body))
+                                   "a request on the old connection after the reload: ~S ~S" status body))
+                             (is (search "200" (%request-on old)) "and another")
+                             (is (equalp (%leaf-der (pki-cert-pem one))
+                                         (tls:engine-peer-certificate-der (tls:tls-stream-engine old)))
+                                 "the old connection still has the first certificate")
+                             (multiple-value-bind (text peer) (https-get port (pki-ca-pem two))
+                               (is (search "hello over tls" text))
+                               (is (equalp (%leaf-der (pki-cert-pem two)) peer)
+                                   "a new connection gets the second certificate"))
+                             (is (typep (handler-case (progn (https-get port (pki-ca-pem one)) nil)
+                                          (tls:tls-error (e) e))
+                                        'tls:tls-error)
+                                 "control: a new client that trusts only the first CA is refused")
+                             (is (equal (%sha256 (%leaf-der (pki-cert-pem two)))
+                                        (%report-value server :leaf-sha256))
+                                 "the report is about the second set")
+                             (is (not (%set-freed-p first-set))
+                                 "the first set is kept while a connection uses it")
+                             (ignore-errors (close old)))
+                        (ignore-errors (sock:socket-close socket))))
+                 (tls:free-config config)))
+          (tls:free-certificate-chain trusted)))
+      (is (%wait-until (lambda () (%set-freed-p first-set)))
+          "the first set is freed once its last connection has ended")
+      (is (not (%set-freed-p second-set)) "the second set is still being served"))
+    (is (%set-freed-p second-set) "STOP freed the second set")
+    (is (= engines-before (%live-engines))
+        "live engines: ~D before, ~D after" engines-before (%live-engines))))
+
+(test a-reload-with-no-connections-open-frees-the-old-set-at-once
+  (let* ((one (make-pki)) (two (make-pki))
+         (first-set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one)))
+         (second-set (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two))))
+    (with-https-server (server port first-set)
+      (is (search "hello over tls" (https-get port (pki-ca-pem one))))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections)))))
+      (https:reload-certificates server second-set)
+      (is (%set-freed-p first-set))
+      (is (equalp (%leaf-der (pki-cert-pem two)) (nth-value 1 (https-get port (pki-ca-pem two))))))))
+
+(test a-reload-that-is-refused-leaves-the-running-set-serving
+  "A set whose key is not its certificate's key cannot be made, so it never reaches the server.
+A set that was current when it was made and has expired by the reload, a set already given to a
+server, a freed set and something that is not a set are each refused with the reason, and the
+first certificate is still served after every refusal."
+  (let* ((one (make-pki)) (two (make-pki))
+         (expired (make-pki :not-before (- (get-universal-time) (* 3 86400))
+                            :not-after (- (get-universal-time) 86400)))
+         (first-set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one))))
+    (flet ((reason-of (thunk)
+             (handler-case (progn (funcall thunk) nil)
+               (https:certificate-set-error (e) (https:certificate-set-error-reason e)))))
+      (with-https-server (server port first-set)
+        (let ((reason (reason-of (lambda ()
+                                   (https:reload-certificates
+                                    server (https:make-certificate-set :certificate (pki-cert-path two)
+                                                                       :key (pki-key-path one)))))))
+          (is (and reason (search "not the key" reason)) "a mismatched key: ~S" reason))
+        (let* ((stale (https:make-certificate-set :certificate (pki-cert-path expired)
+                                                  :key (pki-key-path expired)
+                                                  :now (- (get-universal-time) (* 2 86400))))
+               (reason (reason-of (lambda () (https:reload-certificates server stale)))))
+          (is (and reason (search "expired" reason)) "an expired certificate: ~S" reason)
+          (is (not (%set-freed-p stale)) "a refused set stays the caller's, unfreed")
+          (https:free-certificate-set stale))
+        (let ((reason (reason-of (lambda () (https:reload-certificates server first-set)))))
+          (is (and reason (search "already" reason)) "the set already being served: ~S" reason))
+        (let ((freed (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two))))
+          (https:free-certificate-set freed)
+          (let ((reason (reason-of (lambda () (https:reload-certificates server freed)))))
+            (is (and reason (search "freed" reason)) "a freed set: ~S" reason)))
+        (is (reason-of (lambda () (https:reload-certificates server :not-a-set)))
+            "something that is not a set")
+        (is (equalp (%leaf-der (pki-cert-pem one)) (nth-value 1 (https-get port (pki-ca-pem one))))
+            "the first certificate is still served")
+        (is (not (%set-freed-p first-set)))
+        (let ((current (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two))))
+          (https:reload-certificates server current)
+          (is (equalp (%leaf-der (pki-cert-pem two)) (nth-value 1 (https-get port (pki-ca-pem two))))
+              "control: a current set from the same files is accepted and served"))))))
+
+(test a-reload-on-a-server-with-several-loops-reaches-new-connections-on-every-loop
+  "Under :HANDOFF the first loop hands accepted connections to the loops in turn, so eight
+connections after the reload reach both loops, and each is given the new certificate. Windows
+runs one loop per server, so there the test checks one loop."
+  (let* ((one (make-pki)) (two (make-pki))
+         (first-set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one)))
+         (second-set (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two)))
+         (server (srv:start #'%app :port 0 :tls first-set :loops 2 :workers 2 :scheme :handoff))
+         (port (srv:server-port server))
+         (loops #+win32 1 #-win32 2))
+    (unwind-protect
+         (progn
+           (is (= loops (length (srv:server-loop-connections server))) "the server runs ~D loops" loops)
+           (dotimes (i 4)
+             (is (equalp (%leaf-der (pki-cert-pem one)) (nth-value 1 (https-get port (pki-ca-pem one))))))
+           (https:reload-certificates server second-set)
+           (let ((before (srv:server-loop-connections server)))
+             (dotimes (i 8)
+               (is (equalp (%leaf-der (pki-cert-pem two)) (nth-value 1 (https-get port (pki-ca-pem two))))
+                   "connection ~D after the reload" i))
+             (let ((after (srv:server-loop-connections server)))
+               (is (every #'< before after)
+                   "every loop took new connections after the reload: ~S then ~S" before after))))
+      (srv:stop server))
+    (is (%set-freed-p first-set))
+    (is (%set-freed-p second-set))))

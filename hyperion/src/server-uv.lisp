@@ -2483,7 +2483,7 @@ Clack -- owning the socket is what makes it available at all.
 TLS, when given, makes the server speak HTTPS: a certificate set from
 HYPERION/SERVER-UV/TLS:MAKE-CERTIFICATE-SET, which needs that system loaded (#125). The server
 owns the set from the moment START returns, and STOP frees it. If START signals, the caller
-still owns it."
+still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server a new set."
   (check-type workers (or null (integer 1)))
   (let* ((loops-from (if loops :start-argument nil))
          (requested (or loops (multiple-value-bind (n source) (%default-loop-count workers)

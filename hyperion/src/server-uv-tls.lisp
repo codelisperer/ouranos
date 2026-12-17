@@ -28,6 +28,11 @@
 ;;;;   its names (SNI), through aion/tls's :SERVER-NAME. A client whose name matches no entry gets
 ;;;;   the default certificate, or with :SNI-UNKNOWN :REFUSE the unrecognized_name alert, and is
 ;;;;   counted; the name itself is never logged or kept.
+;;;; - RELOAD-CERTIFICATES replaces a running server's set with a new one. New connections get
+;;;;   the new set from their next accept, on every loop; a connection keeps the set it was
+;;;;   accepted with until it ends; the old set is freed when its last connection ends. A set
+;;;;   whose certificate has expired by then is refused with the reason, and the running set
+;;;;   stays.
 
 (cl:defpackage #:hyperion/server-uv/tls
   (:use #:cl)
@@ -41,7 +46,7 @@
    "HTTPS for hyperion/server-uv (#125). MAKE-CERTIFICATE-SET, then pass the set to
 HYPERION/SERVER-UV:START as :TLS. SERVER-TLS-REPORT says which certificate a server serves.")
   (:export #:certificate-set #:make-certificate-set #:free-certificate-set
-           #:certificate-set-report #:server-tls-report
+           #:certificate-set-report #:server-tls-report #:reload-certificates
            #:certificate-set-error #:certificate-set-error-reason
            #:*handshake-timeout-ms* #:+alpn-protocols+))
 
@@ -74,7 +79,13 @@ update."
   (timeouts 0 :type sb-ext:word)
   (record-failures 0 :type sb-ext:word)
   (unknown-names 0 :type sb-ext:word)
-  (live 0 :type sb-ext:word))
+  (live 0 :type sb-ext:word)
+  ;; 1 once the set is no longer the one a server gives new connections: RELOAD-CERTIFICATES
+  ;; replaced it, or the server stopped. A retired set is freed when LIVE reaches 0.
+  (retired 0 :type sb-ext:word)
+  ;; 1 once that free has been claimed, so the set is freed once however many threads see it
+  ;; retired and unused at the same time.
+  (freed 0 :type sb-ext:word))
 
 (defclass certificate-set ()
   ((config :initarg :config :accessor %config)
@@ -88,7 +99,10 @@ update."
    (named :initarg :named :initform nil :accessor %named)
    (sni-unknown :initarg :sni-unknown :initform :default :reader %sni-unknown)
    (record :initarg :record :reader %record)
-   (counts :initarg :counts :initform (make-%counts) :reader %counts))
+   (counts :initarg :counts :initform (make-%counts) :reader %counts)
+   ;; The %SERVICE of the server this set was given to, by START or RELOAD-CERTIFICATES, or NIL
+   ;; while no server has it. RELOAD-CERTIFICATES refuses a set that has one.
+   (service :initform nil :accessor %service-of))
   (:documentation "A certificate chain, its private key and the server config made from them,
 with a record of where they came from. Made by MAKE-CERTIFICATE-SET. A server given one with
 :TLS owns it, and STOP frees it."))
@@ -375,7 +389,7 @@ client asked for are never logged or recorded."
 (defun free-certificate-set (set)
   "Free SET's config, then its client CA certificates, its named certificates and keys, and its
 chain and key, because the config points at all of them. Idempotent. Only for a set no server owns: STOP frees the one a server was
-given."
+given, and a set RELOAD-CERTIFICATES replaced is freed when its last connection ends."
   (let ((config (%config set)) (chain (%chain set)) (key (%key set)) (ca (%client-ca set))
         (named (%named set)))
     (setf (%config set) nil (%chain set) nil (%key set) nil (%client-ca set) nil (%named set) nil)
@@ -411,10 +425,109 @@ not kept."
                   :live-connections (%counts-live counts)))))
 
 (defun server-tls-report (server)
-  "CERTIFICATE-SET-REPORT for the set SERVER was started with, or NIL for a server without TLS
-or one that has stopped."
+  "CERTIFICATE-SET-REPORT for the set SERVER gives new connections: the one it was started with,
+or the one the last RELOAD-CERTIFICATES gave it. NIL for a server without TLS or one that has
+stopped. The counts are the current set's own, so they start at 0 after a reload."
   (let ((set (srv:server-tls server)))
-    (and set (certificate-set-report set))))
+    (and set (certificate-set-report (%current-set set)))))
+
+;;; --- which set new connections get, and reloading it -----------------------------------
+
+(defstruct (%service (:constructor %make-service (current)) (:copier nil))
+  "What one server's loops read at each accept. CURRENT is replaced by RELOAD-CERTIFICATES with
+one store, and read by every loop thread without a lock; LOCK only keeps two reloads apart."
+  (current nil)
+  (lock (sb-thread:make-mutex :name "hyperion/server-uv/tls reload")))
+
+(defun %current-set (set)
+  "The set new connections get on the server SET was started with, or SET itself when no server
+has it."
+  (let ((service (%service-of set)))
+    (if service (%service-current service) set)))
+
+(defun %maybe-free (set)
+  "Free SET if it is retired and no connection uses it, once."
+  (sb-thread:barrier (:memory))
+  (let ((counts (%counts set)))
+    (when (and (= 1 (%counts-retired counts))
+               (zerop (%counts-live counts))
+               (zerop (sb-ext:compare-and-swap (%counts-freed counts) 0 1)))
+      (free-certificate-set set))))
+
+(defun %retire (set)
+  "SET is no longer given to new connections: free it now if no connection uses it, or else when
+the last one ends."
+  (setf (%counts-retired (%counts set)) 1)
+  (%maybe-free set))
+
+(defun %release (set)
+  "A connection under SET has ended."
+  (sb-ext:atomic-decf (%counts-live (%counts set)))
+  (%maybe-free set))
+
+(defun %acquire (service)
+  "The set a new connection is to use, counted as in use. A set is counted before it is checked
+to still be current, so a reload that replaces it in between either sees the count and leaves
+the set for the connection, or this sees the replacement and tries again with it; a connection
+never starts on a set that may be freed."
+  (loop
+    (let ((set (%service-current service)))
+      (sb-ext:atomic-incf (%counts-live (%counts set)))
+      (sb-thread:barrier (:memory))
+      (if (eq set (%service-current service))
+          (return set)
+          (%release set)))))
+
+(defun %expired-reason (set now)
+  "A sentence naming the first of SET's certificates that expired before NOW, or NIL."
+  (flet ((check (chain what)
+           (let ((not-after (nth-value 1 (tls:certificate-validity (tls:certificate-chain-der chain)))))
+             (when (< not-after now)
+               (return-from %expired-reason
+                 (format nil "~A expired at ~A" what (%iso-time not-after)))))))
+    (check (%chain set) "the leaf certificate")
+    (dolist (n (%named set))
+      (check (%named-chain n) (format nil "the certificate for ~A" (first (%named-names n)))))
+    nil))
+
+(defun reload-certificates (server set &key (now (get-universal-time)))
+  "Make SERVER give SET to every connection it accepts from now on, on all its loops, in place
+of the set it has (#125). SET is made beforehand by MAKE-CERTIFICATE-SET, which already refuses a
+key that is not its leaf certificate's key; here a set with a certificate that has expired before
+NOW is refused too, because a set can be made well before it is used. A refusal signals
+CERTIFICATE-SET-ERROR with the reason, and SERVER goes on serving the set it had. Connections
+already open keep the set they were accepted with, including for the rest of a handshake, and
+are not interrupted. The replaced set is freed when the last connection using it ends. SERVER
+owns SET from here on, and STOP frees it. Returns SET.
+
+SET must be one no server has been given: a set given to START or to an earlier
+RELOAD-CERTIFICATES is refused, as is a freed one. The counts in SERVER-TLS-REPORT are the new set's, so they start at
+0."
+  (let* ((started (srv:server-tls server))
+         (service (and started (%service-of started))))
+    (unless service
+      (error "hyperion/server-uv/tls: ~S was not started with :TLS, or has stopped" server))
+    (unless (typep set 'certificate-set)
+      (error 'certificate-set-error
+             :reason (format nil "reload needs a certificate set from MAKE-CERTIFICATE-SET, not ~S" set)))
+    (unless (%config set)
+      (error 'certificate-set-error :reason "this certificate set has been freed"))
+    (let ((expired (%expired-reason set now)))
+      (when expired
+        (error 'certificate-set-error :reason expired)))
+    (sb-thread:with-mutex ((%service-lock service))
+      (unless (null (sb-ext:compare-and-swap (slot-value set 'service) nil service))
+        (error 'certificate-set-error :reason "this certificate set has already been given to a server"))
+      (let ((old (%service-current service)))
+        (setf (%service-current service) set)
+        (sb-thread:barrier (:memory))
+        (%retire old)
+        (log:info "server-uv/tls: certificates reloaded"
+                  :leaf-sha256 (getf (%record set) :leaf-sha256)
+                  :not-after (getf (%record set) :not-after)
+                  :names (length (%named set))
+                  :replaced-leaf-sha256 (getf (%record old) :leaf-sha256))))
+    set))
 
 ;;; --- the transport ---------------------------------------------------------------------
 
@@ -440,17 +553,27 @@ or one that has stopped."
 (defmethod srv:tls-transport-maker ((set certificate-set))
   (unless (%config set)
     (error "hyperion/server-uv/tls: this certificate set has been freed"))
-  ;; Read here, on the thread that called START: the function below runs on a loop thread,
-  ;; where the caller's bindings are not seen.
-  (let ((timeout-ms *handshake-timeout-ms*))
-    (lambda (conn)
-      (declare (ignore conn))
-      (let ((engine (tls:make-engine (%config set))))
-        (sb-ext:atomic-incf (%counts-live (%counts set)))
-        (make-instance 'tls-transport :set set :engine engine :timeout-ms timeout-ms)))))
+  (let ((service (%make-service set)))
+    ;; Not refused when SET already has a service: START's caller still owns a set when START
+    ;; signals after this, and may start another server with it.
+    (setf (%service-of set) service)
+    ;; Read here, on the thread that called START: the function below runs on a loop thread,
+    ;; where the caller's bindings are not seen.
+    (let ((timeout-ms *handshake-timeout-ms*))
+      (lambda (conn)
+        (declare (ignore conn))
+        (let* ((current (%acquire service))
+               (engine (handler-bind ((error (lambda (e)
+                                               (declare (ignore e))
+                                               (%release current))))
+                         (tls:make-engine (%config current)))))
+          (make-instance 'tls-transport :set current :engine engine :timeout-ms timeout-ms))))))
 
 (defmethod srv:tls-release ((set certificate-set))
-  (free-certificate-set set))
+  ;; SET is the one START was given. What is freed is the set new connections were getting,
+  ;; which is SET unless a reload replaced it; the replaced sets were freed as their last
+  ;; connections ended, and STOP calls this after every connection has ended.
+  (%retire (%current-set set)))
 
 (defun %remote-of (conn)
   (multiple-value-bind (host port) (ignore-errors (net:peer-address conn))
@@ -623,4 +746,4 @@ failure."
     (when engine
       (setf (%engine tr) nil)
       (tls:free-engine engine)
-      (sb-ext:atomic-decf (%counts-live (%counts (%set tr)))))))
+      (%release (%set tr)))))
