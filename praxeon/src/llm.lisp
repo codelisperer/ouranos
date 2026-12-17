@@ -669,17 +669,30 @@ is written once."
       (list :stay-local t :follow-redirects 0)
       (list :stay-local stay-local)))
 
+(defun %location-has-scheme-p (location)
+  "Whether LOCATION starts with a URI scheme and is therefore absolute: a letter, then letters,
+digits, +, - or ., then a colon (RFC 3986, section 3.1). None of those characters is /, ? or #, so
+only a colon before the first of them can end a scheme. A relative Location whose query or
+fragment holds a URL, such as /v2/x?next=https://example.com/, has no scheme."
+  (let ((colon (position #\: location)))
+    (flet ((ascii-letter-p (c) (char<= #\a (char-downcase c) #\z)))
+      (and colon (plusp colon)
+           (ascii-letter-p (char location 0))
+           (every (lambda (c) (or (ascii-letter-p c) (digit-char-p c) (find c "+-.")))
+                  (subseq location 0 colon))))))
+
 (defun %off-machine-redirect (url status location)
   "The target of a redirect, when STATUS is a 3xx whose LOCATION is not provably on this machine;
 NIL otherwise. URL is the request's. A relative LOCATION stays on URL's host. A
-protocol-relative one (//host/path) takes URL's scheme. An absolute one is on this machine only
-when ENDPOINT-LOOPBACK-P accepts it, so one that does not parse counts as off the machine."
+protocol-relative one (//host/path) takes URL's scheme. An absolute one, which starts with a
+scheme (%LOCATION-HAS-SCHEME-P), is on this machine only when ENDPOINT-LOOPBACK-P accepts it, so one
+that does not parse counts as off the machine."
   (when (and (integerp status) (<= 300 status 399) (stringp location) (plusp (length location)))
     (let ((target (cond ((and (> (length location) 1) (string= "//" location :end2 2))
                          (let ((colon (position #\: url)))
                            (concatenate 'string (if colon (subseq url 0 colon) "http") ":"
                                         location)))
-                        ((search "://" location) location)
+                        ((%location-has-scheme-p location) location)
                         (t nil))))
       (and target
            (not (endpoint-loopback-p (ignore-errors (parse-endpoint target))))

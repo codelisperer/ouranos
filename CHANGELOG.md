@@ -16,7 +16,9 @@ its tag.
 
 - **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
   whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
-  embedding and image providers. Before, such a provider followed a redirect to another path or
+  embedding and image providers, the llama-server tokenizer
+  (`praxeon/retrieval:make-llama-server-tokenizer`), which sends a section's text, and the Tika
+  parser (`praxeon/tika:make-tika-parser`), which sends the whole document. Before, such a provider followed a redirect to another path or
   another loopback port, re-sending the request body, and sent an `https` request to `localhost`
   through `HTTPS_PROXY`, unless it was made with `:stay-local t`.
   - A `3xx` from a local server now signals `praxeon/conditions:provider-request-failed`. An app
@@ -26,7 +28,9 @@ its tag.
   - A provider made with `:stay-local t` whose local server redirects to a host that is not
     loopback still signals `aion/http-client:stay-local-refused`, naming the target, and not
     `provider-request-failed`, so a fallback to another provider does not happen. The check is
-    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`.
+    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`. A relative
+    `Location` is on the server's own host even when its query holds a URL, as in
+    `/v1/x?next=https://example.com/`, so that redirect is an ordinary `provider-request-failed`.
   - The new exported function `praxeon/llm:local-request-arguments` returns the
     `aion/http-client:make-request` arguments a provider's request is made with: `:stay-local t`
     and `:follow-redirects 0` for a loopback URL, decided by the rule of

@@ -308,7 +308,14 @@ code before #1341, the same-origin case returned a vector for the embedding."
                   (cons "a second local server"
                         (lambda (path) (aion/test-http:server-url target path)))
                   (cons "another path on the same server"
-                        (lambda (path) (format nil "/v2/~A" (subseq path 4)))))))
+                        (lambda (path) (format nil "/v2/~A" (subseq path 4))))
+                  ;; A relative Location whose query holds a URL stays on the server: not refused
+                  ;; with :STAY-LOCAL T, so a caller's retries and fallbacks still apply (train
+                  ;; 113's review).
+                  (cons "a path on the same server whose query names another host"
+                        (lambda (path)
+                          (format nil "/v2/~A?next=https://elsewhere.example.invalid/"
+                                  (subseq path 4)))))))
       (loop for (where . location-for) in locations
             do (dolist (stay-local '(nil t))
                  (aion/test-http:with-server (s (%redirecting-server location-for))
@@ -352,10 +359,15 @@ code before #1341, the same-origin case returned a vector for the embedding."
 host; a protocol-relative one takes its scheme; an absolute one is off the machine unless it is
 loopback, and so is one that does not parse. A status that is not 3xx is never a redirect."
   (let ((url "http://127.0.0.1:8080/v1/chat/completions"))
-    (dolist (location '("/v2/x" "x" "http://localhost:9/x" "https://[::1]/x" "//127.0.0.1:9/x"))
+    (dolist (location '("/v2/x" "x" "http://localhost:9/x" "https://[::1]/x" "//127.0.0.1:9/x"
+                        ;; A URL in a relative Location's query or fragment is not its target.
+                        "/v2/x?next=https://elsewhere.example.invalid/"
+                        "x?u=http://elsewhere.example.invalid/" "#https://elsewhere.example.invalid/"
+                        "?next=https://elsewhere.example.invalid/"))
       (is (null (llm::%off-machine-redirect url 307 location)) "~S stays on the machine" location))
     (dolist (location '("https://elsewhere.example.invalid/x" "//elsewhere.example.invalid/x"
-                        "http://192.168.1.5/x" "http://evil.example\\@127.0.0.1/x"))
+                        "http://192.168.1.5/x" "http://evil.example\\@127.0.0.1/x"
+                        "HTTPS://elsewhere.example.invalid/x" "git+ssh://elsewhere.example.invalid/x"))
       (is (stringp (llm::%off-machine-redirect url 307 location)) "~S is off the machine" location))
     (is (equal "http://elsewhere.example.invalid/x"
                (llm::%off-machine-redirect url 302 "//elsewhere.example.invalid/x"))
