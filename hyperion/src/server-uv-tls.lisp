@@ -437,6 +437,9 @@ stopped. The counts are the current set's own, so they start at 0 after a reload
   "What one server's loops read at each accept. CURRENT is replaced by RELOAD-CERTIFICATES with
 one store, and read by every loop thread without a lock; LOCK only keeps two reloads apart."
   (current nil)
+  ;; T once STOP has released the server's TLS, after which a reload is refused. Set and read
+  ;; under LOCK.
+  (stopped nil)
   (lock (sb-thread:make-mutex :name "hyperion/server-uv/tls reload")))
 
 (defun %current-set (set)
@@ -501,8 +504,8 @@ are not interrupted. The replaced set is freed when the last connection using it
 owns SET from here on, and STOP frees it. Returns SET.
 
 SET must be one no server has been given: a set given to START or to an earlier
-RELOAD-CERTIFICATES is refused, as is a freed one. The counts in SERVER-TLS-REPORT are the new set's, so they start at
-0."
+RELOAD-CERTIFICATES is refused without being read, as is a freed one. A reload on a server that
+has stopped is refused. The counts in SERVER-TLS-REPORT are the new set's, so they start at 0."
   (let* ((started (srv:server-tls server))
          (service (and started (%service-of started))))
     (unless service
@@ -510,14 +513,18 @@ RELOAD-CERTIFICATES is refused, as is a freed one. The counts in SERVER-TLS-REPO
     (unless (typep set 'certificate-set)
       (error 'certificate-set-error
              :reason (format nil "reload needs a certificate set from MAKE-CERTIFICATE-SET, not ~S" set)))
-    (unless (%config set)
-      (error 'certificate-set-error :reason "this certificate set has been freed"))
-    (let ((expired (%expired-reason set now)))
-      (when expired
-        (error 'certificate-set-error :reason expired)))
     (sb-thread:with-mutex ((%service-lock service))
+      (when (%service-stopped service)
+        (error 'certificate-set-error :reason "the server has stopped"))
+      ;; Claimed before anything of SET is read, so a set another server owns, and may free at
+      ;; any moment, is refused without touching its certificates.
       (unless (null (sb-ext:compare-and-swap (slot-value set 'service) nil service))
         (error 'certificate-set-error :reason "this certificate set has already been given to a server"))
+      (let ((refusal (cond ((null (%config set)) "this certificate set has been freed")
+                           (t (%expired-reason set now)))))
+        (when refusal
+          (setf (%service-of set) nil)
+          (error 'certificate-set-error :reason refusal)))
       (let ((old (%service-current service)))
         (setf (%service-current service) set)
         (sb-thread:barrier (:memory))
@@ -554,9 +561,10 @@ RELOAD-CERTIFICATES is refused, as is a freed one. The counts in SERVER-TLS-REPO
   (unless (%config set)
     (error "hyperion/server-uv/tls: this certificate set has been freed"))
   (let ((service (%make-service set)))
-    ;; Not refused when SET already has a service: START's caller still owns a set when START
-    ;; signals after this, and may start another server with it.
-    (setf (%service-of set) service)
+    ;; A set serves one server: a second would make the two retire and free each other's set.
+    ;; START gives it back with TLS-UNCLAIM if it signals after this.
+    (unless (null (sb-ext:compare-and-swap (slot-value set 'service) nil service))
+      (error "hyperion/server-uv/tls: this certificate set has already been given to a server"))
     ;; Read here, on the thread that called START: the function below runs on a loop thread,
     ;; where the caller's bindings are not seen.
     (let ((timeout-ms *handshake-timeout-ms*))
@@ -572,8 +580,18 @@ RELOAD-CERTIFICATES is refused, as is a freed one. The counts in SERVER-TLS-REPO
 (defmethod srv:tls-release ((set certificate-set))
   ;; SET is the one START was given. What is freed is the set new connections were getting,
   ;; which is SET unless a reload replaced it; the replaced sets were freed as their last
-  ;; connections ended, and STOP calls this after every connection has ended.
-  (%retire (%current-set set)))
+  ;; connections ended, and STOP calls this after every connection has ended. Under the
+  ;; reload lock, so a reload that began before STOP either finished first, and its set is the
+  ;; one freed here, or sees the server stopped and refuses.
+  (let ((service (%service-of set)))
+    (if (null service)
+        (%retire set)
+        (sb-thread:with-mutex ((%service-lock service))
+          (setf (%service-stopped service) t)
+          (%retire (%service-current service))))))
+
+(defmethod srv:tls-unclaim ((set certificate-set))
+  (setf (%service-of set) nil))
 
 (defun %remote-of (conn)
   (multiple-value-bind (host port) (ignore-errors (net:peer-address conn))

@@ -1079,3 +1079,63 @@ runs one loop per server, so there the test checks one loop."
       (srv:stop server))
     (is (%set-freed-p first-set))
     (is (%set-freed-p second-set))))
+
+(test a-reload-during-a-handshake-leaves-that-connection-on-the-set-it-was-accepted-with
+  "The connection is accepted, which is when its set is chosen, before the client sends its
+ClientHello. The reload happens then, and the handshake that follows still presents the first
+certificate, and the first set is kept until that connection ends."
+  (let* ((one (make-pki)) (two (make-pki))
+         (first-set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one)))
+         (second-set (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two))))
+    (with-https-server (server port first-set)
+      (let ((trusted (tls:make-certificate-chain (pki-ca-pem one))))
+        (unwind-protect
+             (let ((config (tls:make-client-config trusted)))
+               (unwind-protect
+                    (multiple-value-bind (socket stream) (%connect port)
+                      (unwind-protect
+                           (progn
+                             (is (%wait-until (lambda () (= 1 (%report-value server :live-connections))))
+                                 "the server accepted the connection before any TLS was sent")
+                             (https:reload-certificates server second-set)
+                             (is (zerop (%report-value server :live-connections))
+                                 "the report is about the second set, which no connection uses yet")
+                             (let ((tls-stream (ports:with-deadline (+io-timeout+ "a TLS handshake")
+                                                 (tls:make-tls-stream stream config :hostname "localhost"))))
+                               (is (equalp (%leaf-der (pki-cert-pem one))
+                                           (tls:engine-peer-certificate-der (tls:tls-stream-engine tls-stream)))
+                                   "the handshake after the reload presented the first certificate")
+                               (is (search "200" (%request-on tls-stream)))
+                               (is (not (%set-freed-p first-set)) "and the first set is kept meanwhile")
+                               (ignore-errors (close tls-stream))))
+                        (ignore-errors (sock:socket-close socket))))
+                 (tls:free-config config)))
+          (tls:free-certificate-chain trusted)))
+      (is (%wait-until (lambda () (%set-freed-p first-set)))
+          "the first set is freed once that connection has ended"))))
+
+(test a-set-serves-one-server-and-a-failed-start-gives-it-back
+  (let* ((one (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one))))
+    (is (typep (handler-case (progn (srv:stop (srv:start #'%app :host "999.0.0.1" :port 0 :tls set)) nil)
+                 (error (e) e))
+               'error)
+        "control: a START that cannot bind signals")
+    (with-https-server (server port set)
+      (is (equalp (%leaf-der (pki-cert-pem one)) (nth-value 1 (https-get port (pki-ca-pem one))))
+          "the set the failed START was given starts a server afterwards")
+      (let ((second (handler-case (progn (srv:stop (srv:start #'%app :port 0 :tls set)) nil)
+                      (error (e) e))))
+        (is (and second (search "already" (princ-to-string second)))
+            "a second server with the same set is refused: ~A" second))
+      (is (equalp (%leaf-der (pki-cert-pem one)) (nth-value 1 (https-get port (pki-ca-pem one))))
+          "and the first server still serves it")
+      (srv:stop server)
+      (let* ((two (make-pki))
+             (late (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two))))
+        (is (typep (handler-case (progn (https:reload-certificates server late) nil) (error (e) e))
+                   'error)
+            "a reload after STOP is refused")
+        (is (not (%set-freed-p late)) "and the set stays the caller's")
+        (https:free-certificate-set late)))
+    (is (%set-freed-p set))))

@@ -2438,7 +2438,10 @@ its tag.
     that is not its certificate's key is already refused by `make-certificate-set`. The server
     owns the new set, and `stop` frees it. `server-tls-report` reports the set new connections
     get, so its counts start at 0 after a reload. Each reload is logged at info with the old and
-    new leaf fingerprints.
+    new leaf fingerprints. A reload on a server that has stopped is refused. A certificate set
+    serves one server: `start` refuses a set already given to a server, and a `start` that
+    signals gives the set back to the caller (through the new generic
+    `hyperion/server-uv:tls-unclaim`), who may start another server with it.
   - **New in `aion/tls`:**
     - `make-server-config` and `make-client-config` take `:alpn`, read back with
       `config-alpn`;

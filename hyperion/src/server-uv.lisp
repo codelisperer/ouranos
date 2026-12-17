@@ -66,7 +66,7 @@
            #:server #:server-p #:server-host #:server-port #:server-tls
            #:transport #:transport-write #:transport-receive #:transport-saturated-p
            #:transport-shutdown-write #:transport-free #:transport-attach #:transport-env
-           #:tls-transport-maker #:tls-release
+           #:tls-transport-maker #:tls-release #:tls-unclaim
            #:server-loops #:server-loop-connections #:*default-loops* #:*default-scheme*
            #:*dispatch* #:*max-body-octets* #:*max-head-octets* #:*max-chunk-overhead-octets*
            #:*max-requests-per-connection* #:*keep-alive-timeout-ms* #:*inline-dispatch*
@@ -393,6 +393,11 @@ so that a server without TLS loads no TLS library.")
 
 (defgeneric tls-release (tls)
   (:documentation "Free what START's :TLS holds, once STOP has ended every connection.")
+  (:method (tls) (declare (ignore tls)) nil))
+
+(defgeneric tls-unclaim (tls)
+  (:documentation "START signalled after TLS-TRANSPORT-MAKER took TLS, so the caller owns it
+again: undo what TLS-TRANSPORT-MAKER did to claim it, without freeing it.")
   (:method (tls) (declare (ignore tls)) nil))
 
 (defmethod transport-write ((transport plaintext-transport) conn octets &key on-complete on-error)
@@ -2507,6 +2512,7 @@ still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server
       (%note-one-loop requested))
     (when (and (> loops 1) (null workers) (eq *dispatch* *inline-dispatch*))
       (map nil (lambda (shard) (ignore-errors (uv:close-loop (shard-loop shard)))) shards)
+      (when tls (tls-unclaim tls))
       (error "hyperion/server-uv: ~D loops need :WORKERS (or a pool *DISPATCH*); the inline dispatcher would run handlers on ~:*~D threads at once" loops))
     (labels ((serve-connection (shard conn)
                ;; ON SHARD'S LOOP THREAD: the connection is SHARD's from here on.
@@ -2615,7 +2621,8 @@ still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server
                          (log:warn "server-uv: a loop could not be closed after START failed"
                                    :shard i :condition (log:condition-type e)))))
           (when workers-pool
-            (%stop-workers workers-pool)))))))
+            (%stop-workers workers-pool))
+          (when tls (tls-unclaim tls)))))))
 
 (defparameter *stop-wait-seconds* 5
   "How long STOP waits for the loop threads to close the listeners and the open connections
