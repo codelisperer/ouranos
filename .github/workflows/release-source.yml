@@ -12,9 +12,10 @@
 #   build      builds the tarball from the tag.
 #   rebuild    builds it again from a separate fresh clone, on a second runner, and fails unless
 #              the bytes are the same. A file nobody can rebuild cannot be checked.
-#   publish    creates the release if it does not exist and uploads the two files. A file the
-#              release already has is never replaced, so a published checksum never changes
-#              under its URL.
+#   publish    creates the release if it does not exist and uploads each of the two files it
+#              does not have. A file the release already has is never replaced, so a published
+#              checksum never changes under its URL; one that differs from this build fails
+#              the job.
 #   published  downloads the two files from their URLs, checks the tarball against the
 #              published .sha256, and checks that it is the file this run rebuilt from the tag.
 #
@@ -76,6 +77,13 @@ jobs:
             *) tag=$(git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1);;
           esac
           [ -n "$tag" ] || { echo "::error::no release tag to build"; exit 1; }
+          # Checked here, before the tag reaches any other step: v, a digit, then letters,
+          # digits, dots, + and -. Each later step also receives it in an environment
+          # variable, never in the text of its script.
+          if ! printf '%s\n' "$tag" | grep -qxE 'v[0-9][0-9A-Za-z.+-]*'; then
+            echo "::error::$tag is not a release tag (v<version>)"
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "building $tag"
@@ -83,7 +91,9 @@ jobs:
       # The script at the commit this run checked out builds the tag's files, so a release
       # tagged before the script existed can still be built.
       - name: Build the tarball
-        run: scripts/source-tarball.sh "${{ steps.tag.outputs.tag }}" dist
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: scripts/source-tarball.sh "$TAG" dist
 
       - uses: actions/upload-artifact@v7
         with:
@@ -158,15 +168,34 @@ jobs:
             gh release create "$TAG" --verify-tag --latest="$latest" \
               --title "Ouranos $VERSION" --notes "$notes"
           fi
-          # Never replaced: the tarball and its .sha256 are a pair, and when either is already
-          # in the release both are left as they are.
+          # Each file separately, and never replaced. First, every file the release already
+          # has is downloaded and compared with this build: the same bytes are kept, and
+          # different bytes fail the job before anything is uploaded, so a .sha256 is never
+          # put next to a tarball it does not describe. Then each file the release does not
+          # have is uploaded, so a run interrupted after one upload is completed by the next.
           existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          if printf '%s\n' "$existing" | grep -qxF -e "$name" -e "$name.sha256"; then
-            echo "::notice::$TAG already has $name; kept it, and did not upload this run's build"
-          else
-            gh release upload "$TAG" "dist/$name" "dist/$name.sha256"
+          mkdir -p have
+          failed=0
+          missing=""
+          for file in "$name" "$name.sha256"; do
+            if printf '%s\n' "$existing" | grep -qxF "$file"; then
+              gh release download "$TAG" --pattern "$file" --dir have --clobber
+              if cmp -s "dist/$file" "have/$file"; then
+                echo "::notice::$TAG already has $file, the same bytes as this build; kept it"
+              else
+                echo "::error::$TAG already has $file, and it differs from what $TAG builds now; it was not replaced"
+                failed=1
+              fi
+            else
+              missing="$missing dist/$file"
+            fi
+          done
+          if [ "$failed" -eq 0 ] && [ -n "$missing" ]; then
+            # shellcheck disable=SC2086  # the list of files, split on purpose
+            gh release upload "$TAG" $missing
           fi
           gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          [ "$failed" -eq 0 ]
 
   published:
     needs: [build, publish]

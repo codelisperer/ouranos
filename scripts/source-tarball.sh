@@ -41,9 +41,14 @@ commit=$(git rev-parse "refs/tags/$tag^{commit}")
 
 mkdir -p "$outdir"
 name="ouranos-$version.tar.gz"
+tar="$outdir/ouranos-$version.tar.partial"
 partial="$outdir/$name.partial"
+# Two steps, not a pipe: in a pipe, set -e sees only gzip, which compresses an empty or cut-off
+# tar without complaint, so a failed git archive would be published.
 git -c tar.umask=0022 -c core.autocrlf=false \
-    archive --format=tar --prefix="ouranos-$version/" "$commit" | gzip -n -9 > "$partial"
+    archive --format=tar --prefix="ouranos-$version/" -o "$tar" "$commit"
+gzip -n -9 -c "$tar" > "$partial"
+rm -f "$tar"
 mv "$partial" "$outdir/$name"
 
 # sha256sum on Linux, shasum on macOS; both print "HEX  NAME".
