@@ -119,12 +119,16 @@ Skipped when this image has no Quicklisp, because the file is only ever loaded b
             (format out "proj ~A ~D ~A 0 proj-1 proj.asd~%" archive-url (length archive) (%md5-hex archive))
             (format out "wrong http://beta.quicklisp.org/archive/wrong/2024-01-01/wrong-1.tgz ~D ~A 0 wrong-1 wrong.asd~%"
                     (length archive) (%md5-hex archive)))
-          (progv (list table home) (list (list (cons "http" stand-in)) ql-home)
+          ;; The file keeps Quicklisp's function in a DEFVAR. When an earlier load in this image
+          ;; made it, it is bound here too, so the image's real fallback is left as it was. When
+          ;; not, the load below defines it from the bound table, so it holds the stand-in, and
+          ;; the image's real table, which the load never sees, still holds Quicklisp's own.
+          (progv (list* table home
+                        (let ((saved (and (find-package "OURANOS-SOURCES-DIR")
+                                          (find-symbol "*QUICKLISP-HTTP-FETCH*" "OURANOS-SOURCES-DIR"))))
+                          (and saved (list saved))))
+              (list (list (cons "http" stand-in)) ql-home stand-in)
             (load (merge-pathnames "quicklisp-sources-dir.lisp" *scripts*))
-            ;; The file keeps the function it found in a DEFVAR, which an earlier load in this
-            ;; image would already have set.
-            (setf (symbol-value (find-symbol "*QUICKLISP-HTTP-FETCH*" "OURANOS-SOURCES-DIR"))
-                  stand-in)
             (let ((fetch (cdr (assoc "http" (symbol-value table) :test #'equal)))
                   (out (merge-pathnames "out/" dir)))
               (is (not (eq fetch stand-in)) "the file put its function in front")
@@ -151,11 +155,14 @@ Skipped when this image has no Quicklisp, because the file is only ever loaded b
                                                       target)))))
                    (is (and text (search "does not match" text)) "a different file is refused: ~S" text)
                    (is (null (probe-file target)) "and deleted"))
-                 (let ((text (%error-text (lambda ()
-                                            (funcall fetch "http://beta.quicklisp.org/archive/other/2024-01-01/proj-1.tgz"
-                                                     (merge-pathnames "archives/x.tgz" out))))))
+                 (let* ((target (merge-pathnames "archives/x.tgz" out))
+                        (text (%error-text (lambda ()
+                                             (funcall fetch "http://beta.quicklisp.org/archive/other/2024-01-01/proj-1.tgz"
+                                                      target)))))
                    (is (and text (search "is not listed" text))
-                       "an archive releases.txt does not list is refused: ~S" text))
+                       "an archive releases.txt does not list is refused: ~S" text)
+                   (is (null (probe-file target))
+                       "and deleted, so Quicklisp cannot reuse it from its cache"))
                  (let ((text (%error-text (lambda ()
                                             (funcall fetch "http://beta.quicklisp.org/archive/gone/2024-01-01/gone-1.tgz"
                                                      (merge-pathnames "archives/gone-1.tgz" out))))))

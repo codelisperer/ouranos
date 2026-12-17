@@ -77,9 +77,13 @@ It also writes `SHA256SUMS`, which lists every file with its SHA-256, and that l
 image build declares. Then, on the machine with no network:
 
 ```sh
-OURANOS_SOURCES_DIR=/path/to/sources ./scripts/setup.sh
+export OURANOS_SOURCES_DIR=/path/to/sources
+./scripts/setup.sh
 sbcl --dynamic-space-size 4096 --script bootstrap.lisp
 ```
+
+Keep the setting exported for bootstrap and every later build. Quicklisp downloads whatever bootstrap
+still needs, and with the setting unset it would try the network.
 
 With `OURANOS_SOURCES_DIR` set:
 - `setup.sh` and the native build scripts take each file from the directory and download

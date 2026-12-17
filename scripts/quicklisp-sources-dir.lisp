@@ -74,7 +74,10 @@ size and MD5 listed there. Quicklisp downloads nothing else under /archive/."
   (when (search "/archive/" url)
     (let ((fields (release-line url)))
       (unless fields
-        (error "~A is not listed in Quicklisp's releases.txt, so it cannot be checked." url))
+        ;; Deleted, because Quicklisp reuses an archive already in its cache when the size
+        ;; matches, and a later attempt would then use bytes nothing checked.
+        (delete-file file)
+        (error "~A is not listed in Quicklisp's releases.txt, so it cannot be checked. It was deleted, not used." url))
       (destructuring-bind (project listed-url size md5 &rest rest) fields
         (declare (ignore project listed-url rest))
         (let ((actual-size (with-open-file (in file :element-type '(unsigned-byte 8))

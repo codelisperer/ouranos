@@ -240,6 +240,35 @@ of the systems that could not be placed."
                            (format nil "size ~A and MD5 ~A; releases.txt lists ~A and ~A"
                                    got-size got-md5 size md5)))))))))
 
+(defun fresh-temporary-directory (prefix)
+  "A directory under the system's temporary directory that did not exist before this call, so
+two runs of this script cannot share one. ENSURE-DIRECTORIES-EXIST reports whether it created
+the directory, and a name already taken is tried again with another random suffix."
+  (let ((state (make-random-state t)))
+    (loop
+      (let ((dir (uiop:ensure-directory-pathname
+                  (format nil "~A~A-~36R/" (uiop:native-namestring (uiop:temporary-directory))
+                          prefix (random (expt 36 10) state)))))
+        (when (nth-value 1 (ensure-directories-exist dir))
+          (return dir))))))
+
+(defun bundle-holds-commit-p (bundle ref)
+  "Whether BUNDLE is a whole git bundle that holds the commit REF names. Cloning it makes git
+read and check every object in it, so a truncated or corrupt file fails here, as does one made
+from another commit."
+  (let ((clone (fresh-temporary-directory "coalton-bundle-check")))
+    (unwind-protect
+         (and (zerop (nth-value 2 (uiop:run-program
+                                   (list "git" "clone" "--quiet" "--bare"
+                                         (uiop:native-namestring bundle)
+                                         (uiop:native-namestring clone))
+                                   :ignore-error-status t :output nil :error-output nil)))
+              (zerop (nth-value 2 (uiop:run-program
+                                   (list "git" "-C" (uiop:native-namestring clone) "cat-file" "-e"
+                                         (format nil "~A^{commit}" ref))
+                                   :ignore-error-status t :output nil :error-output nil))))
+      (uiop:delete-directory-tree clone :validate t :if-does-not-exist :ignore))))
+
 (defun coalton-bundle (dir)
   "Coalton at the pinned commit, as a git bundle setup.sh can clone without network."
   (let* ((ref (pin-file-field "coalton.pin" "sha"))
@@ -247,11 +276,12 @@ of the systems that could not be placed."
                  (error () "https://github.com/coalton-lang/coalton")))
          (name (format nil "coalton-~A.bundle" ref))
          (bundle (merge-pathnames name dir)))
+    (when (and (probe-file bundle) (not (bundle-holds-commit-p bundle ref)))
+      (format t "~&  ~A does not hold commit ~A; making it again~%" name ref)
+      (delete-file bundle))
     (if (probe-file bundle)
         (format t "~&  have  ~A~%" name)
-        (let ((clone (uiop:ensure-directory-pathname
-                      (format nil "~Acoalton-clone-~D/" (uiop:native-namestring (uiop:temporary-directory))
-                              (get-universal-time)))))
+        (let ((clone (fresh-temporary-directory "coalton-clone")))
           (handler-case
               (unwind-protect
                    (flet ((git (&rest args)
