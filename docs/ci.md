@@ -99,7 +99,7 @@ the exact class of defect it exists to catch. **The gate must do the compiling.*
 ### Platform-guarded dependencies
 
 `install-deps.lisp` asks for the set **applicable to the platform it is running on**, and
-the Windows leg is why. `praxeon/web` declares
+the Windows leg is why. `praxeon/web` used to declare
 
 ```lisp
 (:feature (:not :windows) "clack-handler-woo")
@@ -108,7 +108,9 @@ the Windows leg is why. `praxeon/web` declares
 
 because Woo binds libev through CFFI at load time and libev does not build on Windows. The
 tree was already right; the enumeration was flattening the guard away, so the installer
-asked Quicklisp for a system that cannot exist on that platform and the leg went red.
+asked Quicklisp for a system that cannot exist on that platform and the leg went red. No tree system
+declares Woo or Hunchentoot since #373, but the installer still honours feature guards for
+any dependency that has one.
 
 A drift report wants the opposite — both names belong in `docs/dependencies.md`, whatever
 platform you happen to run `check-deps.lisp` on — so the guard is *returned* rather than
@@ -157,15 +159,27 @@ Pins live in [`scripts/versions.env`](../scripts/versions.env) and the repo-root
 `coalton.pin` — one set for CI and dev machines both.
 
 - **Linux** — the official SBCL binary tarball at the pinned version. That pin sets a
-  **glibc floor**: SBCL 2.6.9's Linux binary needs `GLIBC_2.38`, which `ubuntu-22.04`
-  (2.35) does not have. The test matrix runs `ubuntu-26.04` (glibc 2.43), and
+  **glibc floor**: SBCL 2.6.11's Linux binary needs `GLIBC_2.38` (as 2.6.9's and 2.6.10's did), which
+  `ubuntu-22.04` (2.35) does not have. The test matrix runs `ubuntu-26.04` (glibc 2.43), and
   `desktop-release.yml` builds on `ubuntu-24.04` (glibc 2.39), so the bundles it produces
   run on Ubuntu 24.04 and later; a build on 26.04 would need glibc 2.43 (#766). Lowering the
   floor below 2.39 means building SBCL from source.
-- **macOS** — **Homebrew, not the pin.** Upstream publishes no macOS SBCL binaries, so
-  there is nothing to pin to and the machine gets whatever brew carries.
-  `setup.sh --check` passes on the mismatch deliberately: it checks *presence*, not
-  equality. `macos-26` is arm64, which is precisely why the Linux leg matters.
+- **macOS** — **the pinned version, built from source in CI (#1398).** Upstream publishes no
+  macOS SBCL binaries, and Homebrew installs only its formula's current version. Until #1398
+  the leg took Homebrew's, and `setup.sh --check` passed on any version; on 2026-12-03 the
+  formula moved from 2.6.10 to 2.6.11 between two runs, and two suites failed on 2.6.11 with
+  nothing reporting the mismatch. The leg now builds the version `sbcl.pin` names with
+  `scripts/build-sbcl.sh --skip-tests`, caches the package under a key naming `sbcl.pin` and
+  the build script, installs it into `~/.local`, and runs `setup.sh --ci --use-installed-sbcl`,
+  which refuses any other version. Because that check compares against `SBCL_VERSION` in
+  `scripts/versions.env`, a step before the build fails when `sbcl.pin` and `versions.env` name
+  different versions, and says to change them together (#1402). A cache miss added 4 minutes 15
+  seconds on run 47037221161; the macOS leg's timeout is 75 minutes. `setup.sh --check` fails
+  on a version that differs from the pin on Linux and macOS, and `setup.ps1 -Check` does the
+  same on Windows (#1400). The exception is arm64 Linux, where SBCL publishes no binary (#9):
+  there a different version is a warning, also when the download server cannot be reached to
+  confirm that no binary exists (#1402). `macos-26` is arm64, which is precisely why the Linux
+  leg matters.
 - **Windows** — the official MSI at the pinned version.
 
 ## The two caches, and why one has no fallback
@@ -290,10 +304,13 @@ onto another port is fragility bought for nothing.
   VM. The shared design is ADR-0013.
   `desktop-release.yml`'s `sqlite-probe` job builds `praxeon/examples/sqlite-probe` on all
   three, runs praxeon's retrieval on SQLite inside the bundle, and checks that the probe
-  called the bundle's pinned libsqlite3 (#899). On macOS it reads the dyld log for libsqlite3
-  alone, through `check-dyld-log.lisp carried`, rather than running
-  `verify-bundle-macos.sh`, because praxeon loads cl+ssl and the runner's Homebrew OpenSSL,
-  which that script's OpenSSL rule fails. On Linux it runs on the runner, not in a clean room.
+  called the bundle's pinned libsqlite3 (#899). On macOS it also reads the dyld log for
+  libsqlite3 through `check-dyld-log.lisp carried`, and then runs the whole of
+  `verify-bundle-macos.sh` on the probe with `--https https://example.com/` (#905). That run
+  makes one https request through `aion/http-client`, which on macOS goes over `aion/tls` and
+  opens Security.framework. The script accepts Apple's `/usr/lib` libssl and libcrypto, prints
+  a WAIVED line for Apple's libsqlite3 beside Security.framework, and fails unless the probe's
+  `SQLITE-LIBRARY` line names the bundle's copy. On Linux it runs on the runner, not in a clean room.
 - **`elenchon/tests`.** Deliberately unwired — a `:perform` over an empty suite relocates
   the dishonesty rather than removing it.
 - **Anything on a `+known-warnings+` line** in `scripts/compile-warnings.lisp`, **or a `+known-empty+` line** in `verify-tree.lisp`. Those

@@ -73,7 +73,8 @@
    #:FT-String #:FT-Text #:FT-Integer #:FT-Float #:FT-Boolean #:FT-Uuid #:FT-Timestamp #:FT-Date
    #:field-type-name #:field-type-sql #:field-type-from #:field-type-width
    #:FT-Vector
-   #:Dialect #:D-Sqlite #:D-Postgres #:D-Xtdb #:dialect-name #:dialect-from #:dialect-known? #:dialect-required
+   #:Dialect #:D-Sqlite #:D-Postgres #:D-Xtdb #:D-Jet
+   #:dialect-name #:dialect-from #:dialect-known? #:dialect-required
    #:Sql-Type #:Native #:Emulated #:Unsupported #:sql-type-tag #:sql-type-text
    #:field-type-support))
 
@@ -148,22 +149,12 @@
    #:row-value #:row-keys #:unknown-column #:unknown-column-key #:unknown-column-available
            #:null-value-p #:true-value-p #:false-value-p))
 
-(cl:defpackage #:mnemosyne/sqlite-library
-  (:use #:cl)
-  (:documentation
-   "Which SQLite library this image is using: the file that contains the sqlite3_open it
-    calls, and that library's sqlite3_libversion() (#129). cl-sqlite loads SQLite by a bare
-    name and nothing in the image keeps the file the loader chose, so without this a run
-    cannot say which SQLite its checks ran against.")
-  (:export #:loaded-library #:describe-loaded-library))
-
 (cl:defpackage #:mnemosyne/conn
   (:use #:cl)
   (:local-nicknames (#:be #:mnemosyne/backend)
                     (#:param #:mnemosyne/param)
                     (#:sec #:aion/secret)
-                    (#:log #:aion/log)
-                    (#:sqlite-library #:mnemosyne/sqlite-library))
+                    (#:log #:aion/log))
   (:documentation
    "The effectful CL shell: open a CL-DBI connection for a typed BACKEND (Postgres
     over the wire via cl-postgres; SQLite for local dev), run statements and queries,
@@ -173,8 +164,13 @@
     that takes either.")
   (:export #:connect #:disconnect #:with-connection #:call-with-connection
            #:*sqlite-busy-timeout-ms*
+           #:*postgres-connect-timeout-seconds* #:*postgres-statement-timeout-ms*
+           #:db-connect-timeout #:db-connect-timeout-host #:db-connect-timeout-port
+           #:db-connect-timeout-seconds #:db-statement-timeout
            #:exec #:query #:map-query #:with-transaction
            #:db-error #:db-error-message #:db-error-cause
+           ;; a backend whose system is not loaded (#1427)
+           #:db-driver-not-loaded #:db-driver-not-loaded-backend #:db-driver-not-loaded-system
            ;; the connection pool (#325)
            #:pool #:poolp #:make-pool #:close-pool #:pool-size #:pool-backend
            #:pool-open-count #:pool-idle-count
@@ -224,6 +220,9 @@
            #:invalid-identifier-clause
            ;; LIKE patterns that match a user's %, _ and backslash literally (#862)
            #:like-escape #:like-contains
+           ;; a clause the dialect cannot express, such as OFFSET on Jet (#1061)
+           #:unsupported-query #:unsupported-query-dialect #:unsupported-query-clause
+           #:unsupported-query-detail
            #:+vector-distance-ops+ #:vector-distance-opclass
            #:*warn-unindexed-vector-distance* #:unindexed-vector-distance
            #:unindexed-vector-distance-operator #:unindexed-vector-distance-opclass))

@@ -66,7 +66,11 @@ Quicklisp on first use).
 `bootstrap.lisp` points ASDF at the whole tree and writes a source-registry drop-in, so
 every REPL can find the frameworks with no symlinking. From any SBCL REPL:
 
-    (ql:quickload :mnemosyne)   ; first load compiles Coalton — minutes, then cached
+    (ql:quickload '(:mnemosyne :mnemosyne/sqlite))   ; first load compiles Coalton — minutes, then cached
+
+Each backend is a system of its own: load `mnemosyne/sqlite`, `mnemosyne/postgres`, or both, and
+put the same names in your application's `:depends-on`. Without one, `connect` signals
+`db-driver-not-loaded`, which names the system to add (#1427).
 
 `bin/cons build | test | serve | run` is the intended one-command interface (in
 progress; today `cons` implements `init` / `setup` / `version`).

@@ -17,13 +17,24 @@ examples are under [`../praxeon/examples/`](../praxeon/examples) (Elise, ChatRBT
 
 ## 1. Prerequisites
 
-Three Lisp things, and **a script installs all of them** — you do not have to do this by
-hand:
+Three Lisp things and libuv, and **a script installs all of them** — you do not have to do
+this by hand:
 
 ```sh
 ./scripts/setup.sh          # macOS / Linux    (setup.ps1 on Windows)
 ./scripts/setup.sh --check  # report what is missing, change nothing
 ```
+
+**When SBCL cannot be downloaded.** setup downloads SBCL's Linux binary from SourceForge, which
+refuses SBCL downloads in some locations (#1216). Two options avoid the download:
+
+```sh
+./scripts/setup.sh --sbcl-tarball=sbcl-2.6.11-x86-64-linux-binary.tar.bz2   # a tarball you have
+./scripts/setup.sh --use-installed-sbcl     # the SBCL already installed, if it is the pinned version
+```
+
+The tarball must have the SHA-256 pinned in `scripts/versions.env`, or setup stops before unpacking
+it. With `--use-installed-sbcl`, setup stops unless `sbcl --version` is exactly `SBCL_VERSION`.
 
 **What the machine needs before that script can run.** These are ordinary tools the script
 downloads *with*, so it cannot install them for you — it names all of them in one go and
@@ -32,11 +43,11 @@ refuses until they are there:
 | | Linux | macOS |
 |---|---|---|
 | clone, download, unpack | `git`, `curl`, `tar`, **`bzip2`** | `git`, `curl`, `tar` |
-| **libev** — Woo binds it at *load* time (hyperion) | `libev-dev` | `brew install libev` |
 | **libsqlite3** — cl-sqlite binds it at *load* time (mnemosyne) | `libsqlite3-dev` | ships with macOS |
+| **a C compiler** — setup builds libuv with it (section "libuv" below) | `build-essential` | `xcode-select --install` |
 
-`setup.sh` installs the two libraries for you **when it already has root**; otherwise it
-prints the exact command. They are not optional: they are bound when the system *loads*, so
+`setup.sh` installs libsqlite3 and the compiler for you **when it already has root**;
+otherwise it prints the exact command. They are not optional: they are bound when the system *loads*, so
 without them `bootstrap.lisp` builds `bin/cons` and the tree still does not work.
 
 `bzip2` catches people out: the SBCL tarball is bz2-compressed and `tar` shells out to the
@@ -55,7 +66,7 @@ none of it by [`scripts/verify-clean-machine.sh`](../scripts/verify-clean-machin
 
 `setup.sh` is idempotent; anything already present at the right version is left alone. It
 needs no sudo for SBCL, Quicklisp or Coalton — those all land under your home directory —
-but libev is a system package and does need root. Verify what actually loads with
+but libsqlite3 and the compiler are system packages and do need root. Verify what actually loads with
 `sbcl --script scripts/check-coalton.lisp`, which checks the pin against the checkout
 *and* probes behaviour, because a stale fasl cache can make a correct setup look wrong.
 
@@ -85,14 +96,48 @@ binary, `OURANOS_BOOTSTRAP_KEEP_HEAP=1` keeps it — and warns, because the cons
 permanent and otherwise invisible. `sbcl --script scripts/baked-heap.lisp bin/cons` answers the
 question at any time.
 
-**One extra, for libuv.** `aion/uv` (libuv: event loop, async and sync filesystem, timers,
-file watching) and `hyperion/server-uv`, the HTTP server built on it, need libuv, which
-`sbcl --script scripts/build-libuv.lisp` builds with **a C compiler — the one your OS already
-ships**: Xcode Command Line Tools on macOS, your distribution's gcc/clang on Linux, MSVC on
-Windows. Not MSYS2, not cmake, not make. A libuv installed on the system is enough to run code
-from source. An app made with `cons init --template web` serves on `hyperion/server-uv`, and
-`cons bin` copies the tree's own libuv beside the binary it dumps, so building that binary needs
-the one this script builds (#472, #513).
+**libuv, which setup builds.** `hyperion/server-uv`, the default HTTP server, runs on libuv,
+through `aion/uv` (libuv: event loop, async and sync filesystem, timers, file watching). After
+the Lisp prerequisites, `setup.sh` and `setup.ps1` build the pinned libuv into `vendor/libuv`
+with `scripts/build-libuv.lisp`, which takes a few seconds and is skipped when the build there
+is already of the pinned release. That needs **a C compiler — the one your OS already ships**:
+Xcode Command Line Tools on macOS, your distribution's gcc/clang on Linux, the MSVC Build Tools
+on Windows. Not MSYS2, not cmake, not make.
+
+Setup checks for the compiler before it installs anything. When there is none, it says what to
+install and how to run it again, and exits 1. On macOS:
+
+```
+  MISSING a C compiler (setup builds libuv with it; hyperion/server-uv, the default HTTP server, runs on libuv)
+       fix: xcode-select --install     (the Xcode Command Line Tools)
+            then run ./scripts/setup.sh again
+            or, to set up without libuv: ./scripts/setup.sh --without-uv
+```
+
+On Linux the fix line is `sudo apt install build-essential | sudo dnf install gcc | sudo pacman
+-S gcc`, and when setup can get root it installs the compiler itself. On Windows it is the
+`winget` command for the Build Tools (about 2 GB), and the opt-out is `.\scripts\setup.ps1
+-WithoutUv`.
+
+**On Windows, setup can download libuv instead of building it.** When the MSVC Build Tools are
+not installed, `setup.ps1` looks in [`libuv-prebuilt.pin`](../libuv-prebuilt.pin) for a
+`libuv.dll` pinned for your architecture (x64 or arm64). That DLL is built from `libuv.pin`'s
+release by this repository's `.github/workflows/libuv-prebuilt.yml` and attached to the release
+`libuv-v<version>`. setup downloads it, refuses it and deletes it if its SHA-256 or the
+architecture in its header does not match the pin, and otherwise installs it as
+`vendor\libuv\lib\libuv.dll`, the same place a build puts it. `vendor\libuv\BUILT-FROM` then
+records the version and the line `prebuilt <url>`, and `-Check` reports the library as
+`(prebuilt, downloaded from ...)`. When no DLL is pinned for your architecture (the pin says
+`none`, as it does until the first one is published), setup prints that reason and the Build
+Tools message above, and stops. With the Build Tools installed, setup always builds from source. With `--without-uv` (`-WithoutUv`) setup neither needs a compiler nor builds libuv,
+and `--check` reports libuv as skipped; `hyperion/server-uv` will not start until libuv is
+built, by running setup again without the flag or with `sbcl --script scripts/build-libuv.lisp`
+from the Ouranos checkout.
+
+A libuv installed on the system is enough to run code from source. An app made with
+`cons init --template web` serves on `hyperion/server-uv`, and `cons bin` copies the tree's own
+libuv beside the binary it dumps, so building that binary needs the one setup builds (#472,
+#513).
 No C toolchain is ever required merely to *load* anything here.
 
 ## 2. Install the frameworks
@@ -180,8 +225,18 @@ Nothing else depends on the launcher, so bootstrap carries on without it. Set
 ## 3. Create your app
 
 The one-liner is `cons init my-site --template web` (or `--template agent`); a web app
-serves on `hyperion/server-uv` and needs libuv (section 1). It
-works today — `cons` implements `init` / `setup` / `conform` / `env` / `db-repl` / `db-url` / `template check` / `version`. `cons setup` then puts the app on the
+serves on `hyperion/server-uv` and needs libuv (section 1).
+
+**Choosing another server.** Hyperion and praxeon declare no HTTP server, and no system in
+the tree declares Woo or Hunchentoot (#373). To run on Hunchentoot, add
+`"clack-handler-hunchentoot"` to your app's `:depends-on`, after `"hyperion"` (Woo:
+`"clack-handler-woo"`, which needs libev), and select it with `:server :hunchentoot` or
+`HYPERION_SERVER=hunchentoot`. When several servers are loaded and none is selected, `:uv` is
+used first, then Woo, then Hunchentoot. Selecting one through `HYPERION_SERVER` that is not
+loaded signals `hyperion/server:no-server-backend` rather than falling back to another. The
+details are in `hyperion/docs/user-guide.md`, "Choosing a server".
+
+`cons init` works today — `cons` implements `init` / `setup` / `conform` / `env` / `db-repl` / `db-url` / `template check` / `version`. `cons setup` then puts the app on the
 load path with its own drop-in beside Ouranos's; the rest of this section is what that
 does for you:
 

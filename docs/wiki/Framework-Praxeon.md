@@ -85,14 +85,14 @@ the CLI and as a web app.
 | **Per-agent models (roles)** | Config is **not global**: `PRAXEON_<ROLE>_*` > `PRAXEON_<IMPL>_*` > `PRAXEON_LLM_*`, so one process runs several agents each on its own model/vendor. `PRAXEON_LLM_*` applies only to the provider `PRAXEON_LLM_IMPL` names. Embedding providers read only `PRAXEON_<ROLE>_EMBED_*`, `PRAXEON_EMBED_*` and the backend's own variables, and there is no default one (#290). |
 | **Studio DX** | `agent-summary` / `describe-agent` / `show-transcript` / `trace-turn`, with a deliberate data/render split. |
 | **Live progress** | `praxeon/event` — the loop emits neutral `:deliberating` / `:tool-call` / `:tool-result` / `:answer` events to an observer; CLI and web render the *same* stream. |
-| **Web + REST** | `praxeon/web` (now on Hyperion): an HTMX chat page, `POST /api/message` (background turn; JSON for REST clients), `GET /api/progress`. One endpoint serves browser and program by content negotiation. |
+| **Web + REST** | `praxeon/web` (now on Hyperion): an HTMX chat page, `POST /api/message` (background turn; JSON for REST clients), `GET /api/progress`, and with `:transport :sse` the same updates as a Server-Sent Events stream at `GET /api/events`. One endpoint serves browser and program by content negotiation. |
 | **Hot-reload dev loop** | Layers 1–2: watch → recompile → rebuild the server around a *persistent agent*, auto-refreshing `:dev` pages, and compile errors as a red browser overlay. Plus transcript rehydration on load. |
 | **Multi-agent coordination** | Both halves: **delegation** (`register-agent-as-means`) and **workflows** (`praxeon/workflow`) — network-free tested. |
 | **Token-cost visibility** | Neutral `completion` carries usage; the loop emits `:usage`; the web header shows a running `· N tokens`. |
 | **Spend / rate / capability ceiling** | `praxeon/ceiling` (pre-publication issue 172) — an Ed25519-signed **grant** carrying principal, capability set, expiry and audience, verified with a **public key only** so the agent host cannot mint one. `budget-guard` refuses a turn *before* the model call rather than discovering the ceiling after paying; `meter` charges the completed turn; usage comes back in-band. This is what lets a consuming app price AI into tiers. |
 | **First real means** | `praxeon/web-search` — Tavily-backed, registered when `TAVILY_API_KEY` is set, compact results to respect the budget. |
 | **Translation** | `praxeon/translate` — one-shot, locale-aware, provider-neutral; Elise converses in the user's locale via a **translator agent** on its own model. |
-| **Standalone binary** | `bin/elise` via `save-lisp-and-die`; Woo's libev FFI survives the dump, verified. |
+| **Standalone binary** | `bin/elise` via `save-lisp-and-die`. It serves on `hyperion/server-uv` since #373 (Hunchentoot before, and Woo before that, whose libev FFI was verified to survive the dump). |
 | **Observational memory** | `praxeon/memory` keeps what an agent has learned about a subject (a person), across sessions: `remember`, `recall`, `recall-similar`, `supersede`, `forget` and `forget-subject`, with an in-memory store, which implements every one of them except `recall-similar`. A correction supersedes the observation it replaces, so `recall :as-of` still answers what was believed before. Every observation must carry a provenance naming the conversation and turn it came from. `praxeon/memory-db` implements the same generics on Postgres, where `recall-similar` ranks by pgvector cosine distance with an HNSW index, and on SQLite, where it ranks in Lisp. `praxeon/distil` asks a model to turn a window of messages into proposed observations, and `apply-distillation` writes them; a proposal to supersede an existing observation is applied only when the app accepts it. `praxeon/observe` runs `distil` over a conversation off the request path, a window at a time, into the conversation's own thread scope, and keeps its progress in the store (#462, step A of #317). |
 | **Build** | A root `cons.lisp` spec driven by `cons <target>` (`check`, `build`, `test`, `elise`, `paper`, `run`, `serve`, `dev`), replacing the removed `Makefile`. |
 
@@ -340,8 +340,11 @@ agents, and a native SSE renderer for threaded backends.
 #### Why the web layer polls instead of streaming SSE
 
 The event contract is transport-neutral **by design**, so the studio *could* push over SSE.
-It doesn't, and the reason is the default server, **Woo** — a single-threaded async (libev)
-server that imposes two rules hit head-on while building the web surface:
+It doesn't, and the reason was the default server at the time, **Woo** — a single-threaded
+async (libev) server that imposes two rules hit head-on while building the web surface. (No
+praxeon system declares Woo or Hunchentoot since #373; `praxeon/elise` serves on
+`hyperion/server-uv`, and an app that wants either adds its Clack handler itself, as described
+in hyperion's user guide, "Choosing a server".)
 
 1. **A handler must never block the event loop.** A blocking SSE drain inside a handler froze
    the *entire* server — every other request, including the page itself, timed out.
@@ -352,16 +355,22 @@ server that imposes two rules hit head-on while building the web surface:
 True SSE therefore needs a thread-per-connection server (Hunchentoot), or a Woo-specific
 `ev_async` integration that would be fragile and non-portable — **defeating the "backend is
 configurable" goal**, which outranks the transport upgrade. So the shipped design is: `POST
-/api/message` echoes the user's bubble immediately and runs the turn on a **background
-thread** (keeping the event loop free), while a poller hits `GET /api/progress` every ~700 ms
-to append new bubbles and OOB-update the status line. Every handler stays quick, so it works
+/api/message` publishes the user's message to the conversation's transcript, runs the turn on a
+**background thread** (keeping the event loop free), and asks the page to poll at once through
+`HX-Trigger`. A poller hits `GET /api/progress` every ~700 ms with its cursor into the
+transcript, appends the items after it, and OOB-updates the status line and the cursor. Since
+#67 the transcript is a `hyperion/channel` that every tab reads from its own cursor, so two tabs
+on one conversation both see every message. Every handler stays quick, so it works
 **identically on Woo and Hunchentoot with no per-server code.**
 
 The upshot: **polling is the portable floor, not a ceiling.** Because the event data is
-transport-neutral, a native SSE renderer can be added for threaded backends as a swappable
-transport, without touching the agent loop or the event contract. Revisit when a
-token-by-token streaming UX justifies the second code path — for a "… thinking / → tool"
-indicator at human reading speed, 700 ms polling is indistinguishable.
+transport-neutral, an SSE stream could be added for threaded backends without touching the agent
+loop or the event contract, and #67 did that. With `:transport :sse`, `praxeon/web` serves
+`GET /api/events`, a Server-Sent Events stream whose events carry what a poll would answer, with
+the transcript cursor as each event's id, so a browser that reconnects resumes where it stopped.
+`start` streams on Hunchentoot and polls on Woo and on `:uv`, because a stream holds a handler
+thread for as long as the page is open and `:uv` has two workers by default. An app can force
+either transport, and forcing SSE on Woo is refused at `start`.
 
 #### Modular design
 

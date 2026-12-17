@@ -802,9 +802,11 @@ Ignoring it is the tempting reading and it deadlocks the peer."
 ;;; neither the other way round.
 
 (defmacro with-hyperion-server ((port &rest start-args) &body body)
-  "Start through HYPERION/SERVER (not SRV:START) and always stop through it."
+  "Start through HYPERION/SERVER (not SRV:START) and always stop through it. These tests are
+about the transport and send `Host: x', so the request guard is off unless START-ARGS name one;
+the guard has its own tests (#1037)."
   (let ((h (gensym "HANDLER")))
-    `(let ((,h (hsrv:start ,@start-args :server :uv :port 0)))
+    `(let ((,h (hsrv:start ,@start-args :server :uv :port 0 :request-guard :none)))
        (unwind-protect (let ((,port (srv:server-port ,h))) ,@body)
          (hsrv:stop ,h)))))
 
@@ -852,7 +854,7 @@ Clack's, so `it works under the other backend' is not evidence about this one."
 (test stop-through-hyperion-server-actually-stops-it
   "STOP dispatches on the handler, because the handler is what callers hold. If it guessed
 Clack it would signal here rather than stopping anything."
-  (let* ((h (hsrv:start (const-app 200 +ok+ '("x")) :server :uv :port 0 :log nil))
+  (let* ((h (hsrv:start (const-app 200 +ok+ '("x")) :server :uv :port 0 :log nil :request-guard :none))
          (port (srv:server-port h)))
     (is (= 200 (status-of (get* port "GET / HTTP/1.1" "Host: h"))))
     (finishes (hsrv:stop h))
@@ -871,7 +873,8 @@ Accepting it silently would let an operator believe it did something."
          (progn
            (handler-bind ((warning (lambda (c) (setf warned t) (muffle-warning c))))
              (setf handler (hsrv:start (const-app 200 +ok+ '("x"))
-                                       :server :uv :port 0 :log nil :debug t)))
+                                       :server :uv :port 0 :log nil :debug t
+                                       :request-guard :none)))
            (is-true warned ":debug t must warn on a native backend"))
       (when handler (hsrv:stop handler)))))
 
@@ -1093,7 +1096,7 @@ HYPERION/DEV:SERVE do (#710). Control: :WORKERS NIL, given explicitly, runs it i
                               (setf ran-on (sb-thread:thread-name sb-thread:*current-thread*)
                                     threads (length (%worker-threads)))
                               (list 200 +ok+ (list "x")))
-                            :server :uv :port 0 :log nil workers)))
+                            :server :uv :port 0 :log nil :request-guard :none workers)))
              (unwind-protect (get* (srv:server-port h) "GET / HTTP/1.1" "Host: x")
                (hsrv:stop h))
              (values ran-on threads))))
@@ -1104,7 +1107,7 @@ HYPERION/DEV:SERVE do (#710). Control: :WORKERS NIL, given explicitly, runs it i
         "control: :workers nil ran it on the loop thread")))
 
 (test stop-ends-the-worker-threads-start-made
-  (let ((h (hsrv:start (const-app 200 +ok+ '("x")) :server :uv :port 0 :log nil :workers 3)))
+  (let ((h (hsrv:start (const-app 200 +ok+ '("x")) :server :uv :port 0 :log nil :workers 3 :request-guard :none)))
     (is (= 200 (status-of (get* (srv:server-port h) "GET / HTTP/1.1" "Host: x"))))
     (is (= 3 (length (%worker-threads))) "control: the server made three worker threads")
     (hsrv:stop h)
@@ -1134,7 +1137,7 @@ HYPERION/DEV:SERVE do (#710). Control: :WORKERS NIL, given explicitly, runs it i
                                  (sb-thread:signal-semaphore entered)
                                  (sb-thread:wait-on-semaphore gate :timeout 30)
                                  (list 200 +ok+ (list "late")))
-                               :server :uv :port 0 :log nil :workers 1))
+                               :server :uv :port 0 :log nil :workers 1 :request-guard :none))
                 (port (srv:server-port h))
                 ;; THREAD-LIFETIME: scoped -- its request fails once the server stops, and it
                 ;; is joined below.
@@ -1237,6 +1240,58 @@ whole, which is the failure -- a silent truncation the application believes it d
       (is-false (search (concatenate 'string +crlf+ "0" +crlf+ +crlf+) (body-of r))
                 "NO terminator -- the client must see this as truncated, not complete"))))
 
+;;; --- a streamed body to an HTTP/1.0 client (#1244) -------------------------------------
+;;;
+;;; HTTP/1.0 has no chunked transfer coding, so an HTTP/1.0 client reads chunk-size lines as
+;;; part of the body. Its streamed body is sent with no Transfer-Encoding and no
+;;; Content-Length, and its end is the connection closing (RFC 9112 6.3, rule 8). Each test
+;;; reads to end of stream, which is how an HTTP/1.0 client reads such a body.
+
+(test an-http-1-0-request-for-a-streamed-body-gets-no-transfer-encoding
+  "The body arrives exactly as written, with no chunk-size lines in it, and the connection
+closes after it, because closing is the only end an HTTP/1.0 client can recognise."
+  (with-server (port (stream-app "alpha" "" "beta" (string (code-char 233))))
+    (let ((r (raw-exchange port (req "GET / HTTP/1.0"))))
+      (is (= 200 (status-of r)) "~S" r)
+      (is-false (header-of r "Transfer-Encoding")
+                "an HTTP/1.0 client cannot decode chunked framing: ~S" r)
+      (is-false (header-of r "Content-Length")
+                "a streamed body has no length to declare")
+      (is (string-equal "close" (header-of r "Connection")))
+      (is (string= (sb-ext:octets-to-string
+                    (sb-ext:string-to-octets (format nil "alphabeta~C" (code-char 233))
+                                             :external-format :utf-8)
+                    :external-format :latin-1)
+                   (body-of r))
+          "the body is the written octets and nothing else: ~S" (body-of r)))))
+
+(test an-http-1-0-keep-alive-request-for-a-streamed-body-is-still-closed
+  "An HTTP/1.0 client that asks for keep-alive still has no way to find the end of a body of
+unknown length except the connection closing, so the server closes it. Before #1244 the
+body was chunked and the connection stayed open after it until the idle timeout."
+  (with-server (port (stream-app "alpha" "beta"))
+    (let ((r (raw-exchange port (req "GET / HTTP/1.0" "Connection: keep-alive"))))
+      (is (= 200 (status-of r)) "~S" r)
+      (is-false (header-of r "Transfer-Encoding") "~S" r)
+      (is (string-equal "close" (header-of r "Connection")))
+      (is (string= "alphabeta" (body-of r)) "~S" (body-of r)))))
+
+(test an-http-1-0-head-request-to-a-streamed-body-gets-no-transfer-encoding
+  "HEAD gets the head a GET would get, and over HTTP/1.0 that head has no Transfer-Encoding."
+  (with-server (port (stream-app "never"))
+    (let ((r (raw-exchange port (req "HEAD / HTTP/1.0"))))
+      (is (= 200 (status-of r)) "~S" r)
+      (is-false (header-of r "Transfer-Encoding") "~S" r)
+      (is (string= "" (body-of r)) "the HEAD response carried a body: ~S" r))))
+
+(test an-http-1-1-request-for-a-streamed-body-is-still-chunked
+  "The control for the three tests above: the same apps over HTTP/1.1 are chunked, so those
+tests are about the request's version and not about the app."
+  (with-server (port (stream-app "alpha" "beta"))
+    (let ((r (raw-exchange port (req "GET / HTTP/1.1" "Host: x" "Connection: close"))))
+      (is (string-equal "chunked" (header-of r "Transfer-Encoding")) "~S" r)
+      (is (equal '(5 4 0) (chunk-sizes r))))))
+
 (test a-streamed-response-refuses-a-header-it-would-not-send
   "Response splitting does not become safe because the body is streamed, and refusing is
 still possible HERE -- the head has not been written yet, so it can still become a 500."
@@ -1335,6 +1390,143 @@ all, which is a different and much worse thing to have built."
 inline dispatcher and must stay that way, or the guard has quietly outlawed streaming."
   (with-server (port (stream-app "a" "b"))
     (is (= 200 (status-of (stream-get port "GET / HTTP/1.1" "Host: x"))))))
+
+;;; --- open SSE streams hold workers (#1447) -----------------------------------
+
+(defun endless-sse-app (stop)
+  "/events is an SSE stream that writes a record every 50 ms until (CAR STOP) is true or the
+client has gone; anything else answers \"pong\" at once."
+  (lambda (env)
+    (if (string= "/events" (getf env :path-info))
+        (list 200 (list :content-type "text/event-stream")
+              (lambda (writer)
+                (loop until (car stop)
+                      do (funcall writer (format nil "data: x~%~%"))
+                         (sleep 0.05))))
+        (list 200 +ok+ '("pong")))))
+
+(defun open-sse-stream (port)
+  "Open /events on PORT and read until its first record arrives. Returns the socket, still
+open, and what was read."
+  (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (ports:with-deadline (+io-timeout+ (%what "GET /events" port))
+      (sock:socket-connect s #(127 0 0 1) port)
+      (let ((st (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8))))
+        (write-sequence (sb-ext:string-to-octets (req "GET /events HTTP/1.1" "Host: x")
+                                                 :external-format :latin-1)
+                        st)
+        (force-output st)
+        (values s (read-until st "data: x"))))))
+
+(test a-request-gets-503-at-once-when-open-sse-streams-hold-every-worker
+  "An SSE body never returns, so each open stream holds a worker. With as many streams open as
+there are workers, a request used to wait in the pool's queue until a stream ended, with no
+answer at all (#1447). It now gets 503 at once, a further stream gets 503 before any head,
+and a worker comes back to the pool once a stream's client has gone."
+  (let ((stop (list nil))
+        (sockets '()))
+    (unwind-protect
+         (with-server (port (endless-sse-app stop) :workers 2)
+           (dotimes (i 2)
+             (multiple-value-bind (s got) (open-sse-stream port)
+               (push s sockets)
+               (is (and (search "200 OK" got) (search "data: x" got))
+                   "stream ~D of 2 opened and sent a record: ~S" (1+ i) got)))
+           (let* ((start (get-internal-real-time))
+                  (r (get* port "GET /ping HTTP/1.1" "Host: x"))
+                  (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+             (is (= 503 (status-of r)) "a plain request while streams hold both workers: ~S" r)
+             (is (equal "1" (header-of r "Retry-After")) "the 503 says when to retry: ~S" r)
+             (is (< seconds 2) "the 503 came at once, not after a wait: ~,3F s" seconds))
+           (is (= 503 (status-of (get* port "GET /events HTTP/1.1" "Host: x")))
+               "a request for a third stream is refused before its handler runs")
+           ;; The stream's body sees the client has gone at its next write, within 50 ms, and
+           ;; its worker returns to the pool.
+           (sock:socket-close (pop sockets))
+           (let ((status (loop repeat 100
+                               for st = (status-of (get* port "GET /ping HTTP/1.1" "Host: x"))
+                               when (= 200 st) return st
+                               do (sleep 0.05))))
+             (is (eql 200 status) "a request is served once one stream has closed")))
+      (setf (car stop) t)
+      (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
+
+(defun %await (cell what &optional (ready (lambda () (car cell))))
+  "Wait until READY, by default (CAR CELL), is true, for at most +IO-TIMEOUT+ seconds, then
+signal naming WHAT."
+  (loop with deadline = (+ (get-internal-real-time) (* +io-timeout+ internal-time-units-per-second))
+        until (funcall ready)
+        do (when (> (get-internal-real-time) deadline)
+             (error "Timed out waiting for ~A." what))
+           (sleep 0.01)))
+
+(defun %send-request (port request)
+  "Connect to PORT and send REQUEST. Returns the socket and its stream, nothing read yet."
+  (let* ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (sock:socket-connect s #(127 0 0 1) port)
+    (let ((st (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8))))
+      (write-sequence (sb-ext:string-to-octets request :external-format :latin-1) st)
+      (force-output st)
+      (values s st))))
+
+(test a-stream-whose-handler-ran-and-found-no-worker-gets-503-with-retry-after
+  "A request for a stream is admitted while a worker is free, and its handler runs. By the time
+the handler returns, other streams may have claimed every worker. That stream is refused at
+the claim, before its head is written, with the same 503 and Retry-After the dispatcher sends,
+and its connection is closed (#1447). The handlers of streams S and X are held on gates, so
+the order is fixed rather than timed: one stream is open; S's handler starts on the second
+worker; X is admitted and queued; S is released and its claim takes the last worker, which
+its head arriving shows; then X is released and its claim fails."
+  (let* ((stop (list nil)) (gate-s (list nil)) (gate-x (list nil)) (s-running (list nil))
+         (app (lambda (env)
+                (let ((path (getf env :path-info)))
+                  (cond ((string= path "/events-s")
+                         (setf (car s-running) t)
+                         (%await gate-s "gate S"))
+                        ((string= path "/events-x") (%await gate-x "gate X")))
+                  (list 200 (list :content-type "text/event-stream")
+                        (lambda (writer)
+                          (loop until (car stop)
+                                do (funcall writer (format nil "data: x~%~%"))
+                                   (sleep 0.05)))))))
+         (sockets '()))
+    (unwind-protect
+         (let* ((server (srv:start app :port 0 :workers 2))
+                (port (srv:server-port server))
+                (pool (srv::server-workers server)))
+          (unwind-protect
+           (ports:with-deadline (+io-timeout+ (%what "GET /events-x" port))
+             (push (open-sse-stream port) sockets)
+             (multiple-value-bind (socket-s stream-s)
+                 (%send-request port (req "GET /events-s HTTP/1.1" "Host: x"))
+               (push socket-s sockets)
+               ;; S's handler holds the second worker before X is sent. Sent together, the two
+               ;; can reach different loops in either order, and X's handler would take it.
+               (%await s-running "S's handler to start")
+               (multiple-value-bind (socket-x stream-x)
+                   (%send-request port (req "GET /events-x HTTP/1.1" "Host: x"))
+                 (push socket-x sockets)
+                 ;; X is admitted before S is released: both workers are busy (stream 1's
+                 ;; body and S's handler) and X's handler is the one job waiting.
+                 (%await (list nil) "X's handler to be queued"
+                         (lambda () (and (= 2 (pool:pool-busy pool))
+                                         (= 1 (pool:pool-queued pool)))))
+                 (setf (car gate-s) t)
+                 (is (search "200 OK" (read-until stream-s "200 OK"))
+                     "stream S claimed the last worker and its head was written")
+                 (setf (car gate-x) t)
+                 (let ((r (read-response stream-x)))
+                   (is (= 503 (status-of r)) "stream X found no worker at its claim: ~S" r)
+                   (is (equal "1" (header-of r "Retry-After"))
+                       "its 503 says when to retry, as the dispatcher's does: ~S" r)
+                   (is (equal "close" (header-of r "Connection"))
+                       "its connection is closed: ~S" r)
+                   (is-true (peer-closed-p stream-x) "the server closed X's connection")))))
+            (setf (car stop) t (car gate-s) t (car gate-x) t)
+            (dolist (s sockets) (ignore-errors (sock:socket-close s)))
+            (srv:stop server)))
+      (setf (car stop) t (car gate-s) t (car gate-x) t)
+      (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
 
 ;;; --- SSE end to end: feed -> records -> chunks -> socket -------------------
 
@@ -1853,9 +2045,37 @@ socket-level answer to :SHORT is %CLOSE-AFTER, the same close an aborted chunked
                       (aion/boundary:boundary-type-error (e) e))))
              (is (typep e 'aion/boundary:boundary-type-error) "%write-response did not signal")
              (is (eql 1 (and e (aion/boundary:boundary-type-error-index e))))
-             (is (eq 'hyperion/http1:encode-head-flat
+             ;; HEAD-PARTS-FLAT since #1238: the response head is built as parts, which the
+             ;; shell copies into octets once, and that function now receives the list.
+             (is (eq 'hyperion/http1:head-parts-flat
                      (and e (aion/boundary:boundary-type-error-function e))))))
       (setf (fdefinition 'hyperion/server-uv::%ring-headers-flat) real))))
+
+;;; --- the response head written as parts (#1238) -------------------------------------------
+
+(test the-head-written-as-octets-is-the-head-encode-head-flat-builds
+  "#1238: %ENCODE-RESPONSE writes the head from H1:HEAD-PARTS-FLAT, copied once into octets. The
+octets must be exactly what encoding H1:ENCODE-HEAD-FLAT's string as ISO-8859-1 gave before, over
+the cases that differ: framing headers dropped, a 204 with no Content-Length, Connection: close,
+and a value with a non-ASCII ISO-8859-1 character."
+  (dolist (case (list (list 200 (list "Content-Type" "text/plain") 5 t)
+                      (list 200 (list "Content-Length" "999" "X-A" "1" "Transfer-Encoding" "chunked"
+                                      "connection" "upgrade" "X-B" "2")
+                            12 nil)
+                      (list 204 (list "X-Empty" "") 0 t)
+                      (list 404 (list "X-Name" (coerce (list #\a (code-char 233) #\b) 'string)) 3 t)))
+    (destructuring-bind (status flat length keep-alive) case
+      (let ((parts (hyperion/http1:head-parts-flat status flat length keep-alive))
+            (text (hyperion/http1:encode-head-flat status flat length keep-alive)))
+        (is-true (hyperion/http1:head-parts-ok? parts) "~S" case)
+        (is (equalp (sb-ext:string-to-octets (hyperion/http1:encode-text text) :external-format :latin-1)
+                    (hyperion/server-uv::%latin1-parts (hyperion/http1:head-parts-list parts)))
+            "the same octets for ~S" case))))
+  (is (equal (hyperion/http1:encode-reason (hyperion/http1:encode-head-flat 200 (list "X-A") 0 t))
+             (hyperion/http1:head-parts-reason (hyperion/http1:head-parts-flat 200 (list "X-A") 0 t)))
+      "and the same refusal for an odd list")
+  (signals error (hyperion/server-uv::%latin1-parts (list "X-A: " (string (code-char 8364))))
+           "a character with no ISO-8859-1 octet still signals, as the ISO-8859-1 conversion did"))
 
 ;;; --- a finished connection releases its handle (#262) --------------------------------
 ;;;
@@ -2401,7 +2621,7 @@ REASON, the way the signal handler calls it. The installer is replaced, so no si
          (runner (bt:make-thread
                   (lambda ()
                     (hsrv:serve-forever (const-app 200 +ok+ '("ok"))
-                                        :server :uv :port 0 :log nil :banner nil
+                                        :server :uv :port 0 :log nil :banner nil :request-guard :none
                                         :drain-seconds drain-seconds :drain-timeout 1
                                         :on-ready (lambda (s) (declare (ignore s))
                                                     (sb-thread:signal-semaphore ready))))
@@ -2447,7 +2667,7 @@ is sent."
          (runner (bt:make-thread
                   (lambda ()
                     (hsrv:serve-forever (const-app 200 +ok+ '("ok"))
-                                        :server :uv :port 0 :log nil :banner nil :loops 1
+                                        :server :uv :port 0 :log nil :banner nil :loops 1 :request-guard :none
                                         :drain-seconds 1 :drain-timeout 1
                                         :on-ready (lambda (session)
                                                     (setf port (srv:server-port
@@ -3308,3 +3528,34 @@ was given. The control is the same request with no transport, which is answered 
   (with-server (port (echo-path-app))
     (is (string= "/before" (body-of (get* port "GET /before HTTP/1.1" "Host: h")))
         "control: without the transport the path arrives as sent")))
+
+;;; --- the request guard on :port 0 (#1037) ------------------------------------------------
+
+(in-suite server-uv)
+
+(test hyperion-start-on-port-0-guards-with-the-port-it-bound
+  "HYPERION/SERVER:START guards by default since #1037. With :PORT 0 the origins depend on the
+port the operating system chooses, so the guard is built once the server is listening: its own
+Host passes, another Host is refused, and so is a cross-site POST. Control: with :REQUEST-GUARD
+:NONE the other Host is answered."
+  (flet ((status (port method host &rest more)
+           (status-of (apply #'get* port (format nil "~A / HTTP/1.1" method)
+                             (format nil "Host: ~A" host) "Content-Length: 0" more))))
+    (let ((old (uiop:getenv "HYPERION_ORIGINS")))
+      (unwind-protect
+           (progn
+             (setf (uiop:getenv "HYPERION_ORIGINS") "")
+             (let* ((h (hsrv:start (const-app 200 +ok+ '("x")) :server :uv :port 0 :log nil))
+                    (port (srv:server-port h)))
+              (unwind-protect
+               (let ((own (format nil "127.0.0.1:~D" port)))
+                 (is (= 200 (status port "GET" own)) "the bound port is the server's own")
+                 (is (= 200 (status port "GET" (format nil "localhost:~D" port))))
+                 (is (= 403 (status port "GET" (format nil "attacker.example:~D" port))))
+                 (is (= 403 (status port "POST" own "Sec-Fetch-Site: cross-site")))
+                 (is (= 200 (status port "POST" own "Sec-Fetch-Site: same-origin"))))
+               (hsrv:stop h)))
+             (with-hyperion-server (port (const-app 200 +ok+ '("x")) :log nil :request-guard :none)
+               (is (= 200 (status port "GET" (format nil "attacker.example:~D" port)))
+                   "control: without the guard another Host is answered")))
+        (setf (uiop:getenv "HYPERION_ORIGINS") (or old ""))))))

@@ -35,7 +35,7 @@ aion → cons → mnemosyne → elenchon → hyperion → praxeon
 
 A **core** system never depends on one to its **right** (ASDF errors on cycles). An
 **auxiliary** system may reach right if the *system-level* graph stays acyclic (e.g.
-`praxeon/web → hyperion`, `hyperion/testing → elenchon`). Combined apps/examples live in
+`praxeon/web → hyperion`, `dokimasia/elenchon → elenchon`). Combined apps/examples live in
 the **highest** framework they need. ASDF errors on a cycle, so this is enforced rather than advisory — see
 [`../ECOSYSTEM.md`](../ECOSYSTEM.md).
 
@@ -49,8 +49,9 @@ never on mnemosyne / hyperion / praxeon, and nothing in the DAG depends on it.
 git worktree add ../ouranos-<track> -b work/<track>
 ```
 
-Open each as its own window/agent on its own branch; merge to `main` when green. `main` is
-the integration hub — one repo per worktree branch, no cross-branch edits.
+Open each as its own window/agent on its own branch. When it is green, open a pull request;
+the hub merges it to `main` (AGENTS.md, "The hub (PM) loop"). One repo per worktree branch,
+no cross-branch edits.
 
 ## Build / test
 

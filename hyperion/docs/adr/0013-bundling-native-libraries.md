@@ -77,6 +77,10 @@ failure shipped. The clean-room run is the acceptance test, not a nicety.
 - The same mechanism works unchanged on all three platforms, because it asks the OS loader
   for nothing but an absolute path. Only the file names differ (`libuv.so.1` /
   `libuv.1.dylib` / `libuv.dll`). macOS needs no `install_name_tool`, Windows no manifest.
+  Loading still needs none. Since #957 the bundler does run `install_name_tool -id` on a
+  carried dylib whose own install name is an absolute path, setting it to
+  `@executable_path/<name>`, so that the shipped file does not name a path on the build
+  machine. Nothing loads the library by that name.
 - `aion/uv` computes the image directory itself, in `src/uv/library.lisp` — a near-duplicate
   of `hyperion/desktop:image-directory`. It cannot share that code: `aion/uv` sits far to the
   left of `hyperion` in the DAG, and deliberately does not depend even on `aion` core. This
@@ -174,7 +178,8 @@ decision by the maintainer, as the 2026-10-01 amendment says.
 **Status of this amendment:** Proposed (pending maintainer). It applies decision 3 to a library
 the tree now builds, so the code that follows it can merge while the amendment is Proposed.
 
-Every app that uses `mnemosyne` loads cl-sqlite, through `dbd-sqlite3`, and cl-sqlite opens
+Every app that uses SQLite through `mnemosyne` loads cl-sqlite, through `dbd-sqlite3` (since #1427 that
+means every app that loads `mnemosyne/sqlite`; before it, every app that loaded `mnemosyne`), and cl-sqlite opens
 `libsqlite3` when it loads. Before this amendment a bundle carried no SQLite, so a bundled app
 ran on whichever copy the user's machine had: 3.51.0 on macOS 26.6, the distribution's on
 Linux, and none at all on stock Windows (it has `winsqlite3.dll`, a different name).

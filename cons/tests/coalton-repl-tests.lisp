@@ -236,3 +236,144 @@ this passes there with or without the call."
       (when (sb-thread:thread-alive-p thread)
         (repl:cancel-evaluation s)
         (sb-thread:join-thread thread :default nil :timeout 10)))))
+
+(test a-cancel-the-moment-the-evaluation-thread-exists-is-caught
+  "#1411. A cancel sent as soon as the evaluation's thread exists can run in that thread before
+the thread's own function starts, because SBCL's thread start unmasks signals first. Before
+the fix nothing handled it there, and with the debugger disabled the process ended: measured
+on macOS arm64, 50 such cancels out of 50 escaped. For the length of this test the process's
+debugger hook counts an escaped EVALUATION-STOPPED and ends only that thread, so an escape
+fails a check here instead of ending the test process."
+  (let* ((s (repl:make-session "COALTON-REPL-TESTS-EARLY-CANCEL"))
+         (escaped 0)
+         (lock (sb-thread:make-mutex :name "escaped count"))
+         (old-hook sb-ext:*invoke-debugger-hook*)
+         (results '()))
+    (unwind-protect
+         (progn
+           (setf sb-ext:*invoke-debugger-hook*
+                 (lambda (condition hook)
+                   (declare (ignore hook))
+                   (when (typep condition 'repl::evaluation-stopped)
+                     (sb-thread:with-mutex (lock) (incf escaped)))
+                   (sb-thread:abort-thread)))
+           (dotimes (i 10)
+             (let* ((result nil)
+                    (caller (sb-thread:make-thread
+                             (lambda () (setf result (%ev s (%loop-forever))))
+                             :name "early-cancel caller")))
+               (loop until (or (repl::session-worker s)
+                               (not (sb-thread:thread-alive-p caller))))
+               (repl:cancel-evaluation s)
+               (sb-thread:join-thread caller :default nil :timeout 30)
+               (push result results))))
+      (setf sb-ext:*invoke-debugger-hook* old-hook))
+    (is (= 0 escaped) "~D of 10 cancels reached no handler" escaped)
+    (is (= 10 (count-if (lambda (r)
+                          (and r (eq :error (repl:result-kind r))
+                               (search "cancelled" (repl:result-message r))))
+                        results))
+        "every evaluation returned the cancelled result: ~S"
+        (mapcar (lambda (r) (and r (repl:result-message r))) results))
+    (is (string= "42" (repl:result-value (%ev s "(* 6 7)"))) "the session evaluates again")))
+
+;;; The finish side of #1411. The interrupt a stop sends runs %STOP-OR-RECORD in the evaluation's
+;;; thread, so calling it directly in this thread is what the interrupt does, at a moment the test
+;;; chooses instead of one the scheduler does. Each case below would have signalled
+;;; EVALUATION-STOPPED with no handler before the fix.
+
+(defun %cancelled-result-p (r)
+  (and (repl:result-p r) (eq :error (repl:result-kind r))
+       (search "cancelled" (repl:result-message r))))
+
+(test a-stop-before-the-handler-is-in-place-is-recorded-and-acted-on
+  (let ((stop (repl::%make-stop))
+        (called nil))
+    (finishes (repl::%stop-or-record stop :cancelled nil))
+    (is (equal '(:cancelled nil) (repl::%stop-request stop)) "recorded, not signalled")
+    (let ((r (repl::%call-stoppably stop "early" (lambda () (setf called t) :never))))
+      (is-true (%cancelled-result-p r) "the recorded stop became the cancelled result: ~S" r)
+      (is-false called "the evaluation did not run after a stop was already requested")
+      (is-false (repl::%stop-armed stop)))))
+
+(test a-stop-after-the-handler-has-returned-is-only-recorded
+  (let ((stop (repl::%make-stop))
+        (done (repl::%make-result :kind :value :input "done" :value "1")))
+    (is (eq done (repl::%call-stoppably stop "done" (lambda () done))))
+    (is-false (repl::%stop-armed stop) "disarmed once the handler has returned")
+    (finishes (repl::%stop-or-record stop :cancelled nil))
+    (finishes (repl::%stop-or-record stop :time-limit 3))
+    (is (equal '(:time-limit 3) (repl::%stop-request stop)) "recorded, not signalled")))
+
+;;; Copilot's review of train 106 (#1426): the version of the next test before this one caught the
+;;; second stop with a HANDLER-CASE inside the thunk's cleanup, so a stop that escaped
+;;; %CALL-STOPPABLY there could not have failed it. This version has no handler of its own: every
+;;; stop is sent by INTERRUPT-THREAD to a real worker, and the process's debugger hook counts each
+;;; EVALUATION-STOPPED that no handler caught.
+
+(defun %wait-until (predicate)
+  "Wait up to ten seconds for PREDICATE to return true, and return what it returned last."
+  (loop repeat 10000
+        for value = (funcall predicate)
+        until value
+        do (sleep 0.001)
+        finally (return value)))
+
+(test repeated-stops-during-and-after-the-unwind-reach-no-debugger
+  "A worker evaluates a thunk that waits forever. The first stop unwinds it, and the worker then
+waits in the thunk's own UNWIND-PROTECT cleanup, which has no handler. Three more stops are sent
+while it waits there, and three after %CALL-STOPPABLY has returned. None may reach the debugger,
+and the worker returns the cancelled result. With the check of ARMED taken out of
+%STOP-OR-RECORD, the three stops after the return reach the debugger."
+  (let* ((stop (repl::%make-stop))
+         (escaped 0)
+         (lock (sb-thread:make-mutex :name "escaped count"))
+         (old-hook sb-ext:*invoke-debugger-hook*)
+         (in-cleanup (sb-thread:make-semaphore :name "in the thunk's cleanup"))
+         (returned (sb-thread:make-semaphore :name "%call-stoppably returned"))
+         (finish (sb-thread:make-semaphore :name "worker may end"))
+         (result nil)
+         (reached-cleanup nil)
+         (worker nil))
+    (unwind-protect
+         (progn
+           (setf sb-ext:*invoke-debugger-hook*
+                 (lambda (condition hook)
+                   (declare (ignore hook))
+                   (when (typep condition 'repl::evaluation-stopped)
+                     (sb-thread:with-mutex (lock) (incf escaped)))
+                   (sb-thread:abort-thread)))
+           (setf worker
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (aion/dynamic:unblock-interrupts)
+                    (setf result
+                          (repl::%call-stoppably
+                           stop "unwind"
+                           (lambda ()
+                             (unwind-protect (loop (sleep 0.01))
+                               (sb-thread:signal-semaphore in-cleanup)
+                               (sleep 2)))))
+                    (sb-thread:signal-semaphore returned)
+                    (sb-thread:wait-on-semaphore finish :timeout 10))
+                  :name "repeated-stops worker"))
+           (setf (repl::%stop-thread stop) worker)
+           (%wait-until (lambda () (repl::%stop-armed stop)))
+           (repl::%interrupt-worker stop :cancelled nil)
+           (when (setf reached-cleanup (sb-thread:wait-on-semaphore in-cleanup :timeout 10))
+             (dotimes (i 3)
+               (repl::%interrupt-worker stop :cancelled nil)
+               (sleep 0.01)))
+           (when (sb-thread:wait-on-semaphore returned :timeout 10)
+             (dotimes (i 3)
+               (repl::%interrupt-worker stop :cancelled nil)
+               (sleep 0.01)))
+           (sb-thread:signal-semaphore finish)
+           (sb-thread:join-thread worker :default nil :timeout 10))
+      (setf sb-ext:*invoke-debugger-hook* old-hook)
+      (when (and worker (sb-thread:thread-alive-p worker))
+        (sb-thread:terminate-thread worker)))
+    (is-true reached-cleanup "the first stop unwound the thunk into its cleanup")
+    (is (= 0 escaped) "~D stop~:P reached the debugger" escaped)
+    (is-true (%cancelled-result-p result) "the worker returned the cancelled result: ~S" result)
+    (is-false (repl::%stop-armed stop) "disarmed after the unwind")))
