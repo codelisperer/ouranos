@@ -13,8 +13,9 @@
  *      On Windows it calls the functions registered with mbedtls_threading_set_alt; ours are
  *      over SRWLOCK and CONDITION_VARIABLE.
  *   4. KEYS AND CERTIFICATES. Generating a key goes through PSA, whose key-attribute setters
- *      are all static inline, and a certificate's subject alternative names are a linked list
- *      of unions. Both are done here, so the binding touches neither layout.
+ *      are all static inline; a certificate's subject alternative names and extended key
+ *      usages are linked lists; and a parsed certificate's subject and serial are fields of
+ *      its struct. All of these are done here, so the binding touches none of those layouts.
  *
  * Every name starts with ouranos_tls_. build-mbedtls.lisp exports that prefix alongside
  * mbedtls_ and psa_ when it writes the Windows .def, and checks for these symbols after every
@@ -25,6 +26,7 @@
 
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
+#include "mbedtls/x509_crl.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/threading.h"
 #include "mbedtls/x509.h"
@@ -35,7 +37,7 @@
  * refuse a library built from a different version of this file. */
 int ouranos_tls_shim_version(void)
 {
-    return 3;
+    return 4;
 }
 
 /* Which threading implementation this library was built with: 1 for pthreads, 2 for the
@@ -88,6 +90,18 @@ mbedtls_x509_crt *ouranos_tls_crt_new(void)
 void ouranos_tls_crt_free(mbedtls_x509_crt *p)
 {
     if (p != NULL) { mbedtls_x509_crt_free(p); free(p); }
+}
+
+mbedtls_x509_crl *ouranos_tls_crl_new(void)
+{
+    mbedtls_x509_crl *p = malloc(sizeof *p);
+    if (p != NULL) mbedtls_x509_crl_init(p);
+    return p;
+}
+
+void ouranos_tls_crl_free(mbedtls_x509_crl *p)
+{
+    if (p != NULL) { mbedtls_x509_crl_free(p); free(p); }
 }
 
 mbedtls_pk_context *ouranos_tls_pk_new(void)
@@ -181,6 +195,51 @@ void ouranos_tls_ticket_free(mbedtls_ssl_ticket_context *t)
 int ouranos_tls_crt_check_key(const mbedtls_x509_crt *crt, const mbedtls_pk_context *key)
 {
     return mbedtls_pk_check_pair(&crt->pk, key);
+}
+
+/* CRT's subject distinguished name, written into BUF as text such as "CN=Client, O=Example",
+ * NUL-terminated. Returns the length written, without the NUL, or a negative mbedTLS error code
+ * when BUF is too small. */
+int ouranos_tls_crt_subject(const mbedtls_x509_crt *crt, char *buf, size_t size)
+{
+    return mbedtls_x509_dn_gets(buf, size, &crt->subject);
+}
+
+/* The octets of CRT's serial number as the certificate encodes them, and their count through
+ * LEN. The pointer is into CRT's own storage and is valid while CRT is. */
+const unsigned char *ouranos_tls_crt_serial(const mbedtls_x509_crt *crt, size_t *len)
+{
+    *len = crt->serial.len;
+    return crt->serial.p;
+}
+
+/* Give the certificate being written an extended key usage extension listing id-kp-serverAuth
+ * when SERVER_AUTH is not 0 and id-kp-clientAuth when CLIENT_AUTH is not 0 (RFC 5280 section
+ * 4.2.1.12). At least one must be set. The extension is encoded into CTX before this returns. */
+int ouranos_tls_x509write_set_eku(mbedtls_x509write_cert *ctx, int server_auth, int client_auth)
+{
+    /* 1.3.6.1.5.5.7.3.1 and 1.3.6.1.5.5.7.3.2, DER-encoded without the tag and length. */
+    static unsigned char server_oid[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+    static unsigned char client_oid[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+    mbedtls_asn1_sequence usages[2];
+    int n = 0;
+
+    memset(usages, 0, sizeof usages);
+    if (server_auth) {
+        usages[n].buf.tag = MBEDTLS_ASN1_OID;
+        usages[n].buf.p = server_oid;
+        usages[n].buf.len = sizeof server_oid;
+        n++;
+    }
+    if (client_auth) {
+        usages[n].buf.tag = MBEDTLS_ASN1_OID;
+        usages[n].buf.p = client_oid;
+        usages[n].buf.len = sizeof client_oid;
+        n++;
+    }
+    if (n == 0) return MBEDTLS_ERR_X509_BAD_INPUT_DATA;
+    if (n == 2) usages[0].next = &usages[1];
+    return mbedtls_x509write_crt_set_ext_key_usage(ctx, usages);
 }
 
 /* Generate an ECDSA key on P-256 into PK, which must be freshly made by ouranos_tls_pk_new.

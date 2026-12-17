@@ -160,6 +160,11 @@
          (:text "hyperion/src/assets.lisp" "(%asset :key :bulma :version \"" "\""))
  :upstream (:npm "bulma"))
 
+(:name "htmx SSE extension" :category :asset
+ :where ((:field "hyperion/assets/vendor/ASSETS.pin" "htmx-ext-sse")
+         (:text "hyperion/src/assets.lisp" "(%asset :key :htmx-sse :version \"" "\""))
+ :upstream (:npm "htmx-ext-sse"))
+
 (:name "axe-core" :category :asset
  :where ((:field "dokimasia/vendor/ASSETS.pin" "axe-core"))
  :upstream (:npm "axe-core")
@@ -184,7 +189,7 @@
  :reviewed "2026-10-03")
 
 (:name "Voyage default embedding model" :category :api
- :where ((:text "praxeon/src/embedding.lisp" "((model :initform \"" "\""))
+ :where ((:text "praxeon/src/embedding.lisp" "(%model-or-default \"voyage\" nil \"" "\""))
  :upstream (:manual "https://docs.voyageai.com/docs/embeddings")
  :reviewed "2026-10-17")
 
@@ -230,11 +235,6 @@
  :where ((:text "praxeon/src/llm.lisp" "(make-openai-from-env \"meta\" \"" "\""))
  :upstream (:manual "https://dev.meta.ai/docs/api-reference")
  :reviewed "2026-11-24")
-
-(:name "OpenAI-compatible default embedding model" :category :api
- :where ((:text "praxeon/src/embedding.lisp" "(%getenv \"PRAXEON_EMBED_MODEL\") \"" "\""))
- :upstream (:manual "https://developers.openai.com/api/docs/models")
- :reviewed "2026-10-17")
 
 (:name "OpenAI default image model" :category :api
  :where ((:text "praxeon/src/image.lisp" "(defparameter *openai-image-model* \"" "\""))

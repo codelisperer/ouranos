@@ -54,10 +54,11 @@
                (%limit-fields (%limit-body (%limit-provider url "gpt-5.5") :max-tokens 50)))
         "~A keeps max_tokens" url)))
 
-(test the-openai-backend-on-its-default-url-keeps-max-tokens
-  ;; The "openai" backend's default base URL is a local server, so the backend name says nothing
-  ;; about where the request goes.
-  (let ((p (make-instance 'llm:openai-compatible :impl "openai" :model "gpt-5.5" :api-key "k")))
+(test the-openai-backend-on-a-local-url-keeps-max-tokens
+  ;; The "openai" backend is any OpenAI-compatible server, here a local one, so the backend name
+  ;; says nothing about where the request goes. It has had no default base URL since #1455.
+  (let ((p (make-instance 'llm:openai-compatible :impl "openai" :model "gpt-5.5" :api-key "k"
+                                                 :base-url "http://127.0.0.1:8080/v1")))
     (is (equal '(("max_tokens" . 60)) (%limit-fields (%limit-body p :max-tokens 60)))
         "base URL ~A" (llm::oai-base-url p))))
 

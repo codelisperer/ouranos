@@ -32,6 +32,49 @@ its tag.
   instance rather than a plain closure; it is still a function and is called the same way. The
   hyperion user guide has a section, "How many SSE streams `:uv` can hold open".
 
+- **`praxeon/llm`: an OpenAI-compatible chat or embedding provider no longer defaults to
+  `qwen2.5`, `text-embedding-3-small` or Ollama's `http://localhost:11434/v1`; a missing setting
+  signals `praxeon/conditions:missing-provider-setting`** (#1455). Before this change, a
+  deployment that left a setting out reached Ollama's port and asked for one of those models by
+  name. Now:
+  - the `openai`, `ollama`, `openrouter` and new `llama-cpp` backends have no default chat model
+    (`%oai-default-model` returns NIL for them), and no default embedding model;
+  - the generic `openai` backend has no default base URL, for chat or embeddings: its entry in
+    `+openai-compatible-impls+` is NIL, and `%default-base-url`, `make-openai-from-env`,
+    `make-openai-embeddings-from-env` and the `openai-compatible-embeddings` class no longer fall
+    back to Ollama's address. vLLM is served as `openai` with its own `PRAXEON_LLM_BASE_URL`;
+  - `ollama` still defaults to `http://localhost:11434/v1`, and `openrouter` still defaults to
+    `https://openrouter.ai/api/v1`, but neither has a default model any more. `meta`,
+    `openai-responses`, Anthropic and Voyage keep both their default addresses and their default
+    models.
+
+  An app that relied on a default sets `PRAXEON_<IMPL>_MODEL` or `PRAXEON_LLM_MODEL` for chat,
+  `PRAXEON_EMBED_MODEL` or `PRAXEON_<IMPL>_EMBED_MODEL` for embeddings, and
+  `PRAXEON_OPENAI_BASE_URL`, `PRAXEON_LLM_BASE_URL` or `PRAXEON_EMBED_BASE_URL` for the `openai`
+  backend. Code that makes `openai-compatible` or `openai-compatible-embeddings` directly passes
+  `:model`, and `:base-url` for `openai`. The new condition's readers are
+  `missing-provider-setting-impl`, `-role`, `-setting`, `-variables` and `-offline`, and its
+  report lists the variables that would supply the setting, as `missing-provider-key` does for
+  a key.
+
+- **`praxeon/llm` has a `llama-cpp` backend, for llama.cpp's `llama-server`, and an offline mode,
+  `PRAXEON_OFFLINE`** (#1455).
+  - `llama-cpp` serves chat (`PRAXEON_LLM_IMPL=llama-cpp`) and embeddings
+    (`PRAXEON_EMBED_IMPL=llama-cpp`). Its settings are `PRAXEON_LLAMA_CPP_MODEL`,
+    `PRAXEON_LLAMA_CPP_EMBED_MODEL`, `PRAXEON_LLAMA_CPP_BASE_URL` (default
+    `http://127.0.0.1:8080/v1`, llama-server's own address) and `PRAXEON_LLAMA_CPP_API_KEY`.
+  - While `PRAXEON_OFFLINE` is `1`, `true`, `yes` or `on`, a chat, embedding or rerank provider
+    made without a model named for it signals `missing-provider-setting`, with `-offline` true,
+    instead of using any backend's default model. This holds for a provider made with
+    `make-instance` as well as one made from the environment: `anthropic`, `voyage-embeddings`
+    and `voyage-reranker` without `:model` signal too. `praxeon/llm:offline-p` reads the
+    setting.
+  - An embedding or rerank backend whose name has a hyphen now reads variables with an
+    underscore in its place, as chat settings already did (`%env-name`):
+    `PRAXEON_LLAMA_CPP_EMBED_MODEL`, not `PRAXEON_LLAMA-CPP_EMBED_MODEL`.
+  - The praxeon user guide has a section, "A local llama.cpp server (`llama-cpp`), and offline
+    mode", with the flags llama-server should run with for this service.
+
 - **`mnemosyne` no longer loads a database driver; each backend is a system an app adds to its
   `:depends-on`** (#1427). An app that connects to SQLite adds `"mnemosyne/sqlite"`, an app that
   connects to Postgres adds `"mnemosyne/postgres"`, and an app that uses both adds both. No other
@@ -2368,6 +2411,50 @@ its tag.
     literal `<br/>` into the attribute before.
 
 ### Added
+
+- **`hyperion/assets` vendors htmx's SSE extension, `htmx-ext-sse` 2.2.4, as `:htmx-sse`**
+  (#1479). `(hyperion/assets:url :htmx-sse)` gives its fingerprinted URL. A page that loads it
+  after htmx follows a `hyperion/sse:sse-response` stream with the attributes `hx-ext="sse"`,
+  `sse-connect`, `sse-swap` and `hx-trigger="sse:<event>"`, and no JavaScript of its own. An
+  app that wrote its own `EventSource` code, or Parenscript that calls `htmx.trigger` for each
+  event, can replace it with these attributes. The file is pinned in
+  `hyperion/assets/vendor/ASSETS.pin` and checked by `scripts/check-assets.lisp`. The hyperion
+  user guide has a section, "A page that updates itself: `hyperion/sse` with htmx's SSE
+  extension", which says how many workers a server needs for open pages, when to subscribe
+  with `:from :end`, and that each record's data is inserted as HTML.
+
+- **`aion/tls` supports mutual TLS: a server can require a client certificate, and a client can
+  present one** (#1452).
+  - `make-server-config` takes `:client-ca`, a `certificate-chain` of the CA certificates that may
+    issue client certificates. With it the server requires a client certificate that verifies
+    against them, is in date, and allows client authentication. Without it the server asks for no
+    client certificate, as before.
+  - `make-server-config` also takes `:client-crl`, the octets of one or more CRLs in PEM or DER,
+    and `:verify-client`, a function of the client's chain (a list of DER octet vectors, the leaf
+    first) that runs after the CA and CRL checks and accepts by returning true. Both are refused
+    without `:client-ca`.
+  - `make-client-config` takes `:own-chain` and `:own-key`, the certificate and key the client
+    presents. They must be given together, and a key that is not the certificate's is refused.
+    `make-verifying-client-config` cannot present a client certificate: its verifier runs after
+    the handshake, when the certificate would already have gone to a server the verifier might
+    then refuse.
+  - New functions: `certificate-subject` (the subject name as a string, such as
+    `"CN=client one, O=aion tests"`) and `certificate-serial` (the serial's octets), both on one
+    DER certificate such as an element of `engine-peer-certificate-chain-der`; and
+    `certificate-allows-usage-p`, which reads a certificate's extended key usage.
+  - `issue-certificate` takes `:extended-key-usage`, a list of `:server-auth` and `:client-auth`.
+    Without it no extended key usage extension is written, as before.
+  - Three changes to existing behaviour. A CA certificate from `issue-certificate :ca t` now also
+    has the cRLSign key usage, because mbedTLS refuses a CRL signed by a CA without it. And
+    `engine-handshake` now signals `tls-verify-error`, a subtype of `tls-error`, rather than plain
+    `tls-error` when a server got no client certificate or a certificate's extended key usage does
+    not allow its use; a handler for `tls-error` still catches both. And when the function of a
+    `make-verifying-client-config` or the server's `:verify-client` refuses a chain, the engine's
+    output now holds a fatal bad_certificate alert, so the peer's next read fails instead of
+    waiting for data.
+  - The mbedTLS library must be rebuilt (`sbcl --script scripts/build-mbedtls.lisp --force`),
+    because the C in `aion/src/tls/c/ouranos_tls.c` gained functions and `aion/tls:+shim-version+`
+    is now 4. The loader refuses a library built from the old file.
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,

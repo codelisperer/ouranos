@@ -89,7 +89,10 @@ takes at most 1,000 documents. A model not listed here is given the smallest of 
   "Voyage's limit on documents per rerank request.")
 
 (defclass voyage-reranker (reranker)
-  ((model :initarg :model :initform "rerank-2.5" :reader reranker-model)
+  ;; rerank-2.5 only outside offline mode (#1455).
+  ((model :initarg :model
+          :initform (%model-or-default "voyage" nil "rerank-2.5" '(":MODEL") "rerank model")
+          :reader reranker-model)
    (base-url :initarg :base-url :initform *voyage-base-url* :reader reranker-base-url)
    (api-key :initarg :api-key :initform nil :reader reranker-api-key))
   (:documentation "Voyage AI's /rerank endpoint as a reranker.
@@ -198,8 +201,19 @@ specific first; see this file's commentary. NIL when none is set."
   (or (and *provider-role*
            (%getenv (format nil "PRAXEON_~:@(~A~)_RERANK_~A" *provider-role* setting)))
       (%getenv (format nil "PRAXEON_RERANK_~A" setting))
-      (%getenv (format nil "PRAXEON_~:@(~A~)_~:[~;RERANK_~]~A" impl
-                       (string= setting "MODEL") setting))))
+      (%getenv (%rerank-impl-variable impl setting))))
+
+(defun %rerank-impl-variable (impl setting)
+  "IMPL's own variable for the reranker SETTING, such as PRAXEON_VOYAGE_RERANK_MODEL. A hyphen in
+IMPL is an underscore, as for a chat setting."
+  (format nil "PRAXEON_~A_~:[~;RERANK_~]~A" (%env-name impl) (string= setting "MODEL") setting))
+
+(defun %rerank-variables (impl setting)
+  "The variables %RERANK-ENV-FOR reads for SETTING of backend IMPL, most specific first."
+  (append (and *provider-role*
+               (list (format nil "PRAXEON_~:@(~A~)_RERANK_~A" *provider-role* setting)))
+          (list (format nil "PRAXEON_RERANK_~A" setting)
+                (%rerank-impl-variable impl setting))))
 
 (defun make-reranker-from-env (&key role)
   "Construct the reranker for ROLE, or the process-wide one when ROLE is NIL. The backend is
@@ -226,7 +240,8 @@ thread that owns the role, as MAKE-EMBEDDING-PROVIDER-FROM-ENV says."
 PRAXEON_<ROLE>_RERANK_API_KEY, PRAXEON_RERANK_API_KEY or PRAXEON_VOYAGE_API_KEY."
   (make-instance
    'voyage-reranker
-   :model (or (%rerank-env-for "voyage" "MODEL") "rerank-2.5")
+   :model (%model-or-default "voyage" (%rerank-env-for "voyage" "MODEL") "rerank-2.5"
+                             (%rerank-variables "voyage" "MODEL") "rerank model")
    :base-url (or (%rerank-env-for "voyage" "BASE_URL") *voyage-base-url*)
    :api-key (or (%rerank-env-for "voyage" "API_KEY")
                 (error 'praxeon/conditions:missing-provider-key

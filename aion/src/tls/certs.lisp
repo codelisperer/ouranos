@@ -245,6 +245,72 @@ check: it reports such a key as wrong whether or not it matches, so NIL would be
       (%crt-free p)))
   (values))
 
+(defmacro %with-certificate ((pointer der) &body body)
+  "Bind POINTER to an mbedTLS certificate parsed from the octets DER for the extent of BODY."
+  (let ((chain (gensym "CHAIN")))
+    `(let ((,chain (make-certificate-chain ,der)))
+       (unwind-protect (let ((,pointer (%pointer ,chain))) ,@body)
+         (free-certificate-chain ,chain)))))
+
+(defun certificate-subject (der)
+  "The subject distinguished name of the certificate DER, as a string such as
+\"CN=Client, O=Example\". DER is one certificate's octets, such as an element of
+ENGINE-PEER-CERTIFICATE-CHAIN-DER or of the chain a :VERIFY-CLIENT function is given. PEM is
+accepted too; the first certificate is read."
+  (%with-certificate (crt der)
+    (cffi:with-foreign-object (buf :char 1024)
+      (%check (%crt-subject crt buf 1024) "mbedtls_x509_dn_gets")
+      (cffi:foreign-string-to-lisp buf))))
+
+(defun certificate-serial (der)
+  "The serial number of the certificate DER, as the octets the certificate encodes it with, most
+significant first. DER is as for CERTIFICATE-SUBJECT."
+  (%with-certificate (crt der)
+    (cffi:with-foreign-object (len :size)
+      (let ((p (%crt-serial crt len)))
+        (%foreign-octets p (cffi:mem-ref len :size))))))
+
+(defparameter +extended-key-usage-oids+
+  '((:server-auth . #(#x2B #x06 #x01 #x05 #x05 #x07 #x03 #x01))
+    (:client-auth . #(#x2B #x06 #x01 #x05 #x05 #x07 #x03 #x02)))
+  "id-kp-serverAuth and id-kp-clientAuth (RFC 5280 section 4.2.1.12), DER-encoded without
+their tag and length.")
+
+(defun certificate-allows-usage-p (der usage)
+  "Whether the certificate DER may be used for USAGE, :SERVER-AUTH or :CLIENT-AUTH, by its
+extended key usage extension. A certificate without that extension allows every usage, as RFC
+5280 says, and mbedTLS checks it the same way during a handshake."
+  (let ((oid (or (cdr (assoc usage +extended-key-usage-oids+))
+                 (error "aion/tls: ~S is not :SERVER-AUTH or :CLIENT-AUTH" usage))))
+    (%with-certificate (crt der)
+      (cffi:with-foreign-object (p :unsigned-char (length oid))
+        (dotimes (i (length oid)) (setf (cffi:mem-aref p :unsigned-char i) (aref oid i)))
+        (zerop (%x509-crt-check-eku crt p (length oid)))))))
+
+;;; --- certificate revocation lists --------------------------------------------------
+
+(defclass certificate-revocation-list ()
+  ((pointer :initarg :pointer :accessor %pointer))
+  (:documentation "One or more CRLs, in an mbedtls_x509_crl this object owns."))
+
+(defun %make-crl (octets)
+  "A CERTIFICATE-REVOCATION-LIST parsed from OCTETS: one DER CRL, or any number of PEM ones."
+  (ensure-loaded)
+  (let* ((p (%crl-new))
+         (crl (make-instance 'certificate-revocation-list :pointer p)))
+    (when (cffi:null-pointer-p p) (error "aion/tls: out of memory allocating a CRL"))
+    (handler-bind ((error (lambda (e) (declare (ignore e)) (%free-crl crl))))
+      (%with-foreign-octets (buf n octets)
+        (%check (%x509-crl-parse p buf n) "mbedtls_x509_crl_parse")))
+    crl))
+
+(defun %free-crl (crl)
+  (let ((p (%pointer crl)))
+    (when p
+      (setf (%pointer crl) nil)
+      (%crl-free p)))
+  (values))
+
 ;;; --- issuing certificates ----------------------------------------------------------
 
 (defun %validity-string (universal-time)
@@ -255,18 +321,28 @@ check: it reports such a key as wrong whether or not it matches, so NIL would be
 (defun issue-certificate (&key subject subject-key issuer issuer-key
                                (not-before (- (get-universal-time) 3600))
                                (not-after (+ (get-universal-time) (* 30 86400)))
-                               dns-name ipv4 ca serial)
+                               dns-name ipv4 ca serial extended-key-usage)
   "A certificate for SUBJECT-KEY, signed by ISSUER-KEY, as PEM octets.
 
 SUBJECT and ISSUER are distinguished names such as \"CN=Test CA\". Leave ISSUER and
 ISSUER-KEY out for a self-signed certificate. CA true makes it a CA certificate, which may
-sign others; otherwise it is a leaf for DNS-NAME and IPV4 (a vector of four octets), its
+sign others and CRLs; otherwise it is a leaf for DNS-NAME and IPV4 (a vector of four octets), its
 subject alternative names. SERIAL defaults to 16 random octets. NOT-BEFORE and NOT-AFTER are
 universal times; the defaults are an hour ago and thirty days from now.
 
+EXTENDED-KEY-USAGE is a list of :SERVER-AUTH and :CLIENT-AUTH. Given, the certificate carries an
+extended key usage extension naming those, and a peer that checks it accepts the certificate
+only for them: a server certificate needs :SERVER-AUTH, a client certificate :CLIENT-AUTH. NIL,
+the default, writes no such extension, which allows every usage.
+
 For tests and for an operator's own CA. It writes only what those need: version 3, SHA-256,
-basic constraints, key usage and subject alternative names."
+basic constraints, key usage, subject alternative names and extended key usage."
   (ensure-loaded)
+  ;; Checked before the writer is allocated: an error between %X509WRITE-NEW and the
+  ;; UNWIND-PROTECT below would leak the writer, which the Lisp GC cannot free.
+  (dolist (usage extended-key-usage)
+    (unless (member usage '(:server-auth :client-auth))
+      (error "aion/tls: an extended key usage must be :SERVER-AUTH or :CLIENT-AUTH, not ~S" usage)))
   (let ((ctx (%x509write-new))
         (issuer (or issuer subject))
         (issuer-key (or issuer-key subject-key))
@@ -294,9 +370,16 @@ basic constraints, key usage and subject alternative names."
              (%check (%x509write-set-serial-raw ctx sp (length serial)) op))
            (%check (%x509write-set-basic-constraints ctx (if ca 1 0) -1) op)
            (%check (%x509write-set-key-usage ctx (if ca
-                                                     (logior +ku-key-cert-sign+ +ku-digital-signature+)
+                                                     ;; cRLSign too, or mbedTLS refuses every CRL
+                                                     ;; the CA signs as not signed by it (#1452).
+                                                     (logior +ku-key-cert-sign+ +ku-crl-sign+
+                                                             +ku-digital-signature+)
                                                      +ku-digital-signature+))
                    op)
+           (when extended-key-usage
+             (%check (%x509write-set-eku ctx (if (member :server-auth extended-key-usage) 1 0)
+                                         (if (member :client-auth extended-key-usage) 1 0))
+                     op))
            (when (or dns-name ipv4)
              (cffi:with-foreign-object (ip :unsigned-char 4)
                (when ipv4 (dotimes (i 4) (setf (cffi:mem-aref ip :unsigned-char i) (aref ipv4 i))))
