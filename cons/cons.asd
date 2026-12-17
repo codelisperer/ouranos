@@ -108,6 +108,25 @@
   :serial t
   :components ((:file "src/outdated")))
 
+;;; A CycloneDX bill of materials from the ASDF graph of a system (#1461). A separate system
+;;; because it needs jzon and Ironclad, and core cons does not load either; `cons sbom' loads it
+;;; when it runs, as `cons outdated --online' loads cons/outdated.
+(defsystem "cons/sbom"
+  :description "A CycloneDX bill of materials from an ASDF system graph (#1461)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("com.inuoe.jzon" "ironclad")
+  :serial t
+  :components ((:file "src/sbom")))
+
+(defsystem "cons/sbom/tests"
+  :description "cons/sbom: what the graph puts in the document, and where each entry came from (#1461)."
+  :depends-on ("cons/sbom" "com.inuoe.jzon" "ironclad" "fiveam")
+  :serial t
+  :components ((:module "tests"
+                :components ((:file "sbom-tests"))))
+  :perform (test-op (op c) (uiop:symbol-call :cons/sbom/tests :run-tests)))
+
 (defsystem "cons/tests"
   :description "Test suite for cons."
   :depends-on ("aion/fs" "cons" "cons/env" "aion/secret" "fiveam")  ; env-tests.lisp calls cons/env: directly

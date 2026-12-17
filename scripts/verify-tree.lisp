@@ -167,7 +167,7 @@
     ;; so a change to any of them could break unnoticed. praxeon/web is the case that
     ;; exposed it: a refactor landed in praxeon/src/web.lisp and a green run of this
     ;; script did not touch the file.
-    :cons/env :cons/cli :cons/coalton-repl
+    :cons/env :cons/cli :cons/coalton-repl :cons/sbom
     :hermes/blob
     :hermes/payments
     :hyperion/import :hyperion/desktop :hyperion/update :hyperion/update-ui :hyperion/assets :hyperion/calendar :hyperion/kit :hyperion/session-db
@@ -236,6 +236,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; so they are in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; aux suites that existed but were never run from here
     :cons/coalton-repl/tests :hyperion/session-db/tests :hyperion/auth-db/tests
+    ;; cons sbom (#1461), registered in the commit that adds the suite.
+    :cons/sbom/tests
     ;; The pooled-connection middleware (#325), registered in the commit that adds it.
     :hyperion/db-connection/tests
     ;; The desktop Coalton REPL example's answers to (exit), a long evaluation and a cancel
