@@ -2412,6 +2412,12 @@ its tag.
 
 ### Added
 
+- **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
+  service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
+  `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
+  libraries reached through `spinneret`, and systems that declare no `:license` or a permissive
+  licence the policy does not name. It also notes that `clack` loads `swank`.
+
 - **`hyperion/assets` vendors htmx's SSE extension, `htmx-ext-sse` 2.2.4, as `:htmx-sse`**
   (#1479). `(hyperion/assets:url :htmx-sse)` gives its fingerprinted URL. A page that loads it
   after htmx follows a `hyperion/sse:sse-response` stream with the attributes `hx-ext="sse"`,
