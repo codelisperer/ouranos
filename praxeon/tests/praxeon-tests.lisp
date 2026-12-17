@@ -3783,6 +3783,80 @@ or for one."
     (is (string= "rerank-2" (llm:reranker-model-of (llm:make-reranker-from-env)))
         "and does not reach other roles")))
 
+;;; A reranker served locally, by llama-server or Text Embeddings Inference (#1456).
+
+(test a-local-rerank-request-is-teis-shape-with-truncation-off
+  "#1456. The body is the shape TEI and llama-server share: `query' and `texts', and
+`truncate: false', because TEI otherwise truncates by default. No `documents' key, which would
+switch llama-server to Jina's reply shape, and no model, which neither server reads."
+  (let* ((r (make-instance 'llm:local-reranker))
+         (body (llm:rerank-request-body r "q" (vector "a" "b"))))
+    (is (string= "q" (gethash "query" body)))
+    (is (equalp #("a" "b") (gethash "texts" body)))
+    (is (equal '(nil t) (multiple-value-list (gethash "truncate" body))) "truncate is sent, as false")
+    (is (null (nth-value 1 (gethash "documents" body))))
+    (is (null (nth-value 1 (gethash "model" body))))
+    (is (search "\"truncate\":false" (jzon:stringify body)))))
+
+(test a-local-reranker-posts-to-rerank-in-batches-and-ranks-across-them
+  "#1456, against a fake server answering in TEI's shape. With two documents a request, five
+documents go in three requests to <base>/rerank, each with the key as a bearer token. Each reply's
+indexes are within its own request, so they are moved to the document's position in the whole
+list, and the five scores are ranked together, best first."
+  (multiple-value-bind (port server)
+      (%serve-replies (list "[{\"index\":1,\"score\":0.9},{\"index\":0,\"score\":0.1}]"
+                            "[{\"index\":1,\"score\":0.95},{\"index\":0,\"score\":0.5}]"
+                            "[{\"index\":0,\"score\":0.3}]"))
+    (let* ((r (make-instance 'llm:local-reranker :base-url (format nil "http://127.0.0.1:~D" port)
+                                                 :api-key "local-key" :max-documents 2))
+           (ranking (llm:rerank r "which?" '("d0" "d1" "d2" "d3" "d4")))
+           (requests (aion/test-threads:join server :timeout 10)))
+      (is (equal '(3 1 2 4 0) (mapcar #'car ranking)))
+      (is (= 0.95d0 (cdr (first ranking))))
+      (is (= 3 (length requests)))
+      (is (every (lambda (q) (string= "POST /rerank HTTP/1.1" (first q))) requests))
+      (is (every (lambda (q) (string= "Bearer local-key"
+                                      (cdr (assoc "authorization" (second q) :test #'string=))))
+                 requests))
+      (is (equalp '(#("d0" "d1") #("d2" "d3") #("d4"))
+                  (mapcar (lambda (q) (gethash "texts" (jzon:parse (third q)))) requests)))
+      (is (every (lambda (q) (string= "which?" (gethash "query" (jzon:parse (third q))))) requests)))))
+
+(test a-local-rerank-reply-that-is-not-an-array-is-refused
+  "#1456. llama-server answers in Jina's shape, an object with `results', when a body has
+`documents' and not `texts'. Such a reply, or any reply that is not TEI's array, is a
+DELIBERATION-FAILURE, not an empty ranking."
+  (multiple-value-bind (port server) (%serve-replies (list "{\"results\":[{\"index\":0,\"relevance_score\":1.0}]}"))
+    (let ((r (make-instance 'llm:local-reranker :base-url (format nil "http://127.0.0.1:~D" port))))
+      (signals cnd:deliberation-failure (llm:rerank r "q" '("a")))
+      (aion/test-threads:join server :timeout 10))))
+
+(test llama-cpp-and-tei-rerankers-come-from-the-environment-without-a-key-or-model
+  "#1456. PRAXEON_RERANK_IMPL=llama-cpp or tei makes a LOCAL-RERANKER at that server's default
+address, 127.0.0.1:8080/v1 for llama-server and 127.0.0.1:3000 for TEI, with no key and no model
+required, also in offline mode. A base URL set for the backend or for every reranker wins."
+  (with-emb-env (("PRAXEON_RERANK_IMPL" "llama-cpp") ("PRAXEON_SEARCH_RERANK_IMPL" nil)
+                 ("PRAXEON_RERANK_BASE_URL" nil) ("PRAXEON_LLAMA_CPP_BASE_URL" nil)
+                 ("PRAXEON_TEI_BASE_URL" nil) ("PRAXEON_RERANK_API_KEY" nil)
+                 ("PRAXEON_LLAMA_CPP_API_KEY" nil) ("PRAXEON_TEI_API_KEY" nil)
+                 ("PRAXEON_RERANK_MODEL" nil) ("PRAXEON_LLAMA_CPP_RERANK_MODEL" nil)
+                 ("PRAXEON_TEI_RERANK_MODEL" nil) ("PRAXEON_OFFLINE" "1"))
+    (let ((r (llm:make-reranker-from-env)))
+      (is (typep r 'llm:local-reranker))
+      (is (string= "llama-cpp" (llm:local-reranker-impl r)))
+      (is (string= "http://127.0.0.1:8080/v1" (llm:reranker-base-url r)))
+      (is (null (llm:reranker-api-key r)))
+      (is (null (llm:reranker-model-of r))))
+    (setf (uiop:getenv "PRAXEON_LLAMA_CPP_BASE_URL") "http://10.0.0.5:8080/v1")
+    (is (string= "http://10.0.0.5:8080/v1" (llm:reranker-base-url (llm:make-reranker-from-env))))
+    (setf (uiop:getenv "PRAXEON_RERANK_IMPL") "tei")
+    (let ((r (llm:make-reranker-from-env)))
+      (is (string= "tei" (llm:local-reranker-impl r)))
+      (is (string= "http://127.0.0.1:3000" (llm:reranker-base-url r))
+          "llama-cpp's base URL does not reach tei"))
+    (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://rerank.internal:80")
+    (is (string= "http://rerank.internal:80" (llm:reranker-base-url (llm:make-reranker-from-env))))))
+
 (test the-batcher-keeps-order-and-never-drops-or-cuts-a-text
   "SPLIT-INTO-BATCHES is pure, so its edges are checked directly. A text over the token limit
 on its own gets a batch of its own, so that the service refuses it by name."

@@ -175,13 +175,99 @@ that alone exceeds the limit is sent in a batch of its own, so that the service 
               do (push (cons (if (integerp index) (+ (car batch) index) index)
                              (gethash "relevance_score" row))
                        ranking))))
-    ;; Scores from separate requests are comparable: each is the model's relevance of one
-    ;; document to the query, not a rank within its request. A malformed entry is left for
-    ;; the :AROUND method to refuse, so it is not sorted here.
-    (if (every (lambda (e) (realp (cdr e))) ranking)
-        (stable-sort (sort ranking #'< :key (lambda (e) (if (integerp (car e)) (car e) -1)))
-                     #'> :key #'cdr)
-        ranking)))
+    (%ranking-by-score ranking)))
+
+(defun %ranking-by-score (ranking)
+  "RANKING, a list of (INDEX . SCORE) gathered from one or more requests, best score first, ties
+in document order. Scores from separate requests are comparable: each is the model's relevance of
+one document to the query, not a rank within its request. A malformed entry is left for the
+:AROUND method to refuse, so a list holding one is returned unsorted."
+  (if (every (lambda (e) (realp (cdr e))) ranking)
+      (stable-sort (sort ranking #'< :key (lambda (e) (if (integerp (car e)) (car e) -1)))
+                   #'> :key #'cdr)
+      ranking))
+
+;;; --- a reranker served on this machine (#1456) ------------------------------
+;;;
+;;; ONE REQUEST SHAPE FOR TWO SERVERS. Text Embeddings Inference (TEI) and llama.cpp's
+;;; llama-server both answer POST <base>/rerank with a body of `query' and `texts', and reply with
+;;; a JSON array of objects carrying `index' and `score'. llama-server takes a body that has
+;;; `texts' as TEI's shape and answers in TEI's shape (handle_rerank_impl and
+;;; format_response_rerank in its tools/server, read at llama.cpp b1b770d9); it also accepts
+;;; `documents' and answers Jina's shape then, which this class does not send. llama-server
+;;; serves /rerank and /v1/rerank; TEI serves /rerank, so a base URL that ends in /v1 suits
+;;; llama-server only.
+
+(defparameter *local-rerank-max-documents* 32
+  "Documents per request. TEI refuses a request with more texts than its --max-client-batch-size,
+32 by default at v1.10.1; llama-server has no such limit.")
+
+(defclass local-reranker (reranker)
+  ((impl :initarg :impl :initform "llama-cpp" :reader local-reranker-impl)
+   (base-url :initarg :base-url :initform "http://127.0.0.1:8080" :reader reranker-base-url)
+   (model :initarg :model :initform nil :reader reranker-model)
+   (api-key :initarg :api-key :initform nil :reader reranker-api-key)
+   (max-documents :initarg :max-documents :initform *local-rerank-max-documents*
+                  :reader local-reranker-max-documents)
+   (stay-local :initarg :stay-local :initform nil :reader provider-stay-local))
+  (:documentation "A rerank server on this machine or the deployment's network: llama-server
+started with --reranking, or Text Embeddings Inference, reached at BASE-URL/rerank. See the
+commentary above this class for the request shape both share.
+
+MODEL IS NOT SENT. Each server ranks with the one model it was started with. MODEL names it for
+the logs only, and may be NIL. API-KEY, when set, is sent as a bearer token, which both servers
+check when started with an API key. Requests carry at most MAX-DOCUMENTS documents each.
+STAY-LOCAL is PROVIDER-STAY-LOCAL (#1293).
+
+`TRUNCATE: FALSE' IS SENT, NOT LEFT TO THE SERVER. TEI truncates an input over the model's limit
+unless the request says otherwise: it uses the request's `truncate' when present and its own
+--auto-truncate, true by default, when not (router/src/http/server.rs, read at TEI v1.10.1). A
+truncated document is scored on its beginning alone, so an answer later in it is missed without
+any sign. With false, TEI refuses the request instead, as the Voyage reranker does with
+`truncation: false'. llama-server ignores the field."))
+
+(defmethod reranker-model-of ((r local-reranker)) (reranker-model r))
+
+(defmethod rerank-request-body ((r local-reranker) query documents)
+  (let ((body (make-hash-table :test #'equal)))
+    (setf (gethash "query" body) query
+          (gethash "texts" body) documents
+          ;; jzon writes NIL as false.
+          (gethash "truncate" body) nil)
+    body))
+
+(defmethod provider-endpoint ((r local-reranker))
+  (parse-endpoint (reranker-base-url r)))
+
+(defmethod rerank-post ((r local-reranker) body)
+  (let* ((payload (jzon:stringify body))
+         (url (%rerank-url r))
+         (headers (append '(("content-type" . "application/json"))
+                          (when (reranker-api-key r)
+                            (list (cons "authorization"
+                                        (format nil "Bearer ~A" (reranker-api-key r))))))))
+    (handler-case (jzon:parse (%post-json url headers payload
+                                          :stay-local (provider-stay-local r)))
+      (praxeon/conditions:praxeon-error (e) (error e))
+      ;; A STAY-LOCAL refusal is signalled as itself, not as a provider failure (#1293).
+      (http:stay-local-refused (e) (error e))
+      (error (e)
+        (error (%request-failure (format nil "rerank request to ~A failed" url) e))))))
+
+(defmethod rerank ((r local-reranker) query documents)
+  (let ((ranking '()))
+    (dolist (batch (%rerank-batches query documents (local-reranker-max-documents r)
+                                    most-positive-fixnum))
+      (let ((rows (rerank-post r (rerank-request-body r query (coerce (cdr batch) 'vector)))))
+        (unless (vectorp rows)
+          (error 'praxeon/conditions:deliberation-failure
+                 :detail "local rerank reply was not an array of {index, score}"))
+        (loop for row across rows
+              for index = (and (hash-table-p row) (gethash "index" row))
+              do (push (cons (if (integerp index) (+ (car batch) index) index)
+                             (and (hash-table-p row) (gethash "score" row)))
+                       ranking))))
+    (%ranking-by-score ranking)))
 
 ;;; --- selection -------------------------------------------------------------
 
@@ -253,3 +339,23 @@ PRAXEON_<ROLE>_RERANK_API_KEY, PRAXEON_RERANK_API_KEY or PRAXEON_VOYAGE_API_KEY.
                                    (list "PRAXEON_RERANK_API_KEY" "PRAXEON_VOYAGE_API_KEY"))))))
 
 (register-reranker-impl "voyage" #'make-voyage-reranker-from-env)
+
+(defun make-local-reranker-from-env (impl default-base-url)
+  "A LOCAL-RERANKER for backend IMPL, each setting found by %RERANK-ENV-FOR, the base URL
+defaulting to DEFAULT-BASE-URL. No key and no model are required: a local server usually has
+neither, and ranks with the model it was started with."
+  (make-instance 'local-reranker
+                 :impl impl
+                 :base-url (or (%rerank-env-for impl "BASE_URL") default-base-url)
+                 :model (%rerank-env-for impl "MODEL")
+                 :api-key (%rerank-env-for impl "API_KEY")))
+
+;; llama-server started with --reranking (#1456). Its default address is 127.0.0.1:8080, and
+;; PRAXEON_LLAMA_CPP_BASE_URL, which chat and embeddings read too, ends in /v1, which llama-server
+;; also serves /rerank under.
+(register-reranker-impl "llama-cpp"
+                        (lambda () (make-local-reranker-from-env "llama-cpp" "http://127.0.0.1:8080/v1")))
+;; Text Embeddings Inference (#1456), whose router listens on port 3000 by default (--port, read
+;; at v1.10.1) and serves /rerank at the root.
+(register-reranker-impl "tei"
+                        (lambda () (make-local-reranker-from-env "tei" "http://127.0.0.1:3000")))

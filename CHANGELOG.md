@@ -2392,6 +2392,22 @@ its tag.
 
 ### Added
 
+- **`praxeon/llm` can rerank with a local server: llama.cpp's `llama-server` or Text Embeddings
+  Inference** (#1456).
+  - `PRAXEON_RERANK_IMPL=llama-cpp` uses `llama-server` started with `--reranking`, at
+    `PRAXEON_LLAMA_CPP_BASE_URL` (default `http://127.0.0.1:8080/v1`).
+    `PRAXEON_RERANK_IMPL=tei` uses Text Embeddings Inference, at `PRAXEON_TEI_BASE_URL` (default
+    `http://127.0.0.1:3000`). `PRAXEON_RERANK_BASE_URL` and `PRAXEON_<ROLE>_RERANK_BASE_URL`
+    come first, as for Voyage.
+  - Neither needs a key or a model, in offline mode too. A key in `PRAXEON_RERANK_API_KEY` or
+    the backend's `_API_KEY` variable is sent as a Bearer token. A model in
+    `PRAXEON_RERANK_MODEL` or the backend's `_RERANK_MODEL` variable is used in logs only.
+  - Both are the new class `praxeon/llm:local-reranker`, with `local-reranker-impl` and
+    `local-reranker-max-documents`. It posts `query` and `texts` to `<base>/rerank`, the shape
+    both servers accept, with `truncate: false` so that Text Embeddings Inference refuses an
+    over-long document instead of scoring its beginning. It sends at most 32 documents per
+    request, the default limit of Text Embeddings Inference.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be

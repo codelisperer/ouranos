@@ -1402,6 +1402,19 @@ The first backend is Voyage's rerank endpoint: `PRAXEON_RERANK_IMPL=voyage`, a k
 Requests never ask Voyage to shorten a document, and are split to stay within 1,000 documents
 and the model's tokens per request.
 
+A reranker can also run on your own machine or network (#1456). `PRAXEON_RERANK_IMPL=llama-cpp`
+uses llama.cpp's `llama-server` started with `--reranking` and a reranker model, at
+`PRAXEON_LLAMA_CPP_BASE_URL` (default `http://127.0.0.1:8080/v1`). `PRAXEON_RERANK_IMPL=tei`
+uses Hugging Face's Text Embeddings Inference, at `PRAXEON_TEI_BASE_URL` (default
+`http://127.0.0.1:3000`). Neither needs a key or a model setting: each server ranks with the
+model it was started with. A key, when the server was started with one, goes in
+`PRAXEON_RERANK_API_KEY` or the backend's own `_API_KEY` variable.
+
+Both send the request shape the two servers share: `query` and `texts`, posted to
+`<base>/rerank`. They send `truncate: false`, so Text Embeddings Inference refuses a document
+longer than the model takes instead of scoring only its beginning, and at most 32 documents per
+request, Text Embeddings Inference's default `--max-client-batch-size`.
+
 Whether contexts are worth their cost on an app's documents is a measurement, not a default.
 Build one corpus with a contextualizer and one without, sync the same sections into both, and
 compare `evaluate-retrieval` on each. praxeon writes no contexts unless the app gives a corpus a

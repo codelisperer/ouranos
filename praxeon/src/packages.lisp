@@ -180,6 +180,7 @@
    ;; the rerank seam (#316) -- also a separate hierarchy
    #:reranker #:rerank #:reranker-model-of #:rerank-request-body #:rerank-post
    #:voyage-reranker #:reranker-model #:reranker-base-url #:reranker-api-key
+   #:local-reranker #:local-reranker-impl #:local-reranker-max-documents
    #:register-reranker-impl #:make-reranker-from-env
    ;; neutral messages + content parts
    #:msg #:role #:content
