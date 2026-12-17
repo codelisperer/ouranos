@@ -122,7 +122,9 @@ machine is ENDPOINT-LOOPBACK-P's, tested where it is defined."
 (test no-model-and-unreadable-settings-are-unknown-and-nothing-is-signalled
   "OLLAMA-MODEL-LOCATION never signals: a provider with no model, an empty model name, and a base
 URL that cannot be read are each :UNKNOWN."
-  (let ((p (make-instance 'llm:openai-compatible :impl "ollama" :base-url "http://127.0.0.1:1/v1")))
+  (let ((p (make-instance 'llm:openai-compatible :impl "ollama" :model "m"
+                                                 :base-url "http://127.0.0.1:1/v1")))
+    ;; A provider cannot be made without a model since #1455, so the model is taken away after.
     (setf (slot-value p 'llm::model) nil)
     (destructuring-bind (where host why)
         (handler-case (multiple-value-list (llm:ollama-model-location p))

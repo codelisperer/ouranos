@@ -250,6 +250,25 @@ from the connected database. The store checks pg_extension and never runs CREATE
 needs a key and none of the variables that apply to it is set. VARIABLES lists them, most
 specific first."))
 
+(define-condition missing-provider-setting (praxeon-error)
+  ((impl :initarg :impl :reader missing-provider-setting-impl)
+   (role :initarg :role :initform nil :reader missing-provider-setting-role)
+   (setting :initarg :setting :reader missing-provider-setting-setting)
+   (variables :initarg :variables :reader missing-provider-setting-variables)
+   (offline :initarg :offline :initform nil :reader missing-provider-setting-offline))
+  (:report
+   (lambda (c s)
+     (format s "The ~A backend~@[ selected for role ~A~] has no ~A setting~:[, and it has no default~;, and PRAXEON_OFFLINE is on, so no default is used~]. Set one of: ~{~A~^, ~}."
+             (missing-provider-setting-impl c) (missing-provider-setting-role c)
+             (missing-provider-setting-setting c) (missing-provider-setting-offline c)
+             (missing-provider-setting-variables c))))
+  (:documentation "Signalled when a provider is made and a setting it needs is not given (#1455):
+a model for a backend that has no default model, a base URL for the generic \"openai\" backend,
+or any model while PRAXEON_OFFLINE is on, where no default model is used. SETTING names the
+setting, such as \"model\" or \"base URL\". VARIABLES lists the variables that would supply it,
+most specific first; an initarg such as :MODEL supplies it too. OFFLINE is true when the
+setting is required only because offline mode is on."))
+
 (defun value-shape (value)
   "What kind of value VALUE is and how long, for a message that is logged: never VALUE itself.
 PRAXEON/LLM uses it for the UNKNOWN-TOOL-CHOICE detail (#727)."

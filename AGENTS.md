@@ -202,17 +202,22 @@ The reason: a hub that moved to whichever laptop was awake depended on Remote Co
 which drops when the desktop app restarts. On 2026-12-03 that left two sessions, each
 believing it was the hub, with neither able to reach the other.
 
-The cloud hub cannot call GitHub's GraphQL API, dispatch workflows or re-run jobs. Workflows
-in `codelisperer/ouranos-ops` are meant to do those things for it when it sends a
-`repository_dispatch` event, but they are not running yet: they wait on ouranos-ops PR 1 and
-its `OPS_TOKEN` secret. Until they run:
+The cloud hub cannot call GitHub's GraphQL API, so it cannot read or write the board. Workflows
+in `codelisperer/ouranos-ops` are meant to do that for it when it sends a `repository_dispatch`
+event, but they are not running yet: they wait on ouranos-ops PR 1 and its `OPS_TOKEN` secret.
+Until they run, the hub takes state from issues and pull requests, and a lane on a machine sets
+Status and Agent when it starts or finishes an item.
 
-- The hub cannot read or write the board. It takes state from issues and pull requests, and a
-  lane on a machine sets Status and Agent when it starts or finishes an item.
-- When a train needs a dispatched `verify` run for its README rows, or a job never started
-  because no runner was available, the hub asks the maintainer or a running lane to start it
-  (`gh workflow run verify.yml --ref <branch>`, or "Re-run failed jobs" on the run's page). It
-  names the branch or run id. It does not merge until that run is read green.
+The hub can dispatch workflow runs and re-run jobs itself, through the REST API. This was
+measured on 2026-12-16: train 112's `verify` run was dispatched from the hub, and train 111's
+macOS job, which never got a runner, was re-run from the hub and passed.
+
+- To dispatch `verify` on a train branch:
+  `gh api -X POST repos/codelisperer/ouranos/actions/workflows/verify.yml/dispatches -f ref=<branch>`.
+  `gh workflow run` does not work from the hub, because it calls GraphQL.
+- To re-run the failed or cancelled jobs of a run:
+  `gh api -X POST repos/codelisperer/ouranos/actions/runs/<run id>/rerun-failed-jobs`.
+- The hub still does not merge until the run is read green on all four legs.
 
 1. `scripts/board.sh` — read the whole board before touching anything.
 2. **Rule on `Blocked` first.** A lane blocked on a decision is the only thing that cannot
