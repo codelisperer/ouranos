@@ -2198,6 +2198,7 @@ its tag.
   one. On x86-64 Linux, no answer or an unexpected status still makes a different version
   `MISSING`; a 404 there is still a `WARN`, as before.
 
+
 - **hyperion/server: on Windows, `port-answering-p` and START's readiness probe return within
   their timeout** (#1265). Before this, a connect on Windows ran to the end whatever the timeout:
   `port-answering-p` took about 2.05 s for a free loopback port with its 0.5 s default, and about
@@ -7225,6 +7226,7 @@ Changes since `v0.1.3`. The tag is on `b68ccd4`.
   `Origin: http://127.0.0.1` without the default port. Origins are compared after
   `normalise-origin`, which drops `:80` for http and `:443` for https, and the Host check accepts
   the host with or without the default port. (#302 review)
+
 
 ## v0.1.3 — 2026-09-27
 
