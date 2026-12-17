@@ -108,6 +108,29 @@ EMBED-DOCUMENTS. The counterpart of EMBED-DOCUMENTS (#286)."))
 (defgeneric embedding-model-of (provider)
   (:documentation "The model id PROVIDER embeds with, or NIL. The counterpart of MODEL-OF."))
 
+;;; --- model files verified against a manifest (#1458) -------------------------------------
+
+(defvar *model-file-digests* (make-hash-table :test 'equal :synchronized t)
+  "Model id to the SHA-256 of the model file verified for it, as SET-MODEL-FILE-DIGESTS left it.")
+
+(defun set-model-file-digests (pairs)
+  "Replace the table of verified model files with PAIRS, a list of (MODEL-ID . SHA256) with both
+strings (#1458). PRAXEON/MODELS:VERIFY-MODEL-MANIFEST calls this after every listed file has been
+verified, so the table holds only digests that were measured. NIL empties it."
+  (let ((table (make-hash-table :test 'equal :synchronized t)))
+    (loop for (model-id . digest) in pairs
+          do (check-type model-id string)
+             (check-type digest string)
+             (setf (gethash model-id table) digest))
+    (setf *model-file-digests* table)
+    (hash-table-count table)))
+
+(defun model-file-digest (model-id)
+  "The SHA-256 of the model file verified for MODEL-ID, as 64 hex digits, or NIL when no verified
+manifest lists it (#1458). PRAXEON/RETRIEVAL:DERIVER-OF adds it to an embedding's deriver, so
+embeddings made from another file under the same model id are stale."
+  (and (stringp model-id) (values (gethash model-id *model-file-digests*))))
+
 (defgeneric embedding-max-texts (provider)
   (:documentation "The most texts one request to PROVIDER may carry, or NIL for no stated limit."))
 

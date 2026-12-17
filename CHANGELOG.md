@@ -2447,6 +2447,25 @@ its tag.
   libraries reached through `spinneret`, and systems that declare no `:license` or a permissive
   licence the policy does not name. It also notes that `clack` loads `swank`.
 
+- **`praxeon/models`: a model manifest, checked at startup** (#1458). An offline deployment lists
+  every model file in an s-expression file named by `PRAXEON_MODEL_MANIFEST`, with its role, path,
+  size, SHA-256, source, revision, licence, origin and origin record. At startup,
+  `praxeon/models:verify-model-manifest-from-env` (or `verify-model-manifest`) checks each file's
+  size and SHA-256. It signals `unlisted-model-file` for a file in the model directory
+  (`PRAXEON_MODEL_DIR`, or the manifest's own directory) that the manifest does not list, and
+  `model-file-mismatch` for a missing file, a wrong size or a wrong digest. A malformed manifest
+  signals `model-manifest-invalid`.
+  - Once verified, `praxeon/retrieval:deriver-of` adds the embedding file's digest to the
+    deriver, as `<model>/<width>/sha256:<digest>`. Existing embeddings of that model are made
+    again once, the first time a corpus is embedded after a manifest is introduced. The digests
+    are in `praxeon/llm:model-file-digest`, set by `praxeon/llm:set-model-file-digests`.
+- **`aion/evp`: SHA-256 computed by the system's OpenSSL 3 libcrypto** (#1458, #1463), for a hash
+  that decides something, so that it is inside a FIPS 140-3 boundary. It exports `sha256`,
+  `file-sha256`, which reads a file in fixed-size blocks and returns the digest and the bytes
+  read, `fips-enabled-p` and `libcrypto-version`. libcrypto is loaded on the first call:
+  `libcrypto.so.3` on Linux, Homebrew's OpenSSL 3 on macOS, `libcrypto-3-x64.dll` on Windows.
+  Without it, a call signals `aion/evp:evp-unavailable`.
+
 - **`hyperion/assets` vendors htmx's SSE extension, `htmx-ext-sse` 2.2.4, as `:htmx-sse`**
   (#1479). `(hyperion/assets:url :htmx-sse)` gives its fingerprinted URL. A page that loads it
   after htmx follows a `hyperion/sse:sse-response` stream with the attributes `hx-ext="sse"`,

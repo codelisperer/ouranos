@@ -177,6 +177,8 @@
     ;; In-app notifications and their mnemosyne store (#792).
     :hyperion/notifications :hyperion/notifications-db
     :aion/random
+    ;; SHA-256 through the system's libcrypto, for model checksums (#1458).
+    :aion/evp
     ;; The credential wrapper (pre-publication issue 209) and its Coalton view. Two systems because
     ;; aion/secret must stay Coalton-free for cons; both belong in the gate, since a
     ;; break here silently un-redacts a password in three frameworks at once.
@@ -189,6 +191,8 @@
     :aion/cdp
     :praxeon/translate :praxeon/web :praxeon/web-search :praxeon/memory-db :praxeon/results-db
     :praxeon/retrieval
+    ;; The model manifest, checked at startup (#1458).
+    :praxeon/models
     ;; The chat widget's parts, which praxeon/web's page and its embed panel share (#67). It
     ;; loads here on its own, so a dependency it uses but does not declare is not hidden by
     ;; praxeon/web loading it first. Its tests are in praxeon/web/tests.
@@ -262,6 +266,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :praxeon/results-db/tests
     ;; Document retrieval (#138), registered in the commit that adds it, for the reason above.
     :praxeon/retrieval/tests
+    ;; The model manifest (#1458): a check that decides whether a model file may be loaded.
+    :praxeon/models/tests
     ;; The Claude Code report and hook (#452), registered in the commit that adds it. No check
     ;; in it calls a model, so it runs on every leg with nothing configured.
     :praxeon/claude-code/tests
@@ -312,6 +318,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :hyperion/update-ui/tests
     ;; The CSPRNG behind session ids (pre-publication issue 95). A security primitive belongs inside the gate.
     :aion/random/tests
+    ;; SHA-256 through libcrypto (#1458): a hash that decides whether a model file may be loaded.
+    :aion/evp/tests
     ;; Credential redaction (pre-publication issue 209) -- same argument as the CSPRNG above.
     :aion/secret/tests :aion/secret/types/tests
     ;; The HTTP parser (pre-publication issue 117). PURE and dependency-free precisely so it can live here --
