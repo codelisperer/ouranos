@@ -28,7 +28,9 @@ its tag.
   - A provider made with `:stay-local t` whose local server redirects to a host that is not
     loopback still signals `aion/http-client:stay-local-refused`, naming the target, and not
     `provider-request-failed`, so a fallback to another provider does not happen. The check is
-    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`.
+    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`. A relative
+    `Location` is on the server's own host even when its query holds a URL, as in
+    `/v1/x?next=https://example.com/`, so that redirect is an ordinary `provider-request-failed`.
   - The new exported function `praxeon/llm:local-request-arguments` returns the
     `aion/http-client:make-request` arguments a provider's request is made with: `:stay-local t`
     and `:follow-redirects 0` for a loopback URL, decided by the rule of
