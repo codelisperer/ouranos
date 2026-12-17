@@ -2381,12 +2381,21 @@ its tag.
   - **Protocol.** TLS 1.2 is the minimum and 1.3 is enabled, renegotiation is off, and ALPN
     accepts only `http/1.1`.
   - **Handshake timeout.** A handshake that has not finished within
-    `*handshake-timeout-ms*` (10000; read when `start` is called) ends the connection.
+    `*handshake-timeout-ms*` (10000; read when `start` is called) ends the connection. Once the
+    handshake finishes, the server's idle clock (`*keep-alive-timeout-ms*`) starts, so a client
+    that finishes the handshake and sends no request is closed like an idle keep-alive one.
+  - **Failures after the handshake.** A record the server cannot decrypt ends the connection
+    after the alert is sent, or after `*handshake-timeout-ms*` when the alert cannot be sent
+    because the client has stopped reading and earlier writes are still queued.
+  - **Closing.** A client's close_notify is answered with the server's close_notify before the
+    connection closes.
   - **Logging.** A failed handshake is logged at info with the count of failures, mbedTLS's
-    description of the error and the remote address, never certificate or key material.
+    description of the error and the remote address, never certificate or key material. A
+    record that fails after the handshake is logged the same way, with its own count.
   - **Report.** `server-tls-report` returns where the certificate and key came from, the SHA-256
-    of the certificate file and of the leaf, the leaf's validity, and the counts of completed,
-    failed and timed-out handshakes.
+    of the certificate file and of the leaf, the leaf's validity, the counts of completed,
+    failed and timed-out handshakes, and `:record-failures`, the count of connections ended by
+    a record that failed after the handshake.
   - **Client certificates (mutual TLS, over #1452's `aion/tls`).** `make-certificate-set` takes
     `:client-ca`, the CA certificates that may issue client certificates, as a pathname or
     octets. With it the server requires every client to present a certificate that verifies
@@ -2411,7 +2420,9 @@ its tag.
   - **For other transports.** `hyperion/server-uv` exports its transport protocol:
     - the class `transport`;
     - `transport-write`, `transport-receive`, `transport-saturated-p`,
-      `transport-shutdown-write`, `transport-free`, `transport-attach` and `transport-env`;
+      `transport-shutdown-write`, `transport-free`, `transport-attach` and `transport-env`.
+      `transport-receive` returns an empty vector to say that the connection is ready for a
+      request, which starts the server's idle clock;
     - `server-tls`.
 
 - **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).

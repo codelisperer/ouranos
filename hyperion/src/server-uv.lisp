@@ -353,7 +353,9 @@ ON-COMPLETE and ON-ERROR are NET:WRITE-BYTES' callbacks, and run on the loop thr
 
 (defgeneric transport-receive (transport conn octets)
   (:documentation "OCTETS arrived on CONN. Returns the octets to serve, or NIL when there are
-none yet, as when a TLS record is still incomplete."))
+none yet, as when a TLS record is still incomplete. An empty vector says that CONN is now ready
+for a request and none has arrived, as when a TLS handshake has just finished: the server then
+starts its idle clock, which NIL does not do."))
 
 (defgeneric transport-saturated-p (transport conn)
   (:documentation "Whether CONN has queued more than it should, so its producer must wait."))

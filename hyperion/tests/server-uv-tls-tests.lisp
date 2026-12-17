@@ -612,3 +612,116 @@ signalled error did not escape into the server's read callback."
              (is (null (getf report :client-crl-sha256)))
              (is (null (getf report :verify-client))))
         (https:free-certificate-set set)))))
+
+;;; --- after the handshake: silence, close_notify, and a bad record ----------------------
+
+(defmacro with-tls-client ((engine raw) port trusted-pem &body body)
+  "Connect to PORT and finish a TLS handshake trusting TRUSTED-PEM, then run BODY with ENGINE
+bound to the client's engine and RAW to the plain TCP stream under it, so BODY can write and
+read records itself. Always closes the socket and frees what it made."
+  (let ((trusted (gensym "TRUSTED")) (config (gensym "CONFIG")) (socket (gensym "SOCKET"))
+        (tls (gensym "TLS")))
+    `(let ((,trusted (tls:make-certificate-chain ,trusted-pem)))
+       (unwind-protect
+            (let ((,config (tls:make-client-config ,trusted)))
+              (unwind-protect
+                   (multiple-value-bind (,socket ,raw) (%connect ,port)
+                     (unwind-protect
+                          (let* ((,tls (ports:with-deadline (+io-timeout+ "a TLS handshake")
+                                         (tls:make-tls-stream ,raw ,config :hostname "localhost"
+                                                                           :close-underlying nil)))
+                                 (,engine (tls:tls-stream-engine ,tls)))
+                            (declare (ignorable ,engine))
+                            (unwind-protect (progn ,@body)
+                              (ignore-errors (tls:free-engine ,engine))))
+                       (ignore-errors (sock:socket-close ,socket))))
+                (tls:free-config ,config)))
+         (tls:free-certificate-chain ,trusted)))))
+
+(defun %drain-raw (stream seconds what)
+  "Every octet STREAM delivers until the server closes it, waiting at most SECONDS."
+  (ports:with-deadline (seconds what)
+    (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+      (handler-case (loop for b = (read-byte stream nil nil) while b do (vector-push-extend b out))
+        (stream-error () nil))
+      (coerce out '(simple-array (unsigned-byte 8) (*))))))
+
+(test a-client-that-finishes-the-handshake-and-sends-nothing-is-closed-at-the-keep-alive-timeout
+  "The handshake timer stops when the handshake finishes, so the server's idle clock has to start
+then. Without it, a client that never sends a request would hold its connection and its engine
+with no deadline. The keep-alive timeout is left at its default of 5 s, for the reason given in
+the handshake-timeout test above."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (is (= 5000 srv:*keep-alive-timeout-ms*) "the keep-alive timeout this test is measured against")
+    (with-https-server (server port set)
+      (with-tls-client (engine raw) port (pki-ca-pem pki)
+        (let ((start (get-internal-real-time)))
+          (is (typep (handler-case (%drain-raw raw 9 "a silent client after its handshake")
+                       (ports:no-response (e) e))
+                     '(simple-array (unsigned-byte 8) (*)))
+              "the server closed the connection")
+          (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 8)
+              "at the keep-alive timeout")))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections))))
+          "and its engine was freed: ~S" (https:server-tls-report server)))))
+
+(test a-client-close-notify-is-answered-with-the-server-close-notify
+  "A client that ends the connection cleanly gets the server's close_notify back, so it can tell
+a clean end from a truncated one. The client reads it as :EOF from ENGINE-READ; a bare TCP end
+reads as no data at all."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+    (with-https-server (server port set)
+      (with-tls-client (engine raw) port (pki-ca-pem pki)
+        (tls:engine-close-notify engine)
+        (write-sequence (tls:engine-take-output engine) raw)
+        (force-output raw)
+        (let ((back (%drain-raw raw +io-timeout+ "the server's answer to close_notify")))
+          (is (plusp (length back)) "the server sent something before it closed")
+          (tls:engine-feed engine back)
+          (let ((read (handler-case (tls:engine-read engine) (error (e) e))))
+            (is (eq :eof read) "the client read the server's close_notify: ~S" read))))
+      (is (%wait-until (lambda () (zerop (%report-value server :live-connections)))))
+      (is (zerop (%report-value server :record-failures))))))
+
+(defparameter +large-body-octets+ (* 32 1024 1024)
+  "Larger than the loopback socket buffers on the hosts measured, so that a client that does not
+read leaves most of a response this size queued on the server.")
+
+(defun %large-app (env)
+  (declare (ignore env))
+  (list 200 '(:content-type "application/octet-stream")
+        (list (make-array +large-body-octets+ :element-type '(unsigned-byte 8) :initial-element 97))))
+
+(test a-bad-record-after-the-handshake-ends-the-connection-even-with-writes-queued
+  "A client asks for a large response, does not read it, and then sends a record the server
+cannot decrypt. The server ends the connection within its TLS timeout, although its shutdown
+cannot complete while the response is still queued, and counts a record failure, not a
+handshake failure. Only the Linux run tests the deadline: with the deadline removed this test
+failed on Linux and passed on Windows, where the shutdown completed 0.27 s after the bad record
+with the response still unread. The counts are tested on every host."
+  (let* ((pki (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)))
+         (https:*handshake-timeout-ms* 300))
+    (with-https-server (server port set :app #'%large-app)
+      (with-tls-client (engine raw) port (pki-ca-pem pki)
+        (tls:engine-write engine (sb-ext:string-to-octets
+                                  (format nil "GET / HTTP/1.1~C~CHost: localhost~C~C~C~C"
+                                          #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+                                  :external-format :latin-1))
+        (write-sequence (tls:engine-take-output engine) raw)
+        (force-output raw)
+        (sleep 1)
+        ;; An application-data record of 32 octets that no key decrypts.
+        (write-sequence (concatenate '(vector (unsigned-byte 8))
+                                     #(#x17 #x03 #x03 #x00 #x20)
+                                     (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                        raw)
+        (force-output raw)
+        (is (%wait-until (lambda () (= 1 (%report-value server :record-failures))) :seconds 5)
+            "the bad record is counted: ~S" (https:server-tls-report server))
+        (is (%wait-until (lambda () (zerop (%report-value server :live-connections))) :seconds 3)
+            "the connection ended while the client still held it: ~S"
+            (https:server-tls-report server))
+        (is (zerop (%report-value server :handshake-failures)) "not as a handshake failure")))))

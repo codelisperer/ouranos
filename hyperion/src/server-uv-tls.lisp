@@ -68,6 +68,7 @@ update."
   (handshakes 0 :type sb-ext:word)
   (failures 0 :type sb-ext:word)
   (timeouts 0 :type sb-ext:word)
+  (record-failures 0 :type sb-ext:word)
   (live 0 :type sb-ext:word))
 
 (defclass certificate-set ()
@@ -237,14 +238,16 @@ given."
 octets it read and of the leaf certificate's DER, the leaf's validity, whether it requires client
 certificates (:CLIENT-CERTIFICATES :REQUIRED or :NONE) with the SHA-256 of the client CA and CRL
 octets it read and whether it has a :VERIFY-CLIENT function, the protocols it accepts,
-and how many handshakes have completed, failed and timed out on it, with how many connections
-use it now. Nothing in it is key material."
+how many handshakes have completed, failed and timed out on it, how many connections ended
+because a record failed after the handshake, and how many connections use it now. Nothing in it
+is key material."
   (let ((counts (%counts set)))
     (append (%record set)
             (list :alpn +alpn-protocols+
                   :handshakes (%counts-handshakes counts)
                   :handshake-failures (%counts-failures counts)
                   :handshake-timeouts (%counts-timeouts counts)
+                  :record-failures (%counts-record-failures counts)
                   :live-connections (%counts-live counts)))))
 
 (defun server-tls-report (server)
@@ -258,8 +261,10 @@ or one that has stopped."
 (defclass tls-transport (srv:transport)
   ((set :initarg :set :reader %set)
    (engine :initarg :engine :accessor %engine)
-   ;; :HANDSHAKING until the handshake is done, then :OPEN; :CLOSED once it failed, timed
-   ;; out or sent close_notify, after which nothing more is read or written.
+   ;; :HANDSHAKING until the handshake is done, then :OPEN. :PEER-ENDED once the peer's
+   ;; close_notify arrived: nothing more is read, and our own close_notify is still to be sent.
+   ;; :CLOSED once the handshake or a record failed, the handshake timed out, or we sent
+   ;; close_notify, after which nothing more is read or written.
    (state :initform :handshaking :accessor %state)
    (finish :initform nil :accessor %finish)
    (peer-ended :initform nil :accessor %peer-ended)
@@ -324,21 +329,44 @@ or one that has stopped."
       (apply #'net:write-bytes conn out keys))))
 
 (defun %fail (tr conn condition)
-  "The handshake or a record failed: send the alert the engine wrote, log, and end the
-connection once the alert has gone out. CONDITION is a TLS-ERROR, or the error a :VERIFY-CLIENT
-function signalled, which is logged by its type alone."
-  (setf (%state tr) :closed)
-  (%stop-timer tr)
-  (let ((n (sb-ext:atomic-incf (%counts-failures (%counts (%set tr))))))
-    (if (typep condition 'tls:tls-error)
-        (log:info "server-uv/tls: handshake failed"
-                  :failures (1+ n) :remote (%remote tr)
-                  :alert (tls:tls-error-description condition)
-                  :code (tls:tls-error-code condition))
-        (log:info "server-uv/tls: handshake failed: :verify-client signalled"
-                  :failures (1+ n) :remote (%remote tr)
-                  :condition (string (type-of condition)))))
-  (let ((finish (%finish tr)))
+  "The handshake or a record after it failed: send the alert the engine wrote, log, and end the
+connection once the alert has gone out, or after the transport's timeout if it cannot go out,
+as when the peer has stopped reading and earlier writes are still queued. CONDITION is a
+TLS-ERROR, or the error a :VERIFY-CLIENT function signalled, which is logged by its type alone.
+A failure during the handshake is counted as a handshake failure, and one after it as a record
+failure."
+  (let ((handshaking (eq (%state tr) :handshaking))
+        (counts (%counts (%set tr))))
+    (setf (%state tr) :closed)
+    (%stop-timer tr)
+    (cond ((not handshaking)
+           (let ((n (sb-ext:atomic-incf (%counts-record-failures counts))))
+             (log:info "server-uv/tls: a record failed after the handshake"
+                       :record-failures (1+ n) :remote (%remote tr)
+                       :alert (tls:tls-error-description condition)
+                       :code (tls:tls-error-code condition))))
+          ((typep condition 'tls:tls-error)
+           (let ((n (sb-ext:atomic-incf (%counts-failures counts))))
+             (log:info "server-uv/tls: handshake failed"
+                       :failures (1+ n) :remote (%remote tr)
+                       :alert (tls:tls-error-description condition)
+                       :code (tls:tls-error-code condition))))
+          (t
+           (let ((n (sb-ext:atomic-incf (%counts-failures counts))))
+             (log:info "server-uv/tls: handshake failed: :verify-client signalled"
+                       :failures (1+ n) :remote (%remote tr)
+                       :condition (string (type-of condition)))))))
+  (let ((finish (%finish tr))
+        ;; The shutdown below completes only once the writes queued before it have gone out,
+        ;; which never happens if the peer has stopped reading. This timer ends the connection
+        ;; regardless. FINISH runs once however many of these call it, and TRANSPORT-FREE,
+        ;; which it calls, closes the timer.
+        (timer (uv:make-timer (net:connection-loop conn)
+                              (lambda (timer)
+                                (declare (ignore timer))
+                                (funcall (%finish tr))))))
+    (setf (%timer tr) timer)
+    (uv:start-timer timer :after (%timeout-ms tr))
     (handler-case
         (progn
           (%flush tr conn)
@@ -361,8 +389,9 @@ function signalled, which is logged by its type alone."
         :tls-client-subject (%client-subject tr)))
 
 (defmethod srv:transport-receive ((tr tls-transport) conn octets)
-  (unless (eq (%state tr) :closed)
-    (let ((engine (%engine tr)))
+  (when (member (%state tr) '(:handshaking :open))
+    (let ((engine (%engine tr))
+          (handshake-done nil))
       (tls:engine-feed engine octets)
       (handler-case
           (progn
@@ -379,15 +408,23 @@ function signalled, which is logged by its type alone."
                   (setf (%state tr) :open)
                   (%stop-timer tr)
                   (%note-client tr engine)
-                  (sb-ext:atomic-incf (%counts-handshakes (%counts (%set tr)))))))
+                  (sb-ext:atomic-incf (%counts-handshakes (%counts (%set tr))))
+                  ;; Return at least an empty vector, below, so that the server starts its
+                  ;; idle clock: the handshake timer has stopped, and a client that sends no
+                  ;; request would otherwise hold the connection with no deadline at all.
+                  (setf handshake-done t))))
             (when (eq (%state tr) :open)
               (let ((plain (tls:engine-read engine)))
                 (%flush tr conn)
                 (cond ((eq plain :eof)
-                       (setf (%state tr) :closed)
+                       ;; Not :CLOSED: the server answers by shutting down its side, and
+                       ;; TRANSPORT-SHUTDOWN-WRITE sends our close_notify only from here or
+                       ;; :OPEN.
+                       (setf (%state tr) :peer-ended)
                        (funcall (%peer-ended tr))
                        nil)
                       ((plusp (length plain)) plain)
+                      (handshake-done plain)
                       (t nil)))))
         (tls:tls-error (e)
           (%fail tr conn e)
@@ -413,7 +450,7 @@ function signalled, which is logged by its type alone."
   (net:saturated-p conn))
 
 (defmethod srv:transport-shutdown-write ((tr tls-transport) conn &key on-complete on-error)
-  (when (eq (%state tr) :open)
+  (when (member (%state tr) '(:open :peer-ended))
     (setf (%state tr) :closed)
     (ignore-errors (tls:engine-close-notify (%engine tr)) (%flush tr conn)))
   (net:shutdown-write conn :on-complete on-complete :on-error on-error))
