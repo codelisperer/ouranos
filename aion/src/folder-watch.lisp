@@ -60,14 +60,31 @@
 ;;;; itself is moved or deleted, its own watch reports an event with an empty name, after which
 ;;;; the same is done; this also covers a new directory that was given the deleted one's inode.
 ;;;; A subfolder whose state cannot be read for a moment keeps its watch. A subfolder that cannot
-;;;; be watched, for example when the
-;;;; inotify watch limit (fs.inotify.max_user_watches) is reached, is recorded once with
-;;;; AION/UV:NOTE-CALLBACK-ERROR, and is tried again the next time it is scanned; meanwhile its
-;;;; files are seen only by scans.
+;;;; be watched, for example when the inotify watch limit (fs.inotify.max_user_watches) is
+;;;; reached, is recorded once with AION/UV:NOTE-CALLBACK-ERROR, and is tried again the next time
+;;;; it is scanned; meanwhile its files are seen only by scans.
 ;;;;
-;;;; NOT YET (#996's later steps). There is no polling fallback yet (step 3), and a placeholder
-;;;; file a sync client has not downloaded is not told apart (step 4): FOLDER-EVENT-PLACEHOLDER is
-;;;; :UNKNOWN for now.
+;;;; POLLING (#996, step 3). With :MODE :POLL there is no watch: a second timer rescans the whole
+;;;; folder every INTERVAL seconds, as a raw event with no filename does, and the files found
+;;;; settle and are reported exactly as above. Each poll lists every folder and stats every file
+;;;; that is not ignored, so its cost grows with the size of the tree; INTERVAL sets the trade
+;;;; between that cost and how soon a change is seen. A file in a folder that cannot be listed
+;;;; during a poll, as on a share that refuses a request for a moment, is reported removed only
+;;;; if a stat of the file then says it does not exist; a stat that fails in another way keeps
+;;;; it pending, as above.
+;;;;
+;;;; Polling is used only when the caller asks for it. On network shares, some FUSE mounts and
+;;;; virtualised paths, a watch registers and then never reports anything, without an error. On
+;;;; Linux such filesystems typically report a change made through this machine's own mount and
+;;;; miss one made by another machine or by the server, so a test that writes a file and waits
+;;;; for its event would pass on exactly the folders it is meant to catch. Writing that test
+;;;; file would also put a file in the caller's folder, which a sync client then uploads. Picking
+;;;; by filesystem type instead needs a list of types that is right on every OS and every
+;;;; version of each client, and aion/uv does not expose the type. The app knows which of its
+;;;; folders are on a share, so it chooses.
+;;;;
+;;;; NOT YET (#996, step 4). A placeholder file a sync client has not downloaded is not told
+;;;; apart: FOLDER-EVENT-PLACEHOLDER is :UNKNOWN for now.
 
 (cl:defpackage #:aion/folder-watch
   (:use #:cl)
@@ -172,6 +189,7 @@ header)."
 (defstruct (folder-watcher (:constructor %make-folder-watcher))
   loop root function settle patterns recursive
   watcher timer
+  poller                ; with :MODE :POLL, the timer that rescans the folder; else NIL
   ;; True when the watch is recursive and the OS watch is not (Linux): each subfolder then has
   ;; its own watch, in SUBWATCHES, keyed by its relative name ending in /.
   per-folder
@@ -388,9 +406,11 @@ error from the caller's function cannot leave the table half changed."
 
 
 (defun %rescan (fw)
-  "A raw event with no filename: something under the folder changed. Every file whose state
-differs from what was last reported, and every reported file now missing, goes in the pending
-table, without restarting the quiet period of one already there unchanged."
+  "A raw event with no filename, or a poll: something under the folder may have changed. Every
+file whose state differs from what was last reported, and every reported file now missing, goes
+in the pending table, without restarting the quiet period of one already there unchanged. A file
+in a folder that could not be listed is not seen, so it goes in the table as missing; %TICK stats
+it before reporting it removed, and finds it there, or cannot read it and keeps it pending."
   (let ((seen (%table))
         (reported (folder-watcher-reported fw))
         (stale '()))
@@ -505,7 +525,7 @@ FILE-NAMESTRING, which escapes the brackets, so another folder was watched (#111
         (concatenate 'string native (string (%separator))))))
 
 (defun watch-folder (loop path function &key (recursive t) (settle 1.5) (ignore :defaults)
-                                              report-existing)
+                                              report-existing (mode :watch) (interval 2))
   "Watch the folder PATH on LOOP and call FUNCTION, on the loop thread, with a FOLDER-EVENT for
 each file that settles or is removed; see this file's header. Returns a FOLDER-WATCHER for
 STOP-FOLDER-WATCH.
@@ -520,15 +540,24 @@ REPORT-EXISTING, every file already in the folder is reported once it is quiet f
 seconds; otherwise those files are only remembered, and reported when they change. A folder
 that does not exist signals AION/UV:FILE-NOT-FOUND, and nothing is left on the loop.
 
+MODE is :WATCH, the operating system's watch, or :POLL, a scan of the whole folder every
+INTERVAL seconds with no watch at all, for a folder whose watch does not report changes, such as
+on some network shares and FUSE mounts. Polling is chosen by the caller only; this file's header
+says why. Either way a file is reported as described above, after SETTLE seconds of quiet, so
+a change is reported between SETTLE and INTERVAL plus SETTLE seconds after it is made.
+
 The watch is started before the folder is first scanned, so a file created during the scan is
 not missed. As with AION/UV:WATCH, call this before the loop thread runs or on the loop thread."
   (check-type settle (real (0)))
-  (let ((fw (%make-folder-watcher :loop loop :root (%root path) :function function
-                                  :settle settle :patterns (%patterns ignore)
-                                  :recursive recursive
-                                  :per-folder (and recursive
-                                                   (not (uiop:os-macosx-p))
-                                                   (not (uiop:os-windows-p))))))
+  (check-type mode (member :watch :poll))
+  (check-type interval (real (0)))
+  (let* ((poll (eq mode :poll))
+         (fw (%make-folder-watcher :loop loop :root (%root path) :function function
+                                   :settle settle :patterns (%patterns ignore)
+                                   :recursive recursive
+                                   :per-folder (and recursive (not poll)
+                                                    (not (uiop:os-macosx-p))
+                                                    (not (uiop:os-windows-p))))))
     (setf (folder-watcher-timer fw) (uv:make-timer loop (lambda (timer)
                                                           (declare (ignore timer))
                                                           (%tick fw))))
@@ -537,19 +566,30 @@ not missed. As with AION/UV:WATCH, call this before the loop thread runs or on t
     ;; stop: what was made here is closed first, so a failed WATCH-FOLDER leaves nothing on the
     ;; loop (the hub's reviews of #1074).
     (handler-bind ((error (lambda (e) (declare (ignore e)) (stop-folder-watch fw))))
-      (setf (folder-watcher-watcher fw)
-            (uv:watch loop (folder-watcher-root fw)
-                      (lambda (events filename watcher)
-                        (declare (ignore watcher))
-                        (%on-raw-event fw events filename))
-                      ;; libuv honours :RECURSIVE on macOS and Windows only (aion/uv/watch.lisp).
-                      :recursive (and recursive (or (uiop:os-macosx-p) (uiop:os-windows-p)))))
+      (if poll
+          ;; No watch to fail on a folder that does not exist, so the folder is listed here: the
+          ;; first scan takes a missing folder for an empty one.
+          (uv:list-directory (folder-watcher-root fw))
+          (setf (folder-watcher-watcher fw)
+                (uv:watch loop (folder-watcher-root fw)
+                          (lambda (events filename watcher)
+                            (declare (ignore watcher))
+                            (%on-raw-event fw events filename))
+                          ;; libuv honours :RECURSIVE on macOS and Windows only (aion/uv/watch.lisp).
+                          :recursive (and recursive (or (uiop:os-macosx-p) (uiop:os-windows-p))))))
       (%scan fw (lambda (name)
                   (let ((state (%state fw name)))
                     (cond (report-existing (%pend fw name state))
                           ((consp state) (setf (gethash name (folder-watcher-reported fw)) state))
                           ;; Unreadable now: let it settle, and be reported, once it can be read.
-                          ((eq state :unknown) (%pend fw name state)))))))
+                          ((eq state :unknown) (%pend fw name state))))))
+      (when poll
+        (let ((ms (max 1 (round (* 1000 interval)))))
+          (setf (folder-watcher-poller fw)
+                (uv:make-timer loop (lambda (timer)
+                                      (declare (ignore timer))
+                                      (unless (folder-watcher-stopped fw) (%rescan fw)))))
+          (uv:start-timer (folder-watcher-poller fw) :after ms :every ms))))
     fw))
 
 (defun stop-folder-watch (fw)
@@ -562,5 +602,6 @@ watch and timer are closed. Call it on the loop thread, or after the loop thread
     (maphash (lambda (prefix entry) (declare (ignore prefix)) (uv:close-handle (car entry)))
              (folder-watcher-subwatches fw))
     (clrhash (folder-watcher-subwatches fw))
+    (when (folder-watcher-poller fw) (uv:close-handle (folder-watcher-poller fw)))
     (when (folder-watcher-timer fw) (uv:close-handle (folder-watcher-timer fw))))
   fw)
