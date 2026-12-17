@@ -685,6 +685,26 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
   does, with `praxeon/conditions:provider-request-failed`, whose status, error code and body say
   why. praxeon has no separate condition for that case.
 
+### A provider on this machine: no redirects and no proxy
+
+A provider whose endpoint is loopback (`localhost`, `127.0.0.0/8`, `::1`, decided from the URL's
+text by `praxeon/llm:endpoint-loopback-p`, with no DNS lookup) sends every request so that it
+stays on this machine (#1341):
+
+- **It follows no redirect.** A `3xx` from the local server is the response, and the call
+  signals `praxeon/conditions:provider-request-failed`. A server on a local port therefore cannot
+  send the request, with the text or prompt in its body, to another host or to another port.
+- **It uses no proxy,** for `https` as well as `http`, so `HTTPS_PROXY` cannot carry a request to
+  `https://localhost:8080/v1` off the machine.
+
+This applies to chat, embedding and image providers, with or without `:stay-local`. The rule is
+`praxeon/llm:local-request-arguments`. `:stay-local t` still matters for an endpoint that is not
+loopback: a provider made with it refuses to send there at all, with
+`aion/http-client:stay-local-refused`.
+
+An endpoint on another machine in your network, such as `http://192.168.1.5:8080/v1`, is not
+loopback, so its requests use a configured proxy and follow redirects as before.
+
 ### When a provider refuses a request (`provider-request-failed-body`)
 
 A request the service refuses, such as a 400, signals `praxeon/conditions:provider-request-failed`.

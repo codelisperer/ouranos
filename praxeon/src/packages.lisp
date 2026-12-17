@@ -159,7 +159,8 @@
    #:*on-text* #:*cancel* #:supports-streaming-p
    ;; where a provider sends its requests (#1034)
    #:endpoint #:endpoint-p #:endpoint-scheme #:endpoint-host #:endpoint-port
-   #:parse-endpoint #:provider-endpoint #:endpoint-loopback-p
+   #:parse-endpoint #:provider-endpoint #:endpoint-loopback-p #:local-request-arguments
+   #:stay-local-redirect-interceptor
    ;; a provider whose requests must stay on this machine (#1293)
    #:provider-stay-local
    ;; the embedding seam (#138, #150) -- a SEPARATE hierarchy, not a capability on PROVIDER
