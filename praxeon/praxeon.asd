@@ -517,6 +517,9 @@
                              (:file "token-limit-field-tests")
                              ;; #1455: the llama-cpp backend, no default model, PRAXEON_OFFLINE
                              (:file "local-model-defaults-tests")
+                             ;; #1459: while PRAXEON_OFFLINE is on, only allowed hosts. After
+                             ;; stay-local-tests and local-model-defaults-tests, whose helpers it uses.
+                             (:file "offline-hosts-tests")
                              ;; #1370: structured output on Anthropic models that refuse a
                              ;; forced tool choice, after stream-tests, whose stub server it uses
                              (:file "anthropic-structured-tests")

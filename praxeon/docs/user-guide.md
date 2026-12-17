@@ -570,8 +570,43 @@ Never use `-hf`, `--model-url` or `--docker-repo`: each downloads a model.
 use only models it named. While it is on, a chat, embedding or rerank provider made without a
 model named for it signals `praxeon/conditions:missing-provider-setting`, whose report says that
 offline mode is why. No backend's default model is used, not Anthropic's, Meta's or Voyage's.
-`praxeon/llm:offline-p` reads the setting. #1459 will add a check of each provider's endpoint to
-the same setting.
+`praxeon/llm:offline-p` reads the setting.
+
+While offline mode is on, a provider also sends only to an allowed host (#1459). The allowed
+hosts are:
+
+- loopback ones (`localhost`, `127.0.0.0/8`, `::1`), which need no setting;
+- the names in `PRAXEON_OFFLINE_HOSTS`, a comma-separated list such as
+  `llama-chat,llama-embed.rag.svc.cluster.local`. Each entry is compared with the URL's host
+  exactly, ignoring case. There are no wildcards, and an entry has no port. An address on the
+  local network, such as `10.0.0.5`, is allowed only if it is listed.
+
+A URL whose host is not allowed signals `praxeon/conditions:offline-host-refused`, which names the
+host and the setting. Its `offline-host-refused-reason` says why:
+
+- `:not-allowed`: the host is not loopback and is not listed.
+- `:proxy`: the host is listed but is not loopback, and `HTTPS_PROXY` or `HTTP_PROXY` is set and
+  would carry the request. The request would reach the proxy, which is not on the list. Unset the
+  proxy for this process.
+- `:unparseable`: the URL has no host that can be checked.
+
+The check runs when each provider is made: chat, embedding, rerank and image providers, from the
+environment or with `make-instance`. So a missing or mistyped base URL fails at startup, not on
+the first request. It runs again for each request, which catches a provider made before
+`PRAXEON_OFFLINE` was turned on. While offline, a request to an allowed host follows no redirect,
+so it reaches only the host that was checked. The refusal is not a `provider-request-failed`, so
+code that falls back to another provider on a failure does not fall back on it.
+`praxeon/llm:check-offline-url` makes the check for an app's own URL.
+
+The setting covers what praxeon sends. An offline deployment pairs it with:
+
+- a Kubernetes `NetworkPolicy` that denies egress from the pods, except to the services the
+  deployment names;
+- model files mounted read-only, so nothing can download a replacement;
+- `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` in the environment of any Python service, such
+  as an embedding or rerank server built on Hugging Face libraries;
+- `RAGAS_DO_NOT_TRACK=true` for an evaluation job that runs Ragas, which otherwise sends usage
+  data.
 
 ### Per-agent models (roles)
 

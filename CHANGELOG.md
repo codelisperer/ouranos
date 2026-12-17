@@ -14,6 +14,24 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon`: while `PRAXEON_OFFLINE` is on, a provider sends only to a loopback host or a host
+  named in the new setting `PRAXEON_OFFLINE_HOSTS`** (#1459). Any other host signals the new
+  condition `praxeon/conditions:offline-host-refused`, when the provider is made and again for
+  each request.
+  - The check covers every chat, embedding, rerank and image provider, whether made from the
+    environment or with `make-instance`. An offline deployment whose providers use in-cluster
+    service names lists them in `PRAXEON_OFFLINE_HOSTS`, comma-separated. Entries are compared
+    with the host exactly, ignoring case.
+  - While offline, a listed host that is not loopback is refused, with reason `:proxy`, when
+    `HTTPS_PROXY` or `HTTP_PROXY` would carry the request. A request to an allowed host follows
+    no redirect.
+  - The refusal is not a `provider-request-failed`, so a fallback to another provider does not
+    happen.
+  - New exports: `praxeon/llm:check-offline-url`, `praxeon/llm:offline-hosts`,
+    `praxeon/llm:provider-url`, and the readers `offline-host-refused-host`,
+    `offline-host-refused-url` and `offline-host-refused-reason`.
+  - Nothing changes while `PRAXEON_OFFLINE` is off.
+
 - **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
   whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
   embedding and image providers. Before, such a provider followed a redirect to another path or

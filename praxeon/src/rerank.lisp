@@ -128,6 +128,12 @@ as a generic function so that a test can answer in its place without a network."
 (defun %rerank-url (r)
   (concatenate 'string (reranker-base-url r) "/rerank"))
 
+(defmethod provider-url ((r voyage-reranker)) (reranker-base-url r))
+
+;; Checked when made, while PRAXEON_OFFLINE is on (#1459); see the method on PROVIDER.
+(defmethod initialize-instance :around ((r reranker) &key)
+  (%check-offline-provider (call-next-method)))
+
 (defmethod provider-endpoint ((r voyage-reranker))
   (parse-endpoint (reranker-base-url r)))
 

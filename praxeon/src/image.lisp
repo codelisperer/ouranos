@@ -97,6 +97,14 @@
   (:documentation "A service that turns a prompt into images. A backend subclasses this and
 supplies a method for GENERATE-IMAGES, IMAGE-PROVIDER-NAME and IMAGE-MODEL-OF."))
 
+;;; Checked when made, while PRAXEON_OFFLINE is on (#1459): the provider's URL must name an allowed
+;;; host. An :AROUND method, so it runs after every INITIALIZE-INSTANCE method has filled the URL in.
+(defmethod initialize-instance :around ((p image-provider) &key)
+  (let* ((p (call-next-method))
+         (url (llm:provider-url p)))
+    (when url (llm:check-offline-url url))
+    p))
+
 (defgeneric image-provider-name (provider)
   (:documentation "The provider's name, a lowercase string such as \"openai\", for events and
 logs."))
@@ -521,6 +529,8 @@ never falls back to the environment, because the app chose it."
 
 (defmethod llm:provider-endpoint ((p openai-images))
   (llm:parse-endpoint (openai-images-base-url p)))
+
+(defmethod llm:provider-url ((p openai-images)) (openai-images-base-url p))
 
 (defun make-openai-images (&key (api-key nil api-key-p) model base-url read-timeout stay-local)
   "An OPENAI-IMAGES provider. An API-KEY that is given is used, NIL included; the environment
