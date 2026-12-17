@@ -3416,10 +3416,11 @@ started inside FUNCTION gives each connection a new instance of CLASS."
                tr))))
     (funcall function (lambda () (bt:with-lock-held (lock) (copy-list made))))))
 
-(defun %wire-exchange (port pieces &key between)
+(defun %wire-exchange (port pieces &key between pause)
   "Write PIECES on one new connection, and read until the server closes it. Before each
 piece after the first, read until BETWEEN has arrived, when it is given, as a client waiting
-for 100 Continue does. Returns (values OCTETS-SENT OCTETS-RECEIVED TEXT-RECEIVED)."
+for 100 Continue does, and then sleep PAUSE seconds, when it is given, so that the server
+reads the pieces separately. Returns (values OCTETS-SENT OCTETS-RECEIVED TEXT-RECEIVED)."
   (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp))
         (sent 0)
         (got (make-string-output-stream)))
@@ -3434,7 +3435,9 @@ for 100 Continue does. Returns (values OCTETS-SENT OCTETS-RECEIVED TEXT-RECEIVED
                         (write-sequence octets stream)
                         (force-output stream))
                       (when (and more between)
-                        (write-string (read-until stream between) got)))
+                        (write-string (read-until stream between) got))
+                      (when (and more pause)
+                        (sleep pause)))
              (write-string (read-all stream) got)))
       (ignore-errors (sock:socket-close s)))
     (let ((text (get-output-stream-string got)))
@@ -3522,30 +3525,51 @@ and each transport is freed once, when its connection ends."
                (is (every (lambda (tr) (= 1 (%freed tr))) all)
                    "each transport is freed once: ~S" (mapcar #'%freed all))))))))))
 
-(defclass %rewriting-transport (srv::plaintext-transport) ()
+(defclass %rewriting-transport (srv::plaintext-transport)
+  ((held :initform "" :accessor %held
+         :documentation "The request head received so far, until it is complete.")
+   (passing :initform nil :accessor %passing
+            :documentation "True once the head has been rewritten; later octets pass through."))
   (:documentation "The plaintext transport, except that it serves /after! where /before
-arrived. A stand-in for decryption: what is served must be what the transport returned."))
+arrived. A stand-in for decryption: what is served must be what the transport returned. It
+holds the request head until the blank line that ends it has arrived, returning NIL until
+then, because TCP may deliver /before split across two reads."))
 
 (defmethod srv::transport-receive ((tr %rewriting-transport) conn octets)
   (declare (ignore conn))
-  (let* ((text (sb-ext:octets-to-string octets :external-format :latin-1))
-         (at (search "/before" text)))
-    (sb-ext:string-to-octets (if at
-                                 (concatenate 'string (subseq text 0 at) "/after!"
-                                              (subseq text (+ at (length "/before"))))
-                                 text)
-                             :external-format :latin-1)))
+  (if (%passing tr)
+      octets
+      (let ((text (concatenate 'string (%held tr)
+                               (sb-ext:octets-to-string octets :external-format :latin-1))))
+        (if (not (search +crlfcrlf+ text))
+            (progn (setf (%held tr) text) nil)
+            (let ((at (search "/before" text)))
+              (setf (%held tr) "" (%passing tr) t)
+              (sb-ext:string-to-octets
+               (if at
+                   (concatenate 'string (subseq text 0 at) "/after!"
+                                (subseq text (+ at (length "/before"))))
+                   text)
+               :external-format :latin-1))))))
 
 (test the-server-serves-what-the-transport-received-not-what-arrived
   "#125: a TLS transport decrypts in TRANSPORT-RECEIVE, so the HTTP code must parse what that
 returns. Here the transport turns /before into /after!, and the app answers with the path it
-was given. The control is the same request with no transport, which is answered /before."
+was given. The second request arrives in two writes, split inside /before, so the transport
+has to hold the first part. The control is the same request with no transport, which is
+answered /before."
   (%call-with-transports
    '%rewriting-transport
    (lambda (made)
      (declare (ignore made))
      (with-server (port (echo-path-app))
-       (is (string= "/after!" (body-of (get* port "GET /before HTTP/1.1" "Host: h")))))))
+       (is (string= "/after!" (body-of (get* port "GET /before HTTP/1.1" "Host: h"))))
+       (let* ((request (req "GET /before HTTP/1.1" "Host: h" "Connection: close"))
+              (split (length "GET /bef"))
+              (text (nth-value 2 (%wire-exchange
+                                  port (list (subseq request 0 split) (subseq request split))
+                                  :pause 0.2))))
+         (is (search "/after!" text) "the request split inside /before: ~S" text)))))
   (with-server (port (echo-path-app))
     (is (string= "/before" (body-of (get* port "GET /before HTTP/1.1" "Host: h")))
         "control: without the transport the path arrives as sent")))
