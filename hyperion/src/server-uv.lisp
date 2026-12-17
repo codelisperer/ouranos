@@ -65,7 +65,7 @@
            #:*file-chunk-bytes* #:*file-write-observer*
            #:server #:server-p #:server-host #:server-port #:server-tls
            #:transport #:transport-write #:transport-receive #:transport-saturated-p
-           #:transport-shutdown-write #:transport-free #:transport-attach
+           #:transport-shutdown-write #:transport-free #:transport-attach #:transport-env
            #:tls-transport-maker #:tls-release
            #:server-loops #:server-loop-connections #:*default-loops* #:*default-scheme*
            #:*dispatch* #:*max-body-octets* #:*max-head-octets* #:*max-chunk-overhead-octets*
@@ -372,6 +372,14 @@ PEER-ENDED, also of no arguments, ends it as the peer's end-of-stream does. A TL
 calls FINISH for a handshake that fails or takes too long, and PEER-ENDED for close_notify.")
   (:method ((transport transport) conn &key finish peer-ended)
     (declare (ignore conn finish peer-ended))
+    nil))
+
+(defgeneric transport-env (transport conn)
+  (:documentation "Keys and values TRANSPORT adds to the env of each request read on CONN, as a
+plist, or NIL. Called on CONN's loop thread when a request's env is made. The TLS transport adds
+:URL-SCHEME \"https\" and the client's certificate, when the server asked for one.")
+  (:method ((transport transport) conn)
+    (declare (ignore conn))
     nil))
 
 (defgeneric tls-transport-maker (tls)
@@ -1902,7 +1910,8 @@ one level up."
   (setf (conn-state-in-flight state) t
         (conn-state-http-1-0 state) (string= "HTTP/1.0" (h1:head-version head)))
   (multiple-value-bind (host port) (%peer conn state)
-    (let* ((env (%env head (and (plusp (length body-octets)) body-octets) (or host "") port))
+    (let* ((env (append (%env head (and (plusp (length body-octets)) body-octets) (or host "") port)
+                        (transport-env (%transport conn) conn)))
            (head-request (string= "HEAD" (h1:head-method head)))
            (loop* (net:connection-loop conn))
            ;; K ROUTES ITSELF ONTO THE LOOP THREAD, so a dispatcher may call it from

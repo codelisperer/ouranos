@@ -2387,6 +2387,21 @@ its tag.
   - **Report.** `server-tls-report` returns where the certificate and key came from, the SHA-256
     of the certificate file and of the leaf, the leaf's validity, and the counts of completed,
     failed and timed-out handshakes.
+  - **Client certificates (mutual TLS, over #1452's `aion/tls`).** `make-certificate-set` takes
+    `:client-ca`, the CA certificates that may issue client certificates, as a pathname or
+    octets. With it the server requires every client to present a certificate that verifies
+    against them; a client without one is refused at the handshake, counted and logged, and the
+    app is not called. `:client-crl` (a pathname or octets) refuses certificates listed on it.
+    `:verify-client`, a function of the client's chain (DER octet vectors, the leaf first), runs
+    after those checks on the connection's loop thread and admits the client by returning true;
+    returning NIL or signalling refuses it. `:client-crl` and `:verify-client` are refused
+    without `:client-ca`. The report adds `:client-certificates` (`:required` or `:none`),
+    `:client-ca-source`, `:client-ca-sha256`, `:client-crl-sha256` and `:verify-client`.
+  - **The env of a request served over TLS** has `:url-scheme "https"`, and
+    `:tls-client-certificate` (the client's leaf certificate as DER octets) and
+    `:tls-client-subject` (its subject, such as `"CN=device one, O=Example"`), which are NIL when
+    the set has no `:client-ca`. `aion/tls:certificate-serial` reads the serial from the DER. A
+    server without `:tls` adds none of these keys, as before.
   - **New in `aion/tls`:**
     - `make-server-config` and `make-client-config` take `:alpn`, read back with
       `config-alpn`;
@@ -2396,7 +2411,7 @@ its tag.
   - **For other transports.** `hyperion/server-uv` exports its transport protocol:
     - the class `transport`;
     - `transport-write`, `transport-receive`, `transport-saturated-p`,
-      `transport-shutdown-write`, `transport-free` and `transport-attach`;
+      `transport-shutdown-write`, `transport-free`, `transport-attach` and `transport-env`;
     - `server-tls`.
 
 - **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).

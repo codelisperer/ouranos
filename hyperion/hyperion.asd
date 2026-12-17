@@ -239,8 +239,11 @@
   :description "Tests for HTTPS in hyperion/server-uv: real handshakes over real sockets, each with a refusing control."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion/server-uv/tls" "hyperion/server-uv" "aion/tls" "aion/secret"
-               "aion/log" "aion/fs" "hyperion/test-ports" "ironclad" "fiveam" (:require "sb-bsd-sockets"))
+  ;; aion/tls/tests for ISSUE-CRL: mbedTLS cannot write a CRL, and that suite has the one
+  ;; encoder of them in the tree (#1452).
+  :depends-on ("hyperion/server-uv/tls" "hyperion/server-uv" "aion/tls" "aion/tls/tests"
+               "aion/secret" "aion/log" "aion/fs" "hyperion/test-ports" "ironclad" "fiveam"
+               (:require "sb-bsd-sockets"))
   :serial t
   :components ((:file "tests/server-uv-tls-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/server-uv/tls/tests '#:run-tests)))

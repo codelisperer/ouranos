@@ -79,9 +79,10 @@ signed nothing, and where they were written."
   (declare (ignore env))
   (list 200 '(:content-type "text/plain") (list "hello over tls")))
 
-(defmacro with-https-server ((server port set) &body body)
-  "Start %APP with :TLS SET on an ephemeral port, and always stop it. STOP frees SET."
-  `(let* ((,server (srv:start #'%app :port 0 :tls ,set))
+(defmacro with-https-server ((server port set &key (app '#'%app)) &body body)
+  "Start APP, %APP by default, with :TLS SET on an ephemeral port, and always stop it. STOP
+frees SET."
+  `(let* ((,server (srv:start ,app :port 0 :tls ,set))
           (,port (srv:server-port ,server)))
      (unwind-protect (progn ,@body)
        (srv:stop ,server))))
@@ -101,12 +102,14 @@ signed nothing, and where they were written."
   (format nil "GET / HTTP/1.1~C~CHost: localhost~C~CConnection: close~C~C~C~C"
           #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline))
 
-(defun https-get (port trusted-pem &key (hostname "localhost") alpn)
-  "GET / over TLS, trusting the CA certificates in TRUSTED-PEM. Returns (values RESPONSE-TEXT
+(defun https-get (port trusted-pem &key (hostname "localhost") alpn own-cert-pem own-key)
+  "GET / over TLS, trusting the CA certificates in TRUSTED-PEM, and presenting OWN-CERT-PEM with
+the private key OWN-KEY when they are given and the server asks. Returns (values RESPONSE-TEXT
 PEER-CERTIFICATE-DER ALPN-PROTOCOL). Signals the handshake's TLS-ERROR."
-  (let ((trusted (tls:make-certificate-chain trusted-pem)))
+  (let ((trusted (tls:make-certificate-chain trusted-pem))
+        (own (and own-cert-pem (tls:make-certificate-chain own-cert-pem))))
     (unwind-protect
-         (let ((config (tls:make-client-config trusted :alpn alpn)))
+         (let ((config (tls:make-client-config trusted :alpn alpn :own-chain own :own-key own-key)))
            (unwind-protect
                 (multiple-value-bind (socket stream) (%connect port)
                   (unwind-protect
@@ -123,6 +126,7 @@ PEER-CERTIFICATE-DER ALPN-PROTOCOL). Signals the handshake's TLS-ERROR."
                              (values text peer protocol))))
                     (ignore-errors (sock:socket-close socket))))
              (tls:free-config config)))
+      (when own (tls:free-certificate-chain own))
       (tls:free-certificate-chain trusted))))
 
 (defun %raw-exchange (port octets)
@@ -407,3 +411,204 @@ gets the page; given the other CA, it is refused."
               (multiple-value-bind (out err code) (curl other)
                 (is (not (eql 0 code))
                     "control: curl with the other CA is refused: exit ~A, ~S, ~S" code out err))))))))
+
+;;; --- client certificates (mutual TLS, #1452) --------------------------------------------
+
+(defstruct (client-pki (:constructor %make-client-pki) (:copier nil))
+  "A CA that issues client certificates, written to CA-PATH, with its key; a client certificate
+it issued, with serial #(7 7 7), for the subject \"CN=device one,O=uv tls tests\"; a second one
+it issued, for \"CN=device two\"; and a client certificate from a CA the server does not trust."
+  ca-key ca-pem ca-path one-key one-pem two-key two-pem stranger-key stranger-pem)
+
+(defun make-client-pki (dir)
+  (let* ((ca-key (tls:generate-private-key))
+         (ca-pem (tls:issue-certificate :subject "CN=Client CA" :subject-key ca-key :ca t))
+         (stranger-ca-key (tls:generate-private-key))
+         (one-key (tls:generate-private-key))
+         (two-key (tls:generate-private-key))
+         (stranger-key (tls:generate-private-key)))
+    (unwind-protect
+         (flet ((client (subject key &key (issuer "CN=Client CA") (issuer-key ca-key) serial)
+                  (apply #'tls:issue-certificate :subject subject :subject-key key
+                         :issuer issuer :issuer-key issuer-key
+                         :extended-key-usage '(:client-auth)
+                         (and serial (list :serial serial)))))
+           (%make-client-pki
+            :ca-key ca-key :ca-pem ca-pem
+            :ca-path (%write-octets (merge-pathnames "client-ca.pem" dir) ca-pem)
+            :one-key one-key :one-pem (client "CN=device one,O=uv tls tests" one-key :serial #(7 7 7))
+            :two-key two-key :two-pem (client "CN=device two" two-key)
+            :stranger-key stranger-key
+            :stranger-pem (client "CN=device one,O=uv tls tests" stranger-key
+                                  :issuer "CN=Client CA" :issuer-key stranger-ca-key)))
+      (tls:free-private-key stranger-ca-key))))
+
+(defun free-client-pki (c)
+  (dolist (k (list (client-pki-ca-key c) (client-pki-one-key c) (client-pki-two-key c)
+                   (client-pki-stranger-key c)))
+    (tls:free-private-key k)))
+
+(defmacro with-pkis ((pki cpki) &body body)
+  `(let* ((,pki (make-pki))
+          (,cpki (make-client-pki (pki-dir ,pki))))
+     (unwind-protect (progn ,@body)
+       (free-client-pki ,cpki))))
+
+(defun %who-app (env)
+  "Answers with what the env says about the connection: the scheme and the client's subject."
+  (list 200 '(:content-type "text/plain")
+        (list (format nil "scheme=~A subject=~A certificate=~A"
+                      (getf env :url-scheme) (getf env :tls-client-subject)
+                      (let ((der (getf env :tls-client-certificate)))
+                        (if der (%sha256 der) "none"))))))
+
+(defun %mutual-set (pki cpki &rest keys)
+  (apply #'https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki)
+         :client-ca (client-pki-ca-path cpki) keys))
+
+(defun %refused-p (thunk)
+  "Whether THUNK, a client request, failed with a TLS error rather than being answered. Returns
+the response text as a second value when it was answered."
+  (handler-case (values nil (funcall thunk))
+    (tls:tls-error () t)
+    (end-of-file () t)
+    (stream-error () t)))
+
+(test a-server-with-a-client-ca-admits-a-client-certificate-from-it-and-the-app-reads-the-subject
+  "#125 with #1452: :CLIENT-CA makes the server require a client certificate. A client presenting
+one the client CA issued is answered, and the env carries the certificate and its subject. The
+control is the same client without a certificate, which is refused before the app is called."
+  (with-pkis (pki cpki)
+    (let ((calls 0))
+      (with-https-server (server port (%mutual-set pki cpki)
+                          :app (lambda (env) (incf calls) (%who-app env)))
+        (let ((text (https-get port (pki-ca-pem pki) :own-cert-pem (client-pki-one-pem cpki)
+                                                     :own-key (client-pki-one-key cpki))))
+          (is (search "subject=CN=device one, O=uv tls tests" text) "the subject: ~S" text)
+          (is (search "scheme=https" text) "the scheme: ~S" text)
+          (is (search (format nil "certificate=~A" (%sha256 (%leaf-der (client-pki-one-pem cpki))))
+                      text)
+              "the certificate in the env is the one the client presented: ~S" text))
+        (is (= 1 calls) "the app was called for the admitted client")
+        (is (%refused-p (lambda () (https-get port (pki-ca-pem pki))))
+            "a client with no certificate is refused")
+        (is (= 1 calls) "the app was not called for the refused client")
+        (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+            "the refusal is counted: ~S" (https:server-tls-report server))
+        (is (eq :required (%report-value server :client-certificates)))))))
+
+(test a-client-certificate-from-another-ca-is-refused-and-one-from-the-client-ca-is-not
+  "The two clients present certificates with the same subject, from different CAs."
+  (with-pkis (pki cpki)
+    (with-https-server (server port (%mutual-set pki cpki) :app #'%who-app)
+      (is (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                            :own-cert-pem (client-pki-stranger-pem cpki)
+                                            :own-key (client-pki-stranger-key cpki))))
+          "a certificate from a CA the server does not trust is refused")
+      (multiple-value-bind (refused text)
+          (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                            :own-cert-pem (client-pki-one-pem cpki)
+                                            :own-key (client-pki-one-key cpki))))
+        (is (not refused) "control: the client CA's certificate is admitted")
+        (is (search "device one" (or text "")) "the response: ~S" text)))))
+
+(test without-a-client-ca-the-server-asks-for-no-certificate-and-the-env-has-none
+  "A server made without :CLIENT-CA answers a client that has a certificate, does not receive
+it, and the env says so. The scheme is still https."
+  (with-pkis (pki cpki)
+    (let ((set (https:make-certificate-set :certificate (pki-cert-path pki) :key (pki-key-path pki))))
+      (with-https-server (server port set :app #'%who-app)
+        (let ((text (https-get port (pki-ca-pem pki) :own-cert-pem (client-pki-one-pem cpki)
+                                                     :own-key (client-pki-one-key cpki))))
+          (is (search "scheme=https subject=NIL certificate=none" text) "the env: ~S" text))
+        (is (eq :none (%report-value server :client-certificates)))
+        (is (null (%report-value server :client-ca-sha256)))))))
+
+(test verify-client-decides-after-the-ca-check-and-a-signalling-one-refuses-without-stopping-the-server
+  "A :VERIFY-CLIENT that admits device one and refuses device two by returning NIL, then one that
+signals for device two. After each refusal the next client is still served, which shows the
+signalled error did not escape into the server's read callback."
+  (with-pkis (pki cpki)
+    (flet ((get-as (port pem key)
+             (%refused-p (lambda () (https-get port (pki-ca-pem pki) :own-cert-pem pem :own-key key)))))
+      (let ((seen '()))
+        (with-https-server (server port (%mutual-set pki cpki
+                                                     :verify-client
+                                                     (lambda (chain)
+                                                       (let ((subject (tls:certificate-subject (first chain))))
+                                                         (push subject seen)
+                                                         (search "device one" subject))))
+                            :app #'%who-app)
+          (is (not (get-as port (client-pki-one-pem cpki) (client-pki-one-key cpki)))
+              "the function admits device one")
+          (is (get-as port (client-pki-two-pem cpki) (client-pki-two-key cpki))
+              "the function refuses device two by returning NIL")
+          (is (not (get-as port (client-pki-one-pem cpki) (client-pki-one-key cpki)))
+              "device one is still admitted after the refusal")
+          (is (eq t (%report-value server :verify-client)))
+          (is (= 3 (length seen)) "the function was called once per client: ~S" seen)
+          (is (get-as port (client-pki-stranger-pem cpki) (client-pki-stranger-key cpki))
+              "a certificate from another CA is refused")
+          (is (= 3 (length seen)) "before the function was called: ~S" seen)))
+      (with-https-server (server port (%mutual-set pki cpki
+                                                   :verify-client
+                                                   (lambda (chain)
+                                                     (when (search "device two"
+                                                                   (tls:certificate-subject (first chain)))
+                                                       (error "device two is not allowed"))
+                                                     t))
+                          :app #'%who-app)
+        (is (get-as port (client-pki-two-pem cpki) (client-pki-two-key cpki))
+            "a function that signals refuses device two")
+        (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+            "the refusal is counted: ~S" (https:server-tls-report server))
+        (is (not (get-as port (client-pki-one-pem cpki) (client-pki-one-key cpki)))
+            "the server goes on serving: device one is admitted after it")))))
+
+(test a-client-certificate-on-the-client-crl-is-refused-and-one-not-on-it-is-not
+  "Device one's serial is #(7 7 7). The control is a CRL from the same CA listing another serial."
+  (with-pkis (pki cpki)
+    (flet ((get-one (crl)
+             (with-https-server (server port (%mutual-set pki cpki :client-crl crl) :app #'%who-app)
+               (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                                 :own-cert-pem (client-pki-one-pem cpki)
+                                                 :own-key (client-pki-one-key cpki)))))))
+      (is (not (get-one (aion/tls/tests::issue-crl (client-pki-ca-pem cpki) (client-pki-ca-key cpki)
+                                                    (list #(9 9 9)))))
+          "a CRL that lists another serial changes nothing")
+      (is (get-one (aion/tls/tests::issue-crl (client-pki-ca-pem cpki) (client-pki-ca-key cpki)
+                                               (list #(7 7 7))))
+          "a CRL that lists device one's serial refuses it"))))
+
+(test client-certificate-options-without-a-client-ca-are-refused-with-the-reason
+  (let ((pki (make-pki)))
+    (flet ((reason (&rest keys)
+             (handler-case (progn (https:free-certificate-set
+                                   (apply #'https:make-certificate-set :certificate (pki-cert-path pki)
+                                          :key (pki-key-path pki) keys))
+                                  nil)
+               (https:certificate-set-error (e) (https:certificate-set-error-reason e)))))
+      (is (search ":client-crl needs :client-ca" (or (reason :client-crl #(1 2 3)) "")))
+      (is (search ":verify-client needs :client-ca" (or (reason :verify-client (constantly t)) "")))
+      (is (null (reason)) "control: the same set without them is made"))
+    (let ((cpki (make-client-pki (pki-dir pki))))
+      (unwind-protect
+           (is (search ":verify-client must be a function"
+                       (or (handler-case (progn (https:free-certificate-set
+                                                 (%mutual-set pki cpki :verify-client t))
+                                                nil)
+                             (https:certificate-set-error (e) (https:certificate-set-error-reason e)))
+                           "")))
+        (free-client-pki cpki)))))
+
+(test the-report-names-the-client-ca-it-read
+  (with-pkis (pki cpki)
+    (let ((set (%mutual-set pki cpki)))
+      (unwind-protect
+           (let ((report (https:certificate-set-report set)))
+             (is (equal (%sha256 (client-pki-ca-pem cpki)) (getf report :client-ca-sha256)))
+             (is (equal (uiop:native-namestring (truename (client-pki-ca-path cpki)))
+                        (getf report :client-ca-source)))
+             (is (null (getf report :client-crl-sha256)))
+             (is (null (getf report :verify-client))))
+        (https:free-certificate-set set)))))

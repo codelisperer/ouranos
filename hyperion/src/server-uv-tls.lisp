@@ -21,6 +21,9 @@
 ;;;;   fingerprints, and SERVER-TLS-REPORT returns them with the handshake counts, so a test or
 ;;;;   an operator can check which certificate a server loaded rather than infer it from a
 ;;;;   handshake that worked.
+;;;; - A set made with :CLIENT-CA requires every client to present a certificate issued by one
+;;;;   of those CAs (mutual TLS, aion/tls's :CLIENT-CA, #1452). The request's env then carries
+;;;;   the client's leaf certificate and its subject, so the app can tell who connected.
 
 (cl:defpackage #:hyperion/server-uv/tls
   (:use #:cl)
@@ -71,6 +74,9 @@ update."
   ((config :initarg :config :accessor %config)
    (chain :initarg :chain :accessor %chain)
    (key :initarg :key :accessor %key)
+   ;; The CA certificates client certificates are verified against, or NIL when the server
+   ;; asks for none. The config points at it, so it is freed after the config.
+   (client-ca :initarg :client-ca :initform nil :accessor %client-ca)
    (record :initarg :record :reader %record)
    (counts :initform (make-%counts) :reader %counts))
   (:documentation "A certificate chain, its private key and the server config made from them,
@@ -117,7 +123,29 @@ A string is refused rather than guessed at: it could be a path or a PEM text."
         (t (error 'certificate-set-error
                   :reason "the key must be a pathname, octets, or an aion/secret:secret holding a PEM key"))))
 
-(defun make-certificate-set (&key certificate key password (now (get-universal-time)))
+(defun %crl-octets (crl)
+  "CRL, given as a pathname or octets, as octets."
+  (typecase crl
+    (pathname (%read-octets crl))
+    ((vector (unsigned-byte 8)) (copy-seq crl))
+    (t (error 'certificate-set-error
+              :reason (format nil "the client CRL must be a pathname or octets, not a ~(~A~)"
+                              (type-of crl))))))
+
+(defun %check-client-options (client-ca client-crl verify-client)
+  "Refuse client-certificate options that cannot work together, before anything is allocated."
+  (when (and client-crl (null client-ca))
+    (error 'certificate-set-error
+           :reason ":client-crl needs :client-ca, the CA certificates that issued the client certificates"))
+  (when (and verify-client (null client-ca))
+    (error 'certificate-set-error
+           :reason ":verify-client needs :client-ca; it runs after a client's certificate has verified against those CAs, never in place of that"))
+  (when (and verify-client (not (functionp verify-client)))
+    (error 'certificate-set-error
+           :reason (format nil ":verify-client must be a function, not a ~(~A~)" (type-of verify-client)))))
+
+(defun make-certificate-set (&key certificate key password client-ca client-crl verify-client
+                                  (now (get-universal-time)))
   "A CERTIFICATE-SET for HYPERION/SERVER-UV:START's :TLS.
 
 CERTIFICATE is the chain the server presents, leaf first: a pathname, or octets, PEM or DER.
@@ -127,16 +155,42 @@ octets. PASSWORD decrypts an encrypted key.
 
 Signals CERTIFICATE-SET-ERROR, with the reason, when the key is not the leaf certificate's key,
 or the leaf certificate expired before NOW. The octets of the key read here are overwritten with
-zeros once mbedTLS has parsed them."
+zeros once mbedTLS has parsed them.
+
+CLIENT-CA makes the server require a client certificate (mutual TLS, #1452). It is the CA
+certificates that may issue client certificates, as a pathname or octets, PEM or DER. A client
+whose certificate does not verify against them, is out of date, or does not allow client
+authentication fails the handshake, and the failure is counted and logged as any other. For a
+client that is accepted, each request's env has :TLS-CLIENT-CERTIFICATE, the leaf certificate's
+DER octets, and :TLS-CLIENT-SUBJECT, its subject as a string such as \"CN=device 7,O=Example\".
+AION/TLS:CERTIFICATE-SERIAL reads the serial from the DER. Without CLIENT-CA the server asks for
+no client certificate and both keys are NIL.
+
+CLIENT-CRL, a pathname or octets holding one or more CRLs in PEM or DER issued by CLIENT-CA's
+certificates, makes a client certificate listed on one of them fail the handshake.
+
+VERIFY-CLIENT is a function of the client's chain, a list of DER octet vectors with the leaf
+first. It is called after the chain has verified against CLIENT-CA and CLIENT-CRL, once per
+connection, on the connection's loop thread, so it must not block. It accepts the client by
+returning true. Returning NIL, or signalling an error, refuses it: the client is sent a
+bad_certificate alert and the connection is ended. CLIENT-CRL and VERIFY-CLIENT are refused
+without CLIENT-CA."
+  (%check-client-options client-ca client-crl verify-client)
   (multiple-value-bind (cert-octets cert-source) (%certificate-octets certificate)
     (multiple-value-bind (key-octets key-source) (%key-octets key)
-      (let ((chain nil) (private nil) (config nil))
+      (let ((chain nil) (private nil) (config nil) (ca nil)
+            (ca-octets nil) (ca-source nil) (crl-octets (and client-crl (%crl-octets client-crl))))
+        (when client-ca
+          (multiple-value-setq (ca-octets ca-source) (%certificate-octets client-ca)))
         (handler-bind ((error (lambda (e)
                                 (declare (ignore e))
                                 (when config (tls:free-config config))
+                                (when ca (tls:free-certificate-chain ca))
                                 (when private (tls:free-private-key private))
                                 (when chain (tls:free-certificate-chain chain)))))
           (setf chain (tls:make-certificate-chain cert-octets))
+          (when ca-octets
+            (setf ca (tls:make-certificate-chain ca-octets)))
           (unwind-protect (setf private (tls:make-private-key key-octets :password password))
             (fill key-octets 0))
           (unless (tls:certificate-chain-matches-key-p chain private)
@@ -148,29 +202,41 @@ zeros once mbedTLS has parsed them."
                 (error 'certificate-set-error
                        :reason (format nil "the leaf certificate expired at ~A"
                                        (%iso-time not-after))))
-              (setf config (tls:make-server-config chain private :alpn +alpn-protocols+))
+              (setf config (tls:make-server-config chain private :alpn +alpn-protocols+
+                                                                 :client-ca ca
+                                                                 :client-crl crl-octets
+                                                                 :verify-client verify-client))
               (make-instance 'certificate-set
-                             :config config :chain chain :key private
+                             :config config :chain chain :key private :client-ca ca
                              :record (list :certificate-source cert-source
                                            :certificate-sha256 (%sha256 cert-octets)
                                            :leaf-sha256 (%sha256 leaf)
                                            :not-before (%iso-time not-before)
                                            :not-after (%iso-time not-after)
-                                           :key-source key-source)))))))))
+                                           :key-source key-source
+                                           :client-certificates (if ca :required :none)
+                                           :client-ca-source ca-source
+                                           :client-ca-sha256 (and ca-octets (%sha256 ca-octets))
+                                           :client-crl-sha256 (and crl-octets (%sha256 crl-octets))
+                                           :verify-client (and verify-client t))))))))))
 
 (defun free-certificate-set (set)
-  "Free SET's config, chain and key, in that order, because the config points at the other two.
-Idempotent. Only for a set no server owns: STOP frees the one a server was given."
-  (let ((config (%config set)) (chain (%chain set)) (key (%key set)))
-    (setf (%config set) nil (%chain set) nil (%key set) nil)
+  "Free SET's config, then its client CA certificates, chain and key, because the config points
+at the other three. Idempotent. Only for a set no server owns: STOP frees the one a server was
+given."
+  (let ((config (%config set)) (chain (%chain set)) (key (%key set)) (ca (%client-ca set)))
+    (setf (%config set) nil (%chain set) nil (%key set) nil (%client-ca set) nil)
     (when config (tls:free-config config))
+    (when ca (tls:free-certificate-chain ca))
     (when chain (tls:free-certificate-chain chain))
     (when key (tls:free-private-key key)))
   (values))
 
 (defun certificate-set-report (set)
   "A plist about SET: where its certificate and key came from, the SHA-256 of the certificate
-octets it read and of the leaf certificate's DER, the leaf's validity, the protocols it accepts,
+octets it read and of the leaf certificate's DER, the leaf's validity, whether it requires client
+certificates (:CLIENT-CERTIFICATES :REQUIRED or :NONE) with the SHA-256 of the client CA and CRL
+octets it read and whether it has a :VERIFY-CLIENT function, the protocols it accepts,
 and how many handshakes have completed, failed and timed out on it, with how many connections
 use it now. Nothing in it is key material."
   (let ((counts (%counts set)))
@@ -199,7 +265,11 @@ or one that has stopped."
    (peer-ended :initform nil :accessor %peer-ended)
    (timer :initform nil :accessor %timer)
    (timeout-ms :initarg :timeout-ms :reader %timeout-ms)
-   (remote :initform nil :accessor %remote))
+   (remote :initform nil :accessor %remote)
+   ;; After the handshake, the client's leaf certificate (DER) and its subject, or NIL when
+   ;; the server asked for none. Read once, so each request's env does not parse it again.
+   (client-leaf :initform nil :accessor %client-leaf)
+   (client-subject :initform nil :accessor %client-subject))
   (:documentation "One connection's TLS: an aion/tls engine and its handshake deadline."))
 
 (defmethod srv:tls-transport-maker ((set certificate-set))
@@ -255,14 +325,19 @@ or one that has stopped."
 
 (defun %fail (tr conn condition)
   "The handshake or a record failed: send the alert the engine wrote, log, and end the
-connection once the alert has gone out."
+connection once the alert has gone out. CONDITION is a TLS-ERROR, or the error a :VERIFY-CLIENT
+function signalled, which is logged by its type alone."
   (setf (%state tr) :closed)
   (%stop-timer tr)
   (let ((n (sb-ext:atomic-incf (%counts-failures (%counts (%set tr))))))
-    (log:info "server-uv/tls: handshake failed"
-              :failures (1+ n) :remote (%remote tr)
-              :alert (tls:tls-error-description condition)
-              :code (tls:tls-error-code condition)))
+    (if (typep condition 'tls:tls-error)
+        (log:info "server-uv/tls: handshake failed"
+                  :failures (1+ n) :remote (%remote tr)
+                  :alert (tls:tls-error-description condition)
+                  :code (tls:tls-error-code condition))
+        (log:info "server-uv/tls: handshake failed: :verify-client signalled"
+                  :failures (1+ n) :remote (%remote tr)
+                  :condition (string (type-of condition)))))
   (let ((finish (%finish tr)))
     (handler-case
         (progn
@@ -271,6 +346,20 @@ connection once the alert has gone out."
                                    :on-error (lambda (&rest _) (declare (ignore _)) (funcall finish))))
       (error () (funcall finish)))))
 
+(defun %note-client (tr engine)
+  "Keep the client's leaf certificate and subject, when the server asked for one."
+  (when (%client-ca (%set tr))
+    (let ((leaf (first (tls:engine-peer-certificate-chain-der engine))))
+      (when leaf
+        (setf (%client-leaf tr) leaf
+              (%client-subject tr) (tls:certificate-subject leaf))))))
+
+(defmethod srv:transport-env ((tr tls-transport) conn)
+  (declare (ignore conn))
+  (list :url-scheme "https"
+        :tls-client-certificate (%client-leaf tr)
+        :tls-client-subject (%client-subject tr)))
+
 (defmethod srv:transport-receive ((tr tls-transport) conn octets)
   (unless (eq (%state tr) :closed)
     (let ((engine (%engine tr)))
@@ -278,11 +367,18 @@ connection once the alert has gone out."
       (handler-case
           (progn
             (when (eq (%state tr) :handshaking)
-              (let ((result (tls:engine-handshake engine)))
+              ;; ENGINE-HANDSHAKE signals a TLS-ERROR, or the error a :VERIFY-CLIENT function
+              ;; signalled to refuse the client. That function is the only code of the app's
+              ;; that runs here, so any error from the handshake is a refusal of this client.
+              (let ((result (handler-case (tls:engine-handshake engine)
+                              (error (e)
+                                (%fail tr conn e)
+                                (return-from srv:transport-receive nil)))))
                 (%flush tr conn)
                 (when (eq result :done)
                   (setf (%state tr) :open)
                   (%stop-timer tr)
+                  (%note-client tr engine)
                   (sb-ext:atomic-incf (%counts-handshakes (%counts (%set tr)))))))
             (when (eq (%state tr) :open)
               (let ((plain (tls:engine-read engine)))
