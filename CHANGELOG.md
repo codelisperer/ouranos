@@ -2536,6 +2536,20 @@ its tag.
     entry with its names and the same provenance keys as the default certificate,
     `:sni-unknown`, and `:unknown-names`, the count of handshakes whose name matched no entry.
     The names clients ask for are never logged or kept.
+  - **Replacing the certificates of a running server.** `(reload-certificates server set)`
+    makes the server give `set`, made by `make-certificate-set`, to every connection it accepts
+    from then on, on all its loops, without a restart. Connections already open keep the set
+    they were accepted with and are not interrupted, and the replaced set is freed when its last
+    connection ends. A set with a certificate that has expired by the reload, a set already
+    given to a server, a freed set, or anything that is not a set is refused with
+    `certificate-set-error` and its reason, and the server goes on serving the set it had; a key
+    that is not its certificate's key is already refused by `make-certificate-set`. The server
+    owns the new set, and `stop` frees it. `server-tls-report` reports the set new connections
+    get, so its counts start at 0 after a reload. Each reload is logged at info with the old and
+    new leaf fingerprints. A reload on a server that has stopped is refused. A certificate set
+    serves one server: `start` refuses a set already given to a server, and a `start` that
+    signals gives the set back to the caller (through the new generic
+    `hyperion/server-uv:tls-unclaim`), who may start another server with it.
   - **New in `aion/tls`:**
     - `make-server-config` and `make-client-config` take `:alpn`, read back with
       `config-alpn`;
