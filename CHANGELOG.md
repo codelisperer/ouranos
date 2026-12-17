@@ -2555,6 +2555,16 @@ its tag.
   existing keys of `evaluate-retrieval`'s plists are unchanged. The user guide describes how to
   measure answer quality with RAGAS offline, with its telemetry off.
 
+- **`praxeon/docs/fips.md` states the FIPS 140-3 boundary for the offline service** (#1463).
+  TLS terminates at a FIPS-mode proxy or ingress in front of the service, and the service
+  listens on plain HTTP inside the cluster; `aion/tls` is not on the FIPS path. The document
+  lists each use of Ironclad in the service and whether it is security-relevant. Signed grants
+  (`make-ed25519-verifier`, `decode-grant-token`) are not used in a FIPS deployment, because
+  Ed25519 is not an approved algorithm of the RHEL 9 OpenSSL FIPS provider (CMVP certificate
+  #5573). `aion/random` is to get a `RAND_bytes` backend for session ids, stream tickets, CSRF
+  tokens and quoting nonces. Database authentication is an open requirement, because
+  `cl-postgres` computes SCRAM-SHA-256 with Ironclad.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be
