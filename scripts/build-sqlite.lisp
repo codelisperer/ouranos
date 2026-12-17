@@ -43,6 +43,7 @@
 (require :asdf)
 (require :uiop)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
+(load (merge-pathnames "sources-dir.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; an offline build (#1469)
 (load (merge-pathnames "fs.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; aion/fs:delete-tree (#347)
 (load (merge-pathnames "built-from.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; the BUILT-FROM stamp (#977)
 ;;; Finding MSVC and running a command inside its environment, shared with the other build
@@ -205,7 +206,8 @@ unpacks into."
          (tarball (merge-pathnames (format nil "src/~A.tar.gz" name) *vendor*))
          (srcdir (merge-pathnames (format nil "src/~A/" name) *vendor*)))
     (ensure-directories-exist tarball)
-    (unless (probe-file tarball)
+    (unless (or (probe-file tarball)
+                (sources-dir:take-from-sources-dir (file-namestring tarball) tarball))
       (format t "~&Fetching ~A~%" url)
       (let ((fetcher (which "curl" "wget")))
         (unless fetcher (error "Need curl or wget to fetch the SQLite source."))
