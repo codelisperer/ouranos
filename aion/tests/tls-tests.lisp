@@ -603,6 +603,10 @@ the intermediate a real server sends arrives as the second element."
       (is (typep (handler-case (progn (handshake client server) nil) (tls:tls-error (e) e))
                  'tls:tls-verify-error))
       (is (= 1 (length (car calls))))
+      ;; The server is told: the client's output holds a fatal alert, and the server's next read
+      ;; fails on it instead of waiting (#1452).
+      (move client server)
+      (signals tls:tls-error (tls:engine-read server))
       (signals tls:tls-error (tls:engine-write client (octets "must not be sent")))
       (signals tls:tls-error (tls:engine-read client)))))
 

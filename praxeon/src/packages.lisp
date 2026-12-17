@@ -79,6 +79,9 @@
    #:vector-extension-missing #:vector-extension-missing-database
    #:missing-provider-key #:missing-provider-key-impl #:missing-provider-key-role
    #:missing-provider-key-variables
+   #:missing-provider-setting #:missing-provider-setting-impl #:missing-provider-setting-role
+   #:missing-provider-setting-setting #:missing-provider-setting-variables
+   #:missing-provider-setting-offline
    #:parallel-child-failure #:parallel-child-failure-failures
    #:parallel-child-failure-completed
    #:budget-exceeded #:budget-exceeded-requested #:budget-exceeded-available
@@ -217,7 +220,7 @@
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection
-   #:make-provider-from-env #:register-provider-impl #:env-setting
+   #:make-provider-from-env #:register-provider-impl #:env-setting #:offline-p
    ;; vendor-specific fields in a provider's request body (#1172)
    #:*extra-body* #:supports-extra-body-p #:provider-extra-body
    ;; #758: the #719 mapping of a failed HTTP request, for a module that calls a service itself

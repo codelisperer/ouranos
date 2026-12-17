@@ -166,7 +166,7 @@ deployment fact, so nothing here creates them (#138).
 
 | Extension | Role | Used by | Version |
 |---|---|---|---|
-| `vector` (pgvector) | the `vector` type, cosine distance and the HNSW index | `praxeon/memory-db`, `praxeon/retrieval` on Postgres | **0.8 or later recommended.** CI runs 0.8.7 on Linux and Windows, and Homebrew's on macOS. `praxeon/memory-db`'s `recall-similar` uses pgvector 0.8's iterative index scans when they are there; on an older pgvector it still returns the right rows, but each result the HNSW scan cuts short is answered by a second, exact query that reads all of the subject's rows (#482). |
+| `vector` (pgvector) | the `vector` type, cosine distance and the HNSW index | `praxeon/memory-db`, `praxeon/retrieval` on Postgres | **0.8 or later recommended.** CI runs 0.8.7 on Linux and Windows, and Homebrew's on macOS. `praxeon/memory-db`'s `recall-similar` uses pgvector 0.8's iterative index scans when they are there; on an older pgvector it still returns the right rows, but each result the HNSW scan cuts short is answered by a second, exact query that reads all of the subject's rows (#482). pgvector 1.0 makes `hnsw.iterative_scan = strict_order` the default, where 0.8 had `off` (#1488); `recall-similar` sets it for its own query either way and puts back whatever the connection had. |
 
 ### SBCL contrib (free — ships with SBCL)
 | Dep | Role | Used by |
@@ -321,12 +321,18 @@ nothing without internet. The bytes now live in `hyperion/assets/vendor/` and ar
 | htmx | 2.0.11 | 51K | Zero-Clause BSD | `d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717` | `dist/htmx.min.js` of npm `htmx.org@2.0.11` |
 | Alpine.js | 3.17.4 | 55K | MIT | `232519394c6c8fdba6f362b1d9da16106db513cdbf899011f00daab4051df31c` | `dist/cdn.min.js` of npm `alpinejs@3.17.4` |
 | Bulma | 1.0.4 | 678K | MIT | `67fa26df1ca9e95d8f2adc7c04fa1b15fa3d24257470ebc10cc68b9aab914bee` | the jsdelivr URL in `ASSETS.pin` (not re-checked in #717) |
+| htmx SSE extension | 2.2.4 | 3K | Zero-Clause BSD | `98a46496de0c3605fbffdce9167ba427bdd9553184f83f149c261891a92c0136` | `dist/sse.min.js` of npm `htmx-ext-sse@2.2.4` |
 
 htmx and Alpine.js moved from 1.9.12 and 3.14.1 on 2026-10-16 (#717), on the maintainer's
 decision to keep both current. Each file was taken from its npm package tarball after the
 tarball matched the sha512 `integrity` value the npm registry publishes for that version, and
 is byte-identical to the unpkg URL recorded in `ASSETS.pin`. What htmx 2 changes for an app is
 in the `CHANGELOG.md` entry for #717.
+
+htmx's SSE extension was added on 2026-12-16 (#1479), so that a page can follow a
+`hyperion/sse` stream with attributes alone. It was taken from its npm package tarball the same
+way, after the tarball matched the registry's sha512 for 2.2.4. The package requires
+`htmx.org` ^2.0.2. htmx 4 has SSE built in, so a move to htmx 4 removes it.
 
 - **Pinned by version + sha256** in [`hyperion/assets/vendor/ASSETS.pin`](../hyperion/assets/vendor/ASSETS.pin),
   same doctrine as `libuv.pin`. `scripts/check-assets.lisp` proves the files on disk still
