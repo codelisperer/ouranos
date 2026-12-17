@@ -161,6 +161,11 @@ text is in more than one chunk, for example \"Scope > Exclusions, part 2\". Text
 heading has no path, so its sub-locators are \"part 1\", \"part 2\" and so on, or NIL when it is
 one chunk. Each chunk's text is a piece of the section's own text, with trailing whitespace removed.
 
+Every chunk's text is tokenized again on its own and holds at most BUDGET tokens that way, because
+a tokenizer can count a piece of a text differently from the whole; a chunk over the budget alone
+is cut again into windows (%FITTING-PIECES). A single character that needs more than BUDGET tokens
+signals an error.
+
 The defaults, 512 and 64, are a starting point; #1460 measures them."))
 
 (defmethod initialize-instance :after ((c structure-chunker) &key)
@@ -181,17 +186,18 @@ The defaults, 512 and 64, are a starting point; #1460 measures them."))
   (format nil "structure/1:~A:~D:~D"
           (model-tokenizer-id (chunker-tokenizer c)) (chunker-budget c) (chunker-overlap c)))
 
-(defun %windows (starts start end budget overlap)
+(defun %windows (starts start end budget overlap &optional (base 0))
   "The (start . end) spans of the windows that cut the paragraph from START to END: at most
 BUDGET tokens each, each starting BUDGET - OVERLAP tokens after the one before, the last ending
-at END. A window never ends between tokens that start at the same offset; it ends before them."
+at END. A window never ends between tokens that start at the same offset; it ends before them.
+BASE is added to an offset in an error's report, when STARTS are a piece's and not the section's."
   (let ((last (%lower-bound starts end))
         (spans '()))
     (loop with i = (%token-at starts start)
           do (let ((stop (if (< (+ i budget) last) (%group-start starts (+ i budget)) last)))
                (when (<= stop i)
                  (error "praxeon/retrieval: the character at offset ~D needs more than ~D tokens"
-                        (aref starts i) budget))
+                        (+ base (aref starts i)) budget))
                (push (cons (max start (aref starts i)) (if (< stop last) (aref starts stop) end))
                      spans)
                (when (>= stop last) (return))
@@ -222,6 +228,36 @@ paragraphs of at most BUDGET tokens, and windows for a paragraph longer than tha
       (close-run))
     (nreverse pieces)))
 
+(defun %trimmed-end (text start end)
+  "END, moved back over the whitespace that ends the text from START to END. A chunk's text is
+trimmed this way, so it is the text that is embedded and that the budget has to hold for."
+  (let ((last (position-if-not (lambda (c) (member c '(#\Space #\Tab #\Return #\Newline)))
+                               text :start start :end end :from-end t)))
+    (if last (1+ last) start)))
+
+(defun %fitting-pieces (tokenizer text piece budget overlap)
+  "PIECE, a (start end boundary) of TEXT, as a list of pieces whose text, trimmed, has at most
+BUDGET tokens when tokenized on its own.
+
+THE SECTION'S TOKEN COUNTS DO NOT ALWAYS HOLD FOR A PIECE OF IT (#1457's review). A tokenizer can
+merge across the place where a piece starts or ends, so the same characters can take more tokens
+alone than they took inside the section. Take a byte-fallback tokenizer whose only merge joins the
+octet of \"a\" with the first octet of e-acute. Inside \"aéb\" the characters \"éb\" take two
+tokens, because the first octet of e-acute is in the token with the \"a\"; alone they take three.
+So each piece is tokenized again on its own,
+and a piece over the budget is cut into windows by its own tokens, :WINDOW, and each of those
+checked the same way. A window is always shorter than the piece it was cut from, so this ends; a
+single character that needs more tokens than BUDGET signals an error from %WINDOWS."
+  (destructuring-bind (start end boundary) piece
+    (let* ((end (%trimmed-end text start end))
+           (starts (%checked-token-starts tokenizer (subseq text start end))))
+      (if (<= (length starts) budget)
+          (list (list start end boundary))
+          (loop for (w-start . w-end) in (%windows starts 0 (- end start) budget overlap start)
+                nconc (%fitting-pieces tokenizer text
+                                       (list (+ start w-start) (+ start w-end) :window)
+                                       budget overlap))))))
+
 (defun %sub-locator (path index count)
   (let ((heading (and path (format nil "~{~A~^ > ~}" path))))
     (cond ((= count 1) heading)
@@ -235,11 +271,13 @@ paragraphs of at most BUDGET tokens, and windows for a paragraph longer than tha
     (if (<= (length starts) budget)
         (list (make-chunk :text text :sub-locator nil :boundary :whole-section))
         (loop for (start end path) in (%heading-parts text)
-              for pieces = (%part-pieces text starts start end budget (chunker-overlap c))
+              for pieces = (loop for piece in (%part-pieces text starts start end budget
+                                                            (chunker-overlap c))
+                                 nconc (%fitting-pieces (chunker-tokenizer c) text piece budget
+                                                        (chunker-overlap c)))
               nconc (loop for (p-start p-end boundary) in pieces
                           for i from 1
-                          collect (make-chunk :text (string-right-trim
-                                                     '(#\Space #\Tab #\Return #\Newline)
-                                                     (subseq text p-start p-end))
+                          ;; %FITTING-PIECES has already trimmed P-END.
+                          collect (make-chunk :text (subseq text p-start p-end)
                                               :sub-locator (%sub-locator path i (length pieces))
                                               :boundary boundary))))))

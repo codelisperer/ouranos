@@ -25,13 +25,48 @@
           'vector))
 
 (defclass %fixed-tokenizer (rt:model-tokenizer)
-  ((starts :initarg :starts :reader %fixed-starts))
-  (:documentation "Returns STARTS whatever the text, to check what the chunker accepts."))
+  ((starts :initarg :starts :reader %fixed-starts)
+   (text :initarg :text :initform nil :reader %fixed-text))
+  (:documentation "Returns STARTS whatever the text, to check what the chunker accepts. When TEXT
+is given, a piece of TEXT gets the STARTS that fall inside it, moved to the piece's own offsets,
+with 0 first when the piece starts inside a token, so a piece counts as many tokens alone as it
+does inside TEXT. The chunker tokenizes each chunk again on its own (#1457's review)."))
 
 (defmethod rt:model-tokenizer-id ((tokenizer %fixed-tokenizer)) "fixed/1")
 (defmethod rt:token-starts ((tokenizer %fixed-tokenizer) text)
-  (declare (ignore text))
-  (%fixed-starts tokenizer))
+  (let ((whole (%fixed-text tokenizer)) (starts (%fixed-starts tokenizer)))
+    (if (or (null whole) (string= text whole))
+        starts
+        (let* ((at (search text whole))
+               (inside (loop for start across starts
+                             when (and (<= at start) (< start (+ at (length text))))
+                               collect (- start at))))
+          (coerce (if (eql 0 (first inside)) inside (cons 0 inside)) 'vector)))))
+
+(defclass %merging-tokenizer (rt:model-tokenizer) ()
+  (:documentation "A byte-fallback tokenizer over UTF-8 octets whose only merge joins the octet of
+\"a\", 97, with 195, the first octet of e-acute. Each token starts at the character its first
+octet belongs to, as MAKE-LLAMA-SERVER-TOKENIZER reports it. \"aéb\" is [97,195] [169] [98],
+three tokens starting at 0, 1 and 2, while \"éb\" alone is [195] [169] [98], three tokens
+starting at 0, 0 and 1 (#1457's review)."))
+
+(defmethod rt:model-tokenizer-id ((tokenizer %merging-tokenizer)) "merging/1")
+(defmethod rt:token-starts ((tokenizer %merging-tokenizer) text)
+  ;; OWNER holds, for each octet, the index of the character it belongs to.
+  (let* ((octets (sb-ext:string-to-octets text :external-format :utf-8))
+         (owner (coerce (loop for char across text
+                              for i from 0
+                              nconc (make-list (length (sb-ext:string-to-octets
+                                                        (string char) :external-format :utf-8))
+                                               :initial-element i))
+                        'vector)))
+    (coerce (loop with j = 0
+                  while (< j (length octets))
+                  collect (aref owner j)
+                  do (incf j (if (and (= 97 (aref octets j)) (< (1+ j) (length octets))
+                                      (= 195 (aref octets (1+ j))))
+                                 2 1)))
+            'vector)))
 
 (defun %structure-chunks (text &rest settings)
   (rt:chunk-section (apply #'make-instance 'rt:structure-chunker
@@ -101,7 +136,8 @@
 
 (defun %fixed-chunks (text starts budget overlap)
   (rt:chunk-section (make-instance 'rt:structure-chunker
-                                   :tokenizer (make-instance '%fixed-tokenizer :starts starts)
+                                   :tokenizer (make-instance '%fixed-tokenizer :starts starts
+                                                                               :text text)
                                    :budget budget :overlap overlap)
                     (sec "s" text)))
 
@@ -119,6 +155,27 @@
         "each window holds whole characters, and at most 2 tokens")
     (signals error (%fixed-chunks text #(0 1 1 2) 1 0)
       "a character that needs more tokens than the budget cannot be cut")))
+
+(test (every-chunk-holds-the-budget-when-tokenized-on-its-own :suite chunkers)
+  "From #1457's review. With the merging tokenizer, \"aéb\" is three tokens starting at 0, 1 and
+2. At a budget of 2 with an overlap of 1, the section's counts make \"aé\" and \"éb\" two
+tokens each, but \"éb\" alone is three, so it is cut again, into \"é\" and \"b\". At a budget
+of 1, e-acute alone needs two tokens, and the chunker signals an error. Control: the tokenizer
+counts \"aé\" as 2 and \"éb\" as 3, and the section as 3."
+  (let* ((tokenizer (make-instance '%merging-tokenizer))
+         (e-acute (string (code-char #xE9)))
+         (text (format nil "a~Ab" e-acute)))
+    (flet ((count-of (string) (length (rt:token-starts tokenizer string)))
+           (chunks (budget overlap)
+             (rt:chunk-section (make-instance 'rt:structure-chunker :tokenizer tokenizer
+                                                                    :budget budget :overlap overlap)
+                               (sec "s" text))))
+      (is (equal '(3 2 3) (list (count-of text) (count-of (format nil "a~A" e-acute))
+                                (count-of (format nil "~Ab" e-acute)))))
+      (let ((texts (mapcar #'rt:chunk-text (chunks 2 1))))
+        (is (equal (list (format nil "a~A" e-acute) e-acute "b") texts))
+        (is (every (lambda (chunk-text) (<= (count-of chunk-text) 2)) texts)))
+      (signals error (chunks 1 0)))))
 
 (test (text-before-the-first-heading-has-no-heading-path :suite chunkers)
   (is (equal '(nil ("A")) (mapcar #'third (rc::%heading-parts (%lines "lead" "# A" "x"))))))

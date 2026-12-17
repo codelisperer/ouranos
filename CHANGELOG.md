@@ -2495,7 +2495,10 @@ its tag.
   `tokenizer-mismatch` when the pieces it returns do not spell the text. The chunker's id,
   `structure/1:<tokenizer id>:<budget>:<overlap>`, changes with any setting, so a corpus is
   re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
-  signal `bad-token-starts`.
+  signal `bad-token-starts`. Each chunk's text is tokenized again on its own, because a
+  tokenizer can count part of a text differently from the whole, and a chunk over the budget
+  that way is cut again into `:window` chunks; a single character that needs more tokens than
+  the budget signals an error.
 
 - **`praxeon/retrieval` has a document parser protocol, `parse-document`, and the new opt-in
   system `praxeon/tika` implements it with Apache Tika server** (#1457). `parse-document` takes
@@ -2506,7 +2509,7 @@ its tag.
   the text and the metadata from that one reply; embedded documents, such as an email's
   attachments, are left out. Code in `<pre>` becomes a fenced block, so a `#` line in it is not
   a heading, and a line of ordinary text that would read as a heading or a fence gets a
-  backslash in front. The text is read from `X-TIKA:content` or, from Tika 4, `tk:content`; a
+  backslash in front. Each table row is one paragraph, with its cells separated by `" | "`. The text is read from `X-TIKA:content` or, from Tika 4, `tk:content`; a
   reply with neither signals `deliberation-failure`. A refusal from Tika signals
   `provider-request-failed`, and so does a 200 reply that records a container exception
   (`X-TIKA:EXCEPTION:container_exception` or `tk:exception:container-exception`), as Tika's
