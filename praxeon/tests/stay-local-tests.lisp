@@ -43,17 +43,25 @@ is given."
   (and (eq :signalled (first outcome))
        (typep (second outcome) 'aion/http-client:stay-local-refused)))
 
+(defparameter +local-v1+ "http://127.0.0.1:8080/v1"
+  "A base URL for a provider these tests make and never send a request with. Since #1455 the
+generic \"openai\" backend and OPENAI-COMPATIBLE-EMBEDDINGS have no default base URL.")
+
 (test provider-stay-local-is-nil-unless-set
   "Every provider class that sends requests over HTTP takes :STAY-LOCAL, and the default is NIL,
 which keeps each request as it was. A provider class that has no such setting answers NIL."
   (is (null (llm:provider-stay-local (make-instance 'llm:anthropic :api-key "k" :model "m"))))
-  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible :model "m"))))
-  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible-embeddings))))
+  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible :model "m"
+                                                                           :base-url +local-v1+))))
+  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible-embeddings
+                                                    :model "m" :base-url +local-v1+))))
   (is (eq t (llm:provider-stay-local
              (make-instance 'llm:anthropic :api-key "k" :model "m" :stay-local t))))
   (is (eq t (llm:provider-stay-local (make-instance 'llm:openai-compatible :model "m"
+                                                                           :base-url +local-v1+
                                                                            :stay-local t))))
   (is (eq t (llm:provider-stay-local (make-instance 'llm:openai-compatible-embeddings
+                                                    :model "m" :base-url +local-v1+
                                                     :stay-local t))))
   (is (null (llm:provider-stay-local (make-instance 'llm:provider)))))
 
@@ -80,7 +88,7 @@ PROVIDER-REQUEST-FAILED."
                (is-true (%refused-p streamed) "~A, streamed: ~S" name streamed))))
   (let ((outcome (%outcome (lambda ()
                              (llm:embed (make-instance 'llm:openai-compatible-embeddings
-                                                       :stay-local t
+                                                       :model "m" :stay-local t
                                                        :base-url "http://api.example.invalid/v1")
                                         "text")))))
     (is-true (%refused-p outcome) "embeddings: ~S" outcome))
@@ -282,7 +290,7 @@ sent there. Control: a local server that answers with an image is used as before
     \"model\":\"m\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}")
 
 (defun %stay-local-embedder (base-url &key stay-local)
-  (make-instance 'llm:openai-compatible-embeddings :base-url base-url :dimensions 3
+  (make-instance 'llm:openai-compatible-embeddings :model "m" :base-url base-url :dimensions 3
                                                    :stay-local stay-local))
 
 (defun %stay-local-chat (base-url &key stay-local)

@@ -584,15 +584,20 @@ vectors with the wrong texts, so it is refused."
 ;;; --- OpenAI-compatible embeddings -----------------------------------------
 
 (defclass openai-compatible-embeddings (remote-embedding-provider)
-  ((model :initform (or (%getenv "PRAXEON_EMBED_MODEL") "text-embedding-3-small")
+  ((model :initform (%model-or-default "openai" (%getenv "PRAXEON_EMBED_MODEL") nil
+                                       '(":MODEL" "PRAXEON_EMBED_MODEL") "embedding model")
           :reader oai-embed-model)
-   (base-url :initform (or (%getenv "PRAXEON_EMBED_BASE_URL") "http://localhost:11434/v1")
+   (base-url :initform (%setting-or-default "openai" "embedding base URL"
+                                            (%getenv "PRAXEON_EMBED_BASE_URL") nil
+                                            '(":BASE-URL" "PRAXEON_EMBED_BASE_URL"))
              :reader oai-embed-base-url)
    (api-key :initform (%getenv "PRAXEON_EMBED_API_KEY")
             :reader oai-embed-api-key)
    (dimensions :initform 1536
                :reader oai-embed-dimensions))
   (:documentation "Any OpenAI-compatible /embeddings endpoint as an embedding provider.
+MODEL and BASE-URL have no defaults (#1455): when not passed and not set in
+PRAXEON_EMBED_MODEL and PRAXEON_EMBED_BASE_URL, making one signals MISSING-PROVIDER-SETTING.
 It does not distinguish documents from queries, so EMBED-DOCUMENTS and EMBED-QUERY send the
 same request as EMBED-BATCH and EMBED.
 
@@ -634,7 +639,8 @@ most 2,000 dimensions of `vector', so Voyage's 2,048 option cannot be indexed.")
 smallest of these, which can only make its batches smaller than necessary.")
 
 (defclass voyage-embeddings (remote-embedding-provider)
-  ((model :initform "voyage-4")
+  ;; voyage-4 only outside offline mode (#1455).
+  ((model :initform (%model-or-default "voyage" nil "voyage-4" '(":MODEL") "embedding model"))
    (base-url :initform *voyage-base-url*)
    (dimensions :initform *voyage-default-dimensions*))
   (:documentation "Voyage AI's /embeddings endpoint as an embedding provider.
@@ -695,9 +701,21 @@ endpoint are the backend's own (PRAXEON_VOYAGE_API_KEY). No chat variable is rea
   (or (and *provider-role*
            (%getenv (format nil "PRAXEON_~:@(~A~)_EMBED_~A" *provider-role* setting)))
       (%getenv (format nil "PRAXEON_EMBED_~A" setting))
-      (%getenv (format nil "PRAXEON_~:@(~A~)_~:[~;EMBED_~]~A" impl
-                       (member setting '("MODEL" "DIMENSIONS") :test #'string=)
-                       setting))))
+      (%getenv (%embed-impl-variable impl setting))))
+
+(defun %embed-impl-variable (impl setting)
+  "IMPL's own variable for the embedding SETTING, such as PRAXEON_OPENAI_EMBED_MODEL or
+PRAXEON_LLAMA_CPP_BASE_URL. A hyphen in IMPL is an underscore, as for a chat setting."
+  (format nil "PRAXEON_~A_~:[~;EMBED_~]~A" (%env-name impl)
+          (member setting '("MODEL" "DIMENSIONS") :test #'string=) setting))
+
+(defun %embed-variables (impl setting)
+  "The variables %EMBED-ENV-FOR reads for SETTING of backend IMPL, most specific first, for a
+MISSING-PROVIDER-SETTING to list."
+  (append (and *provider-role*
+               (list (format nil "PRAXEON_~:@(~A~)_EMBED_~A" *provider-role* setting)))
+          (list (format nil "PRAXEON_EMBED_~A" setting)
+                (%embed-impl-variable impl setting))))
 
 (defun %embed-required-key (impl)
   "The embedding API key for IMPL, or MISSING-PROVIDER-KEY listing the variables that would
@@ -710,7 +728,7 @@ supply one. For a hosted backend, where a request without a key cannot succeed."
                               (list (format nil "PRAXEON_~:@(~A~)_EMBED_API_KEY"
                                             *provider-role*)))
                          (list "PRAXEON_EMBED_API_KEY"
-                               (format nil "PRAXEON_~:@(~A~)_API_KEY" impl))))))
+                               (format nil "PRAXEON_~A_API_KEY" (%env-name impl)))))))
 
 (defun make-embedding-provider-from-env (&key role)
   "Construct the embedding provider for ROLE, or the process-wide one when ROLE is NIL.
@@ -739,14 +757,17 @@ that a resolution inside a worker thread falls through to the shared level witho
 
 (defun make-openai-embeddings-from-env (impl &optional default-base-url key-required)
   "An OPENAI-COMPATIBLE-EMBEDDINGS provider for IMPL, each setting found by %EMBED-ENV-FOR.
-KEY-REQUIRED is true for a hosted service, where a missing key is reported here rather than
-by the first request."
+There is no default model, and the base URL defaults to DEFAULT-BASE-URL only; a missing one
+signals MISSING-PROVIDER-SETTING (#1455). KEY-REQUIRED is true for a hosted service, where a
+missing key is reported here rather than by the first request."
   (let ((declared (%embed-env-for impl "DIMENSIONS")))
     (make-instance 'openai-compatible-embeddings
-                   :model (or (%embed-env-for impl "MODEL") "text-embedding-3-small")
-                   :base-url (or (%embed-env-for impl "BASE_URL")
-                                 default-base-url
-                                 "http://localhost:11434/v1")
+                   :model (%model-or-default impl (%embed-env-for impl "MODEL") nil
+                                             (%embed-variables impl "MODEL") "embedding model")
+                   :base-url (%setting-or-default impl "embedding base URL"
+                                                  (%embed-env-for impl "BASE_URL")
+                                                  default-base-url
+                                                  (%embed-variables impl "BASE_URL"))
                    :api-key (if key-required
                                 (%embed-required-key impl)
                                 (%embed-env-for impl "API_KEY"))
@@ -757,7 +778,8 @@ by the first request."
 PRAXEON_<ROLE>_EMBED_API_KEY, PRAXEON_EMBED_API_KEY or PRAXEON_VOYAGE_API_KEY."
   (let ((declared (%embed-env-for "voyage" "DIMENSIONS")))
     (make-instance 'voyage-embeddings
-                   :model (or (%embed-env-for "voyage" "MODEL") "voyage-4")
+                   :model (%model-or-default "voyage" (%embed-env-for "voyage" "MODEL") "voyage-4"
+                                             (%embed-variables "voyage" "MODEL") "embedding model")
                    :base-url (or (%embed-env-for "voyage" "BASE_URL") *voyage-base-url*)
                    :api-key (%embed-required-key "voyage")
                    :dimensions (if declared
@@ -768,6 +790,13 @@ PRAXEON_<ROLE>_EMBED_API_KEY, PRAXEON_EMBED_API_KEY or PRAXEON_VOYAGE_API_KEY."
 (register-embedding-impl "ollama"
                          (lambda () (make-openai-embeddings-from-env
                                      "ollama" "http://localhost:11434/v1")))
+;; llama.cpp's llama-server serves /v1/embeddings (#1455). Start one with --embeddings and the
+;; embedding model, and name that model in PRAXEON_EMBED_MODEL or PRAXEON_LLAMA_CPP_EMBED_MODEL.
+;; Its default address is the chat server's, 127.0.0.1:8080; a second server on another port is
+;; set with PRAXEON_EMBED_BASE_URL.
+(register-embedding-impl "llama-cpp"
+                         (lambda () (make-openai-embeddings-from-env
+                                     "llama-cpp" "http://127.0.0.1:8080/v1")))
 (register-embedding-impl "openrouter"
                          (lambda () (make-openai-embeddings-from-env
                                      "openrouter" "https://openrouter.ai/api/v1" t)))

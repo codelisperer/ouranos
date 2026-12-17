@@ -79,7 +79,15 @@ PRAXEON_OPENROUTER_API_KEY=sk-or-...
 
 Notes:
 
-- Impls: `anthropic`, `openai`, `ollama`, `openrouter`, `meta`, `openai-responses`.
+- Impls: `anthropic`, `openai`, `ollama`, `llama-cpp`, `openrouter`, `meta`, `openai-responses`.
+- `openai`, `ollama`, `llama-cpp` and `openrouter` have no default model (#1455). Name one in
+  `PRAXEON_<IMPL>_MODEL` or `PRAXEON_LLM_MODEL`. Without one, making the provider signals
+  `praxeon/conditions:missing-provider-setting`, which lists the variables that would supply
+  it. Before #1455 they defaulted to `qwen2.5`.
+- `openai` is any OpenAI-compatible server, vLLM included, and has no default base URL: set
+  `PRAXEON_OPENAI_BASE_URL` or `PRAXEON_LLM_BASE_URL`. Before #1455 it defaulted to Ollama's
+  `http://localhost:11434/v1`. `ollama` still defaults to that address, and `llama-cpp` to
+  llama-server's `http://127.0.0.1:8080/v1`; see "A local llama.cpp server" in §8.
 - `openai-responses` is OpenAI's Responses API (`/v1/responses`), as the class
   `praxeon/llm:openai-responses` (#1373). OpenAI's GPT-6 models refuse function tools on Chat
   Completions, which `openai` uses, so an agent with tools on those models needs this one. Its
@@ -520,8 +528,50 @@ inspectable. (To run the chat loop *and* inspect concurrently, run it in a threa
 With per-provider vars set (step 1), switching is one line in `.env`:
 
 ```sh
-PRAXEON_LLM_IMPL=anthropic        # <-> openrouter, ollama, openai, meta
+PRAXEON_LLM_IMPL=anthropic        # <-> openrouter, ollama, llama-cpp, openai, meta
 ```
+
+### A local llama.cpp server (`llama-cpp`), and offline mode
+
+The `llama-cpp` backend talks to llama.cpp's `llama-server`, which serves the OpenAI-compatible
+`/v1/chat/completions`, `/v1/embeddings` and `/v1/rerank` endpoints for the model it was started
+with (#1455). It runs out of process, so a fault in its model-file parser cannot corrupt the
+Lisp image. Its settings are `PRAXEON_LLAMA_CPP_MODEL` (required), `PRAXEON_LLAMA_CPP_BASE_URL`
+(default `http://127.0.0.1:8080/v1`, llama-server's own default address) and
+`PRAXEON_LLAMA_CPP_API_KEY`, sent as a Bearer token. Embeddings use the same backend name:
+
+```sh
+PRAXEON_LLM_IMPL=llama-cpp
+PRAXEON_LLAMA_CPP_MODEL=<the chat model the server was started with>
+PRAXEON_LLAMA_CPP_API_KEY=<a key from the server's --api-key-file>
+
+PRAXEON_EMBED_IMPL=llama-cpp
+PRAXEON_EMBED_BASE_URL=http://127.0.0.1:8081/v1     # a second llama-server, started with --embeddings
+PRAXEON_LLAMA_CPP_EMBED_MODEL=<the embedding model that server was started with>
+PRAXEON_EMBED_DIMENSIONS=<that model's width>
+```
+
+Each llama-server process serves the one model it was started with, so a service that uses a
+chat model and an embedding model runs one server for each, on its own port.
+
+**How to run llama-server for this service.** These are the flags #1455 lists. They were not
+run on the machine this was written on, so check them against your llama.cpp release:
+
+- `--host 127.0.0.1`, so the server accepts connections from this machine only;
+- `--offline`, so it never downloads anything;
+- `--no-webui` and `--no-slots`, which turn off the browser interface and the `/slots` endpoint;
+- `--api-key-file <path>`, so a request needs one of the keys in that file;
+- `-m <path>`, a fixed path to a model file you have checked;
+- a build without `GGML_RPC`.
+
+Never use `-hf`, `--model-url` or `--docker-repo`: each downloads a model.
+
+**Offline mode.** Set `PRAXEON_OFFLINE=1` (or `true`, `yes`, `on`) for a deployment that must
+use only models it named. While it is on, a chat, embedding or rerank provider made without a
+model named for it signals `praxeon/conditions:missing-provider-setting`, whose report says that
+offline mode is why. No backend's default model is used, not Anthropic's, Meta's or Voyage's.
+`praxeon/llm:offline-p` reads the setting. #1459 will add a check of each provider's endpoint to
+the same setting.
 
 ### Model files checked at startup (`praxeon/models`)
 
@@ -655,7 +705,7 @@ keys. There are three places to set them:
 
 ```lisp
 ;; 1. On the provider, for every request it sends.
-(make-instance 'praxeon/llm:openai-compatible :impl "openrouter"
+(make-instance 'praxeon/llm:openai-compatible :impl "openrouter" :model "openai/gpt-4o-mini"
                :extra-body "{\"provider\": {\"data_collection\": \"deny\"}}")
 
 ;; 2. Around the calls that need them. A field here replaces the provider's field of the same name.
@@ -730,6 +780,7 @@ stores an agent's history and reads it back has to keep the `:extra-content` key
 
 ```lisp
 (make-instance 'praxeon/llm:openai-compatible :impl "openai" :model "gpt-5.6-sol"
+                                              :base-url "https://api.openai.com/v1"
                                               :reasoning-effort "none")
 ```
 
@@ -861,7 +912,7 @@ chat ones: not `PRAXEON_<ROLE>_<VAR>`, and not `PRAXEON_LLM_<VAR>`.
 provider only when `PRAXEON_<ROLE>_EMBED_IMPL` or `PRAXEON_EMBED_IMPL` names one.
 Otherwise it signals `praxeon/conditions:no-embedding-provider` before any request is made,
 and an app that can work without embeddings handles that condition and uses exact search.
-Impls: `openai`, `ollama`, `openrouter`, `voyage`.
+Impls: `openai`, `ollama`, `llama-cpp`, `openrouter`, `voyage`.
 
 Retrieval code embeds stored text with `embed-documents` and a search with `embed-query`.
 A service that treats the two differently (Voyage) is told which one it is getting; for the
@@ -875,19 +926,23 @@ For embedding backend `X`, each setting resolves most-specific-first:
 3. `X`'s own variable: `PRAXEON_<X>_API_KEY` and `PRAXEON_<X>_BASE_URL` for the key and
    the endpoint; `PRAXEON_<X>_EMBED_MODEL` and `PRAXEON_<X>_EMBED_DIMENSIONS` for the model
    and the width, because `PRAXEON_<X>_MODEL` is the chat model of a backend that serves both;
-4. `X`'s built-in default. There are defaults for the endpoint, the model and the width,
-   never for a key.
+4. `X`'s built-in default, where it has one. No backend has a default key. `openai` has no
+   default endpoint or model, and `ollama`, `llama-cpp` and `openrouter` no default model
+   (#1455): a missing one signals `praxeon/conditions:missing-provider-setting`, which lists
+   the variables above. While `PRAXEON_OFFLINE` is on, no default model is used at all.
 
 | Setting | Role level | Process level | Backend's own | Default (`openai`) |
 |---|---|---|---|---|
 | backend | `PRAXEON_<ROLE>_EMBED_IMPL` | `PRAXEON_EMBED_IMPL` | — | none |
 | key | `PRAXEON_<ROLE>_EMBED_API_KEY` | `PRAXEON_EMBED_API_KEY` | `PRAXEON_<X>_API_KEY` | none |
-| endpoint | `PRAXEON_<ROLE>_EMBED_BASE_URL` | `PRAXEON_EMBED_BASE_URL` | `PRAXEON_<X>_BASE_URL` | `http://localhost:11434/v1` |
-| model | `PRAXEON_<ROLE>_EMBED_MODEL` | `PRAXEON_EMBED_MODEL` | `PRAXEON_<X>_EMBED_MODEL` | `text-embedding-3-small` |
+| endpoint | `PRAXEON_<ROLE>_EMBED_BASE_URL` | `PRAXEON_EMBED_BASE_URL` | `PRAXEON_<X>_BASE_URL` | none (before #1455, `http://localhost:11434/v1`) |
+| model | `PRAXEON_<ROLE>_EMBED_MODEL` | `PRAXEON_EMBED_MODEL` | `PRAXEON_<X>_EMBED_MODEL` | none (before #1455, `text-embedding-3-small`) |
 | width | `PRAXEON_<ROLE>_EMBED_DIMENSIONS` | `PRAXEON_EMBED_DIMENSIONS` | `PRAXEON_<X>_EMBED_DIMENSIONS` | `1536` |
 
 `openrouter` defaults its endpoint to `https://openrouter.ai/api/v1` and, being hosted,
-signals `missing-provider-key` when no key variable is set.
+signals `missing-provider-key` when no key variable is set. `ollama` defaults its endpoint to
+`http://localhost:11434/v1` and `llama-cpp` to `http://127.0.0.1:8080/v1`. In a variable name,
+a hyphen in the backend's name is an underscore: `PRAXEON_LLAMA_CPP_EMBED_MODEL`.
 
 `voyage` (Voyage AI, #286) defaults to `https://api.voyageai.com/v1`, model `voyage-4` and
 width `1024`, and requires a key, so an app sets only the impl and the key:

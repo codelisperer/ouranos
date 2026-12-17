@@ -282,7 +282,8 @@
   :serial t
   :components ((:module "tests"
                 :serial t
-                :components ((:file "tls-tests"))))
+                :components ((:file "tls-tests")
+                             (:file "tls-mutual-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :aion/tls/tests :run-tests)))
 
 (defsystem "aion/libgit"
