@@ -3385,7 +3385,9 @@ its tag.
   subfolder that is not ignored, as macOS and Windows already did through their recursive
   watch. A new subfolder's watch is added before the subfolder is listed, so a folder tree made
   and filled at once, as by `mkdir -p` followed by a write, is reported at every depth. A
-  subfolder that is deleted or renamed has its watches closed, and its new name gets one.
+  subfolder that is deleted or renamed has its watches closed, and its new name gets one. A
+  subfolder moved out and replaced by a new folder of the same name is watched at the new folder,
+  not the old one. A subfolder whose state cannot be read for a moment keeps its watch.
   `stop-folder-watch` closes them all. A subfolder that cannot be watched, for example when
   `fs.inotify.max_user_watches` is reached, is recorded once with
   `aion/uv:note-callback-error` and tried again at its next scan; until then its files are seen

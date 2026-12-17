@@ -51,7 +51,16 @@
 ;;;; a file created in it between its creation and its watch is found by that listing, and one
 ;;;; created after is reported by the watch. That covers a folder created and filled at once, as
 ;;;; by mkdir -p and a write, at any depth. A subfolder that goes missing has its watch, and the
-;;;; watches under it, closed. A subfolder that cannot be watched, for example when the
+;;;; watches under it, closed. An inotify watch follows the directory, not its name, so a
+;;;; subfolder moved out of the watched folder and replaced by a new one of the same name would
+;;;; keep a watch on the old directory, and its files would be reported under the new one's name.
+;;;; Two things prevent that (Copilot's review of #1509). Each watch records the inode of the
+;;;; directory it was made for, and a scan that finds a different inode at that name closes the
+;;;; watch, and those under it, and watches the new directory. And when the watched directory
+;;;; itself is moved or deleted, its own watch reports an event with an empty name, after which
+;;;; the same is done; this also covers a new directory that was given the deleted one's inode.
+;;;; A subfolder whose state cannot be read for a moment keeps its watch. A subfolder that cannot
+;;;; be watched, for example when the
 ;;;; inotify watch limit (fs.inotify.max_user_watches) is reached, is recorded once with
 ;;;; AION/UV:NOTE-CALLBACK-ERROR, and is tried again the next time it is scanned; meanwhile its
 ;;;; files are seen only by scans.
@@ -166,7 +175,7 @@ header)."
   ;; True when the watch is recursive and the OS watch is not (Linux): each subfolder then has
   ;; its own watch, in SUBWATCHES, keyed by its relative name ending in /.
   per-folder
-  (subwatches (%table)) ; folder prefix -> aion/uv watcher
+  (subwatches (%table)) ; folder prefix -> (aion/uv watcher . inode of the folder it watches)
   (unwatched (%table))  ; folder prefix -> T, after a watch on it failed
   (pending (%table))    ; name -> %pending
   (reported (%table))   ; name -> (size . mtime) last reported
@@ -383,64 +392,98 @@ error from the caller's function cannot leave the table half changed."
 differs from what was last reported, and every reported file now missing, goes in the pending
 table, without restarting the quiet period of one already there unchanged."
   (let ((seen (%table))
-        (reported (folder-watcher-reported fw)))
+        (reported (folder-watcher-reported fw))
+        (stale '()))
+    ;; A subfolder's watch is closed when the subfolder is gone or is another directory now, and
+    ;; kept when its state cannot be read, since then nothing says it changed (Copilot's review
+    ;; of #1509). This comes before the scan, which watches a replacement.
+    (maphash (lambda (prefix entry)
+               (let ((identity (%folder-identity fw prefix)))
+                 (unless (or (eq identity :unknown) (eql identity (cdr entry)))
+                   (push prefix stale))))
+             (folder-watcher-subwatches fw))
+    (dolist (prefix stale) (%unwatch-under fw prefix))
     (%scan fw (lambda (name)
                 (setf (gethash name seen) t)
                 (%consider fw name (%state fw name))))
     (maphash (lambda (name state) (declare (ignore state))
                (unless (gethash name seen) (%consider fw name :missing)))
-             reported)
-    (let ((gone '()))
-      (maphash (lambda (prefix watcher) (declare (ignore watcher))
-                 (unless (eq :directory (%state fw (subseq prefix 0 (1- (length prefix)))))
-                   (push prefix gone)))
-               (folder-watcher-subwatches fw))
-      (dolist (prefix gone) (%unwatch-under fw prefix)))))
+             reported)))
 
 (defun %on-raw-event (fw events filename &optional (prefix ""))
   "A raw event from the watch on the folder PREFIX: the watched folder itself for \"\", or on
 Linux one of its subfolders, whose watch reports names relative to that subfolder."
-  (declare (ignore events))
   (unless (folder-watcher-stopped fw)
-    (if (null filename)
-        (%rescan fw)
+    (cond
+      ((null filename)
+       (%rescan fw))
+      ;; On Linux, an event with an empty name from a subfolder's watch is about the subfolder
+      ;; itself: libuv gives the last component of the watched path, and that path ends in /.
+      ;; A rename event means it was moved or deleted, so the watch follows a directory that is
+      ;; no longer at that name: close it and those under it, and look at the name again. A
+      ;; change event, to the folder's own attributes, says nothing about the files in it.
+      ((and (string= filename "") (string/= prefix ""))
+       (when (member :rename events)
+         (%unwatch-under fw prefix)
+         (%touch fw (subseq prefix 0 (1- (length prefix))))))
+      (t
         ;; Windows reports a file under a subfolder of a recursive watch with backslashes.
         ;; Elsewhere a backslash is an ordinary character in a name (Copilot's review of #1074).
         (let ((name (concatenate 'string prefix
                                  (if (uiop:os-windows-p) (substitute #\/ #\\ filename) filename))))
           (unless (ignored-p name (folder-watcher-patterns fw))
-            (%touch fw name))))))
+            (%touch fw name)))))))
+
+(defun %folder-identity (fw prefix)
+  "The inode of the subfolder PREFIX; :MISSING when it has gone or is not a folder; :UNKNOWN when
+it cannot be read now."
+  (handler-case
+      (let ((info (funcall *%file-info* (%native fw prefix))))
+        (if (eq (uv:file-info-kind info) :directory)
+            (uv:file-info-inode info)
+            :missing))
+    (uv:file-not-found () :missing)
+    (uv:not-a-directory () :missing)
+    (uv:uv-error () :unknown)))
 
 (defun %watch-subfolder (fw prefix)
-  "On Linux, for a recursive watch, start a watch on the subfolder PREFIX unless it has one. A
-subfolder that has gone, or is no longer a folder, is not watched; its own event follows. Any
-other failure, such as the inotify watch limit, is recorded once and does not stop the watch:
-the subfolder is tried again the next time it is scanned."
-  (when (and (folder-watcher-per-folder fw)
-             (not (folder-watcher-stopped fw))
-             (not (gethash prefix (folder-watcher-subwatches fw))))
-    (handler-case
-        (progn
-          (setf (gethash prefix (folder-watcher-subwatches fw))
-                (uv:watch (folder-watcher-loop fw) (%native fw prefix)
-                          (lambda (events filename watcher)
-                            (declare (ignore watcher))
-                            (%on-raw-event fw events filename prefix))))
-          (remhash prefix (folder-watcher-unwatched fw)))
-      (uv:file-not-found () nil)
-      (uv:not-a-directory () nil)
-      (uv:uv-error (e)
-        (unless (gethash prefix (folder-watcher-unwatched fw))
-          (setf (gethash prefix (folder-watcher-unwatched fw)) t)
-          (uv:note-callback-error e))))))
+  "On Linux, for a recursive watch, start a watch on the subfolder PREFIX unless it has one on the
+same directory. A watch on another directory, one moved away and replaced at that name, is
+closed first, with those under it. A subfolder that has gone, or is no longer a folder, is not
+watched; its own event follows. Any other failure, such as the inotify watch limit, is recorded
+once and does not stop the watch: the subfolder is tried again the next time it is scanned."
+  (when (and (folder-watcher-per-folder fw) (not (folder-watcher-stopped fw)))
+    ;; The inode is read before the watch is made. If the folder is replaced in between, the
+    ;; recorded inode is the old one, and the next scan watches the folder again, rather than
+    ;; keeping a watch whose recorded inode matches while it watches another folder.
+    (let ((identity (%folder-identity fw prefix))
+          (entry (gethash prefix (folder-watcher-subwatches fw))))
+      (unless (or (eq identity :missing)
+                  (and entry (or (eq identity :unknown) (eql identity (cdr entry)))))
+        (when entry (%unwatch-under fw prefix))
+        (handler-case
+            (progn
+              (setf (gethash prefix (folder-watcher-subwatches fw))
+                    (cons (uv:watch (folder-watcher-loop fw) (%native fw prefix)
+                                    (lambda (events filename watcher)
+                                      (declare (ignore watcher))
+                                      (%on-raw-event fw events filename prefix)))
+                          (and (integerp identity) identity)))
+              (remhash prefix (folder-watcher-unwatched fw)))
+          (uv:file-not-found () nil)
+          (uv:not-a-directory () nil)
+          (uv:uv-error (e)
+            (unless (gethash prefix (folder-watcher-unwatched fw))
+              (setf (gethash prefix (folder-watcher-unwatched fw)) t)
+              (uv:note-callback-error e))))))))
 
 (defun %unwatch-under (fw prefix)
   "Close the watches on the subfolder PREFIX and on every subfolder under it."
   (let ((closing '()))
-    (maphash (lambda (key watcher)
+    (maphash (lambda (key entry)
                (when (or (if (%case-blind-p) (string-equal key prefix) (string= key prefix))
                          (%under-p key prefix))
-                 (push (cons key watcher) closing)))
+                 (push (cons key (car entry)) closing)))
              (folder-watcher-subwatches fw))
     (loop for (key . watcher) in closing
           do (remhash key (folder-watcher-subwatches fw))
@@ -516,7 +559,7 @@ watch and timer are closed. Call it on the loop thread, or after the loop thread
     (setf (folder-watcher-stopped fw) t
           (folder-watcher-timer-running fw) nil)
     (when (folder-watcher-watcher fw) (uv:close-handle (folder-watcher-watcher fw)))
-    (maphash (lambda (prefix watcher) (declare (ignore prefix)) (uv:close-handle watcher))
+    (maphash (lambda (prefix entry) (declare (ignore prefix)) (uv:close-handle (car entry)))
              (folder-watcher-subwatches fw))
     (clrhash (folder-watcher-subwatches fw))
     (when (folder-watcher-timer fw) (uv:close-handle (folder-watcher-timer fw))))

@@ -670,6 +670,10 @@ reported by that depth's watch."
       (is (null (%settled seen "sub/new.txt")) "and not under the old name: ~S" seen))))
 
 (test stopping-the-watch-closes-every-subfolder-watch
+  "The loop's own handles are read before the loop is closed, since closing it closes whatever is
+left: every filesystem watch, the folder's and each subfolder's, must be closing already
+(Copilot's review of #1509: a check of the table alone passed with the subfolders' watches left
+open)."
   (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
         (loop (uv:make-loop)))
     (unwind-protect
@@ -679,6 +683,92 @@ reported by that depth's watch."
              (is (= (if (%per-folder-p) 2 0)
                     (hash-table-count (aion/folder-watch::folder-watcher-subwatches watcher))))
              (fw:stop-folder-watch watcher)
-             (is (zerop (hash-table-count (aion/folder-watch::folder-watcher-subwatches watcher))))))
+             (let ((watches (remove :fs-event (uv:loop-handles loop)
+                                    :key #'uv:handle-info-kind :test-not #'eq)))
+               (is (= (if (%per-folder-p) 3 1) (length watches))
+                   "the folder's watch and one for each subfolder: ~S" watches)
+               (is (every #'uv:handle-info-closing watches) "every one is closing: ~S" watches))))
       (uv:close-loop loop)
       (ignore-errors (aion/fs:delete-tree dir)))))
+
+(defun %while-the-loop-is-held (function)
+  "Call FUNCTION while the watched loop's thread is kept busy, so the events FUNCTION causes are
+handled together after it returns, as they are on a loop busy with other work."
+  (let ((held (sb-thread:make-semaphore)) (release (sb-thread:make-semaphore)))
+    (uv:submit *loop* (lambda ()
+                        (sb-thread:signal-semaphore held)
+                        (sb-thread:wait-on-semaphore release :timeout 10)))
+    (sb-thread:wait-on-semaphore held :timeout 10)
+    (unwind-protect (funcall function)
+      (sb-thread:signal-semaphore release))))
+
+(test a-subfolder-moved-out-and-replaced-is-watched-at-the-new-folder
+  "Copilot's review of #1509: an inotify watch follows the directory, so a subfolder moved out
+and replaced by a new one of the same name, before the loop handled either event, kept a watch on
+the old directory. A write in the new folder was then missed, and a write in the old one, now
+outside the watched folder, was reported under the new one's name."
+  (let ((outside (aion/fs:make-temporary-directory "folder-watch-outside")))
+    (unwind-protect
+         (with-watched-folder (dir events :setup (lambda (d) (%write d "sub/inner/a.txt" "a")))
+           (%while-the-loop-is-held
+            (lambda ()
+              (uv:rename-path (%native dir "sub") (%native outside "old"))
+              (ensure-directories-exist (merge-pathnames "sub/inner/" dir))))
+           (sleep (* 3 +settle+))
+           (when (%per-folder-p)
+             (is (equal '("sub/" "sub/inner/") (%subwatch-names *watcher*))))
+           (%write outside "old/ghost.txt" "ghost")
+           (%write outside "old/inner/ghost.txt" "ghost")
+           (%write dir "sub/later.txt" "later")
+           (%write dir "sub/inner/deeper.txt" "deeper")
+           (%wait events (lambda (e) (and (%settled e "sub/later.txt")
+                                          (%settled e "sub/inner/deeper.txt"))))
+           (sleep (* 2 +settle+))
+           (let ((seen (funcall events)))
+             (is (%settled seen "sub/later.txt") "a write in the new folder: ~S" seen)
+             (is (%settled seen "sub/inner/deeper.txt") "and in a folder under it: ~S" seen)
+             (is (null (or (%settled seen "sub/ghost.txt") (%settled seen "sub/inner/ghost.txt")))
+                 "nothing from the old folder: ~S" seen)))
+      (ignore-errors (aion/fs:delete-tree outside)))))
+
+(defun %subwatch-handle (watcher prefix)
+  "The aion/uv watcher WATCHER keeps on the subfolder PREFIX, read on the loop thread, or NIL."
+  (let ((handle nil))
+    (%on-loop (lambda ()
+                (setf handle (car (gethash prefix (fw::folder-watcher-subwatches watcher))))))
+    handle))
+
+(defun %path-parts (native)
+  "The components of the native path NATIVE, split at / and also at \\ on Windows."
+  (remove "" (uiop:split-string native :separator (if (uiop:os-windows-p) "/\\" "/"))
+          :test #'string=))
+
+(test a-subfolder-that-cannot-be-statted-during-a-rescan-keeps-its-watch
+  "Copilot's review of #1509: a rescan closed the watch of a subfolder whose stat failed for a
+moment, as if the subfolder had gone, and nothing watched it again. The stat of kept/ itself is
+made to fail with EACCES during one rescan."
+  (let ((original fw::*%file-info*)
+        (fail nil))
+    (unwind-protect
+         (progn
+           (setf fw::*%file-info*
+                 (lambda (path)
+                   (if (and fail (string= "kept" (car (last (%path-parts path)))))
+                       (error 'uv:permission-denied :code -13 :name "EACCES"
+                                                    :message "not readable now"
+                                                    :operation :file-info :path path)
+                       (funcall original path))))
+           (with-watched-folder (dir events :setup (lambda (d) (%write d "kept/a.txt" "a")))
+             (let* ((watcher *watcher*)
+                    (before (%subwatch-handle watcher "kept/")))
+               (setf fail t)
+               (%on-loop (lambda () (fw::%rescan watcher)))
+               (setf fail nil)
+               (when (%per-folder-p)
+                 (is (equal '("kept/") (%subwatch-names watcher)))
+                 ;; The same watch, not one closed and made again by the rescan's scan.
+                 (is (eq before (%subwatch-handle watcher "kept/")))))
+             (%write dir "kept/b.txt" "bb")
+             (let ((seen (%wait events (lambda (e) (%settled e "kept/b.txt")))))
+               (is (equal '((:settled "kept/b.txt" 2)) seen) "~S" seen))))
+      (setf fw::*%file-info* original))))
