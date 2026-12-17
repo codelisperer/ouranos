@@ -14,6 +14,25 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
+  whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
+  embedding and image providers. Before, such a provider followed a redirect to another path or
+  another loopback port, re-sending the request body, and sent an `https` request to `localhost`
+  through `HTTPS_PROXY`, unless it was made with `:stay-local t`.
+  - A `3xx` from a local server now signals `praxeon/conditions:provider-request-failed`. An app
+    whose local server redirects, for example from `/v1` to `/v1/`, sets the provider's base URL
+    to the address the server redirects to.
+  - An app that reached a local server through a proxy on purpose can no longer do so.
+  - The new exported function `praxeon/llm:local-request-arguments` returns the
+    `aion/http-client:make-request` arguments a provider's request is made with: `:stay-local t`
+    and `:follow-redirects 0` for a loopback URL, decided by the rule of
+    `praxeon/llm:endpoint-loopback-p` with no DNS lookup, and the provider's own `:stay-local`
+    otherwise.
+  - An app that worked around #1341 by turning off redirects or by using `http` for a local
+    provider no longer needs to.
+  - A streamed completion was not affected: its connection was already opened directly, with
+    no proxy and no redirects.
+
 - **On `hyperion/server-uv`, a request gets 503 at once when open SSE streams hold every worker,
   instead of waiting with no answer until a stream ends** (#1447). A `text/event-stream`
   response's body runs on a worker and does not return while the stream is open, so a server
