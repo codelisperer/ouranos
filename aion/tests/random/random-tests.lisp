@@ -115,7 +115,7 @@
               "aion/random must not EXPORT a symbol named RANDOM; exports are ~S" exported)))
 
 (defmacro with-source-restored (&body body)
-  `(let ((aion/random::*source* :os) (aion/random::*source-function* nil))
+  `(let ((aion/random::*source* aion/random::*os-source*))
      ,@body))
 
 (test a-source-that-returns-the-wrong-octets-is-refused

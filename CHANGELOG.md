@@ -2375,6 +2375,8 @@ its tag.
     module's DRBG.
   - With `:require-fips t`, it refuses unless `openssl-fips-enabled-p` is true.
   - It loads libcrypto when called. `AION_LIBCRYPTO` or `:library` names the file to load.
+    Every OpenSSL function is looked up in that file, even when another OpenSSL, such as
+    cl+ssl's, is already loaded in the process.
   - The new system is `aion/random/openssl`. Nothing loads it by default, and `aion/random`
     still needs no OpenSSL.
   - New in `aion/random`:

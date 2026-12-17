@@ -39,41 +39,51 @@ only stops two threads racing to build one on the first call.")
 for. There is no fallback to another source and no shorter result: a caller minting a secret gets
 either the octets it asked for or this condition."))
 
-(defvar *source* :os
-  "The name of the source RANDOM-OCTETS draws from. :OS is the operating system's generator,
-through Ironclad; another name was installed by USE-RANDOM-SOURCE.")
+(defstruct (%source (:constructor %make-source (name function)))
+  "One source: its NAME and its FUNCTION, published together and never changed afterwards.
 
-(defvar *source-function* nil
-  "NIL for the :OS source. Otherwise the function USE-RANDOM-SOURCE installed: it takes a count N
-and returns a fresh (simple-array (unsigned-byte 8) (*)) of exactly N octets, or signals
+ONE VALUE, READ ONCE PER DRAW (#1487's review). With the name and the function in two variables, a
+thread switching back to :OS between RANDOM-OCTETS's test of the function and its call made the
+call reach NIL, and two threads installing sources at once could leave the name of one beside the
+function of the other. USE-RANDOM-SOURCE replaces the whole value in one write, and RANDOM-OCTETS
+reads *SOURCE* once and uses only what it read."
+  (name :os :type keyword :read-only t)
+  (function nil :type (or null function) :read-only t))
+
+(defvar *os-source* (%make-source :os nil)
+  "The operating system's generator, through Ironclad: the source until USE-RANDOM-SOURCE is called.")
+
+(defvar *source* *os-source*
+  "The source RANDOM-OCTETS draws from, a %SOURCE. Its FUNCTION is NIL for :OS. Otherwise it takes a
+count N and returns a fresh (simple-array (unsigned-byte 8) (*)) of exactly N octets, or signals
 RANDOM-SOURCE-FAILED.")
 
 (defun random-source ()
   "The name of the source RANDOM-OCTETS draws from now: :OS, or the name given to
 USE-RANDOM-SOURCE, such as :OPENSSL from aion/random/openssl."
-  *source*)
+  (%source-name *source*))
 
 (defun use-random-source (name function)
   "Make RANDOM-OCTETS, and so RANDOM-HEX and RANDOM-INTEGER, draw from FUNCTION, under NAME.
 FUNCTION takes a count N and returns exactly N octets as a fresh (simple-array (unsigned-byte 8)
 (*)), or signals RANDOM-SOURCE-FAILED. NAME :OS with FUNCTION NIL restores the operating system's
-generator. The change is global: every thread draws from the new source."
+generator. The change is global: every thread draws from the new source. A draw already under way
+finishes with the source it started with."
   (check-type name keyword)
   (check-type function (or null function))
   (when (and (eq name :os) function)
     (error "aion/random: the name :OS is the operating system's generator and takes no function"))
   (when (and (not (eq name :os)) (null function))
     (error "aion/random: the source ~S needs a function" name))
-  (setf *source-function* function
-        *source* name)
+  (setf *source* (if (eq name :os) *os-source* (%make-source name function)))
   name)
 
-(defun %from-source (n)
-  (let ((octets (funcall *source-function* n)))
+(defun %from-source (source n)
+  (let ((octets (funcall (%source-function source) n)))
     (unless (and (typep octets '(simple-array (unsigned-byte 8) (*)))
                  (= (length octets) n))
       (error 'random-source-failed
-             :source *source*
+             :source (%source-name source)
              :reason (format nil "it returned ~S instead of ~D octets" (type-of octets) n)))
     octets))
 
@@ -84,9 +94,10 @@ The primitive; everything else here is a rendering of it. The octets come from t
 RANDOM-SOURCE names. A source that fails, or returns anything but N octets, signals
 RANDOM-SOURCE-FAILED."
   (check-type n (integer 0 *))
-  (cond ((zerop n) (make-array 0 :element-type '(unsigned-byte 8)))
-        (*source-function* (%from-source n))
-        (t (crypto:random-data n (%prng)))))
+  (let ((source *source*))
+    (cond ((zerop n) (make-array 0 :element-type '(unsigned-byte 8)))
+          ((%source-function source) (%from-source source n))
+          (t (crypto:random-data n (%prng))))))
 
 (defun random-hex (bits)
   "BITS of entropy as a lowercase hex string, zero-padded to the full width.

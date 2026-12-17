@@ -17,12 +17,19 @@
 ;;;;   * A service that needs FIPS should fail at start when it cannot have it, not mint secrets
 ;;;;     from another source. The call signals instead of falling back.
 ;;;;
-;;;; THE LIBRARY IS LOADED BY THE CALL, NOT WHEN THIS FILE LOADS, and every C function is looked
-;;;; up when it is called (the pattern of aion/libsecret's ffi.lisp), so this system loads on a
+;;;; THE LIBRARY IS LOADED BY THE CALL, NOT WHEN THIS FILE LOADS, so this system loads on a
 ;;;; machine without libcrypto. AION_LIBCRYPTO, or the :LIBRARY argument, names the file to load.
 ;;;; Otherwise it is libcrypto.so.3 on Linux and libcrypto-3-x64.dll on Windows. On macOS only
 ;;;; Homebrew's openssl@3 is tried, by absolute path: the unversioned libcrypto.dylib that macOS
 ;;;; carries aborts the process when a program loads it.
+;;;;
+;;;; EVERY C FUNCTION IS LOOKED UP IN THE LIBRARY THIS CODE LOADED (#1487's review). On SBCL,
+;;;; CFFI:FOREIGN-SYMBOL-POINTER searches every library loaded in the process, so with another
+;;;; OpenSSL already loaded, for example by cl+ssl, RAND_bytes could be found in that one and not
+;;;; in the file :LIBRARY or AION_LIBCRYPTO named, and with two versions the FIPS check and
+;;;; RAND_bytes could come from different libraries. LOAD-LIBCRYPTO asks the loaded file's own
+;;;; handle for each function (dlsym, or GetProcAddress on Windows), as aion/libgit's
+;;;; %ADDRESS-IN-LIBRARY does, and keeps the addresses.
 
 (cl:defpackage #:aion/random/openssl
   (:use #:cl)
@@ -42,6 +49,40 @@
 (defvar *libcrypto* nil
   "The library LOAD-LIBCRYPTO loaded, or NIL before it has succeeded.")
 
+(defparameter *entry-points*
+  '("RAND_bytes" "ERR_get_error" "ERR_error_string_n" "EVP_default_properties_is_fips_enabled")
+  "The C functions this file calls. Only RAND_bytes is required; the others may be absent from an
+older OpenSSL, and the code that uses them says so.")
+
+(defvar *addresses* nil
+  "An alist from each name in *ENTRY-POINTS* to its address in *LIBCRYPTO*, as an integer, or NIL
+when that library does not define it. Set by LOAD-LIBCRYPTO together with *LIBCRYPTO*.")
+
+(defun %sb-alien (name)
+  "The SB-ALIEN internal NAME, looked up when called and never written as a symbol: a Windows
+SBCL has no SB-ALIEN::DLSYM, and reading the symbol would fail there (aion/libgit's %SB-ALIEN)."
+  (or (find-symbol name "SB-ALIEN")
+      (error "aion/random/openssl: this SBCL has no SB-ALIEN::~A, which the library lookup needs" name)))
+
+(defun %address-in-library (path name)
+  "The address of NAME in the shared library loaded from PATH itself, as an integer, or NIL. Asks
+that library's own handle, not the whole process (aion/libgit's %ADDRESS-IN-LIBRARY)."
+  (let* ((truename (ignore-errors (truename path)))
+         (namestring-of (%sb-alien "SHARED-OBJECT-NAMESTRING"))
+         (object (find-if (lambda (o)
+                            (let ((file (ignore-errors (truename (funcall namestring-of o)))))
+                              (if truename
+                                  (equal file truename)
+                                  (equal (funcall namestring-of o) path))))
+                          (symbol-value (%sb-alien "*SHARED-OBJECTS*"))))
+         (raw (and object (funcall (%sb-alien "SHARED-OBJECT-HANDLE") object)))
+         (handle (if (integerp raw) (sb-sys:int-sap raw) raw))
+         (address (and handle
+                       #+windows (cffi:foreign-funcall "GetProcAddress" :pointer handle
+                                                       :string name :pointer)
+                       #-windows (funcall (%sb-alien "DLSYM") handle name))))
+    (and address (not (zerop (sb-sys:sap-int address))) (sb-sys:sap-int address))))
+
 (defun load-libcrypto (&optional (library (uiop:getenv "AION_LIBCRYPTO")))
   "Load libcrypto if it is not loaded. LIBRARY, when it is a non-empty string, is the file to load;
 otherwise the names in this file's header are tried. Returns T, or NIL and a string saying why it
@@ -50,16 +91,26 @@ next call."
   (if *libcrypto*
       t
       (handler-case
-          (progn (setf *libcrypto*
-                       (if (and library (plusp (length library)))
-                           (cffi:load-foreign-library library)
-                           (cffi:load-foreign-library 'libcrypto)))
-                 t)
+          (let* ((loaded (if (and library (plusp (length library)))
+                             (cffi:load-foreign-library library)
+                             (cffi:load-foreign-library 'libcrypto)))
+                 (path (cffi:foreign-library-pathname loaded))
+                 (path (if (pathnamep path) (namestring path) path))
+                 (addresses (mapcar (lambda (name) (cons name (%address-in-library path name)))
+                                    *entry-points*)))
+            (if (cdr (assoc "RAND_bytes" addresses :test #'string=))
+                (progn (setf *addresses* addresses
+                             *libcrypto* loaded)
+                       t)
+                (values nil (format nil "~A was loaded, but RAND_bytes could not be found in it" path))))
         (cffi:load-foreign-library-error (e)
           (values nil (princ-to-string e))))))
 
 (defun %symbol (name)
-  (cffi:foreign-symbol-pointer name))
+  "NAME's address in the libcrypto LOAD-LIBCRYPTO loaded, as a pointer, or NIL when that library is
+not loaded or does not define NAME."
+  (let ((address (and *libcrypto* (cdr (assoc name *addresses* :test #'string=)))))
+    (and address (cffi:make-pointer address))))
 
 (defun %call-rand-bytes (buffer n)
   "Call RAND_bytes(BUFFER, N) and return its result: 1 on success, 0 or -1 on failure."

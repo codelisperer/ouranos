@@ -20,7 +20,7 @@
 (defmacro with-source-restored (&body body)
   "Run BODY with aion/random's source bound in this thread, so that BODY's USE-RANDOM-SOURCE does
 not outlive it."
-  `(let ((rnd::*source* :os) (rnd::*source-function* nil))
+  `(let ((rnd::*source* rnd::*os-source*))
      ,@body))
 
 (defmacro with-libcrypto (&body body)
@@ -79,6 +79,22 @@ function and a function that reads the count."
           (is (eq :os (rnd:random-source)))
           (is (= 32 (length (rnd:random-octets 32))))
           (is (= 0 (funcall count))))))))
+
+(test the-octets-random-octets-returns-are-the-ones-rand-bytes-wrote
+  ;; #1487's review. The tests above check lengths, types and call counts, which a copy that
+  ;; returned zeros would also pass. This stand-in writes known non-zero octets into the C buffer,
+  ;; and the caller must get exactly those, through RANDOM-OCTETS and RANDOM-HEX. It does not call
+  ;; the real RAND_bytes, so it runs everywhere.
+  (with-source-restored
+    (rnd:use-random-source :openssl #'ossl:openssl-random-octets)
+    (let ((aion/random/openssl::*rand-bytes*
+            (lambda (buffer n)
+              (dotimes (i n 1)
+                (setf (cffi:mem-aref buffer :uint8 i) (- 255 (mod (* 7 i) 251)))))))
+      (let ((expected (make-array 20 :element-type '(unsigned-byte 8))))
+        (dotimes (i 20) (setf (aref expected i) (- 255 (mod (* 7 i) 251))))
+        (is (equalp expected (rnd:random-octets 20)))
+        (is (string= "fff8f1eae3" (rnd:random-hex 40)))))))
 
 (test a-failing-rand-bytes-signals-and-returns-nothing
   ;; RAND_bytes reports failure with 0 or -1. Neither may produce octets, and the source must not

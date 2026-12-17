@@ -1056,7 +1056,7 @@
 
 (defsystem "aion/random/openssl/tests"
   :description "Tests for aion/random/openssl: the octet count, a failing RAND_bytes, and which function produced the octets."
-  :depends-on ("aion/random" "aion/random/openssl" "fiveam")
+  :depends-on ("aion/random" "aion/random/openssl" "cffi" "fiveam")
   :components ((:file "tests/random/openssl-tests"))
   :perform (test-op (o c) (uiop:symbol-call :aion/random/openssl/tests :run-tests)))
 
