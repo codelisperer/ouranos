@@ -2403,6 +2403,10 @@ its tag.
     `query` and `texts` to `<base>/rerank`, with `truncate: false` so that the server refuses
     an over-long document instead of scoring its beginning, and sends at most 32 documents per
     request, the server's default limit.
+  - `tei-reranker` and `voyage-reranker` now check each request's reply against the documents
+    in that request before combining requests, and signal `deliberation-failure` for an index
+    outside it. Before, `voyage-reranker` checked only the combined ranking, which a reply with
+    wrong indexes in two requests could pass.
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,

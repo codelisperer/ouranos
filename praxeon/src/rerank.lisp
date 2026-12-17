@@ -170,12 +170,25 @@ that alone exceeds the limit is sent in a batch of its own, so that the service 
         (unless (vectorp data)
           (error 'praxeon/conditions:deliberation-failure
                  :detail "rerank reply carried no `data' array"))
-        (loop for row across data
-              for index = (gethash "index" row)
-              do (push (cons (if (integerp index) (+ (car batch) index) index)
-                             (gethash "relevance_score" row))
-                       ranking))))
+        (setf ranking (nconc (%batch-ranking batch data "relevance_score") ranking))))
     (%ranking-by-score ranking)))
+
+(defun %batch-ranking (batch rows score-key)
+  "The (INDEX . SCORE) entries of one batch's reply ROWS, a vector of objects carrying `index' and
+SCORE-KEY, with each index moved from its position in the request to its position in the whole
+list. BATCH is (OFFSET . DOCUMENTS), as %RERANK-BATCHES makes it.
+
+EACH BATCH IS CHECKED AGAINST ITS OWN LENGTH BEFORE THE OFFSET IS ADDED. The :AROUND method's
+check sees only the combined ranking, and shifted indexes can pass it while being wrong: with four
+documents in requests of two, replies naming 0 and 2, then -1 and 1, shift to 0, 2, 1 and 3,
+which covers the whole list once while one request named a document it was not sent and the
+other a negative index."
+  (let ((entries (loop for row across rows
+                       collect (if (hash-table-p row)
+                                   (cons (gethash "index" row) (gethash score-key row))
+                                   (cons nil nil)))))
+    (%check-ranking entries (length (cdr batch)))
+    (mapcar (lambda (e) (cons (+ (car batch) (car e)) (cdr e))) entries)))
 
 (defun %ranking-by-score (ranking)
   "RANKING, a list of (INDEX . SCORE) gathered from one or more requests, best score first, ties
@@ -257,11 +270,7 @@ any sign. With false, TEI refuses the request instead, as the Voyage reranker do
         (unless (vectorp rows)
           (error 'praxeon/conditions:deliberation-failure
                  :detail "TEI rerank reply was not an array of {index, score}"))
-        (loop for row across rows
-              for index = (and (hash-table-p row) (gethash "index" row))
-              do (push (cons (if (integerp index) (+ (car batch) index) index)
-                             (and (hash-table-p row) (gethash "score" row)))
-                       ranking))))
+        (setf ranking (nconc (%batch-ranking batch rows "score") ranking))))
     (%ranking-by-score ranking)))
 
 ;;; --- selection -------------------------------------------------------------

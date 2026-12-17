@@ -3829,6 +3829,47 @@ answers in another format, is a DELIBERATION-FAILURE, not an empty ranking."
       (signals cnd:deliberation-failure (llm:rerank r "q" '("a")))
       (aion/test-threads:join server :timeout 10))))
 
+(defclass canned-tei-reranker (llm:tei-reranker)
+  ((replies :initarg :replies :accessor canned-replies))
+  (:documentation "A TEI-RERANKER whose transport answers each request with the next of REPLIES,
+JSON text parsed as the real one would be, without a network."))
+
+(defmethod llm:rerank-post ((r canned-tei-reranker) body)
+  (declare (ignore body))
+  (jzon:parse (pop (canned-replies r))))
+
+(defclass canned-voyage-reranker (llm:voyage-reranker)
+  ((replies :initarg :replies :accessor canned-replies))
+  (:documentation "A VOYAGE-RERANKER answered the same way as CANNED-TEI-RERANKER."))
+
+(defmethod llm:rerank-post ((r canned-voyage-reranker) body)
+  (declare (ignore body))
+  (jzon:parse (pop (canned-replies r))))
+
+(test a-batch-whose-indexes-are-wrong-for-its-own-request-is-refused
+  "#1456, from review. Four documents in requests of two, answered with indexes 0 and 2, then
+-1 and 1. Shifted by each request's offset they become 0, 2, 1 and 3, which names each document
+once, so a check on the combined ranking passes them; only a check on each request's own reply
+refuses them. TEI and Voyage share that check. Control: valid indexes in the same requests are
+ranked."
+  (flet ((tei (&rest replies)
+           (make-instance 'canned-tei-reranker :replies replies :max-documents 2)))
+    (signals cnd:deliberation-failure
+      (llm:rerank (tei "[{\"index\":0,\"score\":0.9},{\"index\":2,\"score\":0.8}]"
+                       "[{\"index\":-1,\"score\":0.7},{\"index\":1,\"score\":0.6}]")
+                  "q" '("a" "b" "c" "d")))
+    (let ((llm::*voyage-rerank-max-documents* 2))
+      (signals cnd:deliberation-failure
+        (llm:rerank (make-instance
+                     'canned-voyage-reranker :api-key "k" :model "rerank-2.5"
+                     :replies (list "{\"data\":[{\"index\":0,\"relevance_score\":0.9},{\"index\":2,\"relevance_score\":0.8}]}"
+                                    "{\"data\":[{\"index\":-1,\"relevance_score\":0.7},{\"index\":1,\"relevance_score\":0.6}]}"))
+                    "q" '("a" "b" "c" "d"))))
+    (is (equal '(0 1 3 2)
+               (mapcar #'car (llm:rerank (tei "[{\"index\":0,\"score\":0.9},{\"index\":1,\"score\":0.8}]"
+                                              "[{\"index\":1,\"score\":0.7},{\"index\":0,\"score\":0.6}]")
+                                         "q" '("a" "b" "c" "d")))))))
+
 (test a-tei-reranker-comes-from-the-environment-without-a-key-or-model
   "#1456. PRAXEON_RERANK_IMPL=tei makes a TEI-RERANKER at TEI's default address,
 http://127.0.0.1:3000, with no key and no model required, also in offline mode. A base URL set for
