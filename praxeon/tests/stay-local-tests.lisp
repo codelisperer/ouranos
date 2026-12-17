@@ -284,9 +284,11 @@ other URL, including one that does not parse, gets the provider's setting and no
 
 (test a-provider-at-a-loopback-endpoint-follows-no-redirect
   "A local server answers each call with a 307: to a host off the machine, to a second local
-server, and to another path on itself. For every call, with :STAY-LOCAL off and on, the 307 is
-the answer, signalled as PROVIDER-REQUEST-FAILED; the server receives the one request; and the
-second local server receives nothing.
+server, and to another path on itself. For every call, with :STAY-LOCAL off and on, the redirect
+is not followed: the server receives the one request, and the second local server receives
+nothing. The 307 is signalled as PROVIDER-REQUEST-FAILED, except that a provider made with
+:STAY-LOCAL T signals AION/HTTP-CLIENT:STAY-LOCAL-REFUSED, naming the target, for the redirect off
+the machine, as it did before #1341 (Copilot's review of #1491).
 
 Control: the same server's same-origin 307, sent by aion/http-client with its default of
 following redirects, is followed and answered, so a followed redirect would have been seen. On the
@@ -306,10 +308,19 @@ code before #1341, the same-origin case returned a vector for the embedding."
                                                                  :stay-local stay-local)
                          do (let* ((before (length (aion/test-http:server-requests s)))
                                    (outcome (%outcome call))
-                                   (received (- (length (aion/test-http:server-requests s)) before)))
-                              (is (typep (second outcome) 'cnd:provider-request-failed)
-                                  "~A, 307 to ~A, stay-local ~A: the 307 is the answer: ~S"
-                                  name where stay-local outcome)
+                                   (received (- (length (aion/test-http:server-requests s)) before))
+                                   (refused (and stay-local
+                                                 (string= where "a host off the machine"))))
+                              (if refused
+                                  (is (and (%refused-p outcome)
+                                           (eql 0 (search "https://elsewhere.example.invalid/v1/"
+                                                          (aion/http-client:stay-local-refused-url
+                                                           (second outcome)))))
+                                      "~A, 307 to ~A, stay-local T: refused, naming the target: ~S"
+                                      name where outcome)
+                                  (is (typep (second outcome) 'cnd:provider-request-failed)
+                                      "~A, 307 to ~A, stay-local ~A: the 307 is the answer: ~S"
+                                      name where stay-local outcome))
                               (is (= 1 received)
                                   "~A, 307 to ~A, stay-local ~A: the server received ~D requests"
                                   name where stay-local received))))))
@@ -327,6 +338,54 @@ code before #1341, the same-origin case returned a vector for the embedding."
           "control: a request made without LOCAL-REQUEST-ARGUMENTS follows the same-origin 307")
       (is (= 2 (length (aion/test-http:server-requests s)))
           "control: the server saw the request and the followed one"))))
+
+(test llm-off-machine-redirect-reads-the-location-against-the-request
+  "Which redirect targets count as off the machine: a relative Location stays on the request's
+host; a protocol-relative one takes its scheme; an absolute one is off the machine unless it is
+loopback, and so is one that does not parse. A status that is not 3xx is never a redirect."
+  (let ((url "http://127.0.0.1:8080/v1/chat/completions"))
+    (dolist (location '("/v2/x" "x" "http://localhost:9/x" "https://[::1]/x" "//127.0.0.1:9/x"))
+      (is (null (llm::%off-machine-redirect url 307 location)) "~S stays on the machine" location))
+    (dolist (location '("https://elsewhere.example.invalid/x" "//elsewhere.example.invalid/x"
+                        "http://192.168.1.5/x" "http://evil.example\\@127.0.0.1/x"))
+      (is (stringp (llm::%off-machine-redirect url 307 location)) "~S is off the machine" location))
+    (is (equal "http://elsewhere.example.invalid/x"
+               (llm::%off-machine-redirect url 302 "//elsewhere.example.invalid/x"))
+        "a protocol-relative Location takes the request's scheme")
+    (is (null (llm::%off-machine-redirect url 200 "https://elsewhere.example.invalid/x"))
+        "a 200 with a Location is not a redirect")
+    (is (null (llm::%off-machine-redirect url 307 nil)) "a 3xx without a Location names nothing")))
+
+(test a-fallback-chain-does-not-pass-on-a-stay-local-provider-redirected-off-the-machine
+  "An app falls back to its next provider on PROVIDER-REQUEST-FAILED. The first provider is set to
+stay local and its local server redirects off the machine; the next provider records what it
+receives. The refusal reaches the app and the next provider receives nothing. Control: the same
+chain whose first provider is not set to stay local falls through, because that redirect is then
+an ordinary failure (Copilot's review of #1491)."
+  (let ((messages (list (llm:msg "user" "private"))))
+    (aion/test-http:with-server (next (%stay-local-server))
+      (aion/test-http:with-server (s (%redirecting-server
+                                      (lambda (path)
+                                        (format nil "https://elsewhere.example.invalid~A" path))))
+        (let* ((remote (make-instance 'llm:openai-compatible
+                                      :model "m" :base-url (aion/test-http:server-url next "/v1")))
+               (outcome (%outcome
+                         (lambda ()
+                           (%complete-with-fallback
+                            (list (%stay-local-chat (aion/test-http:server-url s "/v1") :stay-local t)
+                                  remote)
+                            messages)))))
+          (is-true (%refused-p outcome) "the refusal reaches the app: ~S" outcome)
+          (is (= 0 (length (aion/test-http:server-requests next)))
+              "the next provider received ~D requests"
+              (length (aion/test-http:server-requests next)))
+          (is (equal "local answer"
+                     (llm:completion-text
+                      (%complete-with-fallback
+                       (list (%stay-local-chat (aion/test-http:server-url s "/v1")) remote)
+                       messages)))
+              "control: without :STAY-LOCAL the redirect is an ordinary failure and the chain falls through")
+          (is (= 1 (length (aion/test-http:server-requests next)))))))))
 
 (defun %unused-local-port ()
   "A port on 127.0.0.1 that nothing listens on: one a test server was given and then gave up."

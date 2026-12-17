@@ -669,6 +669,45 @@ is written once."
       (list :stay-local t :follow-redirects 0)
       (list :stay-local stay-local)))
 
+(defun %off-machine-redirect (url status location)
+  "The target of a redirect, when STATUS is a 3xx whose LOCATION is not provably on this machine;
+NIL otherwise. URL is the request's. A relative LOCATION stays on URL's host. A
+protocol-relative one (//host/path) takes URL's scheme. An absolute one is on this machine only
+when ENDPOINT-LOOPBACK-P accepts it, so one that does not parse counts as off the machine."
+  (when (and (integerp status) (<= 300 status 399) (stringp location) (plusp (length location)))
+    (let ((target (cond ((and (> (length location) 1) (string= "//" location :end2 2))
+                         (let ((colon (position #\: url)))
+                           (concatenate 'string (if colon (subseq url 0 colon) "http") ":"
+                                        location)))
+                        ((search "://" location) location)
+                        (t nil))))
+      (and target
+           (not (endpoint-loopback-p (ignore-errors (parse-endpoint target))))
+           target))))
+
+(defun stay-local-redirect-interceptor (url stay-local)
+  "An AION/HTTP-CLIENT interceptor for a provider's request to URL, whose PROVIDER-STAY-LOCAL is
+STAY-LOCAL (#1341). Put it after HTTP:ENSURE-2XX in the list given to HTTP:SEND-REQUEST, so that it
+sees the response first.
+
+When STAY-LOCAL is true and the response is a redirect whose target is not on this machine, it
+signals AION/HTTP-CLIENT:STAY-LOCAL-REFUSED naming that target, as the client does when it is
+asked to follow such a redirect. A request made with LOCAL-REQUEST-ARGUMENTS to a loopback URL
+follows no redirect, so without this the redirect would reach the caller as an ordinary failed
+request, PROVIDER-REQUEST-FAILED, and code that falls back to another provider on a failure
+would send the request to the next one, which may not be on this machine. The response is
+returned unchanged otherwise. The redirect is never followed in either case."
+  (http:make-interceptor
+   "stay-local-redirect"
+   :leave (lambda (resp)
+            (let ((target (and stay-local
+                               (%off-machine-redirect url (http:response-status resp)
+                                                      (http:header-value
+                                                       (http:response-headers resp) "location")))))
+              (when target
+                (error 'http:stay-local-refused :url target :from url)))
+            resp)))
+
 (defun %post-json (url headers payload &key stay-local)
   "One JSON POST through the shared interceptor client, returning the response body.
 
@@ -681,7 +720,7 @@ provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUMENTS
                                :connect-timeout *connect-timeout*
                                :read-timeout *read-timeout*
                                (local-request-arguments url stay-local))
-    (list (http:ensure-2xx url)))))
+    (list (http:ensure-2xx url) (stay-local-redirect-interceptor url stay-local)))))
 
 ;;; --------------------------------------------------------------------------
 ;;; Streaming and cancelling a completion (#984)
@@ -867,6 +906,13 @@ the provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUM
         ;; A STAY-LOCAL refusal is signalled as itself, not as a provider failure (#1293).
         (http:stay-local-refused (e) (error e))
         (error (e) (error (%request-failure label e))))
+    ;; A redirect off the machine from a provider set to stay local is refused, as
+    ;; STAY-LOCAL-REDIRECT-INTERCEPTOR does for a whole completion (#1341).
+    (let ((target (and stay-local
+                       (%off-machine-redirect url status (http:header-value headers "location")))))
+      (when target
+        (close body)
+        (error 'http:stay-local-refused :url target :from url)))
     (unwind-protect
          (handler-case
              (if (<= 200 status 299)
@@ -1596,7 +1642,8 @@ in its examples (gpt-oss:120b-cloud). A convention, not a documented rule."
                                 :content (and body (jzon:stringify body))
                                 :connect-timeout *connect-timeout* :read-timeout *read-timeout*
                                 (local-request-arguments url (provider-stay-local p)))
-     (list (http:ensure-2xx url))))))
+     (list (http:ensure-2xx url)
+           (stay-local-redirect-interceptor url (provider-stay-local p)))))))
 
 (defun %remote-host (entry)
   "ENTRY's remote_host, a string, or NIL when it has none."

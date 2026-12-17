@@ -23,6 +23,10 @@ its tag.
     whose local server redirects, for example from `/v1` to `/v1/`, sets the provider's base URL
     to the address the server redirects to.
   - An app that reached a local server through a proxy on purpose can no longer do so.
+  - A provider made with `:stay-local t` whose local server redirects to a host that is not
+    loopback still signals `aion/http-client:stay-local-refused`, naming the target, and not
+    `provider-request-failed`, so a fallback to another provider does not happen. The check is
+    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`.
   - The new exported function `praxeon/llm:local-request-arguments` returns the
     `aion/http-client:make-request` arguments a provider's request is made with: `:stay-local t`
     and `:follow-redirects 0` for a loopback URL, decided by the rule of

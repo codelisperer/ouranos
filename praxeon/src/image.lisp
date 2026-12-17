@@ -751,6 +751,8 @@ agent to try again later."
                                       (llm:local-request-arguments url stay-local))
            ;; Leave stages run last to first, so the header is read before ENSURE-2XX signals.
            (list (http:ensure-2xx label)
+                 ;; Before ENSURE-2XX: a redirect off the machine is refused (#1341).
+                 (llm:stay-local-redirect-interceptor url stay-local)
                  (http:make-interceptor
                   "retry-after"
                   :leave (lambda (resp)
