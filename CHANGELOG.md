@@ -2491,7 +2491,10 @@ its tag.
   `tokenizer-mismatch` when the pieces it returns do not spell the text. The chunker's id,
   `structure/1:<tokenizer id>:<budget>:<overlap>`, changes with any setting, so a corpus is
   re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
-  signal `bad-token-starts`.
+  signal `bad-token-starts`. Each chunk's text is tokenized again on its own, because a
+  tokenizer can count part of a text differently from the whole, and a chunk over the budget
+  that way is cut again into `:window` chunks; a single character that needs more tokens than
+  the budget signals an error.
 
 - **`praxeon/retrieval` has a document parser protocol, `parse-document`, and the new opt-in
   system `praxeon/tika` implements it with Apache Tika server** (#1457). `parse-document` takes
