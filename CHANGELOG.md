@@ -2582,6 +2582,12 @@ its tag.
   - The document has no timestamp, so the same graph gives the same bytes.
   - The system `cons/sbom` needs `com.inuoe.jzon` and `ironclad`. Core `cons` does not load it.
 
+- **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).
+  Nothing in `aion/uv/net` reads or sets it. `hyperion/server-uv` keeps each connection's
+  transport there: every octet the server sends or receives now goes through that transport,
+  which for a server without TLS passes the bytes to `aion/uv/net` unchanged. This is the first
+  step towards `:tls` on `hyperion/server-uv:start`; a server's behaviour does not change.
+
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
   only `dump-executable` took `:compression`, and an executable with its core inside cannot be
