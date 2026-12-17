@@ -14,6 +14,33 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
+  whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
+  embedding and image providers, the llama-server tokenizer
+  (`praxeon/retrieval:make-llama-server-tokenizer`), which sends a section's text, and the Tika
+  parser (`praxeon/tika:make-tika-parser`), which sends the whole document. Before, such a provider followed a redirect to another path or
+  another loopback port, re-sending the request body, and sent an `https` request to `localhost`
+  through `HTTPS_PROXY`, unless it was made with `:stay-local t`.
+  - A `3xx` from a local server now signals `praxeon/conditions:provider-request-failed`. An app
+    whose local server redirects, for example from `/v1` to `/v1/`, sets the provider's base URL
+    to the address the server redirects to.
+  - An app that reached a local server through a proxy on purpose can no longer do so.
+  - A provider made with `:stay-local t` whose local server redirects to a host that is not
+    loopback still signals `aion/http-client:stay-local-refused`, naming the target, and not
+    `provider-request-failed`, so a fallback to another provider does not happen. The check is
+    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`. A relative
+    `Location` is on the server's own host even when its query holds a URL, as in
+    `/v1/x?next=https://example.com/`, so that redirect is an ordinary `provider-request-failed`.
+  - The new exported function `praxeon/llm:local-request-arguments` returns the
+    `aion/http-client:make-request` arguments a provider's request is made with: `:stay-local t`
+    and `:follow-redirects 0` for a loopback URL, decided by the rule of
+    `praxeon/llm:endpoint-loopback-p` with no DNS lookup, and the provider's own `:stay-local`
+    otherwise.
+  - An app that worked around #1341 by turning off redirects or by using `http` for a local
+    provider no longer needs to.
+  - A streamed completion was not affected: its connection was already opened directly, with
+    no proxy and no redirects.
+
 - **On `hyperion/server-uv`, a request gets 503 at once when open SSE streams hold every worker,
   instead of waiting with no answer until a stream ends** (#1447). A `text/event-stream`
   response's body runs on a worker and does not return while the stream is open, so a server
@@ -2461,6 +2488,51 @@ its tag.
   - The mbedTLS library must be rebuilt (`sbcl --script scripts/build-mbedtls.lisp --force`),
     because the C in `aion/src/tls/c/ouranos_tls.c` gained functions and `aion/tls:+shim-version+`
     is now 4. The loader refuses a library built from the old file.
+
+- **`praxeon/retrieval` has `structure-chunker`, which cuts a section at its Markdown headings
+  and then into chunks that fit a token budget, counted in the embedding model's own tokens**
+  (#1457). A section within `:budget` tokens (default 512) stays one `:whole-section` chunk.
+  A longer one is split at its `#` to `######` heading lines, outside fenced code, and each
+  heading's text is packed into runs of whole paragraphs (`:whole-paragraph`); a paragraph over
+  the budget is cut into windows of `:budget` tokens overlapping by `:overlap` (default 64),
+  claiming `:window`. A chunk's sub-locator is its heading path, for example
+  `"Scope > Exclusions, part 2"`. Tokens come from a `model-tokenizer` through `token-starts`;
+  `make-llama-server-tokenizer` asks llama-server's `POST /tokenize` for them, and signals
+  `tokenizer-mismatch` when the pieces it returns do not spell the text. The chunker's id,
+  `structure/1:<tokenizer id>:<budget>:<overlap>`, changes with any setting, so a corpus is
+  re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
+  signal `bad-token-starts`. Each chunk's text is tokenized again on its own, because a
+  tokenizer can count part of a text differently from the whole, and a chunk over the budget
+  that way is cut again into `:window` chunks; a single character that needs more tokens than
+  the budget signals an error.
+
+- **`praxeon/retrieval` has a document parser protocol, `parse-document`, and the new opt-in
+  system `praxeon/tika` implements it with Apache Tika server** (#1457). `parse-document` takes
+  a file's bytes, or a pathname, with optional `:content-type` and `:name`, and returns a
+  `parsed-document` whose `parsed-document-text` has each heading as a Markdown heading line,
+  which `structure-chunker` splits at, and whose `parsed-document-metadata` is a hash table of
+  the parser's fields. `make-tika-parser` sends one `PUT /rmeta/html` per document and reads
+  the text and the metadata from that one reply; embedded documents, such as an email's
+  attachments, are left out. Code in `<pre>` becomes a fenced block, so a `#` line in it is not
+  a heading, and a line of ordinary text that would read as a heading or a fence gets a
+  backslash in front. Each table row is one paragraph, with its cells separated by `" | "`. The text is read from `X-TIKA:content` or, from Tika 4, `tk:content`; a
+  reply with neither signals `deliberation-failure`. A refusal from Tika signals
+  `provider-request-failed`, and so does a 200 reply that records a container exception
+  (`X-TIKA:EXCEPTION:container_exception` or `tk:exception:container-exception`), as Tika's
+  reply for an encrypted document does.
+
+- **`evaluate-retrieval` reports `:section-recall`, `:mrr` and `:ndcg` beside `:hits` and
+  `:recall`, `load-eval-questions` reads a labelled set from a JSON Lines file, and each passage
+  records the step that ranked it in `passage-stage`** (#1460). The new figures are the means
+  over the questions of recall@k, reciprocal rank and nDCG@k, from the new Coalton module
+  `praxeon/retrieval/metrics` (`recall-at`, `reciprocal-rank`, `ndcg-at`, `mean`); a section
+  counts once however many of its chunks came back. `make-eval-question` takes `:relevant`, a
+  list of `(document-id . section-id)`, for a question that more than one section answers, and
+  `eval-question-answers` returns a question's sections either way. A bad line in the file
+  signals `invalid-eval-question` with its line number. `passage-stage` is `:vector`,
+  `:keyword`, `:fused` or `:reranked`, and NIL from `retrieve-exact` and `retrieve-whole`. The
+  existing keys of `evaluate-retrieval`'s plists are unchanged. The user guide describes how to
+  measure answer quality with RAGAS offline, with its telemetry off.
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,

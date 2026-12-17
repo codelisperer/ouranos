@@ -232,7 +232,13 @@ AION/HTTP-CLIENT:LOOPBACK-HOST-P, and a redirect to a host that is not loopback 
 instead of followed. A refusal is signalled as AION/HTTP-CLIENT:STAY-LOCAL-REFUSED, NOT WRAPPED
 IN PROVIDER-REQUEST-FAILED: it means the configuration was broken, not that the provider failed,
 so code that retries or falls back to another provider on a provider failure does not do either
-on it. Falling back to a remote provider would send the request where the setting forbids.")
+on it. Falling back to a remote provider would send the request where the setting forbids.
+
+A PROVIDER WHOSE ENDPOINT IS LOOPBACK STAYS LOCAL WHATEVER THIS SAYS (#1341). Its requests are
+made with LOCAL-REQUEST-ARGUMENTS, which gives :STAY-LOCAL T and :FOLLOW-REDIRECTS 0 to a request
+to a loopback host, so it uses no proxy and follows no redirect, even one to another loopback
+port. This setting still matters for an endpoint that is not loopback: with it, a request there
+is refused.")
   (:method ((provider t)) nil))
 
 (defstruct (endpoint (:constructor %make-endpoint (scheme host port)))
@@ -641,19 +647,93 @@ praxeon module that calls a service itself rather than through COMPLETE (#758). 
 with LABEL and carries the status, error type and code and the body's length, never the body."
   (%request-failure label e))
 
+(defun local-request-arguments (url stay-local)
+  "The keyword arguments for AION/HTTP-CLIENT:MAKE-REQUEST that a provider's request to URL is
+made with, given the provider's PROVIDER-STAY-LOCAL (#1341).
+
+When URL's host is this machine by the rule ENDPOINT-LOOPBACK-P uses (LOOPBACK-HOST-P, decided
+from the text with no lookup), the request is made with :STAY-LOCAL T and :FOLLOW-REDIRECTS 0,
+whatever STAY-LOCAL says:
+- it uses no proxy, for https as well as http, so HTTPS_PROXY cannot carry it off the machine,
+  and the proxy never learns that it was made;
+- it follows no redirect. A 3xx is the response, and the provider signals it as a failed request,
+  so a server on a local port cannot send the request body to another host or another port.
+
+Otherwise the request is made with :STAY-LOCAL STAY-LOCAL, as before #1341.
+
+Before #1341 a provider at a loopback endpoint followed redirects and used a configured proxy
+unless it was made with :STAY-LOCAL T, which still followed a redirect to another loopback port.
+Every praxeon provider that sends over HTTP builds its request with these arguments, so the rule
+is written once."
+  (if (endpoint-loopback-p (ignore-errors (parse-endpoint url)))
+      (list :stay-local t :follow-redirects 0)
+      (list :stay-local stay-local)))
+
+(defun %location-has-scheme-p (location)
+  "Whether LOCATION starts with a URI scheme and is therefore absolute: a letter, then letters,
+digits, +, - or ., then a colon (RFC 3986, section 3.1). None of those characters is /, ? or #, so
+only a colon before the first of them can end a scheme. A relative Location whose query or
+fragment holds a URL, such as /v2/x?next=https://example.com/, has no scheme."
+  (let ((colon (position #\: location)))
+    (flet ((ascii-letter-p (c) (char<= #\a (char-downcase c) #\z)))
+      (and colon (plusp colon)
+           (ascii-letter-p (char location 0))
+           (every (lambda (c) (or (ascii-letter-p c) (digit-char-p c) (find c "+-.")))
+                  (subseq location 0 colon))))))
+
+(defun %off-machine-redirect (url status location)
+  "The target of a redirect, when STATUS is a 3xx whose LOCATION is not provably on this machine;
+NIL otherwise. URL is the request's. A relative LOCATION stays on URL's host. A
+protocol-relative one (//host/path) takes URL's scheme. An absolute one, which starts with a
+scheme (%LOCATION-HAS-SCHEME-P), is on this machine only when ENDPOINT-LOOPBACK-P accepts it, so one
+that does not parse counts as off the machine."
+  (when (and (integerp status) (<= 300 status 399) (stringp location) (plusp (length location)))
+    (let ((target (cond ((and (> (length location) 1) (string= "//" location :end2 2))
+                         (let ((colon (position #\: url)))
+                           (concatenate 'string (if colon (subseq url 0 colon) "http") ":"
+                                        location)))
+                        ((%location-has-scheme-p location) location)
+                        (t nil))))
+      (and target
+           (not (endpoint-loopback-p (ignore-errors (parse-endpoint target))))
+           target))))
+
+(defun stay-local-redirect-interceptor (url stay-local)
+  "An AION/HTTP-CLIENT interceptor for a provider's request to URL, whose PROVIDER-STAY-LOCAL is
+STAY-LOCAL (#1341). Put it after HTTP:ENSURE-2XX in the list given to HTTP:SEND-REQUEST, so that it
+sees the response first.
+
+When STAY-LOCAL is true and the response is a redirect whose target is not on this machine, it
+signals AION/HTTP-CLIENT:STAY-LOCAL-REFUSED naming that target, as the client does when it is
+asked to follow such a redirect. A request made with LOCAL-REQUEST-ARGUMENTS to a loopback URL
+follows no redirect, so without this the redirect would reach the caller as an ordinary failed
+request, PROVIDER-REQUEST-FAILED, and code that falls back to another provider on a failure
+would send the request to the next one, which may not be on this machine. The response is
+returned unchanged otherwise. The redirect is never followed in either case."
+  (http:make-interceptor
+   "stay-local-redirect"
+   :leave (lambda (resp)
+            (let ((target (and stay-local
+                               (%off-machine-redirect url (http:response-status resp)
+                                                      (http:header-value
+                                                       (http:response-headers resp) "location")))))
+              (when target
+                (error 'http:stay-local-refused :url target :from url)))
+            resp)))
+
 (defun %post-json (url headers payload &key stay-local)
   "One JSON POST through the shared interceptor client, returning the response body.
 
 A non-2xx signals HTTP-ERROR carrying the provider's body, which is what the callers below
 turn into a DELIBERATION-FAILURE. Timeouts are the module's own, as before. STAY-LOCAL is the
-provider's PROVIDER-STAY-LOCAL, passed to the request (#1293)."
+provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUMENTS (#1293, #1341)."
   (http:response-body
    (http:send-request
-    (http:make-request :method :post :url url :headers headers :content payload
-                       :connect-timeout *connect-timeout*
-                       :read-timeout *read-timeout*
-                       :stay-local stay-local)
-    (list (http:ensure-2xx url)))))
+    (apply #'http:make-request :method :post :url url :headers headers :content payload
+                               :connect-timeout *connect-timeout*
+                               :read-timeout *read-timeout*
+                               (local-request-arguments url stay-local))
+    (list (http:ensure-2xx url) (stay-local-redirect-interceptor url stay-local)))))
 
 ;;; --------------------------------------------------------------------------
 ;;; Streaming and cancelling a completion (#984)
@@ -825,19 +905,27 @@ PROVIDER-REQUEST-FAILED with their length, never their text."
 each event until the stream ends. A cancel through *CANCEL* signals COMPLETION-CANCELLED from
 TALLY. A failed request, or a status other than 2xx, signals PROVIDER-REQUEST-FAILED as COMPLETE
 does, with a report starting with LABEL. The connection is closed on every exit. STAY-LOCAL is
-the provider's PROVIDER-STAY-LOCAL, passed to the request (#1293)."
+the provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUMENTS (#1293,
+#1341)."
   (multiple-value-bind (body status headers)
       (handler-case
           (http:open-response-stream
-           (http:make-request :method :post :url url :headers headers :content payload
-                              :connect-timeout *connect-timeout*
-                              :read-timeout *read-timeout*
-                              :stay-local stay-local)
+           (apply #'http:make-request :method :post :url url :headers headers :content payload
+                                      :connect-timeout *connect-timeout*
+                                      :read-timeout *read-timeout*
+                                      (local-request-arguments url stay-local))
            :cancel *cancel*)
         (http:request-cancelled () (%cancelled tally))
         ;; A STAY-LOCAL refusal is signalled as itself, not as a provider failure (#1293).
         (http:stay-local-refused (e) (error e))
         (error (e) (error (%request-failure label e))))
+    ;; A redirect off the machine from a provider set to stay local is refused, as
+    ;; STAY-LOCAL-REDIRECT-INTERCEPTOR does for a whole completion (#1341).
+    (let ((target (and stay-local
+                       (%off-machine-redirect url status (http:header-value headers "location")))))
+      (when target
+        (close body)
+        (error 'http:stay-local-refused :url target :from url)))
     (unwind-protect
          (handler-case
              (if (<= 200 status 299)
@@ -1575,11 +1663,12 @@ in its examples (gpt-oss:120b-cloud). A convention, not a documented rule."
   (jzon:parse
    (http:response-body
     (http:send-request
-     (http:make-request :method method :url url :headers (%oai-headers p)
-                        :content (and body (jzon:stringify body))
-                        :connect-timeout *connect-timeout* :read-timeout *read-timeout*
-                        :stay-local (provider-stay-local p))
-     (list (http:ensure-2xx url))))))
+     (apply #'http:make-request :method method :url url :headers (%oai-headers p)
+                                :content (and body (jzon:stringify body))
+                                :connect-timeout *connect-timeout* :read-timeout *read-timeout*
+                                (local-request-arguments url (provider-stay-local p)))
+     (list (http:ensure-2xx url)
+           (stay-local-redirect-interceptor url (provider-stay-local p)))))))
 
 (defun %remote-host (entry)
   "ENTRY's remote_host, a string, or NIL when it has none."
