@@ -83,8 +83,24 @@
 ;;;; version of each client, and aion/uv does not expose the type. The app knows which of its
 ;;;; folders are on a share, so it chooses.
 ;;;;
-;;;; NOT YET (#996, step 4). A placeholder file a sync client has not downloaded is not told
-;;;; apart: FOLDER-EVENT-PLACEHOLDER is :UNKNOWN for now.
+;;;; PLACEHOLDERS (#996, step 4). A sync client can keep a file in the folder whose data is still
+;;;; in the cloud, and download it when the file is opened or read; reading every such file can
+;;;; pull a whole archive over a metered connection. The watcher never opens a file: it lists
+;;;; folders and stats files. When a file settles it also reads the file's metadata to fill in
+;;;; FOLDER-EVENT-PLACEHOLDER, so the caller can leave a placeholder unread:
+;;;;   Windows  T when its attributes include :OFFLINE, :RECALL-ON-OPEN or :RECALL-ON-DATA-ACCESS,
+;;;;            read from its folder's listing (AION/FS:DIRECTORY-ENTRY-ATTRIBUTES, which opens
+;;;;            nothing), since Windows reports RECALL_ON_OPEN only there. A symbolic link or
+;;;;            other reparse point that is not a cloud file gives :UNKNOWN: its attributes are
+;;;;            its own, and the stat that settled it followed it to a target this does not check
+;;;;            (Copilot's review of #1515).
+;;;;   macOS    T when its stat flags include SF_DATALESS, which File Provider clients set on a
+;;;;            file whose data is not on disk. The stat follows a link, so a link to such a file
+;;;;            gives T.
+;;;;   Linux    :UNKNOWN. On-demand sync clients there are FUSE mounts, each with its own
+;;;;            convention, and the kernel reports nothing common to them.
+;;;; It is NIL when the check ran and found an ordinary file, and :UNKNOWN when the check failed.
+;;;; A :REMOVED event has :UNKNOWN, since there is no file left to ask.
 
 (cl:defpackage #:aion/folder-watch
   (:use #:cl)
@@ -176,7 +192,9 @@ returns true for NAME."
   "One change WATCH-FOLDER reports. KIND is :SETTLED or :REMOVED. PATH is the file's native
 path, and NAME the path relative to the watched folder with / between components. SIZE and
 MODIFIED (a universal time) come from the stat that settled the file, and are NIL for :REMOVED.
-PLACEHOLDER is :UNKNOWN until #996's step 4."
+PLACEHOLDER, for :SETTLED, is T when the file is a sync client's placeholder whose data has not
+been downloaded, NIL when it is an ordinary file, and :UNKNOWN when this OS gives no way to tell
+or the check failed; the header says how each OS is checked. It is :UNKNOWN for :REMOVED."
   kind path name size modified (placeholder :unknown))
 
 (defun %case-blind-p () (or (uiop:os-windows-p) (uiop:os-macosx-p)))
@@ -210,6 +228,32 @@ header)."
 (defvar *%file-info* #'uv:file-info
   "The function %STATE stats a path with. For a test only, which sets it globally, since %STATE
 runs on the loop thread, to make a stat fail as a file held open by another program does.")
+
+(defvar *%file-attributes* #'aion/fs:directory-entry-attributes
+  "The function %PLACEHOLDER asks for a path's Windows attributes and reparse tag with. For a test
+only, which sets it globally, to give a file the attributes a sync client sets on a placeholder.")
+
+(defconstant +sf-dataless+ #x40000000
+  "The macOS stat flag for a file whose data is not on disk (sys/stat.h, SF_DATALESS).")
+
+(defparameter +placeholder-attributes+ '(:offline :recall-on-open :recall-on-data-access)
+  "The Windows attributes that mark a file whose data a sync client has not downloaded.")
+
+(defun %placeholder (fw name)
+  "T when NAME is a placeholder whose data a sync client has not downloaded, NIL when it is not,
+and :UNKNOWN when this OS gives no way to tell or the check fails. Opens nothing."
+  (handler-case
+      (cond ((uiop:os-windows-p)
+             (multiple-value-bind (attributes tag) (funcall *%file-attributes* (%native fw name))
+               (cond ((and (member :reparse-point attributes)
+                           (not (eq :cloud (aion/fs:reparse-tag-kind tag))))
+                      :unknown)
+                     ((intersection +placeholder-attributes+ attributes) t)
+                     (t nil))))
+            ((uiop:os-macosx-p)
+             (logtest +sf-dataless+ (uv:file-info-flags (funcall *%file-info* (%native fw name)))))
+            (t :unknown))
+    (error () :unknown)))
 
 (defun %separator () (if (uiop:os-windows-p) #\\ #\/))
 
@@ -361,7 +405,10 @@ as a callback error and costs only this event."
         (funcall (folder-watcher-function fw)
                  (make-folder-event :kind kind :path (%native fw name) :name name
                                     :size (and (consp state) (car state))
-                                    :modified (and (consp state) (+ +unix-epoch+ (cdr state)))))
+                                    :modified (and (consp state) (+ +unix-epoch+ (cdr state)))
+                                    :placeholder (if (eq kind :settled)
+                                                     (%placeholder fw name)
+                                                     :unknown)))
       (error (e) (uv:note-callback-error e)))))
 
 (defun %tick (fw)

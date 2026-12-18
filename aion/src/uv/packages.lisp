@@ -141,7 +141,7 @@ safe to call from any thread even while another thread runs a loop.")
    #:make-directory #:delete-file* #:delete-directory #:rename-path #:real-path #:native-path
    ;; file-info accessors
    #:file-info-size #:file-info-kind #:file-info-mode #:file-info-mtime
-   #:file-info-atime #:file-info-ctime #:file-info-inode #:file-info-nlink
+   #:file-info-atime #:file-info-ctime #:file-info-inode #:file-info-flags #:file-info-nlink
    ;; asynchronous fs
    #:read-file-async #:write-file-async #:file-info-async
    ;; timers

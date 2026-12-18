@@ -3603,7 +3603,7 @@ its tag.
   - `:report-existing` reports the files already there. `stop-folder-watch` stops it, also from
     inside the function.
 
-  There is no placeholder detection yet; that is #996's step 4. An app that debounced
+  `folder-event-placeholder` is filled in by #996's step 4, below. An app that debounced
   `aion/uv:watch` itself can use this instead.
 
 - **aion/folder-watch: on Linux, a recursive `watch-folder` sees changes in subfolders** (#996,
@@ -3630,6 +3630,33 @@ its tag.
   still reported. Polling is never chosen
   automatically; the header of `aion/src/folder-watch.lisp` says why. A folder that does not
   exist signals `aion/uv:file-not-found` in both modes.
+
+- **aion/folder-watch: `folder-event-placeholder` says whether a settled file is a sync client's
+  placeholder whose data has not been downloaded** (#996, step 4). It is `t` for a placeholder,
+  `nil` for an ordinary file, and `:unknown` where the OS gives no way to tell or the check
+  failed, and for every `:removed` event. An app can skip reading a placeholder, since reading it
+  makes the sync client download it. On Windows it is `t` when the new
+  `aion/fs:directory-entry-attributes` reports `:offline`, `:recall-on-open` or
+  `:recall-on-data-access`; asking opens nothing. A symbolic link or other reparse point that is
+  not a cloud file gives `:unknown` on Windows, because its attributes describe the link, not the
+  file it points to. On macOS it is `t` when the stat flags include `SF_DATALESS`, which File
+  Provider clients set; the stat follows a link. On Linux it is always `:unknown`. Tested on
+  Windows with a real `FILE_ATTRIBUTE_OFFLINE` file; the recall attributes and `SF_DATALESS`
+  cannot be set by an ordinary program, so they are tested through a substituted attribute or
+  stat function, not on a real placeholder.
+- **`aion/fs:file-attributes` reports `:recall-on-open`, `:pinned`, `:unpinned` and
+  `:recall-on-data-access`** (#996, step 4), the attributes OneDrive and other cloud sync clients
+  set: a file with either recall attribute is a placeholder, `:pinned` is "always keep on this
+  device" and `:unpinned` is "free up space". They come after `:encrypted` in the list. Windows
+  documents `FILE_ATTRIBUTE_RECALL_ON_OPEN` as appearing only in a folder's listing, so
+  `file-attributes`, which asks `GetFileAttributesW`, does not report `:recall-on-open`.
+- **`aion/fs:directory-entry-attributes` reads a path's Windows attributes from its folder's
+  listing** (#996, step 4), with `FindFirstFileW`, which opens nothing. It returns the keywords
+  `file-attributes` uses, `:recall-on-open` included, and the reparse tag as a second value, or
+  `nil` when the path is not a reparse point. It signals `aion/fs:file-attributes-error` when
+  Windows cannot answer, and an error on Linux and macOS.
+- **`aion/uv:file-info-flags`** (#996, step 4): the stat's `st_flags`, which libuv fills in on
+  macOS and the BSDs. It is 0 on Linux and Windows.
 
 - **`mnemosyne/query:sql` renders Microsoft Access (Jet/ACE) SQL with `:dialect :jet`**
   (#1061). `:limit` renders as `SELECT TOP n`, with `n` written into the SQL, so it must be a

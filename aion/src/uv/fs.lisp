@@ -78,7 +78,11 @@ hangs off the request, and it is libuv's to free -- never ours."
   (inode 0)
   (atime 0)
   (mtime 0)
-  (ctime 0))
+  (ctime 0)
+  ;; st_flags. libuv fills it in on macOS and the BSDs, where SF_DATALESS (#x40000000) marks a
+  ;; file whose contents a File Provider client has not downloaded (#996, step 4). It is 0 on
+  ;; Linux and Windows, where libuv does not fill it in.
+  (flags 0))
 
 ;;; S_IFMT bits. POSIX fixes these values and Windows' CRT uses the same for the
 ;;; subset it supports, so unlike the O_* flags they need no per-platform table.
@@ -107,7 +111,7 @@ hangs off the request, and it is libuv's to free -- never ours."
            ;; The slot symbol belongs to the FFI package -- unqualified, it would read
            ;; as AION/UV::TV-SEC and no such slot exists.
            (cffi:foreign-slot-value field '(:struct ffi::uv-timespec-t) 'ffi::tv-sec)))
-    (cffi:with-foreign-slots ((ffi::st-size ffi::st-mode ffi::st-nlink ffi::st-ino)
+    (cffi:with-foreign-slots ((ffi::st-size ffi::st-mode ffi::st-nlink ffi::st-ino ffi::st-flags)
                               statbuf (:struct ffi::uv-stat-t))
       (%make-file-info
        :size ffi::st-size
@@ -115,6 +119,7 @@ hangs off the request, and it is libuv's to free -- never ours."
        :mode ffi::st-mode
        :nlink ffi::st-nlink
        :inode ffi::st-ino
+       :flags ffi::st-flags
        :atime (timespec-seconds
                (cffi:foreign-slot-pointer statbuf '(:struct ffi::uv-stat-t) 'ffi::st-atim))
        :mtime (timespec-seconds

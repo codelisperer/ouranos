@@ -122,3 +122,43 @@ the tag REPARSE-KIND reads is not only one that aion/fs itself wrote."
     (is (typep e 'fs:reparse-kind-error))
     (is (member (and e (fs:reparse-kind-error-code e)) '(2 3))
         "ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on Windows, ENOENT elsewhere: ~A" e)))
+
+(test directory-entry-attributes-reads-a-folder-listing-as-file-attributes-reads-the-file
+  "DIRECTORY-ENTRY-ATTRIBUTES reads the attributes from the folder's listing, the only place
+Windows reports FILE_ATTRIBUTE_RECALL_ON_OPEN (#996, step 4). For a plain file, one with
+FILE_ATTRIBUTE_OFFLINE set, a directory and a junction, it gives what FILE-ATTRIBUTES gives, and
+the reparse tag as a second value for the junction only. A missing path signals
+FILE-ATTRIBUTES-ERROR."
+  #+win32
+  (let* ((base (%fresh))
+         (file (merge-pathnames "plain.txt" base))
+         (offline (merge-pathnames "offline.txt" base))
+         (target (merge-pathnames "target/" base))
+         (link (merge-pathnames "link" base)))
+    (unwind-protect
+         (progn
+           (%write file "x")
+           (%write offline "o")
+           (ensure-directories-exist target)
+           (let ((native (uiop:native-namestring offline)))
+             (sb-alien:alien-funcall
+              (sb-alien:extern-alien "SetFileAttributesW"
+                                     (function sb-alien:int
+                                               (sb-alien:c-string :external-format :utf-16le)
+                                               (sb-alien:unsigned 32)))
+              native (logior #x1000 (fs::%attributes native))))
+           (fs:make-directory-link link target)
+           (dolist (path (list file offline target link))
+             (multiple-value-bind (attributes tag) (fs:directory-entry-attributes path)
+               (is (equal (fs:file-attributes path) attributes) "~A: ~S" path attributes)
+               (if (eq path link)
+                   (is (eql #xA0000003 tag) "the junction's tag: ~S" tag)
+                   (is (null tag) "~A has no tag: ~S" path tag))))
+           (is (member :offline (fs:directory-entry-attributes offline)))
+           (let ((e (handler-case (progn (fs:directory-entry-attributes
+                                          (merge-pathnames "missing.txt" base))
+                                         nil)
+                      (fs:file-attributes-error (e) e))))
+             (is (typep e 'fs:file-attributes-error))))
+      (%cleanup base)))
+  #-win32 (signals error (fs:directory-entry-attributes "/")))
