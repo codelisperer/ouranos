@@ -468,6 +468,11 @@ the last one ends."
   (sb-ext:atomic-decf (%counts-live (%counts set)))
   (%maybe-free set))
 
+(defvar *%acquire-counted-hook* nil
+  "For tests: NIL, or a function %ACQUIRE calls with the set it has just counted, before it
+checks that the set is still current. It runs on a loop thread, so a test sets it globally. A
+test uses it to hold an accept at that point while a reload replaces the set (#125's review).")
+
 (defun %acquire (service)
   "The set a new connection is to use, counted as in use. A set is counted before it is checked
 to still be current, so a reload that replaces it in between either sees the count and leaves
@@ -477,6 +482,8 @@ never starts on a set that may be freed."
     (let ((set (%service-current service)))
       (sb-ext:atomic-incf (%counts-live (%counts set)))
       (sb-thread:barrier (:memory))
+      (when *%acquire-counted-hook*
+        (funcall *%acquire-counted-hook* set))
       (if (eq set (%service-current service))
           (return set)
           (%release set)))))

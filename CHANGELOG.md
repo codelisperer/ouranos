@@ -2591,7 +2591,8 @@ its tag.
     the handshake, when the certificate would already have gone to a server the verifier might
     then refuse.
   - New functions: `certificate-subject` (the subject name as a string, such as
-    `"CN=client one, O=aion tests"`) and `certificate-serial` (the serial's octets), both on one
+    `"CN=client one, O=aion tests"`, of any length; one longer than 1023 characters signalled
+    before #125's review) and `certificate-serial` (the serial's octets), both on one
     DER certificate such as an element of `engine-peer-certificate-chain-der`; and
     `certificate-allows-usage-p`, which reads a certificate's extended key usage.
   - `issue-certificate` takes `:extended-key-usage`, a list of `:server-auth` and `:client-auth`.

@@ -324,11 +324,22 @@ check: it reports such a key as wrong whether or not it matches, so NIL would be
   "The subject distinguished name of the certificate DER, as a string such as
 \"CN=Client, O=Example\". DER is one certificate's octets, such as an element of
 ENGINE-PEER-CERTIFICATE-CHAIN-DER or of the chain a :VERIFY-CLIENT function is given. PEM is
-accepted too; the first certificate is read."
+accepted too; the first certificate is read.
+
+The buffer for the text starts at 1024 octets and is doubled while mbedTLS reports it too
+small, up to eight times the length of DER. mbedTLS writes at most three characters for each
+octet of an attribute's value, plus a short name and a separator for each attribute, so the
+subject of a certificate fits in that. mbedTLS also reports \"too small\" when one attribute's
+value, as written, is longer than its own limit of 256 characters (MBEDTLS_X509_MAX_DN_NAME_SIZE).
+No buffer cures that, so that case signals TLS-ERROR once the buffer reaches the limit."
   (%with-certificate (crt der)
-    (cffi:with-foreign-object (buf :char 1024)
-      (%check (%crt-subject crt buf 1024) "mbedtls_x509_dn_gets")
-      (cffi:foreign-string-to-lisp buf))))
+    (loop with limit = (max 1024 (* 8 (length der)))
+          for size = 1024 then (* 2 size)
+          do (cffi:with-foreign-object (buf :char size)
+               (let ((code (%crt-subject crt buf size)))
+                 (unless (and (= code +err-x509-buffer-too-small+) (< size limit))
+                   (%check code "mbedtls_x509_dn_gets")
+                   (return (cffi:foreign-string-to-lisp buf))))))))
 
 (defun certificate-serial (der)
   "The serial number of the certificate DER, as the octets the certificate encodes it with, most

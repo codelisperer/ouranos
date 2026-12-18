@@ -2465,6 +2465,24 @@ connections it owns, CONN -> CONN-STATE, touched only on its thread."
 spread of connections across its loops (#463)."
   (loop for shard across (server-shards server) collect (shard-accepted shard)))
 
+(defun %make-shards (count tls)
+  "A vector of COUNT shards, each with a new loop. START has already claimed TLS when this runs,
+and its cleanup is not in place yet, so if making a loop signals, this closes the loops it made
+and gives TLS back with TLS-UNCLAIM before the error leaves. Without that, a failed START left
+the set claimed, and the next START with it was refused (#125's review)."
+  (let ((made '())
+        (done nil))
+    (unwind-protect
+         (prog1 (coerce (loop for i below count
+                              collect (let ((l (uv:make-loop)))
+                                        (push l made)
+                                        (%make-shard :index i :loop l)))
+                        'vector)
+           (setf done t))
+      (unless done
+        (dolist (l made) (ignore-errors (uv:close-loop l)))
+        (when tls (tls-unclaim tls))))))
+
 (defun start (app &key (host "127.0.0.1") (port 8080) workers loops scheme tls)
   "Serve APP -- a Ring handler, (lambda (env) -> (status headers body)) -- on HOST:PORT.
 
@@ -2500,9 +2518,7 @@ still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server
          (drain (list nil))
          (transport-maker (if tls (tls-transport-maker tls) *%transport-maker*))
          (handoffs (list 0))
-         (shards (coerce (loop for i below loops
-                               collect (%make-shard :index i :loop (uv:make-loop)))
-                         'vector))
+         (shards (%make-shards loops tls))
          ;; Set below, once the binds have succeeded. The connection callbacks read it only
          ;; after the loop threads start, which is after that.
          (workers-pool nil)
