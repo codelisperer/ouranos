@@ -169,6 +169,10 @@ knowing what it is -- the whole reason the streaming convention keeps the respon
 A STREAMING APP NEEDS A WORKER POOL. server-uv REFUSES a text/event-stream response under
 the inline dispatcher, because an SSE body never returns and would own the loop thread
 forever. That refusal names POOL-DISPATCH, and it is the reason this cannot be started by
-accident on a server that would be killed by it."
+accident on a server that would be killed by it.
+
+EACH OPEN STREAM HOLDS ONE OF THOSE WORKERS until its client goes away, so a server holds at
+most as many open streams as it has workers (2 by default). Beyond that, server-uv answers
+503 (#1447); the user guide's section on SSE streams on :uv says how to size :WORKERS."
   (declare (ignore event id-for retry render))
   (list 200 (copy-list *headers*) (apply #'events subscription args)))

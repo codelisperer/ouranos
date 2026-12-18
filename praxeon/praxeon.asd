@@ -162,31 +162,85 @@
   :depends-on ("praxeon" "mnemosyne" "dbi" "ironclad" "bordeaux-threads"
                "coalton"                      ; fusion.lisp is Coalton (#316)
                "aion/boundary"                ; the rankings are checked before fusion.lisp (#110)
-               "aion/log")                    ; a corpus's change of strategy is logged (#316)
+               "aion/log"                     ; a corpus's change of strategy is logged (#316)
+               "aion/http-client"             ; llama-server's /tokenize (#1457)
+               "com.inuoe.jzon")
   :serial t
   :components ((:module "src/retrieval"
                 :serial t
                 :components ((:file "packages")
                              (:file "fusion")    ; reciprocal rank fusion, Coalton (#316)
+                             (:file "metrics")   ; recall@k, MRR and nDCG@k, Coalton (#1460)
                              (:file "terms")     ; the BM25 tokenizer (#316)
                              (:file "corpus")
+                             (:file "structure") ; the heading and token-budget chunker (#1457)
+                             (:file "parser")    ; the document parser protocol (#1457)
                              (:file "context")   ; a context for each chunk (#316)
                              (:file "similar")
+                             (:file "tokenizer") ; llama-server's /tokenize (#1457)
                              (:file "tool")))))
 
 (defsystem "praxeon/retrieval/tests"
   :description "praxeon/retrieval against a real Postgres with pgvector, and against SQLite (#138, #369)."
   :depends-on ("praxeon/retrieval" "praxeon" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "bordeaux-threads" "aion/test-threads"
                "aion/log"                     ; a test reads the strategy-change log line (#316)
+               "aion/test-http"               ; stand-in llama-server and Tika servers (#1457)
+               "aion/http-client"             ; a test names STAY-LOCAL-REFUSED (train 113's review)
+               "com.inuoe.jzon"
+               "praxeon/tika"                 ; the Tika parser's tests (#1457)
                "fiveam")
   :components ((:module "tests"
-                :components ((:file "retrieval-tests"))))
+                :components ((:file "retrieval-tests")
+                             (:file "retrieval-structure-tests"
+                              :depends-on ("retrieval-tests"))
+                             (:file "retrieval-tika-tests"
+                              :depends-on ("retrieval-tests" "retrieval-structure-tests"))
+                             (:file "retrieval-eval-tests" :depends-on ("retrieval-tests")))))
   :perform (test-op (o c) (symbol-call :praxeon/retrieval/tests '#:run-tests)))
+
+;;; Apache Tika server as a document parser for praxeon/retrieval (#1457). An aux system, so an
+;;; app that does not parse documents does not load plump.
+(defsystem "praxeon/tika"
+  :description "Apache Tika server as a praxeon/retrieval document parser (#1457)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon" "praxeon/retrieval" "aion/http-client" "com.inuoe.jzon"
+               "plump")                       ; Tika's XHTML, as praxeon/web-page parses HTML
+  :components ((:file "src/tika")))
 
 ;;; praxeon/examples/sqlite-probe --- praxeon's SQLite retrieval, run inside a built desktop
 ;;; bundle (#899). Dumped by build-desktop-app.lisp in desktop-release.yml's sqlite-probe job,
 ;;; which runs it and checks that the bundle's own pinned SQLite answered. Not a test system:
 ;;; it is only meaningful dumped, beside the library the bundle carries.
+(defsystem "praxeon/models"
+  :description "The model manifest of an offline deployment: every model file listed with its size, SHA-256, source and licence, and checked at startup (#1458)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon"
+               "aion/evp"     ; the SHA-256, computed by the system's OpenSSL (#1463)
+               "aion/sexp"    ; the manifest is read as plain data
+               "aion/log")
+  :serial t
+  :components ((:module "src/models"
+                :serial t
+                :components ((:file "packages")
+                             (:file "manifest"))))
+  :in-order-to ((test-op (test-op "praxeon/models/tests"))))
+
+(defsystem "praxeon/models/tests"
+  :description "Tests for praxeon/models: reading the manifest, the startup check in both directions, and the deriver."
+  ;; praxeon/retrieval for DERIVER-OF; no database is used. ironclad computes the manifests'
+  ;; digests, as a second implementation; sb-posix sets the environment variables.
+  :depends-on ("praxeon" "praxeon/models" "praxeon/retrieval" "aion/evp" "ironclad" "sb-posix"
+               "fiveam")
+  :serial t
+  :components ((:module "tests/models"
+                :serial t
+                :components ((:file "models-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/models/tests :run-tests)))
+
 (defsystem "praxeon/examples/sqlite-probe"
   :description "Clean-room probe: praxeon retrieval on the SQLite a desktop bundle carries (#899)."
   :author "Bob <eternal.recursion@proton.me>"

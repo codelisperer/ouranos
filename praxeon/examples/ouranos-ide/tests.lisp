@@ -908,13 +908,15 @@ how many streams the server was writing when the POST was sent."
     (is (= 3 writing) "the server was writing all three streams")
     (is (eql 200 status) "the POST was answered within two seconds: ~S" status)))
 
-(test control-with-two-workers-three-open-streams-leave-a-post-unanswered
+(test control-with-two-workers-three-open-streams-a-post-gets-503
   ;; The same requests with hyperion/server's default for :uv, two handler threads. Two of
-  ;; the streams hold both, and the third stream and the POST wait in the queue. Without this
-  ;; control the test above would pass on a server that never runs out of threads.
+  ;; the streams hold both. The third stream and the POST are refused with 503 at once; before
+  ;; #1447 they waited in the queue with no answer. Without this control the test above would
+  ;; pass on a server that never runs out of threads.
   (multiple-value-bind (status writing) (%post-with-streams-open 3 :workers 2)
-    (is (= 2 writing) "two streams were written, and the third waited for a thread")
-    (is (null status) "the POST was not answered within two seconds: ~S" status)))
+    (is (= 2 writing) "two streams were written, and the third got no thread")
+    (is (eql 503 status) "the POST was refused at once while streams held both threads: ~S"
+        status)))
 
 ;;; --- the editor window: the committed bundle ---------------------------------------------
 

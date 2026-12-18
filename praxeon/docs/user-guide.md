@@ -573,6 +573,62 @@ offline mode is why. No backend's default model is used, not Anthropic's, Meta's
 `praxeon/llm:offline-p` reads the setting. #1459 will add a check of each provider's endpoint to
 the same setting.
 
+### Model files checked at startup (`praxeon/models`)
+
+A deployment that runs its own models lists every model file in a manifest, and the service
+refuses to start when a file differs from what was reviewed (#1458). The reason: llama.cpp's GGUF
+parser has had repeated memory-safety advisories, so a model file is trusted input, and only a
+reviewed one may be loaded.
+
+The manifest is one s-expression. It holds plain data only, and `;` comments are allowed:
+
+```lisp
+(:model-manifest
+ (:model :role :embed
+         :model-id "granite-embedding-english-r2"   ; the id the inference server serves it under
+         :path "granite-embedding-english-r2.Q8_0.gguf"
+         :size 291123456
+         :sha256 "<64 lowercase hex digits>"
+         :source "https://huggingface.co/<org>/<repo>"
+         :revision "<the commit the file came from>"
+         :licence "Apache-2.0"
+         :origin "<developer, country>"
+         :origin-record "<path to the reviewed origin record>"
+         :width 768)                                ; an :embed model only
+ (:model :role :chat ...))
+```
+
+- `:role` is `:chat`, `:embed` or `:rerank`. Every field is required, except `:width`, which an
+  `:embed` model must have and no other may.
+- `:path` is relative to the model directory and cannot leave it.
+- `:origin-record` points to the model's reviewed origin record, which the licence check in
+  `praxeon/docs/licence-policy.md` reads.
+
+Set `PRAXEON_MODEL_MANIFEST` to the manifest's path, and `PRAXEON_MODEL_DIR` to the model
+directory if the manifest is not in it. At startup, call
+`(praxeon/models:verify-model-manifest-from-env)`. It returns NIL when no manifest is set.
+Otherwise it checks the following, in this order, and the service should not start if it signals:
+
+1. Every file under the model directory, at any depth, is listed, except the manifest itself.
+   Another file signals `praxeon/models:unlisted-model-file`.
+2. Every listed file exists and has the listed size. Otherwise it signals
+   `praxeon/models:model-file-mismatch`, with field `:missing` or `:size`.
+3. Every listed file's SHA-256 is the listed one. Otherwise `model-file-mismatch` with `:sha256`.
+   The digest is computed by the system's OpenSSL 3 through `aion/evp`, so on a host in FIPS mode
+   the FIPS provider computes it. Without libcrypto, it signals `aion/evp:evp-unavailable`; there is
+   no fallback to another hash.
+
+A malformed manifest signals `praxeon/models:model-manifest-invalid`, naming the entry and the
+field.
+
+After the check, `praxeon/retrieval:deriver-of` adds the embedding file's SHA-256 to the deriver
+recorded with each embedding, as in `granite-embedding-english-r2/768/sha256:<digest>`. So when the
+file behind a model id changes, existing embeddings are stale and `embed-pending` makes them
+again. Expect that once, the first time a corpus is embedded after a manifest is introduced.
+
+To compute a file's entry: `sha256sum <file>` and `stat -c %s <file>`, or
+`(aion/evp:file-sha256 #p"<file>")`, which returns the digest and the byte count.
+
 ### Per-agent models (roles)
 
 Model config is **not global** — each agent resolves its own provider by **role**.
@@ -684,6 +740,26 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
   upstream provider that meets a routing restriction, the request fails as any refused request
   does, with `praxeon/conditions:provider-request-failed`, whose status, error code and body say
   why. praxeon has no separate condition for that case.
+
+### A provider on this machine: no redirects and no proxy
+
+A provider whose endpoint is loopback (`localhost`, `127.0.0.0/8`, `::1`, decided from the URL's
+text by `praxeon/llm:endpoint-loopback-p`, with no DNS lookup) sends every request so that it
+stays on this machine (#1341):
+
+- **It follows no redirect.** A `3xx` from the local server is the response, and the call
+  signals `praxeon/conditions:provider-request-failed`. A server on a local port therefore cannot
+  send the request, with the text or prompt in its body, to another host or to another port.
+- **It uses no proxy,** for `https` as well as `http`, so `HTTPS_PROXY` cannot carry a request to
+  `https://localhost:8080/v1` off the machine.
+
+This applies to chat, embedding and image providers, with or without `:stay-local`. The rule is
+`praxeon/llm:local-request-arguments`. `:stay-local t` still matters for an endpoint that is not
+loopback: a provider made with it refuses to send there at all, with
+`aion/http-client:stay-local-refused`.
+
+An endpoint on another machine in your network, such as `http://192.168.1.5:8080/v1`, is not
+loopback, so its requests use a configured proxy and follow redirects as before.
 
 ### When a provider refuses a request (`provider-request-failed-body`)
 
@@ -1280,16 +1356,65 @@ once. Each passage's `passage-score` is its fused score, higher being better; `p
 is NIL. The result is `truncated` while any chunk lacks an embedding or its terms.
 
 To choose between them on the app's own documents, `evaluate-retrieval` takes a list of
-`make-eval-question`s, each a query and the section that answers it, and reports for each
-strategy (`:similar`, `:keyword`, `:hybrid`) how often that section is in the top `:k`:
+`make-eval-question`s, each a query and the sections that answer it, and reports figures for
+each strategy (`:similar`, `:keyword`, `:hybrid`) over the top `:k` passages:
 
 ```lisp
 (praxeon/retrieval:evaluate-retrieval *terms* *embedder*
   (list (praxeon/retrieval:make-eval-question :query "error TS-999" :document-id "doc-7"
                                               :section-id "4.2"))
   :k 20 :locale "en")
-;; => ((:strategy :similar :k 20 :questions 1 :hits 0 :recall 0 :incomplete 0) ...)
+;; => ((:strategy :similar :k 20 :questions 1 :hits 0 :recall 0 :section-recall 0.0d0
+;;      :mrr 0.0d0 :ndcg 0.0d0 :incomplete 0) ...)
 ```
+
+- `:hits` counts the questions with at least one answering section in the top `:k`, and
+  `:recall` is `:hits` over `:questions`.
+- `:section-recall`, `:mrr` and `:ndcg` (#1460) are the means over the questions of recall@k,
+  reciprocal rank and nDCG@k, each from 0 to 1. They are computed by
+  `praxeon/retrieval/metrics`, which is Coalton. A section counts once, however many of its
+  chunks were returned.
+- `:incomplete` counts the questions whose result was `truncated`. Such a figure was taken
+  before the corpus was fully embedded or indexed.
+
+**A labelled set in a file (#1460).** `load-eval-questions` reads a JSON Lines file, one
+question per line, naming every section that answers it:
+
+```json
+{"question": "when is my payout sent", "relevant": [{"document": "handbook", "section": "payouts"}, {"document": "handbook", "section": "disputes"}]}
+```
+
+Blank lines are skipped. A line that is not such an object signals `invalid-eval-question`,
+which gives the line number and not the line's text. Relevance is by section, not by chunk, so
+a labelled set stays valid when the corpus is re-chunked, for example while a chunker's settings
+are being tuned. `praxeon/tests/fixtures/retrieval-eval/questions.jsonl` is a small example,
+and the tests assert each strategy's figures on it.
+
+Every ranked passage records the step that ranked it in `passage-stage`:
+- `:vector` from `retrieve-similar`;
+- `:keyword` from `retrieve-keyword`;
+- `:fused` from `retrieve-hybrid`;
+- `:reranked` when a reranker ordered the result.
+
+`retrieve-exact` and `retrieve-whole` do not rank, and their passages say NIL.
+
+**Answer quality is a separate, offline measurement.** The figures above are about retrieval:
+whether the right sections come back. Whether the model's answer is faithful to them, and
+relevant to the question, is judged by a model, and a model judge's scores vary between runs,
+so it is not part of CI. The plan in #1460 is to run RAGAS periodically against a local
+OpenAI-compatible server as the judge, for example llama.cpp's `llama-server`, with nothing
+leaving the machine:
+
+- Set `RAGAS_DO_NOT_TRACK=true`, which turns off RAGAS's usage telemetry.
+- Point the judge and the embeddings at the local server's base URL, not at a hosted API.
+- Where the models are already on disk, `HF_HUB_OFFLINE=1` stops Hugging Face libraries from
+  looking for updates.
+- Feed it the questions from the labelled set, the passages `retrieve` returned for each, and
+  the agent's answers. Keep the scores with the run's date, the model names and the corpus's
+  chunker id, so that two runs can be compared.
+
+This has not been run in this repository yet. The settings to pass a judge model to RAGAS differ
+between RAGAS versions, so take them from the documentation of the version installed.
 
 `passage->ctx-item` turns a passage into a context item, and takes a function that writes the
 text the model reads, so the app decides how a citation looks.

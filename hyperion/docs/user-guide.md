@@ -138,6 +138,90 @@ The backends differ in a few places worth knowing:
 - A static file is sent with its `Content-Length` by `:uv` and Hunchentoot, and chunked by
   Woo (see [Static files](#static-files--http-caching-hyperionstatic)).
 
+### How many SSE streams `:uv` can hold open
+
+On `:uv`, a Server-Sent Events response (Content-Type `text/event-stream`, such as
+`hyperion/sse:sse-response`) runs its body on a worker. The body does not return while the
+stream is open, so **each open stream holds one worker for as long as the browser keeps it
+open.** The number of SSE streams a server can hold open at once is therefore its number of
+workers: 2 by default (`hyperion/server:default-workers`), or what `:workers` says.
+
+When open streams hold every worker, the server answers every new request with 503 and
+`Retry-After: 1` at once. A stream whose request was admitted, but which finds every worker
+taken by the time its handler returns, gets the same 503 before its head is written, and its
+connection is closed (#1447). It logs a warning, "SSE streams hold every worker", when the last worker is taken.
+Before #1447 those requests waited in the pool's queue, with no answer, until a stream ended.
+A stream gives its worker back when its body returns. An endless body notices that its client
+has gone at its next write, which fails with `stream-write-failed`.
+
+A page that opens one SSE stream per browser tab needs at least as many workers as the tabs
+that will be open at once, plus the workers ordinary requests need. Set `:workers` for that.
+More workers cost some throughput on ordinary requests (#1238 measured 10 to 25% on `:uv`
+from 2 workers to 8 on one 8-CPU host). An idle WebSocket holds no worker, so this limit does
+not apply to WebSockets. Letting the event loop drive SSE the way it drives WebSockets, so
+that an open stream holds no worker either, is tracked in #1447.
+
+### A page that updates itself: `hyperion/sse` with htmx's SSE extension
+
+`hyperion/assets` vendors htmx's SSE extension, `htmx-ext-sse` 2.2.4, as `:htmx-sse` (#1479).
+With it, a page follows a `hyperion/sse:sse-response` stream through attributes, and needs no
+JavaScript of its own. Load it after htmx:
+
+```lisp
+(:script :src (hyperion/assets:url :htmx))
+(:script :src (hyperion/assets:url :htmx-sse))
+```
+
+The server publishes to a `hyperion/feed`, and one route streams a subscription to it:
+
+```lisp
+(defvar *runs* (hyperion/feed:make-feed))
+
+(router:route :get "/events"
+  (lambda (env)
+    (declare (ignore env))
+    (hyperion/sse:sse-response (hyperion/feed:subscribe *runs* :hz 4 :from :end)
+                               :event "runs"
+                               :render (lambda (pair) (render-run-row (cdr pair))))))
+
+;; Elsewhere, whenever a run changes:
+(hyperion/feed:publish *runs* run-id run)
+```
+
+The page connects with `hx-ext="sse"` and `sse-connect`. Inside that element, an element with
+`sse-swap="runs"` has its content replaced by each `runs` record's data, and an element with
+`hx-trigger="sse:runs"` makes its own request when a `runs` record arrives:
+
+```lisp
+(:div :hx-ext "sse" :sse-connect "/events"
+  (:div :id "latest" :sse-swap "runs" "No runs yet.")
+  (:div :hx-get "/runs" :hx-trigger "sse:runs" :hx-swap "innerHTML"
+    (render-run-table)))
+```
+
+Things an app has to get right:
+
+- **Workers.** Each open page holds one of the server's workers for as long as it is open, and
+  the default is 2, so two open tabs use them all. Set `:workers` on `hyperion/server:start`
+  for the number of pages you expect to be open at once, plus the workers ordinary requests
+  need. The section above says what the server does when the streams hold every worker.
+- **`:from :end` for a page rendered with current data.** `feed:subscribe` starts by default
+  with the feed's current values (`:from :start`), which repeats what the page already shows.
+  A page rendered with current data subscribes with `:from :end`, so it receives only what
+  changes after it connected. A page that renders a placeholder and lets the stream fill it in
+  keeps `:from :start`.
+- **One event name per stream.** `sse-response`'s `:event` names every record the stream
+  sends, so `sse-swap` and `sse:` triggers select by that one name. Without `:event`, records
+  are named `message`, which `sse-swap="message"` selects. A page that needs two kinds of
+  update opens two streams, or uses an `sse:` trigger to fetch what changed.
+- **The data is inserted as HTML.** `sse-swap` puts each record's data into the page as HTML,
+  so `:render` must return markup that is safe to insert: render it with Spinneret, which
+  escapes text, not by concatenating strings. A rendered fragment can span several lines;
+  `encode-event` sends one `data:` line for each, and the browser joins them again.
+
+htmx 4 has SSE built in (`docs/research/htmx-v4.md`). After a move to htmx 4 the extension is
+removed, and this section will describe htmx 4's attributes instead.
+
 ## Project tooling — `cons`, not Hyperion
 
 Hyperion is a **library**. Creating, building, and running Hyperion apps is the job
