@@ -735,7 +735,8 @@ in reports. A failed request signals IMAGE-REQUEST-FAILED when trying again late
 PROVIDER-REQUEST-FAILED otherwise, unless REFUSAL, a function of that PROVIDER-REQUEST-FAILED,
 returns a condition to signal in its place, such as an IMAGE-REFUSED.
 
-STAY-LOCAL is the provider's PROVIDER-STAY-LOCAL, passed to the request (#1302). Its refusal,
+STAY-LOCAL is the provider's PROVIDER-STAY-LOCAL; the request is made with
+LLM:LOCAL-REQUEST-ARGUMENTS, so a loopback URL follows no redirect and uses no proxy (#1302, #1341). Its refusal,
 AION/HTTP-CLIENT:STAY-LOCAL-REFUSED, is an HTTP-ERROR, so it is caught first and signalled as
 itself: it means the configuration was broken, and as an IMAGE-REQUEST-FAILED it would tell the
 agent to try again later."
@@ -744,11 +745,14 @@ agent to try again later."
         (%parse-reply
          (http:response-body
           (http:send-request
-           (http:make-request :method :post :url url :headers headers :content content
-                              :read-timeout read-timeout :connect-timeout connect-timeout
-                              :max-body-bytes max-body-bytes :stay-local stay-local)
+           (apply #'http:make-request :method :post :url url :headers headers :content content
+                                      :read-timeout read-timeout :connect-timeout connect-timeout
+                                      :max-body-bytes max-body-bytes
+                                      (llm:local-request-arguments url stay-local))
            ;; Leave stages run last to first, so the header is read before ENSURE-2XX signals.
            (list (http:ensure-2xx label)
+                 ;; Before ENSURE-2XX: a redirect off the machine is refused (#1341).
+                 (llm:stay-local-redirect-interceptor url stay-local)
                  (http:make-interceptor
                   "retry-after"
                   :leave (lambda (resp)

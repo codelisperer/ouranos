@@ -43,17 +43,25 @@ is given."
   (and (eq :signalled (first outcome))
        (typep (second outcome) 'aion/http-client:stay-local-refused)))
 
+(defparameter +local-v1+ "http://127.0.0.1:8080/v1"
+  "A base URL for a provider these tests make and never send a request with. Since #1455 the
+generic \"openai\" backend and OPENAI-COMPATIBLE-EMBEDDINGS have no default base URL.")
+
 (test provider-stay-local-is-nil-unless-set
   "Every provider class that sends requests over HTTP takes :STAY-LOCAL, and the default is NIL,
 which keeps each request as it was. A provider class that has no such setting answers NIL."
   (is (null (llm:provider-stay-local (make-instance 'llm:anthropic :api-key "k" :model "m"))))
-  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible :model "m"))))
-  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible-embeddings))))
+  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible :model "m"
+                                                                           :base-url +local-v1+))))
+  (is (null (llm:provider-stay-local (make-instance 'llm:openai-compatible-embeddings
+                                                    :model "m" :base-url +local-v1+))))
   (is (eq t (llm:provider-stay-local
              (make-instance 'llm:anthropic :api-key "k" :model "m" :stay-local t))))
   (is (eq t (llm:provider-stay-local (make-instance 'llm:openai-compatible :model "m"
+                                                                           :base-url +local-v1+
                                                                            :stay-local t))))
   (is (eq t (llm:provider-stay-local (make-instance 'llm:openai-compatible-embeddings
+                                                    :model "m" :base-url +local-v1+
                                                     :stay-local t))))
   (is (null (llm:provider-stay-local (make-instance 'llm:provider)))))
 
@@ -80,7 +88,7 @@ PROVIDER-REQUEST-FAILED."
                (is-true (%refused-p streamed) "~A, streamed: ~S" name streamed))))
   (let ((outcome (%outcome (lambda ()
                              (llm:embed (make-instance 'llm:openai-compatible-embeddings
-                                                       :stay-local t
+                                                       :model "m" :stay-local t
                                                        :base-url "http://api.example.invalid/v1")
                                         "text")))))
     (is-true (%refused-p outcome) "embeddings: ~S" outcome))
@@ -92,31 +100,6 @@ PROVIDER-REQUEST-FAILED."
                                              (list (llm:msg "user" "hi")))))))
       (is (typep (second outcome) 'cnd:provider-request-failed)
           "control: a 500 is still a provider failure: ~S" outcome))))
-
-(test a-stay-local-provider-redirected-off-the-machine-signals-the-refusal-itself
-  "A local server that redirects a completion to a host that is not loopback: the provider set
-to stay local signals STAY-LOCAL-REFUSED naming the target. Control: a local server that
-answers is used as before."
-  (aion/test-http:with-server (s (%stay-local-server :status 307
-                                                     :location "http://api.example.invalid/v1/chat/completions"
-                                                     :body ""))
-    (let ((outcome (%outcome (lambda ()
-                               (llm:complete (make-instance 'llm:openai-compatible
-                                                            :model "m" :stay-local t
-                                                            :base-url (aion/test-http:server-url s "/v1"))
-                                             (list (llm:msg "user" "hi")))))))
-      (is-true (%refused-p outcome) "~S" outcome)
-      (is (equal "http://api.example.invalid/v1/chat/completions"
-                 (and (%refused-p outcome)
-                      (aion/http-client:stay-local-refused-url (second outcome)))))))
-  (aion/test-http:with-server (s (%stay-local-server))
-    (is (equal "local answer"
-               (llm:completion-text
-                (llm:complete (make-instance 'llm:openai-compatible
-                                             :model "m" :stay-local t
-                                             :base-url (aion/test-http:server-url s "/v1"))
-                              (list (llm:msg "user" "hi")))))
-        "control: a loopback endpoint answers")))
 
 (defun %complete-with-fallback (providers messages)
   "The fallback an app writes: try each of PROVIDERS in turn, moving to the next when one
@@ -238,89 +221,51 @@ provider failure."
                (is (typep (second outcome) 'cnd:provider-request-failed)
                    "control, ~A: a 500 is still a provider failure: ~S" name outcome)))))
 
-(test a-stay-local-image-provider-redirected-off-the-machine-signals-the-refusal-itself
-  "A local server that answers the image request with a 307 to a host that is not loopback: the
-provider set to stay local signals STAY-LOCAL-REFUSED naming that target, so the prompt is not
-sent there. Control: a local server that answers with an image is used as before."
-  (aion/test-http:with-server (s (%stay-local-server :status 307
-                                                     :location "http://images.example.invalid/x"
-                                                     :body ""))
-    (loop for (name . p) in (%stay-local-image-providers
-                             (lambda (name) (declare (ignore name))
-                               (aion/test-http:server-url s "/v1"))
-                             :stay-local t)
-          do (let ((outcome (%outcome (lambda () (%generate p)))))
-               (is-true (%refused-p outcome) "~A: ~S" name outcome)
-               (is (equal "http://images.example.invalid/x"
-                          (and (%refused-p outcome)
-                               (aion/http-client:stay-local-refused-url (second outcome))))
-                   "~A" name))))
-  (dolist (name '("openai" "google"))
-    (aion/test-http:with-server (s (%stay-local-server :body (%stay-local-image-reply name)))
-      (let* ((p (cdr (assoc name (%stay-local-image-providers
-                                  (lambda (name) (declare (ignore name))
-                                    (aion/test-http:server-url s "/v1"))
-                                  :stay-local t)
-                            :test #'equal)))
-             (results (%generate p)))
-        (is (= 1 (length results)) "control, ~A: a loopback endpoint answers" name)
-        (is (= 1 (length (aion/test-http:server-requests s))) "~A" name)))))
-
-;;; --- through praxeon: a redirect off the machine, and HTTPS_PROXY (#1341) -------------------
+;;; --- a provider at a loopback endpoint: no redirect and no proxy (#1341) -------------------
 ;;;
-;;; #1341 asks for two things to be shown through praxeon's providers rather than only through
-;;; aion/http-client: that a provider made with :STAY-LOCAL T refuses a 307 from a local server
-;;; to another host, and that it does not send an https request to a loopback endpoint through
-;;; the proxy HTTPS_PROXY configures. Both are shown for an embedding provider, whose request
-;;; carries the text being embedded, and for an OPENAI-COMPATIBLE chat provider. Each has a
-;;; control, so a test that passed because nothing was redirected or nothing was proxied would
-;;; fail its control. A redirect to a second local server is covered too: it is loopback, so
-;;; :STAY-LOCAL does not refuse it, and the text is kept from it by #1139's rule instead.
+;;; Since #1341 a provider whose endpoint is loopback, by ENDPOINT-LOOPBACK-P's rule, makes every
+;;; request with :STAY-LOCAL T and :FOLLOW-REDIRECTS 0 (LLM:LOCAL-REQUEST-ARGUMENTS), whatever
+;;; the provider's own :STAY-LOCAL says. So it follows no redirect, to any host or path, and it
+;;; sends nothing through the proxy HTTPS_PROXY configures, for https as well as http. The cases
+;;; are the calls that carry a user's text or prompt: an embedding, a whole completion, a
+;;; streamed completion, and both image providers.
+;;;
+;;; Before #1341, a same-origin 307 was followed with the body, and an https request to a
+;;; loopback endpoint went to the proxy as a CONNECT, unless the provider was made with
+;;; :STAY-LOCAL T. Each test below failed on that code; each also has a control that shows its
+;;; setup can see the thing it says did not happen.
 
 (defparameter +stay-local-embedding-reply+
   "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.1,0.2,0.3]}],
     \"model\":\"m\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}")
 
 (defun %stay-local-embedder (base-url &key stay-local)
-  (make-instance 'llm:openai-compatible-embeddings :base-url base-url :dimensions 3
+  (make-instance 'llm:openai-compatible-embeddings :model "m" :base-url base-url :dimensions 3
                                                    :stay-local stay-local))
 
 (defun %stay-local-chat (base-url &key stay-local)
   (make-instance 'llm:openai-compatible :model "m" :base-url base-url :stay-local stay-local))
 
 (defun %stay-local-calls (base-url &key stay-local)
-  "The two calls #1341 is about, as (name . thunk): an embedding of a private paragraph, and a
-completion, each from a provider at BASE-URL made with STAY-LOCAL."
-  (list (cons "embeddings"
-              (lambda () (llm:embed (%stay-local-embedder base-url :stay-local stay-local)
-                                    "a private paragraph")))
-        (cons "chat"
-              (lambda () (llm:complete (%stay-local-chat base-url :stay-local stay-local)
-                                       (list (llm:msg "user" "a private paragraph")))))))
-
-(test an-embedding-provider-set-to-stay-local-refuses-a-redirect-off-the-machine
-  "A local server answers the embedding request with a 307 to a host that is not loopback, as
-#1341's scenario has it for an embedder at Ollama's address. The provider signals
-STAY-LOCAL-REFUSED naming that target, so the text is not re-sent there. Control: the same
-provider against a local server that answers returns the vector."
-  (aion/test-http:with-server (s (%stay-local-server :status 307
-                                                     :location "https://elsewhere.example.invalid/v1/embeddings"
-                                                     :body ""))
-    (let ((outcome (%outcome (lambda ()
-                               (llm:embed (%stay-local-embedder (aion/test-http:server-url s "/v1")
-                                                                :stay-local t)
-                                          "a private paragraph")))))
-      (is-true (%refused-p outcome) "~S" outcome)
-      (is (equal "https://elsewhere.example.invalid/v1/embeddings"
-                 (and (%refused-p outcome)
-                      (aion/http-client:stay-local-refused-url (second outcome)))))
-      (is (= 1 (length (aion/test-http:server-requests s)))
-          "the local server received ~D requests" (length (aion/test-http:server-requests s)))))
-  (aion/test-http:with-server (s (%stay-local-server :body +stay-local-embedding-reply+))
-    (let ((vector (llm:embed (%stay-local-embedder (aion/test-http:server-url s "/v1")
-                                                   :stay-local t)
-                             "a private paragraph")))
-      (is (= 3 (length vector)) "control: a loopback endpoint answers: ~S" vector))))
+  "Each call that sends a user's text or prompt, as (name . thunk), from a provider at BASE-URL
+made with STAY-LOCAL: an embedding, a whole completion, a streamed completion, and an image from
+each image provider."
+  (append
+   (list (cons "embeddings"
+               (lambda () (llm:embed (%stay-local-embedder base-url :stay-local stay-local)
+                                     "a private paragraph")))
+         (cons "chat"
+               (lambda () (llm:complete (%stay-local-chat base-url :stay-local stay-local)
+                                        (list (llm:msg "user" "a private paragraph")))))
+         (cons "streamed chat"
+               (lambda () (let ((llm:*on-text* (lambda (piece) (declare (ignore piece)))))
+                            (llm:complete (%stay-local-chat base-url :stay-local stay-local)
+                                          (list (llm:msg "user" "a private paragraph")))))))
+   (loop for (name . p) in (%stay-local-image-providers (lambda (name) (declare (ignore name))
+                                                          base-url)
+                                                        :stay-local stay-local)
+         collect (let ((p p))
+                   (cons (format nil "~A images" name) (lambda () (%generate p)))))))
 
 (defun %redirecting-server (location-for &key (reply +stay-local-embedding-reply+))
   "A handler that answers a request under /v1/ with a 307 to (funcall LOCATION-FOR path), and any
@@ -333,40 +278,134 @@ other request with REPLY."
           (aion/test-http:write-response stream 200 '(("Content-Type" . "application/json"))
                                          reply)))))
 
-(test a-redirect-to-another-local-origin-does-not-carry-the-text-with-or-without-stay-local
-  "#1341's scenario has the client re-send the POST, text included, to wherever a 307 points. On
-main it does not: since #1139, aion/http-client never re-sends a request body to another origin,
-so the 307 is the answer. This holds for both providers with and without :STAY-LOCAL, so the
-setting is not what protects the text from a redirect to a second local server, which is
-loopback and so not refused. The target is a second local server that records what it receives,
-and it receives nothing. Without the setting, the call signals PROVIDER-REQUEST-FAILED, not
-STAY-LOCAL-REFUSED.
+(test llm-local-request-arguments-decides-by-the-endpoint-s-host
+  "A loopback URL gets :STAY-LOCAL T and :FOLLOW-REDIRECTS 0 whatever the provider's setting; any
+other URL, including one that does not parse, gets the provider's setting and nothing else."
+  (dolist (url '("http://127.0.0.1:8080/v1" "https://localhost/v1" "http://[::1]:11434/v1"))
+    (dolist (stay-local '(nil t))
+      (is (equal '(:stay-local t :follow-redirects 0) (llm:local-request-arguments url stay-local))
+          "~A, stay-local ~A" url stay-local)))
+  (dolist (url '("https://api.example.invalid/v1" "http://192.168.1.5:8080/v1" "not a url"))
+    (dolist (stay-local '(nil t))
+      (is (equal (list :stay-local stay-local) (llm:local-request-arguments url stay-local))
+          "~A, stay-local ~A" url stay-local))))
 
-Control: a 307 to another path on the same server is followed, by the embedding provider, so a
-target that received nothing above was reachable by a followed redirect."
+(test a-provider-at-a-loopback-endpoint-follows-no-redirect
+  "A local server answers each call with a 307: to a host off the machine, to a second local
+server, and to another path on itself. For every call, with :STAY-LOCAL off and on, the redirect
+is not followed: the server receives the one request, and the second local server receives
+nothing. The 307 is signalled as PROVIDER-REQUEST-FAILED, except that a provider made with
+:STAY-LOCAL T signals AION/HTTP-CLIENT:STAY-LOCAL-REFUSED, naming the target, for the redirect off
+the machine, as it did before #1341 (Copilot's review of #1491).
+
+Control: the same server's same-origin 307, sent by aion/http-client with its default of
+following redirects, is followed and answered, so a followed redirect would have been seen. On the
+code before #1341, the same-origin case returned a vector for the embedding."
   (aion/test-http:with-server (target (%stay-local-server :body +stay-local-embedding-reply+))
-    (aion/test-http:with-server (s (%redirecting-server
-                                    (lambda (path) (aion/test-http:server-url target path))))
-      (dolist (stay-local '(nil t))
-        (loop for (name . call) in (%stay-local-calls (aion/test-http:server-url s "/v1")
-                                                      :stay-local stay-local)
-              do (let ((outcome (%outcome call)))
-                   (is (typep (second outcome) 'cnd:provider-request-failed)
-                       "~A, stay-local ~A: the 307 is the answer: ~S" name stay-local outcome)
-                   (is (= 0 (length (aion/test-http:server-requests target)))
-                       "~A, stay-local ~A: the other origin received ~D requests"
-                       name stay-local (length (aion/test-http:server-requests target))))))))
+    (let ((locations
+            (list (cons "a host off the machine"
+                        (lambda (path) (format nil "https://elsewhere.example.invalid~A" path)))
+                  (cons "a second local server"
+                        (lambda (path) (aion/test-http:server-url target path)))
+                  (cons "another path on the same server"
+                        (lambda (path) (format nil "/v2/~A" (subseq path 4))))
+                  ;; A relative Location whose query holds a URL stays on the server: not refused
+                  ;; with :STAY-LOCAL T, so a caller's retries and fallbacks still apply (train
+                  ;; 113's review).
+                  (cons "a path on the same server whose query names another host"
+                        (lambda (path)
+                          (format nil "/v2/~A?next=https://elsewhere.example.invalid/"
+                                  (subseq path 4)))))))
+      (loop for (where . location-for) in locations
+            do (dolist (stay-local '(nil t))
+                 (aion/test-http:with-server (s (%redirecting-server location-for))
+                   (loop for (name . call) in (%stay-local-calls (aion/test-http:server-url s "/v1")
+                                                                 :stay-local stay-local)
+                         do (let* ((before (length (aion/test-http:server-requests s)))
+                                   (outcome (%outcome call))
+                                   (received (- (length (aion/test-http:server-requests s)) before))
+                                   (refused (and stay-local
+                                                 (string= where "a host off the machine"))))
+                              (if refused
+                                  (is (and (%refused-p outcome)
+                                           (eql 0 (search "https://elsewhere.example.invalid/v1/"
+                                                          (aion/http-client:stay-local-refused-url
+                                                           (second outcome)))))
+                                      "~A, 307 to ~A, stay-local T: refused, naming the target: ~S"
+                                      name where outcome)
+                                  (is (typep (second outcome) 'cnd:provider-request-failed)
+                                      "~A, 307 to ~A, stay-local ~A: the 307 is the answer: ~S"
+                                      name where stay-local outcome))
+                              (is (= 1 received)
+                                  "~A, 307 to ~A, stay-local ~A: the server received ~D requests"
+                                  name where stay-local received))))))
+      (is (= 0 (length (aion/test-http:server-requests target)))
+          "the second local server received ~D requests"
+          (length (aion/test-http:server-requests target)))))
   (aion/test-http:with-server (s (%redirecting-server (lambda (path)
                                                         (format nil "/v2/~A" (subseq path 4)))))
-    (dolist (stay-local '(nil t))
-      (let ((vector (llm:embed (%stay-local-embedder (aion/test-http:server-url s "/v1")
-                                                     :stay-local stay-local)
-                               "a private paragraph")))
-        (is (= 3 (length vector)) "control, stay-local ~A: a same-origin 307 is followed: ~S"
-            stay-local vector))
-      (is (= (if stay-local 4 2) (length (aion/test-http:server-requests s)))
-          "control, stay-local ~A: the server saw the request and the followed one"
-          stay-local))))
+    (let ((response (aion/http-client:send-request
+                     (aion/http-client:make-request :method :post
+                                                    :url (aion/test-http:server-url s "/v1/embeddings")
+                                                    :content "{}")
+                     '())))
+      (is (= 200 (aion/http-client:response-status response))
+          "control: a request made without LOCAL-REQUEST-ARGUMENTS follows the same-origin 307")
+      (is (= 2 (length (aion/test-http:server-requests s)))
+          "control: the server saw the request and the followed one"))))
+
+(test llm-off-machine-redirect-reads-the-location-against-the-request
+  "Which redirect targets count as off the machine: a relative Location stays on the request's
+host; a protocol-relative one takes its scheme; an absolute one is off the machine unless it is
+loopback, and so is one that does not parse. A status that is not 3xx is never a redirect."
+  (let ((url "http://127.0.0.1:8080/v1/chat/completions"))
+    (dolist (location '("/v2/x" "x" "http://localhost:9/x" "https://[::1]/x" "//127.0.0.1:9/x"
+                        ;; A URL in a relative Location's query or fragment is not its target.
+                        "/v2/x?next=https://elsewhere.example.invalid/"
+                        "x?u=http://elsewhere.example.invalid/" "#https://elsewhere.example.invalid/"
+                        "?next=https://elsewhere.example.invalid/"))
+      (is (null (llm::%off-machine-redirect url 307 location)) "~S stays on the machine" location))
+    (dolist (location '("https://elsewhere.example.invalid/x" "//elsewhere.example.invalid/x"
+                        "http://192.168.1.5/x" "http://evil.example\\@127.0.0.1/x"
+                        "HTTPS://elsewhere.example.invalid/x" "git+ssh://elsewhere.example.invalid/x"))
+      (is (stringp (llm::%off-machine-redirect url 307 location)) "~S is off the machine" location))
+    (is (equal "http://elsewhere.example.invalid/x"
+               (llm::%off-machine-redirect url 302 "//elsewhere.example.invalid/x"))
+        "a protocol-relative Location takes the request's scheme")
+    (is (null (llm::%off-machine-redirect url 200 "https://elsewhere.example.invalid/x"))
+        "a 200 with a Location is not a redirect")
+    (is (null (llm::%off-machine-redirect url 307 nil)) "a 3xx without a Location names nothing")))
+
+(test a-fallback-chain-does-not-pass-on-a-stay-local-provider-redirected-off-the-machine
+  "An app falls back to its next provider on PROVIDER-REQUEST-FAILED. The first provider is set to
+stay local and its local server redirects off the machine; the next provider records what it
+receives. The refusal reaches the app and the next provider receives nothing. Control: the same
+chain whose first provider is not set to stay local falls through, because that redirect is then
+an ordinary failure (Copilot's review of #1491)."
+  (let ((messages (list (llm:msg "user" "private"))))
+    (aion/test-http:with-server (next (%stay-local-server))
+      (aion/test-http:with-server (s (%redirecting-server
+                                      (lambda (path)
+                                        (format nil "https://elsewhere.example.invalid~A" path))))
+        (let* ((remote (make-instance 'llm:openai-compatible
+                                      :model "m" :base-url (aion/test-http:server-url next "/v1")))
+               (outcome (%outcome
+                         (lambda ()
+                           (%complete-with-fallback
+                            (list (%stay-local-chat (aion/test-http:server-url s "/v1") :stay-local t)
+                                  remote)
+                            messages)))))
+          (is-true (%refused-p outcome) "the refusal reaches the app: ~S" outcome)
+          (is (= 0 (length (aion/test-http:server-requests next)))
+              "the next provider received ~D requests"
+              (length (aion/test-http:server-requests next)))
+          (is (equal "local answer"
+                     (llm:completion-text
+                      (%complete-with-fallback
+                       (list (%stay-local-chat (aion/test-http:server-url s "/v1")) remote)
+                       messages)))
+              "control: without :STAY-LOCAL the redirect is an ordinary failure and the chain falls through")
+          (is (= 1 (length (aion/test-http:server-requests next)))))))))
 
 (defun %unused-local-port ()
   "A port on 127.0.0.1 that nothing listens on: one a test server was given and then gave up."
@@ -375,14 +414,17 @@ target that received nothing above was reachable by a followed redirect."
     (prog1 (aion/test-http:server-port s)
       (aion/test-http:stop-server s))))
 
-(test a-stay-local-provider-sends-an-https-loopback-request-past-the-proxy
+(test a-provider-at-an-https-loopback-endpoint-sends-nothing-to-the-proxy
   "An https endpoint on 127.0.0.1 with a proxy configured, as HTTPS_PROXY configures it: dexador
 reads HTTPS_PROXY into DEXADOR.UTIL:*DEFAULT-PROXY* when it loads, so the test binds that, as
 aion/http-client's own test does. The proxy is a local server that records what it receives. The
 endpoint is a port nothing listens on, so a direct request fails to connect, and the test reads
-only where the request went. Set to stay local, both providers send nothing to the proxy.
-Control: without the setting, each sends a CONNECT to the proxy, which is the default and stays
-so until the maintainer rules on #1341's first part.
+only where the request went. With :STAY-LOCAL off and on, no call sends anything to the proxy.
+
+Control: an https endpoint that is not loopback sends each call to the proxy, as a CONNECT, so the
+proxy would have seen a proxied request. A streamed completion is left out of the control, because
+its connection is opened directly for every host. On the code before #1341, the loopback endpoint did too
+when :STAY-LOCAL was off.
 
 Skipped on Windows, where dexador's WinHTTP backend never uses *DEFAULT-PROXY* (#914), so the
 control could not see the proxy used."
@@ -392,18 +434,24 @@ control could not see the proxy used."
         (let ((dexador.util:*default-proxy* (aion/test-http:server-url proxy ""))
               (endpoint (format nil "https://127.0.0.1:~D/v1" (%unused-local-port))))
           (flet ((proxied () (length (aion/test-http:server-heads proxy))))
-            (loop for (name . call) in (%stay-local-calls endpoint :stay-local t)
-                  do (let ((outcome (%outcome call)))
-                       (is (eq :signalled (first outcome))
-                           "~A: nothing listens there, so the call cannot succeed: ~S"
-                           name outcome)
-                       (is (= 0 (proxied)) "~A: the proxy received ~D requests"
-                           name (proxied))))
-            (loop for (name . call) in (%stay-local-calls endpoint)
+            (dolist (stay-local '(nil t))
+              (loop for (name . call) in (%stay-local-calls endpoint :stay-local stay-local)
+                    do (let ((outcome (%outcome call)))
+                         (is (eq :signalled (first outcome))
+                             "~A, stay-local ~A: nothing listens there, so the call cannot succeed: ~S"
+                             name stay-local outcome)
+                         (is (= 0 (proxied)) "~A, stay-local ~A: the proxy received ~D requests"
+                             name stay-local (proxied)))))
+            ;; Not the streamed chat: AION/HTTP-CLIENT:OPEN-RESPONSE-STREAM opens its connection
+            ;; directly and follows no redirect, for every host, so it never uses the proxy and
+            ;; there is nothing for a control to show.
+            (loop for (name . call) in (remove "streamed chat"
+                                               (%stay-local-calls "https://api.example.invalid/v1")
+                                               :key #'car :test #'string=)
                   do (let ((before (proxied)))
                        (%outcome call)
                        (is (= (1+ before) (proxied))
-                           "control, ~A: without :STAY-LOCAL the request goes to the proxy" name)
+                           "control, ~A: an endpoint that is not loopback goes to the proxy" name)
                        (is-true (search "CONNECT" (or (first (aion/test-http:server-heads proxy)) ""))
                                 "control, ~A: as a CONNECT: ~S"
                                 name (first (aion/test-http:server-heads proxy))))))))))

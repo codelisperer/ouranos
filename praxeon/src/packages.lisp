@@ -79,6 +79,9 @@
    #:vector-extension-missing #:vector-extension-missing-database
    #:missing-provider-key #:missing-provider-key-impl #:missing-provider-key-role
    #:missing-provider-key-variables
+   #:missing-provider-setting #:missing-provider-setting-impl #:missing-provider-setting-role
+   #:missing-provider-setting-setting #:missing-provider-setting-variables
+   #:missing-provider-setting-offline
    #:parallel-child-failure #:parallel-child-failure-failures
    #:parallel-child-failure-completed
    #:budget-exceeded #:budget-exceeded-requested #:budget-exceeded-available
@@ -156,12 +159,14 @@
    #:*on-text* #:*cancel* #:supports-streaming-p
    ;; where a provider sends its requests (#1034)
    #:endpoint #:endpoint-p #:endpoint-scheme #:endpoint-host #:endpoint-port
-   #:parse-endpoint #:provider-endpoint #:endpoint-loopback-p
+   #:parse-endpoint #:provider-endpoint #:endpoint-loopback-p #:local-request-arguments
+   #:stay-local-redirect-interceptor
    ;; a provider whose requests must stay on this machine (#1293)
    #:provider-stay-local
    ;; the embedding seam (#138, #150) -- a SEPARATE hierarchy, not a capability on PROVIDER
    #:embedding-provider #:embed #:embed-batch #:embed-documents #:embed-query
    #:embedding-dimensions #:embedding-model-of
+   #:set-model-file-digests #:model-file-digest
    #:embedding-max-texts #:embedding-max-tokens
    #:remote-embedding-provider #:embedding-base-url #:embedding-api-key
    #:embedding-request-body #:embedding-post
@@ -216,7 +221,7 @@
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection
-   #:make-provider-from-env #:register-provider-impl #:env-setting
+   #:make-provider-from-env #:register-provider-impl #:env-setting #:offline-p
    ;; vendor-specific fields in a provider's request body (#1172)
    #:*extra-body* #:supports-extra-body-p #:provider-extra-body
    ;; #758: the #719 mapping of a failed HTTP request, for a module that calls a service itself

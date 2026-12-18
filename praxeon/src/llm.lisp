@@ -32,9 +32,9 @@ written through a tool is output), and, on a model that thinks before answering,
 The default model decides for itself whether to think when a request carries no thinking
 setting, and this client sends none. A consuming app raised the limit to 8,192 after its tool
 calls were cut off at 1,024. The models praxeon names as defaults accept 8,192:
-claude-sonnet-5-5 (*DEFAULT-MODEL*) and claude-opus-5-5 allow up to 128,000 output tokens, and
-the model card of qwen2.5 (the default model of OPENAI-COMPATIBLE) gives its generation length
-as 8,192 tokens. For a model whose maximum is lower, pass :max-tokens or bind this lower.
+claude-sonnet-5-5 (*DEFAULT-MODEL*) and claude-opus-5-5 allow up to 128,000 output tokens.
+OPENAI-COMPATIBLE has no default model since #1455; for a model whose maximum is lower, pass
+:max-tokens or bind this lower.
 
 A reply that uses most of the limit takes correspondingly long to generate. Without streaming
 this client reads a response only when it is complete, so a long reply can take longer than
@@ -232,7 +232,13 @@ AION/HTTP-CLIENT:LOOPBACK-HOST-P, and a redirect to a host that is not loopback 
 instead of followed. A refusal is signalled as AION/HTTP-CLIENT:STAY-LOCAL-REFUSED, NOT WRAPPED
 IN PROVIDER-REQUEST-FAILED: it means the configuration was broken, not that the provider failed,
 so code that retries or falls back to another provider on a provider failure does not do either
-on it. Falling back to a remote provider would send the request where the setting forbids.")
+on it. Falling back to a remote provider would send the request where the setting forbids.
+
+A PROVIDER WHOSE ENDPOINT IS LOOPBACK STAYS LOCAL WHATEVER THIS SAYS (#1341). Its requests are
+made with LOCAL-REQUEST-ARGUMENTS, which gives :STAY-LOCAL T and :FOLLOW-REDIRECTS 0 to a request
+to a loopback host, so it uses no proxy and follows no redirect, even one to another loopback
+port. This setting still matters for an endpoint that is not loopback: with it, a request there
+is refused.")
   (:method ((provider t)) nil))
 
 (defstruct (endpoint (:constructor %make-endpoint (scheme host port)))
@@ -641,19 +647,93 @@ praxeon module that calls a service itself rather than through COMPLETE (#758). 
 with LABEL and carries the status, error type and code and the body's length, never the body."
   (%request-failure label e))
 
+(defun local-request-arguments (url stay-local)
+  "The keyword arguments for AION/HTTP-CLIENT:MAKE-REQUEST that a provider's request to URL is
+made with, given the provider's PROVIDER-STAY-LOCAL (#1341).
+
+When URL's host is this machine by the rule ENDPOINT-LOOPBACK-P uses (LOOPBACK-HOST-P, decided
+from the text with no lookup), the request is made with :STAY-LOCAL T and :FOLLOW-REDIRECTS 0,
+whatever STAY-LOCAL says:
+- it uses no proxy, for https as well as http, so HTTPS_PROXY cannot carry it off the machine,
+  and the proxy never learns that it was made;
+- it follows no redirect. A 3xx is the response, and the provider signals it as a failed request,
+  so a server on a local port cannot send the request body to another host or another port.
+
+Otherwise the request is made with :STAY-LOCAL STAY-LOCAL, as before #1341.
+
+Before #1341 a provider at a loopback endpoint followed redirects and used a configured proxy
+unless it was made with :STAY-LOCAL T, which still followed a redirect to another loopback port.
+Every praxeon provider that sends over HTTP builds its request with these arguments, so the rule
+is written once."
+  (if (endpoint-loopback-p (ignore-errors (parse-endpoint url)))
+      (list :stay-local t :follow-redirects 0)
+      (list :stay-local stay-local)))
+
+(defun %location-has-scheme-p (location)
+  "Whether LOCATION starts with a URI scheme and is therefore absolute: a letter, then letters,
+digits, +, - or ., then a colon (RFC 3986, section 3.1). None of those characters is /, ? or #, so
+only a colon before the first of them can end a scheme. A relative Location whose query or
+fragment holds a URL, such as /v2/x?next=https://example.com/, has no scheme."
+  (let ((colon (position #\: location)))
+    (flet ((ascii-letter-p (c) (char<= #\a (char-downcase c) #\z)))
+      (and colon (plusp colon)
+           (ascii-letter-p (char location 0))
+           (every (lambda (c) (or (ascii-letter-p c) (digit-char-p c) (find c "+-.")))
+                  (subseq location 0 colon))))))
+
+(defun %off-machine-redirect (url status location)
+  "The target of a redirect, when STATUS is a 3xx whose LOCATION is not provably on this machine;
+NIL otherwise. URL is the request's. A relative LOCATION stays on URL's host. A
+protocol-relative one (//host/path) takes URL's scheme. An absolute one, which starts with a
+scheme (%LOCATION-HAS-SCHEME-P), is on this machine only when ENDPOINT-LOOPBACK-P accepts it, so one
+that does not parse counts as off the machine."
+  (when (and (integerp status) (<= 300 status 399) (stringp location) (plusp (length location)))
+    (let ((target (cond ((and (> (length location) 1) (string= "//" location :end2 2))
+                         (let ((colon (position #\: url)))
+                           (concatenate 'string (if colon (subseq url 0 colon) "http") ":"
+                                        location)))
+                        ((%location-has-scheme-p location) location)
+                        (t nil))))
+      (and target
+           (not (endpoint-loopback-p (ignore-errors (parse-endpoint target))))
+           target))))
+
+(defun stay-local-redirect-interceptor (url stay-local)
+  "An AION/HTTP-CLIENT interceptor for a provider's request to URL, whose PROVIDER-STAY-LOCAL is
+STAY-LOCAL (#1341). Put it after HTTP:ENSURE-2XX in the list given to HTTP:SEND-REQUEST, so that it
+sees the response first.
+
+When STAY-LOCAL is true and the response is a redirect whose target is not on this machine, it
+signals AION/HTTP-CLIENT:STAY-LOCAL-REFUSED naming that target, as the client does when it is
+asked to follow such a redirect. A request made with LOCAL-REQUEST-ARGUMENTS to a loopback URL
+follows no redirect, so without this the redirect would reach the caller as an ordinary failed
+request, PROVIDER-REQUEST-FAILED, and code that falls back to another provider on a failure
+would send the request to the next one, which may not be on this machine. The response is
+returned unchanged otherwise. The redirect is never followed in either case."
+  (http:make-interceptor
+   "stay-local-redirect"
+   :leave (lambda (resp)
+            (let ((target (and stay-local
+                               (%off-machine-redirect url (http:response-status resp)
+                                                      (http:header-value
+                                                       (http:response-headers resp) "location")))))
+              (when target
+                (error 'http:stay-local-refused :url target :from url)))
+            resp)))
+
 (defun %post-json (url headers payload &key stay-local)
   "One JSON POST through the shared interceptor client, returning the response body.
 
 A non-2xx signals HTTP-ERROR carrying the provider's body, which is what the callers below
 turn into a DELIBERATION-FAILURE. Timeouts are the module's own, as before. STAY-LOCAL is the
-provider's PROVIDER-STAY-LOCAL, passed to the request (#1293)."
+provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUMENTS (#1293, #1341)."
   (http:response-body
    (http:send-request
-    (http:make-request :method :post :url url :headers headers :content payload
-                       :connect-timeout *connect-timeout*
-                       :read-timeout *read-timeout*
-                       :stay-local stay-local)
-    (list (http:ensure-2xx url)))))
+    (apply #'http:make-request :method :post :url url :headers headers :content payload
+                               :connect-timeout *connect-timeout*
+                               :read-timeout *read-timeout*
+                               (local-request-arguments url stay-local))
+    (list (http:ensure-2xx url) (stay-local-redirect-interceptor url stay-local)))))
 
 ;;; --------------------------------------------------------------------------
 ;;; Streaming and cancelling a completion (#984)
@@ -825,19 +905,27 @@ PROVIDER-REQUEST-FAILED with their length, never their text."
 each event until the stream ends. A cancel through *CANCEL* signals COMPLETION-CANCELLED from
 TALLY. A failed request, or a status other than 2xx, signals PROVIDER-REQUEST-FAILED as COMPLETE
 does, with a report starting with LABEL. The connection is closed on every exit. STAY-LOCAL is
-the provider's PROVIDER-STAY-LOCAL, passed to the request (#1293)."
+the provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUMENTS (#1293,
+#1341)."
   (multiple-value-bind (body status headers)
       (handler-case
           (http:open-response-stream
-           (http:make-request :method :post :url url :headers headers :content payload
-                              :connect-timeout *connect-timeout*
-                              :read-timeout *read-timeout*
-                              :stay-local stay-local)
+           (apply #'http:make-request :method :post :url url :headers headers :content payload
+                                      :connect-timeout *connect-timeout*
+                                      :read-timeout *read-timeout*
+                                      (local-request-arguments url stay-local))
            :cancel *cancel*)
         (http:request-cancelled () (%cancelled tally))
         ;; A STAY-LOCAL refusal is signalled as itself, not as a provider failure (#1293).
         (http:stay-local-refused (e) (error e))
         (error (e) (error (%request-failure label e))))
+    ;; A redirect off the machine from a provider set to stay local is refused, as
+    ;; STAY-LOCAL-REDIRECT-INTERCEPTOR does for a whole completion (#1341).
+    (let ((target (and stay-local
+                       (%off-machine-redirect url status (http:header-value headers "location")))))
+      (when target
+        (close body)
+        (error 'http:stay-local-refused :url target :from url)))
     (unwind-protect
          (handler-case
              (if (<= 200 status 299)
@@ -861,7 +949,9 @@ the provider's PROVIDER-STAY-LOCAL, passed to the request (#1293)."
 ;;; --------------------------------------------------------------------------
 (defclass anthropic (provider)
   ((model :initarg :model
-          :initform (or (%env-for "anthropic" "MODEL") *default-model*)
+          ;; *DEFAULT-MODEL* only outside offline mode (#1455).
+          :initform (%model-or-default "anthropic" (%env-for "anthropic" "MODEL") *default-model*
+                                       (cons ":MODEL" (%chat-variables "anthropic" "MODEL")))
           :reader anthropic-model)
    (api-key :initarg :api-key
             :initform (%env-for "anthropic" "API_KEY")
@@ -1441,17 +1531,26 @@ PARSED is the jzon hash-table form of the JSON body."
 ;;; arguments, role:"tool" result messages, finish_reason).
 ;;; --------------------------------------------------------------------------
 (defparameter +openai-compatible-impls+
-  '(("openai" . "http://localhost:11434/v1")
+  '(("openai" . nil)
     ("ollama" . "http://localhost:11434/v1")
+    ("llama-cpp" . "http://127.0.0.1:8080/v1")
     ("openrouter" . "https://openrouter.ai/api/v1")
     ("meta" . "https://api.meta.ai/v1"))
-  "The backends OPENAI-COMPATIBLE serves, each with its default base URL.")
+  "The backends OPENAI-COMPATIBLE serves, each with its default base URL, or NIL for none.
+
+\"openai\" is any OpenAI-compatible server, so it has no default: its base URL is a required
+setting, and a missing one signals MISSING-PROVIDER-SETTING rather than reaching some server
+by guess. Before #1455 it defaulted to Ollama's address. vLLM is served as \"openai\" with its
+own base URL. \"ollama\" and \"llama-cpp\" name one server each and default to that server's
+own address: Ollama's port 11434, and llama-server's 127.0.0.1:8080 (#1455).")
 
 (defparameter +openai-compatible-default-models+
   '(("meta" . "muse-wonder-1.0")
     ("openai-responses" . "gpt-6.2-astra"))
-  "The default model of each backend that has one of its own. Any other backend defaults to
-qwen2.5. Meta's Model API serves only Meta's models, so qwen2.5 cannot be its default (#678).")
+  "The default model of each backend that has one of its own: a hosted service that serves its
+vendor's own models. Any other backend has no default model, and a provider made for it without
+one signals MISSING-PROVIDER-SETTING (#1455). Before #1455 those defaulted to qwen2.5. While
+PRAXEON_OFFLINE is on, no default here is used either (see OFFLINE-P).")
 
 (defparameter +openai-compatible-response-format-impls+
   '("meta")
@@ -1487,13 +1586,13 @@ Ollama 0.40.16 on 2026-11-21, POST /v1/chat/completions, three requests per sett
 Compared without regard to case. See %OLLAMA-ENDPOINT-P for the base URLs that count as Ollama.")
 
 (defparameter +ollama-port+ 11434
-  "The port Ollama listens on by default, and the one the \"openai\" and \"ollama\" backends'
-default base URL names.")
+  "The port Ollama listens on by default, and the one the \"ollama\" backend's default base URL
+names.")
 
 (defun %ollama-endpoint-p (p)
   "True when P, an OPENAI-COMPATIBLE, is taken to talk to Ollama: its backend is one of
 +OPENAI-COMPATIBLE-IGNORES-TOOL-CHOICE-IMPLS+, or its base URL's port is +OLLAMA-PORT+, whatever
-the backend is called, because the \"openai\" backend points there by default. Ollama behind a
+the backend is called, because a server on Ollama's port is taken to be Ollama. Ollama behind a
 proxy on another port, such as 80 or 443, is not recognised from its URL; make the provider with
 :IMPL \"ollama\" there."
   (or (member (oai-impl p) +openai-compatible-ignores-tool-choice-impls+ :test #'string-equal)
@@ -1501,8 +1600,9 @@ proxy on another port, such as 80 or 443, is not recognised from its URL; make t
         (and endpoint (= +ollama-port+ (endpoint-port endpoint))))))
 
 (defun %oai-default-model (impl)
-  "The model OPENAI-COMPATIBLE uses for IMPL when none is configured."
-  (or (cdr (assoc impl +openai-compatible-default-models+ :test #'string=)) "qwen2.5"))
+  "The model OPENAI-COMPATIBLE uses for IMPL when none is configured, or NIL when IMPL has no
+default model of its own (#1455)."
+  (cdr (assoc impl +openai-compatible-default-models+ :test #'string=)))
 
 (defun %default-oai-impl ()
   "The backend a directly made OPENAI-COMPATIBLE is for: the shared backend when
@@ -1563,11 +1663,12 @@ in its examples (gpt-oss:120b-cloud). A convention, not a documented rule."
   (jzon:parse
    (http:response-body
     (http:send-request
-     (http:make-request :method method :url url :headers (%oai-headers p)
-                        :content (and body (jzon:stringify body))
-                        :connect-timeout *connect-timeout* :read-timeout *read-timeout*
-                        :stay-local (provider-stay-local p))
-     (list (http:ensure-2xx url))))))
+     (apply #'http:make-request :method method :url url :headers (%oai-headers p)
+                                :content (and body (jzon:stringify body))
+                                :connect-timeout *connect-timeout* :read-timeout *read-timeout*
+                                (local-request-arguments url (provider-stay-local p)))
+     (list (http:ensure-2xx url)
+           (stay-local-redirect-interceptor url (provider-stay-local p)))))))
 
 (defun %remote-host (entry)
   "ENTRY's remote_host, a string, or NIL when it has none."
@@ -1662,10 +1763,12 @@ BASE-URL selects the target (Ollama http://localhost:11434/v1, OpenRouter
 https://openrouter.ai/api/v1, ...); API-KEY is sent as a Bearer token when set
 \(local servers usually ignore it, hosted ones require it).
 
-IMPL is the backend these settings belong to: \"openai\", \"ollama\", \"openrouter\" or \"meta\".
+IMPL is the backend these settings belong to: \"openai\", \"ollama\", \"llama-cpp\", \"openrouter\" or
+\"meta\". A MODEL that is not passed and has no default for IMPL, or a BASE-URL that is not passed
+for \"openai\", which has no default, signals MISSING-PROVIDER-SETTING (#1455).
 A MODEL, BASE-URL or API-KEY not passed is read for that backend as MAKE-PROVIDER-FROM-ENV
 reads it (%ENV-FOR), then defaulted. Unless given, IMPL is the backend PRAXEON_LLM_IMPL names
-when that is one of the four, so a direct MAKE-INSTANCE with PRAXEON_LLM_IMPL=openrouter uses
+when that is one of these, so a direct MAKE-INSTANCE with PRAXEON_LLM_IMPL=openrouter uses
 the shared PRAXEON_LLM_* settings and OpenRouter's URL, as it did before #291.
 
 EXTRA-BODY is fields added to every request body, a string of JSON or a hash-table (#1172). When
@@ -1681,18 +1784,22 @@ gpt-6.2-sol refuses), and the service's 400 says which. A value that is not a st
 PRAXEON/CONDITIONS:INVALID-PROVIDER-SETTING when the provider is made."))
 
 (defgeneric %default-base-url (provider impl)
-  (:documentation "The base URL PROVIDER uses for backend IMPL when none is configured.")
+  (:documentation "The base URL PROVIDER uses for backend IMPL when none is configured, or NIL
+when IMPL has none, as for the generic \"openai\" backend (#1455).")
   (:method ((p openai-connection) impl)
-    (or (cdr (assoc impl +openai-compatible-impls+ :test #'string=))
-        "http://localhost:11434/v1")))
+    (cdr (assoc impl +openai-compatible-impls+ :test #'string=))))
 
 (defmethod initialize-instance :after ((p openai-connection) &key)
   (let ((impl (oai-impl p)))
     (unless (slot-boundp p 'model)
-      (setf (slot-value p 'model) (or (%env-for impl "MODEL") (%oai-default-model impl))))
+      (setf (slot-value p 'model)
+            (%model-or-default impl (%env-for impl "MODEL") (%oai-default-model impl)
+                               (cons ":MODEL" (%chat-variables impl "MODEL")))))
     (unless (slot-boundp p 'base-url)
       (setf (slot-value p 'base-url)
-            (or (%env-for impl "BASE_URL") (%default-base-url p impl))))
+            (%setting-or-default impl "base URL" (%env-for impl "BASE_URL")
+                                 (%default-base-url p impl)
+                                 (cons ":BASE-URL" (%chat-variables impl "BASE_URL")))))
     (unless (slot-boundp p 'api-key)
       (setf (slot-value p 'api-key) (%env-for impl "API_KEY")))
     (setf (slot-value p 'extra-body)
@@ -2490,19 +2597,61 @@ For the shared backend a missing key is left to the request, as before."
                                   (list (format nil "PRAXEON_~:@(~A~)_API_KEY" *provider-role*)))
                              (list (format nil "PRAXEON_~A_API_KEY" (%env-name impl))))))))
 
+(defun offline-p ()
+  "True when PRAXEON_OFFLINE is on: 1, true, yes or on, in any case (#1455).
+
+While it is on, a chat, embedding or rerank provider made without a model named for it signals
+MISSING-PROVIDER-SETTING instead of using its backend's default model, so an offline deployment
+runs only the models it named. #1459 adds a check of the endpoints to the same setting."
+  (let ((value (%getenv "PRAXEON_OFFLINE")))
+    (and value
+         (member (string-trim " " value) '("1" "true" "yes" "on") :test #'string-equal)
+         t)))
+
+(defun %setting-or-default (impl setting found default variables)
+  "FOUND, a setting read for backend IMPL, or else DEFAULT, or else signal
+MISSING-PROVIDER-SETTING naming SETTING and VARIABLES. A model's DEFAULT is not used while
+PRAXEON_OFFLINE is on; pass it as NIL then (see %MODEL-OR-DEFAULT)."
+  (or found
+      default
+      (error 'praxeon/conditions:missing-provider-setting
+             :impl impl :role *provider-role* :setting setting :variables variables)))
+
+(defun %model-or-default (impl found default variables &optional (setting "model"))
+  "FOUND, the model read for backend IMPL, or else DEFAULT, except while PRAXEON_OFFLINE is on,
+when only FOUND is accepted. Signals MISSING-PROVIDER-SETTING naming SETTING (\"model\",
+\"embedding model\" or \"rerank model\") when neither applies (#1455)."
+  (cond (found found)
+        ((offline-p)
+         (error 'praxeon/conditions:missing-provider-setting
+                :impl impl :role *provider-role* :setting setting :variables variables
+                :offline t))
+        (t (%setting-or-default impl setting nil default variables))))
+
+(defun %chat-variables (impl suffix)
+  "The variables %ENV-FOR reads for the chat setting SUFFIX of backend IMPL, most specific
+first, for a MISSING-PROVIDER-SETTING to list."
+  (append (and *provider-role*
+               (list (format nil "PRAXEON_~:@(~A~)_~A" *provider-role* suffix)))
+          (list (format nil "PRAXEON_~A_~A" (%env-name impl) suffix))
+          (and (string-equal impl (%shared-impl))
+               (list (format nil "PRAXEON_LLM_~A" suffix)))))
+
 (defun make-openai-from-env (impl &optional default-base-url key-required)
   "An OPENAI-COMPATIBLE provider configured for IMPL (a name like \"openrouter\").
 Reads PRAXEON_<IMPL>_{MODEL,API_KEY,BASE_URL} and the shared PRAXEON_LLM_* as %ENV-FOR
-describes, then DEFAULT-BASE-URL / Ollama's local URL. The model defaults as %OAI-DEFAULT-MODEL
-says. KEY-REQUIRED is true for a hosted
+describes, then DEFAULT-BASE-URL. The model defaults as %OAI-DEFAULT-MODEL says, and not at all
+while PRAXEON_OFFLINE is on. A model or base URL that is needed and has no default signals
+MISSING-PROVIDER-SETTING (#1455). KEY-REQUIRED is true for a hosted
 service, where a missing key is reported at construction (see %REQUIRED-KEY); a local server
 usually needs none."
   (make-instance 'openai-compatible
                  :impl impl
-                 :model (or (%env-for impl "MODEL") (%oai-default-model impl))
-                 :base-url (or (%env-for impl "BASE_URL")
-                               default-base-url
-                               "http://localhost:11434/v1")
+                 :model (%model-or-default impl (%env-for impl "MODEL") (%oai-default-model impl)
+                                           (%chat-variables impl "MODEL"))
+                 :base-url (%setting-or-default impl "base URL" (%env-for impl "BASE_URL")
+                                                default-base-url
+                                                (%chat-variables impl "BASE_URL"))
                  :api-key (if key-required
                               (%required-key impl)
                               (%env-for impl "API_KEY"))
@@ -2555,7 +2704,8 @@ own model/vendor; NIL role reproduces the old single-provider behavior."
   "An ANTHROPIC provider from the environment. Reads PRAXEON_ANTHROPIC_{MODEL,
 API_KEY}, and the shared PRAXEON_LLM_* when anthropic is the shared backend."
   (make-instance 'anthropic
-                 :model (or (%env-for "anthropic" "MODEL") *default-model*)
+                 :model (%model-or-default "anthropic" (%env-for "anthropic" "MODEL")
+                                           *default-model* (%chat-variables "anthropic" "MODEL"))
                  :api-key (%required-key "anthropic")))
 
 (register-provider-impl "anthropic" #'make-anthropic-from-env)
@@ -2563,6 +2713,12 @@ API_KEY}, and the shared PRAXEON_LLM_* when anthropic is the shared backend."
                         (lambda () (make-openai-from-env "openai")))
 (register-provider-impl "ollama"
                         (lambda () (make-openai-from-env "ollama" "http://localhost:11434/v1")))
+;; A llama.cpp llama-server (#1455), which serves /v1/chat/completions, /v1/embeddings and
+;; /v1/rerank for the model it was started with. Its default address is 127.0.0.1:8080. No
+;; default model: name the one the server was started with, in PRAXEON_LLAMA_CPP_MODEL or
+;; PRAXEON_LLM_MODEL.
+(register-provider-impl "llama-cpp"
+                        (lambda () (make-openai-from-env "llama-cpp" "http://127.0.0.1:8080/v1")))
 (register-provider-impl "openrouter"
                         (lambda () (make-openai-from-env "openrouter" "https://openrouter.ai/api/v1" t)))
 ;; Meta's Model API, OpenAI-compatible at https://api.meta.ai/v1 (#678). Hosted, so the key is

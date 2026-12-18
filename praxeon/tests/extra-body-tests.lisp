@@ -106,6 +106,7 @@ message names the problem and never quotes the value."
 (test the-environment-sets-a-backend-s-fields
   (with-emb-env (("PRAXEON_LLM_IMPL" "openrouter")
                  ("PRAXEON_OPENROUTER_API_KEY" "test-key")
+                 ("PRAXEON_OPENROUTER_MODEL" "test-model")
                  ("PRAXEON_OPENROUTER_EXTRA_BODY" "{\"provider\": {\"data_collection\": \"deny\"}}")
                  ("PRAXEON_LLM_EXTRA_BODY" nil))
     (let ((p (llm:make-provider-from-env)))
@@ -114,6 +115,7 @@ message names the problem and never quotes the value."
                                  (gethash "provider" (%parsed-body p)))))))
   (with-emb-env (("PRAXEON_LLM_IMPL" "openrouter")
                  ("PRAXEON_OPENROUTER_API_KEY" "test-key")
+                 ("PRAXEON_OPENROUTER_MODEL" "test-model")
                  ("PRAXEON_OPENROUTER_EXTRA_BODY" "not json"))
     (signals cnd:invalid-extra-body (llm:make-provider-from-env))))
 

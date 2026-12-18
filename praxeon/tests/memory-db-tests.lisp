@@ -910,7 +910,12 @@ session has sequential scans off and costly."
 setting made there would last until the app's transaction ends. After a recall that falls back to
 the exact query, inside such a transaction, each setting the recall changes reads what it read
 before (#625's review): enable_indexscan on, and enable_seqscan, enable_bitmapscan and
-hnsw.iterative_scan as the session had them."
+hnsw.iterative_scan as the session had them.
+
+HNSW.ITERATIVE_SCAN IS SET TO OFF FIRST (#1488). From pgvector 1.0 its default is strict_order,
+the value the recall sets, so a session left at the default would read the same before and after
+even if the recall stopped putting it back. Set to off inside the app's transaction, it reads off
+afterwards only if the recall restored it, on every pgvector version."
   (if (%sqlite-p)
       (skip "Postgres only: the HNSW index")
       (with-store (store (make-instance 'scattered-embedder))
@@ -929,18 +934,31 @@ hnsw.iterative_scan as the session had them."
                              (param:row-value (first (conn:query c "SELECT current_setting(?) AS v" n)) :v))
                            names)))
             (conn:with-transaction (c)
+              (conn:exec c "SET LOCAL hnsw.iterative_scan = off")
               (let ((before (settings))
                     (count (%nearest-count store 20)))
                 (is (= 20 count) "precondition: the recall returned 20, through the exact query")
                 (is (equal before (settings)) "~{~A~^, ~}: ~S before, ~S after" names before (settings))
-                (is (equal "on" (first (settings))) "enable_indexscan is on"))))))))
+                (is (equal "on" (first (settings))) "enable_indexscan is on")
+                (is (equal "off" (fourth (settings))) "hnsw.iterative_scan is off, as the transaction set it"))))))))
 
 (test a-recall-as-a-new-connections-first-statement-works-and-puts-the-setting-back
   "A new connection to an existing table, whose first statement is a similarity recall. Until
 pgvector's library is loaded, hnsw.iterative_scan does not exist and reads as NULL; the recall's
-query loads it. The recall returns the subject's rows, and the setting then reads as its default,
-off, not as strict_order (#625's review). Restoring NULL as an empty string failed here with
-\"invalid value for parameter\"."
+query loads it. The recall returns the subject's rows, and the setting then reads as the
+connection's default, pg_settings.reset_val (#625's review). Restoring NULL as an empty string
+failed here with \"invalid value for parameter\".
+
+THE RECALL RUNS INSIDE THE APP'S TRANSACTION (#1489's review). On its own, the recall's
+transaction commits before the setting is read, and Postgres drops a local setting at commit, so a
+recall that did not put the setting back would still pass. Inside an outer transaction the
+recall's is a savepoint, and the setting it made would still be in force when it is read.
+
+THE DEFAULT DEPENDS ON THE PGVECTOR VERSION (#1488). It is off before 1.0 and strict_order from
+1.0, which turned iterative scans on by default. This test asserted off, and failed on a macOS leg
+that Homebrew gave pgvector 1.0.0. On 1.0 the default and the value the recall sets are the same,
+so there this test cannot tell a restore from a leak. The planner-settings test above checks the
+restore on every version, by setting hnsw.iterative_scan to off before its recall."
   (if (%sqlite-p)
       (skip "Postgres only: pgvector's settings")
       (with-store (store (make-instance 'scattered-embedder))
@@ -953,10 +971,17 @@ off, not as strict_order (#625's review). Restoring NULL as an empty string fail
                  (flet ((setting ()
                           (param:row-value (first (conn:query c "SELECT current_setting('hnsw.iterative_scan', true) AS v"))
                                            :v)))
-                   (is (null (setting)) "precondition: the new connection has not loaded pgvector")
-                   (is (= 5 (handler-case (%nearest-count fresh 20)
-                              (error (e) (format t "~&recall failed: ~A~%" e) -1))))
-                   (is (equal "off" (setting)))))
+                   (conn:with-transaction (c)
+                     (is (null (setting)) "precondition: the new connection has not loaded pgvector")
+                     (is (= 5 (handler-case (%nearest-count fresh 20)
+                                (error (e) (format t "~&recall failed: ~A~%" e) -1))))
+                     (let ((default (param:row-value
+                                     (first (conn:query c "SELECT reset_val AS v FROM pg_settings WHERE name = 'hnsw.iterative_scan'"))
+                                     :v)))
+                       (is (member default '("off" "relaxed_order" "strict_order") :test #'equal)
+                           "pg_settings has hnsw.iterative_scan once pgvector is loaded: ~S" default)
+                       (is (equal default (setting))
+                           "the recall put hnsw.iterative_scan back to the connection's default")))))
             (conn:disconnect c))))))
 
 ;;; --- a window's writes and its progress in one transaction (#529) -------------------------

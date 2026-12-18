@@ -282,7 +282,8 @@
   :serial t
   :components ((:module "tests"
                 :serial t
-                :components ((:file "tls-tests"))))
+                :components ((:file "tls-tests")
+                             (:file "tls-mutual-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :aion/tls/tests :run-tests)))
 
 (defsystem "aion/libgit"
@@ -1059,6 +1060,33 @@
   :depends-on ("aion/random" "aion/random/openssl" "cffi" "fiveam")
   :components ((:file "tests/random/openssl-tests"))
   :perform (test-op (o c) (uiop:symbol-call :aion/random/openssl/tests :run-tests)))
+
+;;; --- evp: SHA-256 computed by the system's OpenSSL, for checks that are security decisions ---
+
+(defsystem "aion/evp"
+  :description "SHA-256 computed by the system's OpenSSL 3 libcrypto through its EVP interface, so a hash used for a security decision is inside a FIPS 140-3 boundary (#1458, #1463)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  ;; cffi only: libcrypto is the system's shared library, loaded on the first call and never
+  ;; built or carried here, so a machine without it still loads this system.
+  :depends-on ("cffi")
+  :serial t
+  :components ((:module "src/evp"
+                :serial t
+                :components ((:file "packages")
+                             (:file "evp"))))
+  :in-order-to ((test-op (test-op "aion/evp/tests"))))
+
+(defsystem "aion/evp/tests"
+  :description "Tests for aion/evp: the published SHA-256 vectors, agreement with Ironclad, files read in blocks, and a missing library. libcrypto is required on Linux."
+  ;; ironclad only as a second implementation to compare against; aion/evp never uses it.
+  :depends-on ("aion/evp" "ironclad" "fiveam")
+  :serial t
+  :components ((:module "tests/evp"
+                :serial t
+                :components ((:file "evp-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :aion/evp/tests :run-tests)))
 
 ;;; --- websocket: the WebSocket protocol, pure and dependency-free (#376, #1028) ---
 ;;;

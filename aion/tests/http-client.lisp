@@ -3475,10 +3475,14 @@ finds it as the body's delimiter."
 
 ;;; --- a read timeout on dexador's path (#537) ------------------------------------------------
 
+(defparameter +late-answer-seconds+ 10
+  "How long %LATE-ANSWER waits before answering: longer than the slowest bound below, so that a
+request still waiting when its bound passes would fail the bound before it could be answered.")
+
 (defun %late-answer (path head stream)
-  "A handler that waits 6 seconds and then answers 200."
+  "A handler that waits +LATE-ANSWER-SECONDS+ and then answers 200."
   (declare (ignore path head))
-  (sleep 6)
+  (sleep +late-answer-seconds+)
   (%write-response stream 200 '() "late"))
 
 (defun %timed-send (request)
@@ -3494,16 +3498,24 @@ a response, and the seconds it took. An outer limit of 20 seconds turns a hang i
 
 (test a-read-timeout-ends-a-request-the-server-answers-too-late
   "#537: a request with :READ-TIMEOUT 1, sent through dexador (no CONNECT-ADDRESS and no DEADLINE),
-to a server that waits 6 seconds before writing anything. It must fail as a :RESPONSE failure
-before the server answers. It is sent once with a connect timeout and once without, because
-dexador's WinHTTP backend sets WinHTTP's timeouts only when it has a connect timeout; without one
-it uses its own default of 10 seconds.
+to a server that waits 10 seconds before writing anything. It must fail as a :RESPONSE failure,
+no sooner than its read timeout and well before the server answers. It is sent once with a
+connect timeout and once without, because dexador's WinHTTP backend sets WinHTTP's timeouts only
+when it has a connect timeout.
 
-ON WINDOWS THE BOUND IS THE READ TIMEOUT PLUS 4 SECONDS. WinHTTP checks its receive timeout every
-4 seconds, so a request fails at the first multiple of 4 seconds after the timeout: measured on
-Windows 11, a timeout from 0.25 to 3 seconds ended the request at 4 seconds, 4 to 6 seconds at 8,
-and 8 seconds at 12, each over one connection. On the Windows leg of #530 the server answered at 3
-seconds, before that, and the request succeeded. Elsewhere the bound is the read timeout itself."
+ON WINDOWS THE UPPER BOUND IS THE READ TIMEOUT PLUS 6 SECONDS (#1498). WinHTTP acts on receive
+timeouts only when a 4-second clock ticks, and every request in the process shares that clock. A
+request fails at the first tick after its timeout has passed, so a 1-second timeout ends it 1 to
+5 seconds after it was sent, depending on when it started. Eleven requests to a fresh server each
+ended within 70 ms of a multiple of 4 seconds counted from the first, on Windows 11 and on
+GitHub's Windows Server 2025 runner (diagnostic run 49994899854); the longest took 5.05 seconds.
+During a full gate run the tick has come later: this check failed at 5.51, 5.58 and 5.64 seconds
+against the earlier bound of 5.5. The 2 seconds beyond the worst case of 5 are for that. Elsewhere
+the upper bound is the read timeout plus 1.5 seconds; GitHub's Linux runner ended each request
+within 5 ms of its timeout.
+
+A request that ignored its read timeout would be answered at 10 seconds, or would fail at a
+default timeout of 10 seconds or more, and fail the upper bound either way."
   (with-server (s #'%late-answer)
     (dolist (connect '(2 nil))
       (multiple-value-bind (outcome seconds)
@@ -3512,7 +3524,10 @@ seconds, before that, and the request succeeded. Elsewhere the bound is the read
         (is (typep outcome 'http:http-error)
             "with connect timeout ~A: the request failed rather than ~S after ~,2F s"
             connect outcome seconds)
-        (is (< seconds #+os-windows 5.5 #-os-windows 2.5)
+        (is (>= seconds 1)
+            "with connect timeout ~A: it failed no sooner than its read timeout, not after ~,2F s"
+            connect seconds)
+        (is (< seconds #+os-windows 7 #-os-windows 2.5)
             "with connect timeout ~A: it failed within its bound, not after ~,2F s"
             connect seconds)
         (is (eq :response (and (typep outcome 'http:http-error) (http:http-error-phase outcome)))

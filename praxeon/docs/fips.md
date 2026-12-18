@@ -51,10 +51,14 @@ service to count, all of these must hold:
   default, so that no operation falls back to the default provider;
 - the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
 
-The service checks the second condition at start through
-`aion/random/openssl:openssl-fips-enabled-p` (#1484), which reports
-`EVP_default_properties_is_fips_enabled`. The first and third are properties of the image (#1462)
-and the host, and are checked there.
+**PLANNED (#1484): the service does not yet check the second condition at start.** The check
+exists as a function, `aion/evp:fips-enabled-p`, which reports
+`EVP_default_properties_is_fips_enabled`, but nothing in the service calls it, so a process whose
+OpenSSL configuration does not select the FIPS provider starts without an error. Until #1484 makes
+the service call it at startup, a deployment checks it explicitly: run
+`(aion/evp:fips-enabled-p)` in the service's image, under the same OpenSSL configuration and
+environment as the service, and do not start the service unless it returns true. The first and
+third conditions are properties of the image (#1462) and the host, and are checked there.
 
 ### Database authentication
 
@@ -71,8 +75,13 @@ that its database connection is inside the boundary.
 
 `aion/http-client` uses `aion/tls` only on macOS and Windows (`aion/aion.asd`, the
 `(:feature (:or :os-windows :os-macosx) "aion/tls")` lines). On Linux it does not load it.
-The offline service should make no outbound https request at all. #1459 refuses outbound
-calls at runtime.
+The offline service should make no outbound https request at all. **PLANNED (#1459): the
+service does not yet refuse outbound calls at runtime.** Today `PRAXEON_OFFLINE` only makes each
+chat, embedding and rerank provider require a model named for it, instead of using a default
+model (`offline-p` in `praxeon/src/llm.lisp`). A provider configured with a hosted endpoint still
+sends its requests there. Until #1459 lands, the deployment's egress rules, such as a Kubernetes
+NetworkPolicy or a firewall, must block outbound traffic from the service, and that is what keeps
+the service inside the boundary.
 
 ## Cryptography inside the service
 

@@ -167,7 +167,7 @@
     ;; so a change to any of them could break unnoticed. praxeon/web is the case that
     ;; exposed it: a refactor landed in praxeon/src/web.lisp and a green run of this
     ;; script did not touch the file.
-    :cons/env :cons/cli :cons/coalton-repl
+    :cons/env :cons/cli :cons/coalton-repl :cons/sbom
     :hermes/blob
     :hermes/payments
     :hyperion/import :hyperion/desktop :hyperion/update :hyperion/update-ui :hyperion/assets :hyperion/calendar :hyperion/kit :hyperion/session-db
@@ -177,6 +177,8 @@
     ;; In-app notifications and their mnemosyne store (#792).
     :hyperion/notifications :hyperion/notifications-db
     :aion/random :aion/random/openssl
+    ;; SHA-256 through the system's libcrypto, for model checksums (#1458).
+    :aion/evp
     ;; The credential wrapper (pre-publication issue 209) and its Coalton view. Two systems because
     ;; aion/secret must stay Coalton-free for cons; both belong in the gate, since a
     ;; break here silently un-redacts a password in three frameworks at once.
@@ -189,6 +191,8 @@
     :aion/cdp
     :praxeon/translate :praxeon/web :praxeon/web-search :praxeon/memory-db :praxeon/results-db
     :praxeon/retrieval
+    ;; The model manifest, checked at startup (#1458).
+    :praxeon/models
     ;; The chat widget's parts, which praxeon/web's page and its embed panel share (#67). It
     ;; loads here on its own, so a dependency it uses but does not declare is not hidden by
     ;; praxeon/web loading it first. Its tests are in praxeon/web/tests.
@@ -232,6 +236,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; so they are in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; aux suites that existed but were never run from here
     :cons/coalton-repl/tests :hyperion/session-db/tests :hyperion/auth-db/tests
+    ;; cons sbom (#1461), registered in the commit that adds the suite.
+    :cons/sbom/tests
     ;; The pooled-connection middleware (#325), registered in the commit that adds it.
     :hyperion/db-connection/tests
     ;; The desktop Coalton REPL example's answers to (exit), a long evaluation and a cancel
@@ -262,6 +268,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :praxeon/results-db/tests
     ;; Document retrieval (#138), registered in the commit that adds it, for the reason above.
     :praxeon/retrieval/tests
+    ;; The model manifest (#1458): a check that decides whether a model file may be loaded.
+    :praxeon/models/tests
     ;; The Claude Code report and hook (#452), registered in the commit that adds it. No check
     ;; in it calls a model, so it runs on every leg with nothing configured.
     :praxeon/claude-code/tests
@@ -314,6 +322,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :aion/random/tests
     ;; RAND_bytes as aion/random's source, for FIPS deployments (#1484).
     :aion/random/openssl/tests
+    ;; SHA-256 through libcrypto (#1458): a hash that decides whether a model file may be loaded.
+    :aion/evp/tests
     ;; Credential redaction (pre-publication issue 209) -- same argument as the CSPRNG above.
     :aion/secret/tests :aion/secret/types/tests
     ;; The HTTP parser (pre-publication issue 117). PURE and dependency-free precisely so it can live here --
@@ -412,6 +422,13 @@ OURANOS_WITH_TLS=1, for the reasons WITH-UV-P gives for libuv.")
 
 (defparameter +tls-test-systems+ '(:aion/tls/tests)
   "Their suites: real handshakes over the mbedTLS this tree builds.")
+
+(defparameter +uv-tls-systems+ '(:hyperion/server-uv/tls)
+  "Opt-in systems that need both libuv and mbedTLS: HTTPS in hyperion/server-uv (#125). Loaded
+only when OURANOS_WITH_UV=1 and OURANOS_WITH_TLS=1 are both set.")
+
+(defparameter +uv-tls-test-systems+ '(:hyperion/server-uv/tls/tests)
+  "Their suites: real TLS handshakes with hyperion/server-uv over real sockets.")
 
 (defun with-tls-p ()
   "Should this run include the mbedTLS systems? OURANOS_WITH_TLS=1 says yes. An opt-in, not
@@ -587,6 +604,9 @@ the section reports and why."
   (dolist (s +tls-systems+)
     (format t "          ~(~a~)~%" s))
   (format t "          OURANOS_WITH_TLS is unset. Set it to 1 to include them (needs scripts/build-mbedtls.lisp to have run).~%")
+  (format t "          With it, and OURANOS_WITH_UV, these also run:~%")
+  (dolist (s +uv-tls-systems+)
+    (format t "          ~(~a~)~%" s))
   (format t "          Their checks are NOT in the total below, and no figure here says how many.~%"))
 
 (defun report-libgit-declined (name)
@@ -604,6 +624,9 @@ the section reports and why."
                :hyperion/clack-handler-uv :hyperion/server-uv/websocket))
     (format t "          ~(~a~)~%" s))
   (format t "          OURANOS_WITH_UV is unset. Set it to 1 to include them (needs scripts/build-libuv.lisp to have run).~%")
+  (format t "          With it, and OURANOS_WITH_TLS, these also run:~%")
+  (dolist (s +uv-tls-systems+)
+    (format t "          ~(~a~)~%" s))
   (format t "          Their checks are NOT in the total below, and no figure here says how many.~%"))
 
 ;;; --- the platform axis (pre-publication issue 182) ----------------------------------------------
@@ -639,6 +662,7 @@ inventing a suite name that does not exist would fail the gate for the wrong rea
   (append +systems+
           (when (with-uv-p) +uv-systems+)
           (when (with-tls-p) +tls-systems+)
+          (when (and (with-uv-p) (with-tls-p)) +uv-tls-systems+)
           (when (with-libgit-p) +libgit-systems+)
           (platform-required-systems)))
 
@@ -646,6 +670,7 @@ inventing a suite name that does not exist would fail the gate for the wrong rea
   (append +test-systems+
           (when (with-uv-p) +uv-test-systems+)
           (when (with-tls-p) +tls-test-systems+)
+          (when (and (with-uv-p) (with-tls-p)) +uv-tls-test-systems+)
           (when (with-libgit-p) +libgit-test-systems+)
           (platform-required-test-systems)))
 

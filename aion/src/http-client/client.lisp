@@ -241,9 +241,11 @@ hold the socket. NIL leaves dexador's own default in place.
 
 ON WINDOWS A READ TIMEOUT ENDS A REQUEST UP TO 4 SECONDS LATE, unless the request has a
 CONNECT-ADDRESS or SEND-REQUEST is given a DEADLINE. Such a request goes through dexador to WinHTTP,
-which checks its receive timeout every 4 seconds, so the request fails at the first multiple of 4
-seconds after the timeout: a READ-TIMEOUT of 1 ends it at about 4 seconds (#537, measured on Windows
-11). A server that answers within that time is answered normally. A caller that needs a tighter
+which acts on receive timeouts only when a 4-second clock ticks, and every request in the process
+shares that clock. The request fails at the first tick after its timeout has passed, so a
+READ-TIMEOUT of 1 ends it 1 to 5 seconds after it was sent, depending on when it started (#537,
+#1498, measured on Windows 11 and Windows Server 2025). A server that answers within that time is
+answered normally. A caller that needs a tighter
 bound passes SEND-REQUEST a DEADLINE, which this client enforces itself.
 
 For fetching a URL a user supplied (#295; FETCH-PUBLIC builds on all four):

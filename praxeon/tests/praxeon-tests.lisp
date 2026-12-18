@@ -341,14 +341,18 @@ their results."
 
 (test provider-factory-selects-impl
   "PRAXEON_LLM_IMPL selects the matching provider class."
-  (let ((saved (uiop:getenv "PRAXEON_LLM_IMPL")))
+  ;; Ollama has no default model since #1455, so one is named.
+  (let ((saved (uiop:getenv "PRAXEON_LLM_IMPL"))
+        (saved-model (uiop:getenv "PRAXEON_OLLAMA_MODEL")))
     (unwind-protect
          (progn
-           (setf (uiop:getenv "PRAXEON_LLM_IMPL") "ollama")
+           (setf (uiop:getenv "PRAXEON_LLM_IMPL") "ollama"
+                 (uiop:getenv "PRAXEON_OLLAMA_MODEL") "m")
            (is (typep (llm:make-provider-from-env) 'llm:openai-compatible))
            (setf (uiop:getenv "PRAXEON_LLM_IMPL") "anthropic")
            (is (typep (llm:make-provider-from-env) 'llm:anthropic)))
-      (setf (uiop:getenv "PRAXEON_LLM_IMPL") (or saved "anthropic")))))
+      (setf (uiop:getenv "PRAXEON_LLM_IMPL") (or saved "anthropic")
+            (uiop:getenv "PRAXEON_OLLAMA_MODEL") (or saved-model "")))))
 
 (test per-provider-vars-override-shared
   "A PRAXEON_<IMPL>_* var wins over the shared PRAXEON_LLM_* for that impl."
@@ -2918,7 +2922,8 @@ chat key. Each level is removed in turn, so the test shows which variable suppli
                  ("PRAXEON_OPENAI_API_KEY" "openai-own-key")
                  ("PRAXEON_SCRIBE_EMBED_IMPL" nil)
                  ("PRAXEON_EMBED_BASE_URL" nil)
-                 ("PRAXEON_OPENAI_BASE_URL" nil)
+                 ;; The "openai" backend has no default base URL since #1455; this is its own.
+                 ("PRAXEON_OPENAI_BASE_URL" "https://embed.example/v1")
                  ("PRAXEON_EMBED_MODEL" nil)
                  ("PRAXEON_OPENAI_EMBED_MODEL" "text-embedding-3-large")
                  ("PRAXEON_EMBED_DIMENSIONS" nil)
@@ -2937,8 +2942,8 @@ chat key. Each level is removed in turn, so the test shows which variable suppli
           "with no embedding key set, neither PRAXEON_SCRIBE_API_KEY nor PRAXEON_LLM_API_KEY is used")
       (is (null (key)) "and the same without a role"))
     (let ((p (llm:make-embedding-provider-from-env :role :scribe)))
-      (is (string= "http://localhost:11434/v1" (llm:oai-embed-base-url p))
-          "the endpoint is the backend's default, not PRAXEON_LLM_BASE_URL")
+      (is (string= "https://embed.example/v1" (llm:oai-embed-base-url p))
+          "the endpoint is the backend's own PRAXEON_OPENAI_BASE_URL, not PRAXEON_LLM_BASE_URL")
       (is (string= "text-embedding-3-large" (llm:embedding-model-of p))
           "the model is PRAXEON_OPENAI_EMBED_MODEL, not a chat model")
       (is (= 3072 (llm:embedding-dimensions p))))))
@@ -2954,7 +2959,8 @@ condition is shown to depend on that variable."
                  ("PRAXEON_LLM_API_KEY" "chat-shared-key")
                  ("PRAXEON_LLM_BASE_URL" "https://chat.example/v1")
                  ("PRAXEON_SCRIBE_IMPL" "openai")
-                 ("PRAXEON_SCRIBE_API_KEY" "chat-role-key"))
+                 ("PRAXEON_SCRIBE_API_KEY" "chat-role-key")
+                 ("PRAXEON_EMBED_MODEL" "m"))
     (signals cnd:no-embedding-provider (llm:make-embedding-provider-from-env))
     (handler-case (progn (llm:make-embedding-provider-from-env :role :scribe)
                          (fail "expected NO-EMBEDDING-PROVIDER"))
@@ -2979,9 +2985,11 @@ that would supply it."
                  ("PRAXEON_SCRIBE_BASE_URL" nil)
                  ("PRAXEON_OLLAMA_API_KEY" nil)
                  ("PRAXEON_OLLAMA_BASE_URL" nil)
+                 ("PRAXEON_OLLAMA_MODEL" "m")
                  ("PRAXEON_CRITIC_IMPL" "openrouter")
                  ("PRAXEON_CRITIC_API_KEY" nil)
-                 ("PRAXEON_OPENROUTER_API_KEY" nil))
+                 ("PRAXEON_OPENROUTER_API_KEY" nil)
+                 ("PRAXEON_OPENROUTER_MODEL" "m"))
     (let ((p (llm:make-provider-from-env :role :scribe)))
       (is (typep p 'llm:openai-compatible))
       (is (null (llm::oai-api-key p)) "the ollama role does not receive PRAXEON_LLM_API_KEY")
@@ -3039,10 +3047,17 @@ is for openai, and PRAXEON_LLM_API_KEY, which belongs to anthropic, is not read.
       (is (string= "shared-key" (llm::oai-api-key p)))
       (is (string= "https://openrouter.ai/api/v1" (llm::oai-base-url p))))
     (setf (uiop:getenv "PRAXEON_LLM_IMPL") "anthropic")
-    (let ((p (make-instance 'llm:openai-compatible)))
+    ;; "openai" has no default model or base URL since #1455. The model the error asks for is
+    ;; the backend's own, not PRAXEON_LLM_MODEL, which belongs to anthropic here.
+    (handler-case (progn (make-instance 'llm:openai-compatible)
+                         (fail "expected MISSING-PROVIDER-SETTING"))
+      (cnd:missing-provider-setting (c)
+        (is (string= "openai" (cnd:missing-provider-setting-impl c)))
+        (is (string= "model" (cnd:missing-provider-setting-setting c)))
+        (is (equal '(":MODEL" "PRAXEON_OPENAI_MODEL") (cnd:missing-provider-setting-variables c)))))
+    (let ((p (make-instance 'llm:openai-compatible :model "m" :base-url "http://127.0.0.1:8080/v1")))
       (is (string= "openai" (llm::oai-impl p)))
-      (is (null (llm::oai-api-key p)) "the shared key belongs to anthropic")
-      (is (string= "http://localhost:11434/v1" (llm::oai-base-url p))))
+      (is (null (llm::oai-api-key p)) "the shared key belongs to anthropic"))
     (let ((p (make-instance 'llm:openai-compatible :impl "openrouter" :model "m" :api-key "k")))
       (is (string= "m" (llm:model-of p)))
       (is (string= "k" (llm::oai-api-key p)))
@@ -3505,7 +3520,8 @@ provider is built with that key."
                  ("PRAXEON_EMBED_API_KEY" nil)
                  ("PRAXEON_OPENROUTER_API_KEY" nil)
                  ("PRAXEON_LLM_API_KEY" "chat-key")
-                 ("PRAXEON_SCRIBE_API_KEY" "chat-role-key"))
+                 ("PRAXEON_SCRIBE_API_KEY" "chat-role-key")
+                 ("PRAXEON_OPENROUTER_EMBED_MODEL" "m"))
     (handler-case (progn (llm:make-embedding-provider-from-env :role :scribe)
                          (fail "expected MISSING-PROVIDER-KEY"))
       (cnd:missing-provider-key (c)
@@ -3781,7 +3797,8 @@ on its own gets a batch of its own, so that the service refuses it by name."
 (test the-openai-compatible-kind-answers-documents-and-queries-alike
   "Every kind answers EMBED-DOCUMENTS and EMBED-QUERY (#286). An OpenAI-compatible service has
 no document/query distinction, so both send the same body, with no input_type."
-  (let* ((p (make-instance 'llm:openai-compatible-embeddings :api-key "k" :dimensions 8))
+  (let* ((p (make-instance 'llm:openai-compatible-embeddings :model "m" :api-key "k" :dimensions 8
+                                                             :base-url "http://127.0.0.1:8080/v1"))
          (doc (llm:embedding-request-body p (vector "a") :document))
          (query (llm:embedding-request-body p (vector "a") :query)))
     (is (string= (jzon:stringify doc) (jzon:stringify query)))

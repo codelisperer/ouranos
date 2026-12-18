@@ -16,6 +16,7 @@
 (defconstant +transport-stream+ 0)
 (defconstant +preset-default+ 0)
 (defconstant +verify-none+ 0)
+(defconstant +renegotiation-disabled+ 0)
 (defconstant +verify-optional+ 1)
 (defconstant +verify-required+ 2)
 (defconstant +err-want-read+ (- #x6900))
@@ -24,15 +25,21 @@
 (defconstant +err-received-new-session-ticket+ (- #x7B00))
 (defconstant +err-conn-eof+ (- #x7280))
 (defconstant +err-bad-protocol-version+ (- #x6E80))
+(defconstant +err-no-client-certificate+ (- #x7480))
+(defconstant +err-bad-certificate+ (- #x7A00))
+(defconstant +err-unrecognized-name+ (- #x7800))
 ;;; mbedtls_ssl_protocol_version
 (defconstant +tls-1.2+ #x0303 "TLS 1.2, as mbedTLS encodes a protocol version.")
 (defconstant +tls-1.3+ #x0304 "TLS 1.3, as mbedTLS encodes a protocol version.")
 
 ;;; include/mbedtls/x509.h and x509_crt.h
 (defconstant +err-x509-cert-verify-failed+ (- #x2700))
+;; MBEDTLS_ERR_X509_BUFFER_TOO_SMALL, which mbedTLS 4 defines as PSA_ERROR_BUFFER_TOO_SMALL.
+(defconstant +err-x509-buffer-too-small+ -138)
 (defconstant +x509-crt-version-3+ 2)
 (defconstant +ku-digital-signature+ #x80)
 (defconstant +ku-key-cert-sign+ #x04)
+(defconstant +ku-crl-sign+ #x02)
 
 ;;; tf-psa-crypto/include/mbedtls/md.h
 (defconstant +md-sha256+ #x09)
@@ -49,6 +56,8 @@
 (cffi:defcfun ("ouranos_tls_config_free" %config-free) :void (p :pointer))
 (cffi:defcfun ("ouranos_tls_crt_new" %crt-new) :pointer)
 (cffi:defcfun ("ouranos_tls_crt_free" %crt-free) :void (p :pointer))
+(cffi:defcfun ("ouranos_tls_crl_new" %crl-new) :pointer)
+(cffi:defcfun ("ouranos_tls_crl_free" %crl-free) :void (p :pointer))
 (cffi:defcfun ("ouranos_tls_pk_new" %pk-new) :pointer)
 (cffi:defcfun ("ouranos_tls_pk_free" %pk-free) :void (p :pointer))
 (cffi:defcfun ("ouranos_tls_x509write_new" %x509write-new) :pointer)
@@ -60,6 +69,11 @@
 (cffi:defcfun ("ouranos_tls_handshake_over" %handshake-over) :int (ssl :pointer))
 (cffi:defcfun ("ouranos_tls_crt_der" %crt-der) :pointer (crt :pointer) (len :pointer))
 (cffi:defcfun ("ouranos_tls_crt_next" %crt-next) :pointer (crt :pointer))
+(cffi:defcfun ("ouranos_tls_crt_subject" %crt-subject) :int
+  (crt :pointer) (buf :pointer) (size :size))
+(cffi:defcfun ("ouranos_tls_crt_serial" %crt-serial) :pointer (crt :pointer) (len :pointer))
+(cffi:defcfun ("ouranos_tls_x509write_set_eku" %x509write-set-eku) :int
+  (ctx :pointer) (server-auth :int) (client-auth :int))
 (cffi:defcfun ("ouranos_tls_conf_session_tickets" %conf-session-tickets) :int
   (conf :pointer) (count :int) (out :pointer))
 (cffi:defcfun ("ouranos_tls_ticket_free" %ticket-free) :void (ticket :pointer))
@@ -95,12 +109,29 @@
 (cffi:defcfun ("mbedtls_ssl_check_pending" %ssl-check-pending) :int (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_write" %ssl-write) :int (ssl :pointer) (buf :pointer) (len :size))
 (cffi:defcfun ("mbedtls_ssl_close_notify" %ssl-close-notify) :int (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_send_alert_message" %ssl-send-alert-message) :int
+  (ssl :pointer) (level :unsigned-char) (message :unsigned-char))
+(defconstant +alert-level-fatal+ 2)
+(defconstant +alert-bad-certificate+ 42)
 (cffi:defcfun ("mbedtls_ssl_get_verify_result" %ssl-get-verify-result) :uint32 (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_peer_cert" %ssl-get-peer-cert) :pointer (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_ciphersuite" %ssl-get-ciphersuite) :string (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_conf_renegotiation" %ssl-conf-renegotiation) :void
+  (conf :pointer) (renegotiation :int))
+(cffi:defcfun ("mbedtls_ssl_conf_alpn_protocols" %ssl-conf-alpn-protocols) :int
+  (conf :pointer) (protos :pointer))
+(cffi:defcfun ("mbedtls_ssl_get_alpn_protocol" %ssl-get-alpn-protocol) :pointer (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_conf_sni" %ssl-conf-sni) :void
+  (conf :pointer) (f-sni :pointer) (p-sni :pointer))
+(cffi:defcfun ("mbedtls_ssl_set_hs_own_cert" %ssl-set-hs-own-cert) :int
+  (ssl :pointer) (crt :pointer) (key :pointer))
 
 (cffi:defcfun ("mbedtls_x509_crt_parse" %x509-crt-parse) :int
   (crt :pointer) (buf :pointer) (len :size))
+(cffi:defcfun ("mbedtls_x509_crl_parse" %x509-crl-parse) :int
+  (crl :pointer) (buf :pointer) (len :size))
+(cffi:defcfun ("mbedtls_x509_crt_check_extended_key_usage" %x509-crt-check-eku) :int
+  (crt :pointer) (oid :pointer) (len :size))
 (cffi:defcfun ("mbedtls_x509_crt_verify_info" %x509-crt-verify-info) :int
   (buf :pointer) (size :size) (prefix :string) (flags :uint32))
 (cffi:defcfun ("mbedtls_pk_parse_key" %pk-parse-key) :int

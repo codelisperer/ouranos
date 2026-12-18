@@ -77,7 +77,7 @@ report and the URL it builds for a request."
                                                        :endpoint "http://127.0.0.1:8001/v1/messages"))
         (oai (make-instance 'llm:openai-compatible :impl "ollama" :model "m" :api-key "k"
                                                    :base-url "http://[::1]:11434/v1"))
-        (embed (make-instance 'llm:openai-compatible-embeddings
+        (embed (make-instance 'llm:openai-compatible-embeddings :model "m"
                               :base-url "https://embed.example.com:8443/v1"))
         (voyage (make-instance 'llm:voyage-embeddings :api-key "k"))
         (rerank (make-instance 'llm:voyage-reranker :api-key "k"))
