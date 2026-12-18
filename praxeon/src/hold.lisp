@@ -936,3 +936,115 @@ HELD, or signal HELD-TURN-REQUIRED."
       ;; one: then nothing was written, and the calls still have no results.
       (let ((left (%unanswered-ids agent)))
         (when left (error 'held-turn-required :ids left))))))
+
+;;; --- calls that arrive one at a time, outside a model turn (#1536) ---------------------
+;;;
+;;; An MCP host such as the Claude Code CLI runs its own model loop and sends praxeon one tool
+;;; call at a time. Those calls get the rules a turn applies to its own calls: a means that
+;;; requires the user's intent is refused once untrusted content has been read, an :ALLOW
+;;; predicate and a per-turn limit are checked, and a means registered with :CONFIRM is
+;;; decided by an ON-HOLD function or not run. A CALL-GUARD carries what those rules
+;;; remember between calls, in place of the turn guard RUN-TURN keeps on the agent. Calls
+;;; that arrive this way never touch the agent's history, guard or conversation taint.
+
+(defstruct (call-guard (:constructor %make-call-guard (guard)))
+  "What the rules remember between calls that arrive one at a time outside a model turn
+(#1536): whether untrusted content has been read, how many calls of each means have run, and
+the URLs a search returned before anything untrusted was read. Make one with MAKE-CALL-GUARD
+and pass it to every RUN-GUARDED-CALL that belongs to the same turn. Untrusted content, once
+read, stays read for the guard's life; a new turn needs a new guard."
+  (guard nil :read-only t))
+
+(defun make-call-guard ()
+  "A CALL-GUARD for a new turn: nothing untrusted read and no calls counted."
+  (%make-call-guard (%make-turn-guard (list :outside-a-turn))))
+
+(defun call-guard-untrusted-p (call-guard)
+  "True once a call under CALL-GUARD has read untrusted content."
+  (and (turn-guard-untrusted (call-guard-guard call-guard)) t))
+
+(defun run-guarded-call (agent call-guard name arguments &key permit on-hold id)
+  "Run the means NAME of AGENT with ARGUMENTS, a call that arrived outside a model turn, under
+the rules a turn applies to its own calls (#1536). CALL-GUARD is the CALL-GUARD of the turn
+the call belongs to. Returns the text to give back, true when that text reports an error, and
+the outcome: :OK, :STARTED, :NOT-RUN, or the outcome of a CND:TOOL-ERROR-RESULT the means
+signalled.
+
+*PRINCIPAL* is the user the call runs for, as in RUN-TURN. PERMIT is the caller's authority,
+checked as ACT checks it. ON-HOLD decides a call to a means registered with :CONFIRM. It is a
+function called with the plist RUN-TURN's ON-HOLD function gets, returning :APPROVE, :DECLINE
+or (:DECLINE text), or it is NIL. :HOLD and any other answer count as no confirmation
+available, because there is no held turn to continue here. With no ON-HOLD function or no
+principal, the call is not run.
+
+A call is not run, and the text says why, when NAME is not a means PERMIT may use, when the
+means requires the user's intent and untrusted content has been read under CALL-GUARD, when
+its per-turn limit is used up, or when its :ALLOW predicate refuses the arguments. A means
+registered :UNTRUSTED, or one that calls MARK-UNTRUSTED while it runs, makes CALL-GUARD
+untrusted for every later call. Any other error from the means is signalled with ACT's
+restarts in place, as in a turn."
+  (let* ((guard (call-guard-guard call-guard))
+         (after-untrusted (turn-guard-untrusted guard))
+         (entry (and (%callable-p agent name permit) (gethash name (agent-means agent))))
+         (confirm (and entry (means-entry-confirm entry)))
+         (confirm (if (eq confirm :after-untrusted) (and after-untrusted t) confirm))
+         (description (and entry (list :id id :name name :source (means-entry-source entry)
+                                       :arguments arguments)))
+         (*call-records* nil))
+    (%with-agent-privacy (agent)
+      (labels ((not-run (text)
+                 (%part-event agent id name arguments)
+                 (evt:emit :tool-result :id id :name name :content text
+                                        :source (%means-source agent name) :principal *principal*
+                                        :agent (agent-name agent) :outcome :not-run :ms 0
+                                        :is-error t)
+                 (values text t :not-run))
+               (decided (decision)
+                 (%held-event :tool-decided nil description :decision decision
+                                                            :agent (agent-name agent)))
+               (run ()
+                 (incf (gethash name (turn-guard-counts guard) 0))
+                 (when (means-entry-untrusted entry)
+                   (%taint-guard guard))
+                 (%part-event agent id name arguments)
+                 (let ((*current-guard* guard)
+                       (*decided-after-untrusted* after-untrusted)
+                       (*call-taint* (list nil)))
+                   (multiple-value-bind (text error-p outcome ms)
+                       (%apply-call agent name arguments permit :id id)
+                     (apply #'evt:emit :tool-result :id id :name name :content text
+                            :source (%means-source agent name) :principal *principal*
+                            :agent (agent-name agent) :outcome outcome :ms ms
+                            (when error-p (list :is-error t)))
+                     (values text error-p outcome)))))
+        (let ((refusal (and entry (%guard-refusal agent guard entry arguments after-untrusted))))
+          (cond
+            ((null entry) (not-run +no-such-tool+))
+            (refusal (not-run refusal))
+            ((null confirm) (run))
+            (t
+             (multiple-value-bind (estimate ok) (%estimate confirm arguments)
+               (setf description (append description
+                                         (list :estimate estimate
+                                               :untrusted (and after-untrusted
+                                                               (list :scope :turn
+                                                                     :delegated (eq after-untrusted :delegated)
+                                                                     :sources '())))))
+               (cond
+                 ((not ok) (not-run +estimate-failed+))
+                 ((or (null *principal*) (not (functionp on-hold)))
+                  (decided :no-confirmation)
+                  (not-run +no-confirmation+))
+                 (t
+                  (let ((policy (funcall on-hold
+                                         (list :principal *principal* :agent (agent-name agent)
+                                               :name name :source (getf description :source)
+                                               :arguments arguments
+                                               :estimate (getf description :estimate)
+                                               :untrusted (getf description :untrusted)))))
+                    (cond ((eq policy :approve) (decided :approve) (run))
+                          ((%declined-p policy)
+                           (decided policy)
+                           (not-run (%decline-text policy)))
+                          (t (decided :no-confirmation)
+                             (not-run +no-confirmation+))))))))))))))

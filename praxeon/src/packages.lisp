@@ -392,7 +392,8 @@
    ;; The accessors of what AGENT-MEANS-FOR returns. NAME and DESCRIPTION were missing, so an
    ;; app could enumerate the means it may use and not read them -- which is the
    ;; knowable-blast-radius property of ADR-0002 being exported in a form nobody can consume.
-   #:means-entry-name #:means-entry-description #:means-entry-capability #:agent-tool-specs #:register-agent-as-means
+   #:means-entry-name #:means-entry-description #:means-entry-capability #:means-entry-schema
+   #:agent-tool-specs #:register-agent-as-means
    #:deliberate #:act #:run-turn #:converse-repl
    #:run-turn-through #:*principal*
    ;; cancelling a turn (#984)
@@ -404,7 +405,9 @@
    #:held-turn-expires-at #:held-turn-to-json #:held-turn-from-json
    #:continue-turn #:abandon-held-turn
    #:wrong-principal #:held-turn-mismatch #:held-turn-mismatch-reason
-   #:held-turn-required #:held-turn-required-ids))
+   #:held-turn-required #:held-turn-required-ids
+   ;; calls that arrive one at a time outside a model turn, such as an MCP host's (#1536)
+   #:call-guard #:make-call-guard #:call-guard-untrusted-p #:run-guarded-call))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Workflow: deterministic multi-agent coordination (the code-driven counterpart
