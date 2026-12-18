@@ -3603,9 +3603,21 @@ its tag.
   - `:report-existing` reports the files already there. `stop-folder-watch` stops it, also from
     inside the function.
 
-  On Linux, subfolders are not watched yet (a scan still descends into them), and there is no
-  polling fallback or placeholder detection yet; those are #996's later steps. An app that
-  debounced `aion/uv:watch` itself can use this instead.
+  There is no polling fallback or placeholder detection yet; those are #996's later steps. An
+  app that debounced `aion/uv:watch` itself can use this instead.
+
+- **aion/folder-watch: on Linux, a recursive `watch-folder` sees changes in subfolders** (#996,
+  step 2). inotify watches one directory, so the watcher now keeps one `aion/uv` watch for each
+  subfolder that is not ignored, as macOS and Windows already did through their recursive
+  watch. A new subfolder's watch is added before the subfolder is listed, so a folder tree made
+  and filled at once, as by `mkdir -p` followed by a write, is reported at every depth. A
+  subfolder that is deleted or renamed has its watches closed, and its new name gets one. A
+  subfolder moved out and replaced by a new folder of the same name is watched at the new folder,
+  not the old one. A subfolder whose state cannot be read for a moment keeps its watch.
+  `stop-folder-watch` closes them all. A subfolder that cannot be watched, for example when
+  `fs.inotify.max_user_watches` is reached, is recorded once with
+  `aion/uv:note-callback-error` and tried again at its next scan; until then its files are seen
+  only by scans. A watch made with `:recursive nil` is unchanged.
 
 - **`mnemosyne/query:sql` renders Microsoft Access (Jet/ACE) SQL with `:dialect :jet`**
   (#1061). `:limit` renders as `SELECT TOP n`, with `n` written into the SQL, so it must be a
