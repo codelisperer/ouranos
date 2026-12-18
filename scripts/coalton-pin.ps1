@@ -7,7 +7,9 @@
 # commit, so that is done in one place.
 #
 # Exits 0 when the checkout at $env:COALTON_DIR (default ~/common-lisp/coalton) is at the
-# pinned commit. Otherwise prints what it found and says to run scripts/setup.ps1, and exits 1.
+# pinned commit, and coalton.pin's `commit` and `tree` lines are the full id and the tree of the
+# commit `sha` names (#1462), so the three lines cannot drift apart when the pin is bumped.
+# Otherwise prints what it found and says to run scripts/setup.ps1, and exits 1.
 # Warns, without failing, when the checkout's origin differs from the pin's repo line, as
 # scripts/setup.ps1 does.
 #
@@ -32,10 +34,14 @@ function Resolve-GitCommit($dir, $rev) {
 
 $Ref = $null
 $Repo = $null
+$Commit = $null
+$Tree = $null
 if (Test-Path $PinFile) {
   foreach ($line in Get-Content $PinFile) {
     if (-not $Ref -and $line -match '^\s*sha\s+(\S+)') { $Ref = $matches[1] }
     if (-not $Repo -and $line -match '^\s*repo\s+(\S+)') { $Repo = $matches[1] }
+    if (-not $Commit -and $line -match '^\s*commit\s+(\S+)') { $Commit = $matches[1] }
+    if (-not $Tree -and $line -match '^\s*tree\s+(\S+)') { $Tree = $matches[1] }
   }
 }
 if (-not $Ref) { Fail "no 'sha' line in $PinFile." }
@@ -59,6 +65,20 @@ $want = Resolve-GitCommit $Dir $Ref
 if (-not $want -or $current -ne $want) {
   $shown = if ($current) { $current.Substring(0, 8) } else { 'no commit' }
   Fail "Coalton at $Dir is at $shown, but coalton.pin names $Ref. $Fix"
+}
+# The pin's other two lines, against the commit `sha` names.
+if ($Commit -and $Commit -ne $want) {
+  Fail "coalton.pin's commit line is $Commit, but its sha $Ref is $want. Correct the commit line."
+}
+if ($Tree) {
+  $wantTree = & {
+    $ErrorActionPreference = 'Continue'
+    $t = (& git -C $Dir rev-parse --verify --quiet "$Ref^{tree}" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $t) { ([string]$t).Trim() } else { '' }
+  }
+  if ($Tree -ne $wantTree) {
+    Fail "coalton.pin's tree line is $Tree, but the tree of $Ref is $wantTree. Correct the tree line."
+  }
 }
 Write-Host "==> Coalton at $Dir is at the pinned $Ref." -ForegroundColor Blue
 exit 0

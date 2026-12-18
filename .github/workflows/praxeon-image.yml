@@ -1,0 +1,120 @@
+# praxeon-image.yml --- build the Praxeon offline service image and check it (#1462).
+#
+# The maintainer's ruling on #1462: the image build runs on pull requests that touch deploy/, and
+# on manual or scheduled runs, not on every pull request, because building SBCL's libraries and
+# the tree in a container takes several minutes.
+#
+# One job, in the order an Iron Bank build has:
+#   1. scripts/offline-sources.lisp --sbcl-from-source fills a directory with every file the build
+#      reads. The SBCL is built from source in the image, because the pinned binary needs a newer
+#      glibc than UBI 9 has (sbcl.pin).
+#   2. scripts/hardening-manifest.lisp checks that hardening_manifest.yaml lists exactly those
+#      files with their SHA-256, so the manifest cannot drift from the build.
+#   3. deploy/praxeon-service/make-context.sh lays them out as Iron Bank places resources, by
+#      file name, with this checkout as ouranos-src.tar.gz.
+#   4. The image is built from Red Hat's public UBI 9 images. Iron Bank builds the same
+#      Dockerfile from its own copies of them (BASE_REGISTRY).
+#   5. The image is checked: its user is not root, its bill of materials is in it, and with a read-
+#      only root filesystem and no network it starts, makes its startup checks and exits 0, and
+#      refuses to start without its model manifest (exit 3), with a model file that does not
+#      match it (exit 3), or with a provider at a host that is not allowed (exit 4).
+
+name: praxeon image
+
+on:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - ".github/workflows/praxeon-image.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache the Lisp toolchain (downloads)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/quicklisp
+            ~/common-lisp/coalton
+          key: toolchain-linux-x86-64-${{ hashFiles('scripts/versions.env', 'coalton.pin') }}
+          restore-keys: |
+            toolchain-linux-x86-64-
+
+      - name: Provision the Lisp toolchain
+        run: ./scripts/setup.sh --ci
+
+      - name: Fill the offline sources
+        run: sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp --sbcl-from-source "$RUNNER_TEMP/sources"
+
+      - name: Check the hardening manifest lists them
+        run: sbcl --script scripts/hardening-manifest.lisp "$RUNNER_TEMP/sources" deploy/praxeon-service/hardening_manifest.yaml
+
+      - name: Lay out the build context
+        run: deploy/praxeon-service/make-context.sh "$RUNNER_TEMP/sources" "$RUNNER_TEMP/context"
+
+      - name: Build the image from Red Hat's public UBI 9 images
+        run: |
+          docker build -t praxeon-service:ci \
+            --build-arg BASE_REGISTRY=registry.access.redhat.com \
+            --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
+            "$RUNNER_TEMP/context"
+
+      - name: Check the image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=praxeon-service:ci
+          user=$(docker image inspect "$image" --format '{{.Config.User}}')
+          echo "user: $user"
+          case "$user" in ""|0|root|0:*|root:*) echo "::error::the image runs as root"; exit 1;; esac
+
+          docker run --rm --entrypoint /usr/bin/test "$image" -s /usr/share/praxeon/sbom.cdx.json
+          echo "the bill of materials is in the image"
+
+          # Two model files and their manifest, in #1458's format, mounted read-only.
+          models="$RUNNER_TEMP/models"
+          mkdir -p "$models"
+          printf 'chat-weights' > "$models/chat.gguf"
+          printf 'embed-weights' > "$models/embed.gguf"
+          entry() {
+            printf ' (:model :role %s :model-id "%s" :path "%s" :size %d :sha256 "%s" :source "https://example.invalid/models/%s" :revision "0123abcd" :licence "Apache-2.0" :origin "Example developer, US" :origin-record "docs/models/%s.md"%s)\n' \
+              "$1" "$2" "$3" "$(stat -c %s "$models/$3")" "$(sha256sum "$models/$3" | cut -c1-64)" "$2" "$2" "$4"
+          }
+          { echo '(:model-manifest'
+            entry :chat local-chat chat.gguf ''
+            entry :embed local-embed embed.gguf ' :width 768'
+            echo ')'; } > "$models/manifest.sexp"
+
+          run() {
+            docker run --rm --read-only --tmpfs /tmp --network none \
+              -v "$models:/models:ro" \
+              -e PRAXEON_LLM_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_MODEL=local-chat \
+              -e PRAXEON_EMBED_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_EMBED_MODEL=local-embed \
+              "$@" "$image"
+          }
+          expect() {
+            want=$1; shift
+            set +e; run "$@"; got=$?; set -e
+            echo "exit $got, expected $want"
+            [ "$got" -eq "$want" ] || { echo "::error::the image exited $got, expected $want"; exit 1; }
+          }
+          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
+          expect 3
+          # A chat provider at a host that is not loopback and not in PRAXEON_OFFLINE_HOSTS is
+          # refused before any request (#1459), and the same host listed is accepted.
+          expect 4 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
+            -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1
+          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
+            -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1 \
+            -e PRAXEON_OFFLINE_HOSTS=llm.example.invalid
+          printf 'x' >> "$models/embed.gguf"
+          expect 3 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp

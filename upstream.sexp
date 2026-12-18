@@ -378,7 +378,8 @@
          (:text ".github/workflows/libuv-prebuilt.yml" "uses: actions/checkout@" nil)
          (:text ".github/workflows/release-source.yml" "uses: actions/checkout@" nil)
          (:text ".github/workflows/upstream.yml" "uses: actions/checkout@" nil)
-         (:text ".github/workflows/sbcl-build.yml" "uses: actions/checkout@" nil))
+         (:text ".github/workflows/sbcl-build.yml" "uses: actions/checkout@" nil)
+         (:text ".github/workflows/praxeon-image.yml" "uses: actions/checkout@" nil))
  :upstream (:github-release "actions/checkout"))
 
 (:name "actions/cache" :category :ci
@@ -386,7 +387,8 @@
          (:text ".github/workflows/desktop-release.yml" "uses: actions/cache@" nil)
          (:text ".github/workflows/windows-arm64-probe.yml" "uses: actions/cache@" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "uses: actions/cache@" nil)
-         (:text ".github/workflows/upstream.yml" "uses: actions/cache@" nil))
+         (:text ".github/workflows/upstream.yml" "uses: actions/cache@" nil)
+         (:text ".github/workflows/praxeon-image.yml" "uses: actions/cache@" nil))
  :upstream (:github-release "actions/cache"))
 
 (:name "actions/upload-artifact" :category :ci
@@ -415,7 +417,8 @@
          (:text ".github/workflows/upstream.yml" "runs-on: ubuntu-" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "runs-on: ubuntu-" nil)
          (:text ".github/workflows/release-source.yml" "runs-on: ubuntu-" nil)
-         (:text ".github/workflows/sbcl-build.yml" "runs-on: ubuntu-" nil))
+         (:text ".github/workflows/sbcl-build.yml" "runs-on: ubuntu-" nil)
+         (:text ".github/workflows/praxeon-image.yml" "runs-on: ubuntu-" nil))
  :upstream (:manual "https://github.com/actions/runner-images")
  :reviewed "2026-10-24")
 

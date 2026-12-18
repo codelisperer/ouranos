@@ -133,7 +133,9 @@ cross-machine brain already has.
 The flow:
 
 1. **One machine adopts** — pull, rebuild, run every suite (below), update `coalton.pin`,
-   commit.
+   commit. The pin has three lines that name the commit: `sha`, `commit` (the full id,
+   `git rev-parse <sha>`) and `tree` (`git rev-parse <sha>^{tree}`). Update all three;
+   `scripts/check-coalton.lisp` fails when they disagree (#1462).
 2. **Every other machine follows the repo** — pull the Ouranos change, see the new pin,
    check its Coalton out to that SHA, rebuild.
 3. **Mismatch is loud, not silent** — the build should compare the pin against the actual

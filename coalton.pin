@@ -44,11 +44,21 @@
 # cloned from upstream and one cloned from the fork can silently disagree about what
 # a given sha refers to.
 #
+# THE `commit` AND `tree` LINES (#1462). `commit` is the full id `sha` abbreviates, and
+# `tree` is that commit's tree id: `git rev-parse <sha>^{tree}`. An offline build has no git
+# checkout to ask. It takes Coalton from GitHub's archive of the commit,
+# <repo>/archive/<commit>.tar.gz, and accepts it only if the extracted files hash to `tree`.
+# The tree id is computed from the files themselves, so it holds even if GitHub changes how
+# the archive is compressed, which changes its bytes. When adopting a new Coalton, update
+# all three lines; scripts/coalton-pin.sh fails when they disagree with a checkout.
+#
 # To verify that the pinned Coalton is the one that actually LOADS (which the
 # checkout alone does not prove -- ASDF may resolve elsewhere, or serve stale
 # fasls):  sbcl --dynamic-space-size 4096 --script scripts/check-coalton.lisp
 
 sha     a07305a5
+commit  a07305a54bb111e3c2356e9a9912c3989362a9d2
+tree    23d7ec287e3c4e81d45923c107357cc2357facb2
 date    2026-11-22
 subject Use sentence case for documentation headings
 
