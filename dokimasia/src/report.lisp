@@ -59,13 +59,16 @@
 
 (defun write-report-text (reports info stream)
   "Write report.txt for REPORTS, a list of ROW-REPORT in run order, to STREAM. INFO is a plist
-with :SUITE, :BASE-URL, :BROWSER, :VIEWPORTS and :SCHEMES."
+with :SUITE, :BASE-URL, :BROWSER, :BROWSER-RETRY, :VIEWPORTS and :SCHEMES. :BROWSER-RETRY is the
+note RUN makes when the browser's first start was killed and it was started again, or NIL."
   (destructuring-bind (passed failed not-run) (%counts reports)
     (format stream "dokimasia: the suite ~A against ~A~%" (getf info :suite)
             (or (getf info :base-url) "no target"))
     (format stream "~D row~:P: ~D passed, ~D failed, ~D not run.~@[ Browser: ~A.~] Viewports: ~{~(~A~)~^, ~}. Schemes: ~{~(~A~)~^, ~}.~%~%"
             (length reports) passed failed not-run (getf info :browser)
-            (getf info :viewports) (getf info :schemes)))
+            (getf info :viewports) (getf info :schemes))
+    (when (getf info :browser-retry)
+      (format stream "dokimasia: ~A.~%~%" (getf info :browser-retry))))
   (dolist (r (stable-sort (copy-list reports) #'< :key (lambda (r) (%verdict-rank (row-report-verdict r)))))
     (format stream "~A~%" (%summary-line r)))
   (format stream "~%--- each row~%")
@@ -107,6 +110,7 @@ with :SUITE, :BASE-URL, :BROWSER, :VIEWPORTS and :SCHEMES."
      (%json-plist
       (list :suite (getf info :suite) :base-url (getf info :base-url)
             :browser (getf info :browser)
+            :browser-retry (getf info :browser-retry)
             :viewports (mapcar (lambda (v) (string-downcase (symbol-name v))) (getf info :viewports))
             :schemes (mapcar (lambda (v) (string-downcase (symbol-name v))) (getf info :schemes))
             :passed passed :failed failed :not-run not-run

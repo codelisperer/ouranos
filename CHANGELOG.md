@@ -2102,6 +2102,16 @@ its tag.
 
 ### Fixed
 
+- **`dokimasia:run` starts the browser once more when the browser is killed by a signal before it
+  is ready** (#1353). On a macOS runner, two browsers starting at the same moment were both killed
+  by SIGKILL, and the run failed with none of its rows run. Any other failure to start, and a
+  second failure of any kind, fails the run as before. When both starts fail, the reason in
+  `report.txt` names both: "The browser was started twice. First: ... Second: ...". When the
+  retry starts the browser, `report.txt` has the line "dokimasia: the browser's first start was
+  killed by signal N (process P) before it was ready, so it was started again." and
+  `report.json` has the same text in a new top-level field, `browser-retry`, which is `null`
+  otherwise.
+
 - **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
   longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
   wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from
