@@ -102,6 +102,13 @@
  :held (:reason "aion/src/http-client/openssl.lisp patches cl+ssl for OpenSSL 4 until a dist includes cl-plus-ssl PR 202; a dist move is checked against that patch"
         :issue 706))
 
+;;; The client an offline build installs from OURANOS_SOURCES_DIR (#1469). The URL names the
+;;; client Quicklisp currently publishes; on 2026-12-17 it was 2021-02-13, the pinned one.
+(:name "Quicklisp client" :category :quicklisp
+ :where ((:env "scripts/versions.env" "QUICKLISP_CLIENT_VERSION"))
+ :upstream (:manual "http://beta.quicklisp.org/client/quicklisp.sexp")
+ :reviewed "2026-12-17")
+
 ;;; --- native libraries --------------------------------------------------------------------
 
 (:name "libuv" :category :native
