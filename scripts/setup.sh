@@ -76,6 +76,10 @@ COALTON_REF=$(awk '/^sha[[:space:]]/ {print $2; exit}' "$root/coalton.pin" 2>/de
 # from upstream and one cloned from a fork can disagree about what a sha even refers to.
 COALTON_REPO=$(awk '/^repo[[:space:]]/ {print $2; exit}' "$root/coalton.pin" 2>/dev/null || true)
 [ -n "$COALTON_REPO" ] || COALTON_REPO="https://github.com/coalton-lang/coalton"
+# The full commit id and its tree id (#1462). Offline, Coalton comes from GitHub's archive of
+# that commit, and the archive is accepted only if its files hash to the tree id.
+COALTON_COMMIT=$(awk '/^commit[[:space:]]/ {print $2; exit}' "$root/coalton.pin" 2>/dev/null || true)
+COALTON_TREE=$(awk '/^tree[[:space:]]/ {print $2; exit}' "$root/coalton.pin" 2>/dev/null || true)
 
 prefix="${SBCL_PREFIX:-$HOME/.local}"
 ql_home="${QUICKLISP_HOME:-$HOME/quicklisp}"
@@ -547,17 +551,48 @@ pin_quicklisp_dist() {
 }
 
 # --- 3. Coalton -------------------------------------------------------------
-install_coalton() {
-  # Offline, Coalton comes from a git bundle of the pinned commit, so git itself checks that the
-  # commit coalton.pin names is the one checked out.
-  _source="$COALTON_REPO"
-  if [ -n "$sources_dir" ]; then
-    _source="$sources_dir/coalton-$COALTON_REF.bundle"
-    if [ ! -f "$_source" ]; then
-      echo "setup.sh: OURANOS_SOURCES_DIR is set, so nothing is downloaded, and coalton-$COALTON_REF.bundle (Coalton at the pinned commit) is not in $sources_dir" >&2
-      exit 1
-    fi
+# Offline (OURANOS_SOURCES_DIR), Coalton comes from GitHub's archive of the pinned commit,
+# coalton-<commit>.tar.gz, and not from a git clone (#1462). The archive is extracted beside
+# $coalton_dir and accepted only if its files hash to coalton.pin's tree id
+# (scripts/coalton-tree.sh). A file of the right name with other contents is refused.
+install_coalton_offline() {
+  if [ -z "$COALTON_COMMIT" ] || [ -z "$COALTON_TREE" ]; then
+    echo "setup.sh: coalton.pin has no 'commit' or no 'tree' line, which an offline build needs to check Coalton's archive" >&2
+    exit 1
   fi
+  if [ -d "$coalton_dir" ]; then
+    _have=$(sh "$root/scripts/coalton-tree.sh" "$coalton_dir" 2>/dev/null || echo "")
+    if [ "$_have" = "$COALTON_TREE" ]; then note "Coalton already at the pinned $COALTON_REF (tree $COALTON_TREE)"; return 0; fi
+    echo "setup.sh: $coalton_dir exists and is not the pinned Coalton $COALTON_REF (its files hash to ${_have:-nothing}, the pin's tree is $COALTON_TREE). Offline, setup does not replace it; move it aside and run setup again." >&2
+    exit 1
+  fi
+  _archive="$sources_dir/coalton-$COALTON_COMMIT.tar.gz"
+  if [ ! -f "$_archive" ]; then
+    echo "setup.sh: OURANOS_SOURCES_DIR is set, so nothing is downloaded, and coalton-$COALTON_COMMIT.tar.gz (Coalton at the pinned commit, from $COALTON_REPO/archive/$COALTON_COMMIT.tar.gz) is not in $OURANOS_SOURCES_DIR" >&2
+    exit 1
+  fi
+  info "extracting Coalton $COALTON_REF from $_archive"
+  mkdir -p "$(dirname "$coalton_dir")"
+  _unpack="$coalton_dir.partial"
+  rm -rf "${_unpack:?}"
+  mkdir "$_unpack"
+  tar -xzf "$_archive" -C "$_unpack"
+  _top="$_unpack/coalton-$COALTON_COMMIT"
+  [ -d "$_top" ] || { echo "setup.sh: $_archive does not hold the directory coalton-$COALTON_COMMIT" >&2; rm -rf "${_unpack:?}"; exit 1; }
+  _have=$(sh "$root/scripts/coalton-tree.sh" "$_top")
+  if [ "$_have" != "$COALTON_TREE" ]; then
+    rm -rf "${_unpack:?}"
+    echo "setup.sh: the files in $_archive hash to the tree $_have, and coalton.pin's tree is $COALTON_TREE, so it is not Coalton at $COALTON_REF. It was not used." >&2
+    exit 1
+  fi
+  mv "$_top" "$coalton_dir"
+  rm -rf "${_unpack:?}"
+  note "Coalton $COALTON_REF: the archive's files hash to the pinned tree $COALTON_TREE"
+}
+
+install_coalton() {
+  if [ -n "$sources_dir" ]; then install_coalton_offline; return; fi
+  _source="$COALTON_REPO"
   if [ -d "$coalton_dir/.git" ]; then
     # coalton.pin carries a SHORT sha, so compare RESOLVED commit ids -- a string compare
     # against HEAD's full sha never matches and would re-checkout on every run.
@@ -565,15 +600,11 @@ install_coalton() {
     want=$(git -C "$coalton_dir" rev-parse "$COALTON_REF^{commit}" 2>/dev/null || echo "")
     if [ -n "$want" ] && [ "$current" = "$want" ]; then note "Coalton already at the pinned $COALTON_REF"; return 0; fi
     info "fetching Coalton -> $COALTON_REF"
-    if [ -n "$sources_dir" ]; then git -C "$coalton_dir" fetch --quiet "$_source"
-    else git -C "$coalton_dir" fetch --quiet origin; fi
+    git -C "$coalton_dir" fetch --quiet origin
   else
     info "cloning Coalton from $_source -> $coalton_dir"
     mkdir -p "$(dirname "$coalton_dir")"
     git clone --quiet "$_source" "$coalton_dir"
-    # A clone from the bundle names the bundle as origin. Name the repository coalton.pin
-    # declares instead, so a later setup with network fetches from there.
-    [ -z "$sources_dir" ] || git -C "$coalton_dir" remote set-url origin "$COALTON_REPO"
   fi
   # A checkout pointing at a different remote than the pin declares will fetch shas that do
   # not exist there (or, worse, DIFFERENT commits with the same short prefix). Say so.
@@ -752,6 +783,10 @@ run_doctor() {
     if [ -n "$want" ] && [ "$ch" = "$want" ]; then printf '  PASS    Coalton at %s (pinned %s)\n' "$coalton_dir" "$COALTON_REF"
     elif [ -z "$want" ]; then need "Coalton pin $COALTON_REF not in $coalton_dir" "./scripts/setup.sh   (fetches, or the remote is wrong)"
     else need "Coalton is at $(echo "$ch" | cut -c1-8), pin says $COALTON_REF" "./scripts/setup.sh"; fi
+  elif [ -d "$coalton_dir" ] && [ -n "$COALTON_TREE" ] &&
+       [ "$(sh "$root/scripts/coalton-tree.sh" "$coalton_dir" 2>/dev/null)" = "$COALTON_TREE" ]; then
+    # Installed from the archive (offline, #1462): no git history, so the files are hashed.
+    printf '  PASS    Coalton at %s (pinned %s, from its archive: tree %s)\n' "$coalton_dir" "$COALTON_REF" "$COALTON_TREE"
   else need "Coalton checkout" "./scripts/setup.sh"; fi
   printf '      (deep check -- which Coalton actually LOADS: sbcl --script scripts/check-coalton.lisp)\n'
   case "$os" in

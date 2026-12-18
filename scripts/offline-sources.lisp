@@ -13,7 +13,8 @@
 ;;;;   - the Quicklisp release archives the tree needs, and no others: every third-party
 ;;;;     system any .asd in the tree depends on, the systems Coalton's checkout depends on, and
 ;;;;     everything those depend on in turn, resolved through the pinned dist;
-;;;;   - Coalton at the commit coalton.pin names, as a git bundle;
+;;;;   - Coalton at the commit coalton.pin names, as GitHub's archive of that commit, checked by
+;;;;     the git tree id of its files against coalton.pin's tree line (#1462);
 ;;;;   - the source tarballs libuv.pin, mbedtls.pin, libgit2.pin and sqlite.pin name.
 ;;;;
 ;;;; Each file is checked as setup.sh and the build scripts check it: against its pin, against
@@ -117,8 +118,10 @@ nothing a build runs comes here."
 CHECK rejects the copy already there. CHECK returns NIL when the file is right, or a string
 saying how it is wrong."
   (let ((file (merge-pathnames name dir)))
-    (when (and (probe-file file) (funcall check file))
-      (delete-file file))
+    (let ((problem (and (probe-file file) (funcall check file))))
+      (when problem
+        (format t "~&  ~A is in ~A, but ~A; downloading it again~%" name (uiop:native-namestring dir) problem)
+        (delete-file file)))
     (if (probe-file file)
         (format t "~&  have  ~A~%" name)
         (handler-case
@@ -252,50 +255,43 @@ the directory, and a name already taken is tried again with another random suffi
         (when (nth-value 1 (ensure-directories-exist dir))
           (return dir))))))
 
-(defun bundle-holds-commit-p (bundle ref)
-  "Whether BUNDLE is a whole git bundle that holds the commit REF names. Cloning it makes git
-read and check every object in it, so a truncated or corrupt file fails here, as does one made
-from another commit."
-  (let ((clone (fresh-temporary-directory "coalton-bundle-check")))
-    (unwind-protect
-         (and (zerop (nth-value 2 (uiop:run-program
-                                   (list "git" "clone" "--quiet" "--bare"
-                                         (uiop:native-namestring bundle)
-                                         (uiop:native-namestring clone))
-                                   :ignore-error-status t :output nil :error-output nil)))
-              (zerop (nth-value 2 (uiop:run-program
-                                   (list "git" "-C" (uiop:native-namestring clone) "cat-file" "-e"
-                                         (format nil "~A^{commit}" ref))
-                                   :ignore-error-status t :output nil :error-output nil))))
-      (uiop:delete-directory-tree clone :validate t :if-does-not-exist :ignore))))
+(defun coalton-archive-check (commit tree)
+  "A check, for ENSURE-FILE, that an archive holds Coalton at COMMIT: extracted, its directory
+coalton-COMMIT must hash to TREE, coalton.pin's tree id, as scripts/coalton-tree.sh computes it
+(#1462). The archive's own bytes are not pinned, because GitHub makes them on request and does not
+promise they stay the same; the tree id comes from the files, so it holds if only the compression
+changes."
+  (lambda (file)
+    (let ((unpack (fresh-temporary-directory "coalton-archive-check")))
+      (unwind-protect
+           (if (not (zerop (nth-value 2 (uiop:run-program
+                                         (list "tar" "-xzf" (uiop:native-namestring file)
+                                               "-C" (uiop:native-namestring unpack))
+                                         :ignore-error-status t :output nil :error-output nil))))
+               "it does not extract with tar -xzf"
+               (let* ((top (merge-pathnames (format nil "coalton-~A/" commit) unpack))
+                      (got (and (uiop:directory-exists-p top)
+                                (uiop:run-program (list "sh" (uiop:native-namestring
+                                                              (merge-pathnames "coalton-tree.sh" cl-user::*scripts*))
+                                                        (uiop:native-namestring top))
+                                                  :output '(:string :stripped t)
+                                                  :ignore-error-status t))))
+                 (cond ((not (uiop:directory-exists-p top))
+                        (format nil "it holds no directory coalton-~A" commit))
+                       ((not (equal got tree))
+                        (format nil "its files hash to the tree ~A, and coalton.pin's tree is ~A" got tree)))))
+        (uiop:delete-directory-tree unpack :validate t :if-does-not-exist :ignore)))))
 
-(defun coalton-bundle (dir)
-  "Coalton at the pinned commit, as a git bundle setup.sh can clone without network."
-  (let* ((ref (pin-file-field "coalton.pin" "sha"))
+(defun coalton-archive (dir)
+  "Coalton at the pinned commit, as GitHub's archive of it, which setup.sh extracts without
+network and accepts only when its files hash to coalton.pin's tree."
+  (let* ((commit (pin-file-field "coalton.pin" "commit"))
+         (tree (pin-file-field "coalton.pin" "tree"))
          (repo (handler-case (pin-file-field "coalton.pin" "repo")
-                 (error () "https://github.com/coalton-lang/coalton")))
-         (name (format nil "coalton-~A.bundle" ref))
-         (bundle (merge-pathnames name dir)))
-    (when (and (probe-file bundle) (not (bundle-holds-commit-p bundle ref)))
-      (format t "~&  ~A does not hold commit ~A; making it again~%" name ref)
-      (delete-file bundle))
-    (if (probe-file bundle)
-        (format t "~&  have  ~A~%" name)
-        (let ((clone (fresh-temporary-directory "coalton-clone")))
-          (handler-case
-              (unwind-protect
-                   (flet ((git (&rest args)
-                            (uiop:run-program (list* "git" "-C" (uiop:native-namestring clone) args)
-                                              :output t :error-output t)))
-                     (uiop:run-program (list "git" "clone" "--quiet" "--no-checkout" repo
-                                             (uiop:native-namestring clone))
-                                       :output t :error-output t)
-                     (git "branch" "--quiet" "-f" "ouranos-pin" ref)
-                     (git "symbolic-ref" "HEAD" "refs/heads/ouranos-pin")
-                     (git "bundle" "create" (uiop:native-namestring bundle) "HEAD" "ouranos-pin")
-                     (format t "~&  got   ~A~%" name))
-                (uiop:delete-directory-tree clone :validate t :if-does-not-exist :ignore))
-            (error (e) (fail "~A from ~A: ~A" name repo e)))))))
+                 (error () "https://github.com/coalton-lang/coalton"))))
+    (ensure-file dir (format nil "coalton-~A.tar.gz" commit)
+                 (format nil "~A/archive/~A.tar.gz" repo commit)
+                 (coalton-archive-check commit tree))))
 
 (defun native-tarballs (dir)
   ;; Each name is the one that library's build script looks for (TAKE-FROM-SOURCES-DIR in
@@ -332,7 +328,7 @@ from another commit."
     (format t "~&SBCL~%") (sbcl-files dir)
     (format t "~&Quicklisp client and dist~%") (quicklisp-client-files dir) (quicklisp-index-files dir)
     (format t "~&Quicklisp releases~%") (quicklisp-archives dir)
-    (format t "~&Coalton~%") (coalton-bundle dir)
+    (format t "~&Coalton~%") (coalton-archive dir)
     (format t "~&Native libraries~%") (native-tarballs dir)
     (let ((count (write-sums dir)))
       (cond (*failures*

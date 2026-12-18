@@ -70,7 +70,9 @@ It downloads, checks and keeps, under the name each step looks for:
 - the SBCL tarball;
 - Quicklisp's client files and the pinned dist's index files;
 - the Quicklisp release archives this tree needs, and no others;
-- Coalton at the pinned commit, as a git bundle;
+- Coalton at the pinned commit, as GitHub's archive of that commit. Offline, `setup.sh` extracts it
+  and accepts it only if its files hash to the `tree` line in `coalton.pin`. That id is computed
+  from the files, so it stays the same if GitHub changes how the archive is compressed;
 - the libuv, mbedTLS, libgit2 and SQLite source tarballs.
 
 It also writes `SHA256SUMS`, which lists every file with its SHA-256, and that list is what an

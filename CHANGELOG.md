@@ -2412,13 +2412,23 @@ its tag.
 
 ### Added
 
+- **`coalton.pin` gains a `commit` line, the full id its `sha` abbreviates, and a `tree` line,
+  that commit's git tree id** (#1462). Coalton extracted from GitHub's archive of the commit, which
+  has no git history, is accepted when its files hash to `tree`, computed by the new
+  `scripts/coalton-tree.sh DIR`. `scripts/check-coalton.lisp`, `scripts/coalton-pin.sh` and
+  `setup.sh`'s doctor accept such a Coalton, where they reported a missing or non-git checkout
+  before. With a git checkout, `check-coalton.lisp`, `coalton-pin.sh` and `coalton-pin.ps1` fail when
+  `commit` or `tree` is not the full id or the tree of the commit `sha` names. When adopting a new
+  Coalton, update all three lines.
+
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
   scripts and Quicklisp take every file from one directory and download nothing** (#1469).
   `scripts/offline-sources.lisp DIR`, run once on a machine with network, fills the directory:
   - the SBCL tarball;
   - Quicklisp's client and the pinned dist's index files;
   - the Quicklisp release archives the tree needs;
-  - Coalton at the pinned commit, as a git bundle;
+  - Coalton at the pinned commit, as GitHub's archive of that commit, accepted only if its files
+    hash to `coalton.pin`'s new `tree` line (#1462);
   - the libuv, mbedTLS, libgit2 and SQLite source tarballs.
 
   It writes `SHA256SUMS`, which lists every file with its SHA-256. With the setting set, a missing
