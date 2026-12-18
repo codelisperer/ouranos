@@ -10644,15 +10644,21 @@ with the same effect as a policy's: not run, the model told TEXT, and :REASON on
     (is-true (llm:supports-image-input-p
               (make-instance 'llm:openai-compatible :impl "ollama" :model "llava" :image-input t))
              "an app names a vision model on Ollama")
-    (is-true (llm:supports-image-input-p (make-instance 'llm:openai-compatible :impl "openai" :model "m")))
+    (is-true (llm:supports-image-input-p
+              (make-instance 'llm:openai-compatible :impl "openai" :base-url "http://x" :model "m")))
     (is-false (llm:supports-image-input-p
                (make-instance 'llm:openai-compatible :impl "openrouter" :model "m" :image-input nil)))
     (is-true (llm:supports-image-input-p (make-instance 'llm:anthropic :api-key "k" :model "m")))
+    ;; The Responses API provider does not map an image part yet, so it refuses one. Its endpoint
+    ;; is 127.0.0.1:1, so a request that had been sent would fail some other way.
+    (let ((responses (make-instance 'llm:openai-responses :base-url "http://127.0.0.1:1/v1"
+                                                          :model "m" :api-key "k")))
+      (is-false (llm:supports-image-input-p responses))
+      (is (eq t (refused-p responses (%vision-msgs (llm:image-part (%vision-png)))))))
     (let ((stub (make-instance 'recording)))
       (is (eq t (refused-p stub (%vision-msgs (llm:image-part (%vision-png)))))
           "a backend that has not said it takes images refuses them")
-      (is (null (recording-requests stub)) "and its COMPLETE never ran"))
-    ))
+      (is (null (recording-requests stub)) "and its COMPLETE never ran"))))
 
 (test an-image-outside-a-user-message-is-refused-before-sending
   "Even by a provider with vision input: no provider takes an image in the system prompt or in an

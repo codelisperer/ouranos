@@ -2468,14 +2468,16 @@ its tag.
     fetches it. The media type is read from the bytes (PNG, JPEG, GIF or WebP); a `:media-type`
     given with them must agree. The limit is `llm:*max-image-part-bytes*`, 3932160 bytes before
     encoding by default, so the base64 a provider is sent stays within Anthropic's 5 MB. The part
-    keeps its own copy of the bytes. A refused part signals `praxeon/conditions:image-part-invalid`, which names the limit.
+    keeps its own copy of the bytes. A refused part signals
+    `praxeon/conditions:image-part-invalid`, which names the limit.
   - **How it is sent.** Anthropic sends it as an image block with a base64 or url source. The
     OpenAI-compatible provider sends it as an `image_url` part, in a content array that only
     messages with an image use; messages without one are sent exactly as before.
   - **Providers without vision input refuse it.** `llm:supports-image-input-p` says whether a
     provider takes images. It is true for Anthropic. For the OpenAI-compatible provider it is the
     new `:image-input` initarg, which defaults to true for openai and openrouter and false for
-    ollama and meta. A request with an image that the provider cannot take signals
+    the other backends (ollama, llama-cpp and meta). `openai-responses`, the Responses API
+    provider (#1373), has no vision input here yet, so it refuses an image. A request with an image that the provider cannot take signals
     `praxeon/conditions:image-input-unsupported` before anything is sent, from `complete`'s
     `:around` method, so every provider is covered. So does an image in the system prompt, in an
     assistant message, or, on the OpenAI-compatible path, beside tool results. An image is never

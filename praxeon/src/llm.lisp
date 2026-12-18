@@ -522,7 +522,8 @@ Defaults to NIL, as SUPPORTS-TOOL-CHOICE-P does, so a backend that has not said 
 refuses a request that carries one instead of dropping the image. Anthropic's models all take
 images. An OPENAI-COMPATIBLE provider says so per instance, :IMAGE-INPUT, because the same
 backend serves models with and without vision: true by default for openai and openrouter,
-false for ollama and meta, whose default models have none.")
+false for ollama, llama-cpp and meta, whose default models have none. OPENAI-RESPONSES does not
+map an image part yet, so it keeps the default and refuses one.")
   (:method ((p provider)) nil))
 
 (defun %image-parts-in (content)
