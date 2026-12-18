@@ -150,9 +150,11 @@ a link (a GET) also works, and so does adding the other host's origin to `form-a
 [`aion/docs/oauth.md`](../../aion/docs/oauth.md) has the sign-in case in full.
 
 **HSTS** is off by default because it binds browsers to HTTPS for the whole host for
-`max-age`, and hyperion does not terminate TLS itself (#125), so it cannot know the deployment
-is HTTPS-only. `(hyperion/security-headers:hsts-value)` builds a value: one year and
-`includeSubDomains` by default, and `preload` only with `:preload t`, because a preload-list
+`max-age`, and hyperion cannot know whether the deployment is HTTPS-only: TLS may be
+terminated by a reverse proxy or load balancer, or by `hyperion/server-uv` itself when the app
+passes `:tls` (#125), and either way plain HTTP may still be served on another port.
+`(hyperion/security-headers:hsts-value)` builds a value: one year and `includeSubDomains` by
+default, and `preload` only with `:preload t`, because a preload-list
 entry is close to irreversible.
 
 **What does not get the headers.** A handler that signals an error, rather than returning a

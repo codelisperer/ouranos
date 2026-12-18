@@ -132,6 +132,16 @@ replacement for Hunchentoot, and on this axis both are equally empty — a reade
 [#125](https://github.com/codelisperer/ouranos/issues/125); an ACME client for it is
 [#126](https://github.com/codelisperer/ouranos/issues/126). Neither gates this flip.
 
+**Update, 2026-12-18.** The paragraphs above were true when this ADR was accepted and are
+no longer true of `:uv`. Since train 115 (#1516), `hyperion/server-uv` terminates TLS: an app
+loads the opt-in system `hyperion/server-uv/tls`, makes a certificate set with
+`make-certificate-set`, and passes it to `hyperion/server-uv:start` as `:tls`. That covers
+one certificate, a certificate per name (SNI), client certificates, and
+`reload-certificates` on a running server. It uses the mbedTLS this tree builds, and a desktop
+bundle carries that library when the app loads `aion/tls` (#481). `hyperion/server-uv` itself
+still loads no TLS library, and the Clack handlers still terminate no TLS. An ACME client is
+still #126.
+
 ## What this decision does *not* rest on
 
 **Performance.** ADR-0011 measured Hunchentoot at p50 0.17 ms once Content-Length was set —
