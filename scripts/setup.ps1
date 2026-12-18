@@ -312,9 +312,15 @@ function Export-SbclEnv {
   # it started -- so the sbcl we just installed is invisible to THIS process until we merge
   # the machine/user PATH back in by hand. Without this, everything downstream believes SBCL
   # is missing immediately after installing it.
+  #
+  # This process's PATH goes FIRST, and the machine and user PATH after it. Setup installs SBCL
+  # only when this PATH has no sbcl at all, so a fresh install is still found. When an sbcl was
+  # found instead, the one setup checked against the pin (with -UseInstalledSbcl, or the "SBCL
+  # present" line) stays the one every later step and CI export uses. With the machine and user
+  # PATH first, an older SBCL installed for the whole machine took its place (Copilot, #1531).
   $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
   $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $env:PATH = (@($machine, $user, $env:PATH) | Where-Object { $_ }) -join ';'
+  $env:PATH = (@($env:PATH, $machine, $user) | Where-Object { $_ }) -join ';'
 
   $home_ = Find-SbclHome
   if ($home_) { $env:SBCL_HOME = $home_ }
