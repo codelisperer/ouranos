@@ -1715,6 +1715,8 @@ written as though it were whole."
         (is (equal '("4") (ids r)) "the reranker's choice, then the limit")
         (is (= 1d0 (rt:passage-score (first (rt:retrieval-result-passages r))))
             "the score is the reranker's")
+        (is (eq :reranked (rt:passage-stage (first (rt:retrieval-result-passages r))))
+            "and the passage says the reranker ranked it (#1460)")
         (is (rt:complete-p (rt:retrieval-result-completeness r))))
       (destructuring-bind (query documents) (first (reranker-calls reranker))
         (is (equal "refund" query))

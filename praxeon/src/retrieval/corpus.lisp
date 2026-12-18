@@ -1051,8 +1051,11 @@ reranker's score when a reranker ordered the result. They are on different scale
 scores only within one result. CONTEXT is the context the
 corpus's contextualizer wrote for the chunk, or NIL (#316). TEXT is always the chunk's own text,
 without the context. UNTRUSTED is the corpus's CORPUS-UNTRUSTED when the passage was retrieved
-(#907)."
-  text provenance distance score context untrusted)
+(#907). STAGE is the step that produced DISTANCE or SCORE and the passage's place in the result:
+:VECTOR from RETRIEVE-SIMILAR, :KEYWORD from RETRIEVE-KEYWORD, :FUSED from RETRIEVE-HYBRID,
+:RERANKED when a reranker ordered the result, and NIL from RETRIEVE-EXACT and RETRIEVE-WHOLE,
+which do not rank (#1460)."
+  text provenance distance score context untrusted stage)
 
 (defstruct (complete (:constructor make-complete))
   "Every chunk of the corpus was a candidate, and nothing was cut off.")
@@ -1120,15 +1123,16 @@ the originals that ROWS' translations name."
             ((equal recorded current) :current)
             (t :older-original)))))
 
-(defun %rows->passages (corpus rows &key with-distance scores)
+(defun %rows->passages (corpus rows &key with-distance scores stage)
   "Passages for ROWS. WITH-DISTANCE reads each row's DISTANCE column. SCORES, when given, is a
-list of scores parallel to ROWS."
+list of scores parallel to ROWS. STAGE is each passage's PASSAGE-STAGE."
   (let ((sources (%source-fingerprints corpus rows)))
     (mapcar (lambda (row score)
               (%make-passage
                :text (param:row-value row :text)
                :context (param:row-value row :context)
                :untrusted (corpus-untrusted corpus)
+               :stage stage
                :score (and score (coerce score 'double-float))
                :distance (and with-distance
                               (let ((d (param:row-value row :distance :if-missing nil)))
@@ -1406,7 +1410,8 @@ tokenizer; INDEX-PENDING writes them. A query whose words are all stop words mat
         (setf rows (%keyword-rows corpus query limit locale)
               pending (%unindexed-count corpus))))
     (%make-retrieval-result
-     (%rows->passages corpus rows :scores (mapcar (lambda (r) (param:row-value r :score)) rows))
+     (%rows->passages corpus rows :scores (mapcar (lambda (r) (param:row-value r :score)) rows)
+                                  :stage :keyword)
      (if (plusp pending)
          (make-truncated :reason :not-indexed :pending pending)
          (make-complete)))))
