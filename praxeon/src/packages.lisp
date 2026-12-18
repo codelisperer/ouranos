@@ -82,6 +82,8 @@
    #:missing-provider-setting #:missing-provider-setting-impl #:missing-provider-setting-role
    #:missing-provider-setting-setting #:missing-provider-setting-variables
    #:missing-provider-setting-offline
+   #:offline-host-refused #:offline-host-refused-host #:offline-host-refused-url
+   #:offline-host-refused-reason
    #:parallel-child-failure #:parallel-child-failure-failures
    #:parallel-child-failure-completed
    #:budget-exceeded #:budget-exceeded-requested #:budget-exceeded-available
@@ -222,6 +224,7 @@
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection
    #:make-provider-from-env #:register-provider-impl #:env-setting #:offline-p
+   #:offline-hosts #:check-offline-url #:provider-url
    ;; vendor-specific fields in a provider's request body (#1172)
    #:*extra-body* #:supports-extra-body-p #:provider-extra-body
    ;; #758: the #719 mapping of a failed HTTP request, for a module that calls a service itself

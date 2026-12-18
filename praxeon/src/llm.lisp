@@ -306,6 +306,15 @@ a provider class that defines no method. A caller deciding whether a request sta
 machine treats NIL as not on this machine.")
   (:method ((provider t)) nil))
 
+(defgeneric provider-url (provider)
+  (:documentation "Two values: the base URL PROVIDER's requests are built from, as text or NIL, and
+whether PROVIDER sends over HTTP at all. A provider that runs in this process answers NIL and NIL.
+A provider that sends over HTTP answers T as the second value even when its URL is NIL, so a
+missing URL is refused while PRAXEON_OFFLINE is on instead of being taken for a provider with no
+endpoint (#1459, #1500's review). Used to check the URL before it is parsed, so a URL that does
+not parse is refused rather than skipped.")
+  (:method ((provider t)) (values nil nil)))
+
 (defun endpoint-loopback-p (endpoint)
   "True when ENDPOINT's host is this machine by its spelling: localhost, an address in
 127.0.0.0/8, ::1, or an IPv4-mapped loopback address such as ::ffff:127.0.0.1. A 6to4 or NAT64
@@ -664,10 +673,17 @@ Otherwise the request is made with :STAY-LOCAL STAY-LOCAL, as before #1341.
 Before #1341 a provider at a loopback endpoint followed redirects and used a configured proxy
 unless it was made with :STAY-LOCAL T, which still followed a redirect to another loopback port.
 Every praxeon provider that sends over HTTP builds its request with these arguments, so the rule
-is written once."
-  (if (endpoint-loopback-p (ignore-errors (parse-endpoint url)))
-      (list :stay-local t :follow-redirects 0)
-      (list :stay-local stay-local)))
+is written once.
+
+WHILE PRAXEON_OFFLINE IS ON (#1459), this first calls CHECK-OFFLINE-URL, which signals
+OFFLINE-HOST-REFUSED for a host that is not allowed, and a request to an allowed host that is not
+loopback is made with :FOLLOW-REDIRECTS 0 too, so it reaches only the host that was checked."
+  (check-offline-url url)
+  (cond ((endpoint-loopback-p (ignore-errors (parse-endpoint url)))
+         (list :stay-local t :follow-redirects 0))
+        ;; While offline, a request reaches only the host CHECK-OFFLINE-URL allowed (#1459).
+        ((offline-p) (list :stay-local stay-local :follow-redirects 0))
+        (t (list :stay-local stay-local))))
 
 (defun %location-has-scheme-p (location)
   "Whether LOCATION starts with a URI scheme and is therefore absolute: a letter, then letters,
@@ -918,6 +934,7 @@ the provider's PROVIDER-STAY-LOCAL; the request is made with LOCAL-REQUEST-ARGUM
         (http:request-cancelled () (%cancelled tally))
         ;; A STAY-LOCAL refusal is signalled as itself, not as a provider failure (#1293).
         (http:stay-local-refused (e) (error e))
+        (praxeon/conditions:offline-host-refused (e) (error e))  ; #1459, the same rule
         (error (e) (error (%request-failure label e))))
     ;; A redirect off the machine from a provider set to stay local is refused, as
     ;; STAY-LOCAL-REDIRECT-INTERCEPTOR does for a whole completion (#1341).
@@ -973,6 +990,8 @@ there is no subscription-billed path here.)
 
 EXTRA-BODY is fields added to every request body, a string of JSON or a hash-table, read from
 PRAXEON_ANTHROPIC_EXTRA_BODY when not passed (#1172). See *EXTRA-BODY*."))
+
+(defmethod provider-url ((p anthropic)) (values (anthropic-endpoint p) t))
 
 (defmethod provider-endpoint ((p anthropic))
   (parse-endpoint (anthropic-endpoint p)))
@@ -1294,6 +1313,7 @@ the JSON object (#1370)."
                    ;; A STAY-LOCAL refusal is signalled as itself,
                    ;; not as a provider failure (#1293).
                    (http:stay-local-refused (e) (error e))
+                   (praxeon/conditions:offline-host-refused (e) (error e))  ; #1459, the same rule
                    (error (e)
                      (error (%request-failure "Anthropic request failed" e))))))
           (%parse-completion (jzon:parse response))))))
@@ -1834,11 +1854,14 @@ LABEL; a STAY-LOCAL refusal is signalled as itself (#1293)."
   (let ((response (handler-case (%post-json url (%oai-headers p) (jzon:stringify body)
                                             :stay-local (provider-stay-local p))
                     (http:stay-local-refused (e) (error e))
+                    (praxeon/conditions:offline-host-refused (e) (error e))  ; #1459, the same rule
                     (error (e) (error (%request-failure label e))))))
     (jzon:parse response)))
 
 (defun %oai-chat-url (p)
   (concatenate 'string (oai-base-url p) "/chat/completions"))
+
+(defmethod provider-url ((p openai-connection)) (values (oai-base-url p) t))
 
 (defmethod provider-endpoint ((p openai-connection))
   (parse-endpoint (oai-base-url p)))
@@ -2602,11 +2625,75 @@ For the shared backend a missing key is left to the request, as before."
 
 While it is on, a chat, embedding or rerank provider made without a model named for it signals
 MISSING-PROVIDER-SETTING instead of using its backend's default model, so an offline deployment
-runs only the models it named. #1459 adds a check of the endpoints to the same setting."
+runs only the models it named. While it is on, a provider also reaches only an allowed host:
+see CHECK-OFFLINE-URL (#1459)."
   (let ((value (%getenv "PRAXEON_OFFLINE")))
     (and value
          (member (string-trim " " value) '("1" "true" "yes" "on") :test #'string-equal)
          t)))
+
+(defun offline-hosts ()
+  "The host names PRAXEON_OFFLINE_HOSTS allows while PRAXEON_OFFLINE is on (#1459): a
+comma-separated list such as \"llama-chat,llama-embed.rag.svc.cluster.local\", each entry
+trimmed and lowercased, with empty entries dropped. Loopback hosts are allowed without an entry."
+  (let ((value (%getenv "PRAXEON_OFFLINE_HOSTS")))
+    (and value
+         (loop for start = 0 then (1+ comma)
+               for comma = (position #\, value :start start)
+               for entry = (string-downcase (string-trim '(#\Space #\Tab) (subseq value start comma)))
+               when (plusp (length entry)) collect entry
+               while comma))))
+
+(defun %proxied-p (url)
+  "True when a request to URL would go through a configured proxy: dexador has one, from
+HTTPS_PROXY or HTTP_PROXY, and aion/http-client's PROXY-ARGUMENTS does not exempt URL from it."
+  (and dexador.util:*default-proxy*
+       (not (member :proxy (http:proxy-arguments url)))
+       t))
+
+(defun check-offline-url (url)
+  "Signal PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED when PRAXEON_OFFLINE is on and a request to URL
+would reach a host that is not allowed (#1459). Return URL otherwise. Nothing is checked while
+PRAXEON_OFFLINE is off.
+
+The allowed hosts are loopback ones, by ENDPOINT-LOOPBACK-P's rule, and the names in
+PRAXEON_OFFLINE_HOSTS (OFFLINE-HOSTS), compared exactly, ignoring case. A URL that does not parse
+is refused, because its host cannot be checked. An allowed host that is not loopback is refused
+too while a proxy is configured and would be used for it (%PROXIED-P), because the request would
+reach the proxy, which is not on the list. A loopback request never uses a proxy
+(LOCAL-REQUEST-ARGUMENTS), so a proxy does not matter for it.
+
+Called when each provider is made, and again by LOCAL-REQUEST-ARGUMENTS for each request, so a
+provider made before PRAXEON_OFFLINE was turned on is checked too. Decided from the URL's text:
+no name is resolved."
+  (when (offline-p)
+    (let ((endpoint (ignore-errors (parse-endpoint url))))
+      (cond ((null endpoint)
+             (error 'praxeon/conditions:offline-host-refused :url url :reason :unparseable))
+            ((endpoint-loopback-p endpoint))
+            ((not (member (endpoint-host endpoint) (offline-hosts) :test #'string-equal))
+             (error 'praxeon/conditions:offline-host-refused
+                    :url url :host (endpoint-host endpoint) :reason :not-allowed))
+            ((%proxied-p url)
+             (error 'praxeon/conditions:offline-host-refused
+                    :url url :host (endpoint-host endpoint) :reason :proxy)))))
+  url)
+
+(defun %check-offline-provider (p)
+  "CHECK-OFFLINE-URL for where provider P sends, when PRAXEON_OFFLINE is on (#1459). A provider
+that does not send over HTTP, such as one that runs in this process, is not checked (PROVIDER-URL's
+second value). One that does is checked even when its URL is NIL, so CHECK-OFFLINE-URL refuses a
+missing URL as :UNPARSEABLE, as it refuses one that does not parse."
+  (when (offline-p)
+    (multiple-value-bind (url http) (provider-url p)
+      (when http (check-offline-url url))))
+  p)
+
+;;; Each kind of provider is checked when it is made, after every INITIALIZE-INSTANCE method has
+;;; filled in its URL: an :AROUND method on the base class runs outside the subclasses' :AFTER
+;;; methods, which is where OPENAI-CONNECTION sets its base URL (#1459).
+(defmethod initialize-instance :around ((p provider) &key)
+  (%check-offline-provider (call-next-method)))
 
 (defun %setting-or-default (impl setting found default variables)
   "FOUND, a setting read for backend IMPL, or else DEFAULT, or else signal
