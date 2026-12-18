@@ -6,7 +6,9 @@
 
 .DESCRIPTION
   Installs, all at the versions pinned in scripts/versions.env:
-    1. SBCL      -- the official MSI from SourceForge (x86-64 or arm64), per-user PATH.
+    1. SBCL      -- the official MSI from SourceForge (x86-64 or arm64), per-user PATH, or
+                    from an MSI you already have (-SbclMsi), or not at all
+                    (-UseInstalledSbcl).
     2. Quicklisp -- into ~/quicklisp, with the dist pinned to a dated snapshot.
     3. Coalton   -- a git checkout at the pinned commit in ~/common-lisp/coalton
                     (NOT a Quicklisp system; ASDF finds ~/common-lisp by default).
@@ -36,15 +38,32 @@
   as missing.
   hyperion/server-uv will not start until libuv is built.
 
+.PARAMETER SbclMsi
+  Install SBCL from this file, an SBCL MSI you already have, instead of downloading it (#1216).
+  The file must have the SHA-256 that versions.env pins for this architecture's MSI
+  (SBCL_SHA256_X86_64_WINDOWS or SBCL_SHA256_ARM64_WINDOWS), or setup stops before msiexec
+  runs and leaves the file where it is. Nothing is downloaded for SBCL. When the pinned SBCL
+  is already installed, the file is not needed and not used. When another version is
+  installed, setup stops and says to uninstall it first, as it does without this option.
+
+.PARAMETER UseInstalledSbcl
+  Never download or install SBCL: use the one on PATH, and stop unless its --version is
+  exactly the pinned version. With -Check, a different version is reported as missing, as it
+  is without this option. Cannot be given with -SbclMsi.
+
 .EXAMPLE
   .\scripts\setup.ps1 -Check
 .EXAMPLE
   .\scripts\setup.ps1 -WithoutUv
 .EXAMPLE
+  .\scripts\setup.ps1 -SbclMsi $HOME\Downloads\sbcl-2.6.11-x86-64-windows-binary.msi
+.EXAMPLE
+  .\scripts\setup.ps1 -UseInstalledSbcl
+.EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 #>
 [CmdletBinding()]
-param([switch]$Check, [switch]$CI, [switch]$WithoutUv)
+param([switch]$Check, [switch]$CI, [switch]$WithoutUv, [string]$SbclMsi, [switch]$UseInstalledSbcl)
 
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 compatible -- that is what a fresh Windows box has.
@@ -65,6 +84,20 @@ function Get-Sha256Hex($path) {
     $bytes = [Security.Cryptography.SHA256]::Create().ComputeHash($stream)
   } finally { $stream.Dispose() }
   return (($bytes | ForEach-Object { $_.ToString("x2") }) -join "")
+}
+
+# The two ways of supplying SBCL without a download (#1216), as setup.sh has them. They
+# contradict each other, so setup refuses both at once rather than choosing one. A mistake in
+# the arguments exits 2, as it does in setup.sh. The MSI's path is made absolute here, because
+# msiexec runs in another directory.
+function Stop-Usage($m) { Write-Host "ERROR: $m" -ForegroundColor Red; exit 2 }
+if ($SbclMsi -and $UseInstalledSbcl) {
+  Stop-Usage '-SbclMsi and -UseInstalledSbcl contradict each other; give one of them'
+}
+if ($PSBoundParameters.ContainsKey('SbclMsi') -and -not $SbclMsi) { Stop-Usage '-SbclMsi needs the path of an SBCL MSI' }
+if ($SbclMsi) {
+  if (-not (Test-Path -LiteralPath $SbclMsi -PathType Leaf)) { Stop-Usage "-SbclMsi: no file at $SbclMsi" }
+  $SbclMsi = (Resolve-Path -LiteralPath $SbclMsi).ProviderPath
 }
 
 # --- the pins ---------------------------------------------------------------
@@ -154,23 +187,37 @@ function Get-Url {
 
 # --- 1. SBCL ----------------------------------------------------------------
 function Install-Sbcl {
+  # FROM is an MSI the developer already has (-SbclMsi, #1216). Without it the MSI is
+  # downloaded. Either way the same checks below decide whether msiexec runs. The difference is
+  # what happens to the file: a download is deleted after a failed check or after the install,
+  # and the developer's own file is left where it is.
+  param([string]$From)
   # Upstream ships Windows binaries as an MSI (x86-64 and arm64 for 2.6.6).
   $msi = "sbcl-$SbclVersion-$Arch-windows-binary.msi"
-  $url = "https://downloads.sourceforge.net/project/sbcl/sbcl/$SbclVersion/$msi"
-  $tmp = Join-Path $env:TEMP $msi
-  Info "downloading SBCL $SbclVersion ($Arch) ..."
-  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-  # curl.exe, not Invoke-WebRequest: SourceForge answers with an HTML interstitial that
-  # Invoke-WebRequest happily saves AS the .msi, and msiexec then fails with the utterly
-  # opaque 1620 ("package could not be opened"). Observed exactly that on a CI runner.
-  # curl ships with Windows 10+ and follows the mirror redirects properly.
-  # --retry-all-errors, NOT bare --retry. curl(1) limits --retry to a timeout, an FTP
-  # 4xx, or HTTP 408/429/500/502/503/504/522/524. A mid-transfer close is NONE of those,
-  # so the flag that was here could not absorb the one failure it was added for: the
-  # Linux lane measured `curl: (18) transfer closed with 11526315 bytes remaining to
-  # read' on a clean-machine run, after 3m23s, with nothing installed, and proved it both
-  # directions against a server that truncates its first two responses (pre-publication issue 198).
-  Get-Url -Url $url -OutFile $tmp
+  if ($From) {
+    $tmp = $From
+    $what = $From
+    $discard = { }
+    Info "installing SBCL $SbclVersion ($Arch) from $From; nothing is downloaded"
+  } else {
+    $url = "https://downloads.sourceforge.net/project/sbcl/sbcl/$SbclVersion/$msi"
+    $tmp = Join-Path $env:TEMP $msi
+    $what = "what downloaded from $url"
+    $discard = { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    Info "downloading SBCL $SbclVersion ($Arch) ..."
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+    # curl.exe, not Invoke-WebRequest: SourceForge answers with an HTML interstitial that
+    # Invoke-WebRequest happily saves AS the .msi, and msiexec then fails with the utterly
+    # opaque 1620 ("package could not be opened"). Observed exactly that on a CI runner.
+    # curl ships with Windows 10+ and follows the mirror redirects properly.
+    # --retry-all-errors, NOT bare --retry. curl(1) limits --retry to a timeout, an FTP
+    # 4xx, or HTTP 408/429/500/502/503/504/522/524. A mid-transfer close is NONE of those,
+    # so the flag that was here could not absorb the one failure it was added for: the
+    # Linux lane measured `curl: (18) transfer closed with 11526315 bytes remaining to
+    # read' on a clean-machine run, after 3m23s, with nothing installed, and proved it both
+    # directions against a server that truncates its first two responses (pre-publication issue 198).
+    Get-Url -Url $url -OutFile $tmp
+  }
 
   # Verify it really is an MSI before handing it to msiexec: an MSI is an OLE compound
   # file, magic D0 CF 11 E0. Failing here says what went wrong; failing in msiexec does not.
@@ -178,8 +225,8 @@ function Install-Sbcl {
   $isMsi = $bytes.Length -gt 1MB -and $bytes[0] -eq 0xD0 -and $bytes[1] -eq 0xCF -and $bytes[2] -eq 0x11 -and $bytes[3] -eq 0xE0
   if (-not $isMsi) {
     $head = [Text.Encoding]::ASCII.GetString($bytes[0..([Math]::Min(180, $bytes.Length - 1))])
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-    Die "what downloaded from $url is not an MSI ($($bytes.Length) bytes). First bytes:`n$head"
+    & $discard
+    Die "$what is not an MSI ($($bytes.Length) bytes). First bytes:`n$head"
   }
   # THE CHECK THAT DECIDES (#211). The signature bytes above only say the download is an MSI,
   # which any MSI is. msiexec installs for the whole machine, possibly elevated, so the file
@@ -188,16 +235,17 @@ function Install-Sbcl {
   $pinKey = if ($Arch -eq 'arm64') { 'SBCL_SHA256_ARM64_WINDOWS' } else { 'SBCL_SHA256_X86_64_WINDOWS' }
   $want = $Pins[$pinKey]
   if (-not $want) {
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    & $discard
     Die "versions.env has no $pinKey, so $msi cannot be verified; refusing to install it"
   }
   $got = Get-Sha256Hex $tmp
   if ($got -ne $want.ToLower()) {
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    & $discard
+    $which = if ($From) { "$From is not the pinned $msi. It was left where it is." } else { 'the downloaded file is not the pinned one.' }
     Die ("SBCL installer checksum mismatch for $msi`n" +
       "       expected $($want.ToLower())`n" +
       "       got      $got`n" +
-      "       scripts/versions.env is the pin; a mismatch means the downloaded file is not the pinned one. Nothing was installed.")
+      "       scripts/versions.env is the pin; a mismatch means $which Nothing was installed.")
   }
   Note "sha256 $got matches $pinKey"
   # The MSI installs per machine, which needs administrator rights. msiexec started with
@@ -224,7 +272,7 @@ function Install-Sbcl {
     }
   }
   if ($p.ExitCode -ne 0) { Die "msiexec exited $($p.ExitCode) installing $msi" }
-  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  & $discard
 }
 
 function Test-Elevated {
@@ -264,9 +312,15 @@ function Export-SbclEnv {
   # it started -- so the sbcl we just installed is invisible to THIS process until we merge
   # the machine/user PATH back in by hand. Without this, everything downstream believes SBCL
   # is missing immediately after installing it.
+  #
+  # This process's PATH goes FIRST, and the machine and user PATH after it. Setup installs SBCL
+  # only when this PATH has no sbcl at all, so a fresh install is still found. When an sbcl was
+  # found instead, the one setup checked against the pin (with -UseInstalledSbcl, or the "SBCL
+  # present" line) stays the one every later step and CI export uses. With the machine and user
+  # PATH first, an older SBCL installed for the whole machine took its place (Copilot, #1531).
   $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
   $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $env:PATH = (@($machine, $user, $env:PATH) | Where-Object { $_ }) -join ';'
+  $env:PATH = (@($env:PATH, $machine, $user) | Where-Object { $_ }) -join ';'
 
   $home_ = Find-SbclHome
   if ($home_) { $env:SBCL_HOME = $home_ }
@@ -874,7 +928,8 @@ if ($Check) {
   # A different version is a failure, as it is in setup.sh on Linux and macOS (#1400). Setup
   # leaves an SBCL it finds alone, so the fix is to remove that one first.
   $v = Get-SbclVersion
-  if (-not $v) { Miss 'SBCL' ".\scripts\setup.ps1   (installs $SbclVersion)" }
+  if (-not $v -and $UseInstalledSbcl) { Miss 'SBCL' "install SBCL $SbclVersion, or run .\scripts\setup.ps1 without -UseInstalledSbcl" }
+  elseif (-not $v) { Miss 'SBCL' ".\scripts\setup.ps1   (installs $SbclVersion)" }
   elseif ($v -ne $SbclVersion) { Miss "SBCL $SbclVersion (found $v)" "uninstall SBCL $v, then run .\scripts\setup.ps1   (installs $SbclVersion)" }
   else { Pass "SBCL $v" }
   if (Find-SbclHome) { Pass "SBCL_HOME resolvable ($(Find-SbclHome))" }
@@ -1032,8 +1087,33 @@ if ($UvSource -eq 'prebuilt') {
 }
 
 $v = Get-SbclVersion
-if (-not $v) { Install-Sbcl }
+if ($UseInstalledSbcl) {
+  # -UseInstalledSbcl (#1216): no download and no install, whatever is found. A version that
+  # differs from the pin is refused, not left alone with a note as below, because the developer
+  # asked for this SBCL in place of the pinned download.
+  if (-not $v) {
+    Die ("-UseInstalledSbcl, but no sbcl was found on PATH.`n" +
+      "       Install SBCL $SbclVersion, or run .\scripts\setup.ps1 without this option to download it.")
+  }
+  if ($v -ne $SbclVersion) {
+    Die ("-UseInstalledSbcl, but the installed SBCL is not the pinned version.`n" +
+      "       pinned $SbclVersion  (SBCL_VERSION in scripts\versions.env)`n" +
+      "       found  $v  ($((Get-Command sbcl).Source))`n" +
+      "       Nothing was downloaded or installed.")
+  }
+  Note "SBCL $v present at $((Get-Command sbcl).Source), the pinned version (-UseInstalledSbcl)"
+} elseif (-not $v) { Install-Sbcl -From $SbclMsi }
+elseif ($v -ne $SbclVersion -and $SbclMsi) {
+  # On Windows setup never installs the pin over or beside an SBCL it finds (#1400): the run
+  # without -SbclMsi leaves the other version alone, and -Check tells the reader to uninstall it
+  # first. -SbclMsi keeps that rule, and stops instead of only noting it, because the developer
+  # asked for an install that is not going to happen.
+  Die ("SBCL $v is installed, and the pin is $SbclVersion.`n" +
+    "       Uninstall SBCL $v first, then run .\scripts\setup.ps1 -SbclMsi `"$SbclMsi`" again.`n" +
+    "       $SbclMsi was not checked or used, and nothing was installed.")
+}
 elseif ($v -ne $SbclVersion) { Note "SBCL $v present, pin is $SbclVersion -- leaving it alone (remove it first to install the pin)" }
+elseif ($SbclMsi) { Note "SBCL $v present, the pinned version -- $SbclMsi was not needed and was not used" }
 else { Note "SBCL $v present" }
 Export-SbclEnv
 if (-not (Test-Path (Join-Path $QlHome 'setup.lisp'))) { Install-Quicklisp }

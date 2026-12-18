@@ -25,8 +25,9 @@
   loaded it quit at startup, and on Linux and macOS since #337. An app that adds Hunchentoot
   gets this only when `hyperion.asd` is read before `hunchentoot.asd`, so list `hyperion`
   before `clack-handler-hunchentoot` in its `:depends-on`. Outbound HTTPS is unaffected.
-  `hyperion/server-uv` terminating TLS with the mbedTLS this tree builds and carries is #125,
-  and Postgres over TLS on Windows and macOS is #258.
+  `hyperion/server-uv` serves HTTPS itself, with the mbedTLS this tree builds and carries:
+  load `hyperion/server-uv/tls` and pass a certificate set to `hyperion/server-uv:start` as
+  `:tls` (#125). Postgres over TLS on Windows and macOS is #258.
 
 ## Getting started
 
