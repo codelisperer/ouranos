@@ -1,10 +1,11 @@
-# praxeon-image.yml --- build the Praxeon offline service image and check it (#1462).
+# praxeon-image.yml --- build the images of Praxeon's offline deployment and check them (#1462):
+# the Praxeon service image (job `image') and the llama-server image (job `llama-server').
 #
 # The maintainer's ruling on #1462: the image build runs on pull requests that touch deploy/, and
 # on manual or scheduled runs, not on every pull request, because building SBCL's libraries and
 # the tree in a container takes several minutes.
 #
-# One job, in the order an Iron Bank build has:
+# The `image' job, in the order an Iron Bank build has:
 #   1. scripts/offline-sources.lisp --sbcl-from-source fills a directory with every file the build
 #      reads. The SBCL is built from source in the image, because the pinned binary needs a newer
 #      glibc than UBI 9 has (sbcl.pin).
@@ -25,6 +26,7 @@ on:
   pull_request:
     paths:
       - "deploy/**"
+      - "llama-cpp.pin"
       - ".github/workflows/praxeon-image.yml"
   workflow_dispatch:
   schedule:
@@ -80,6 +82,15 @@ jobs:
           docker run --rm --entrypoint /usr/bin/test "$image" -s /usr/share/praxeon/sbom.cdx.json
           echo "the bill of materials is in the image"
 
+          # Nothing from the builder but the program and the SBOM: no SBCL, neither the one built
+          # nor the 2.5.5 that compiled its first build, and nothing under /build.
+          leftovers=$(docker run --rm --entrypoint /usr/bin/sh "$image" -c \
+            'command -v sbcl; ls -d /build /usr/local/lib/sbcl 2>/dev/null; find / -xdev -name "sbcl*" -not -path "/proc/*" 2>/dev/null' || true)
+          if [ -n "$leftovers" ]; then
+            echo "::error::the runtime image has build files in it: $leftovers"; exit 1
+          fi
+          echo "no SBCL and no /build in the runtime image"
+
           # Two model files and their manifest, in #1458's format, mounted read-only.
           models="$RUNNER_TEMP/models"
           mkdir -p "$models"
@@ -108,6 +119,11 @@ jobs:
             [ "$got" -eq "$want" ] || { echo "::error::the image exited $got, expected $want"; exit 1; }
           }
           expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
+          # The program was compiled by the SBCL sbcl.pin names, built in the image's builder.
+          want="SBCL $(awk '$1 == "version" {print $2; exit}' sbcl.pin)"
+          said=$(run -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp | sed -n 's/^praxeon-service: built with //p')
+          echo "built with: $said"
+          [ "$said" = "$want" ] || { echo "::error::the program was built with '$said', not '$want'"; exit 1; }
           expect 3
           # A chat provider at a host that is not loopback and not in PRAXEON_OFFLINE_HOSTS is
           # refused before any request (#1459), and the same host listed is accepted.
@@ -118,3 +134,100 @@ jobs:
             -e PRAXEON_OFFLINE_HOSTS=llm.example.invalid
           printf 'x' >> "$models/embed.gguf"
           expect 3 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
+
+  # The llama-server image (deploy/llama-server), built and checked the same way. Its one resource
+  # is llama.cpp's archive, so it needs no Lisp toolchain except to check the manifest.
+  llama-server:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache the Lisp toolchain (downloads)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/quicklisp
+            ~/common-lisp/coalton
+          key: toolchain-linux-x86-64-${{ hashFiles('scripts/versions.env', 'coalton.pin') }}
+          restore-keys: |
+            toolchain-linux-x86-64-
+
+      - name: Provision the Lisp toolchain
+        run: ./scripts/setup.sh --ci
+
+      - name: Fetch llama.cpp's archive and check its tree
+        run: deploy/llama-server/fetch-sources.sh "$RUNNER_TEMP/llama-sources"
+
+      - name: Check the hardening manifest lists it
+        run: sbcl --script scripts/hardening-manifest.lisp "$RUNNER_TEMP/llama-sources" deploy/llama-server/hardening_manifest.yaml
+
+      - name: Lay out the build context
+        run: deploy/llama-server/make-context.sh "$RUNNER_TEMP/llama-sources" "$RUNNER_TEMP/llama-context"
+
+      - name: Build the image from Red Hat's public UBI 9 images
+        run: |
+          docker build -t llama-server:ci \
+            --build-arg BASE_REGISTRY=registry.access.redhat.com \
+            --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
+            "$RUNNER_TEMP/llama-context"
+
+      - name: Check the image
+        shell: bash
+        env:
+          # llama.cpp's tiny test model, from the repository its own server tests download from.
+          # Pinned by SHA-256, read on 2026-12-18.
+          MODEL_URL: https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
+          MODEL_SHA256: 66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739
+        run: |
+          set -euo pipefail
+          image=llama-server:ci
+          user=$(docker image inspect "$image" --format '{{.Config.User}}')
+          echo "user: $user"
+          case "$user" in ""|0|root|0:*|root:*) echo "::error::the image runs as root"; exit 1;; esac
+
+          # Built without the RPC backend. llama-server lists --rpc in every build, and refuses it
+          # with this message when the build has no RPC backend; and there is no libggml-rpc.
+          rpc=$(docker run --rm --network none "$image" --rpc 127.0.0.1:50052 2>&1 || true)
+          printf '%s\n' "$rpc" | grep -q 'RPC not supported in this build' \
+            || { echo "::error::llama-server did not refuse --rpc:"; printf '%s\n' "$rpc" | head -5; exit 1; }
+          if docker run --rm --entrypoint /usr/bin/ls "$image" /usr/local/lib/llama-server | grep -q rpc; then
+            echo "::error::the image has an RPC backend library"; exit 1
+          fi
+          echo "no RPC backend"
+
+          # It never downloads a model (--offline in the entrypoint). LLAMA_OPENSSL=OFF removes only
+          # HTTPS, so this asks for a model over plain HTTP from a server that logs every request,
+          # in the same network namespace, and expects that server to receive none.
+          srv=$(docker run -d --network none registry.access.redhat.com/ubi9/ubi:9.9 \
+                  python3 -u -m http.server 8000 --bind 127.0.0.1)
+          sleep 3
+          docker run --rm --read-only --tmpfs /tmp --network container:"$srv" "$image" \
+            -mu http://127.0.0.1:8000/model.gguf >/dev/null 2>&1 || true
+          requests=$(docker logs "$srv" 2>&1 | grep -cE '"(GET|HEAD) ' || true)
+          docker rm -f "$srv" >/dev/null
+          echo "requests to the local HTTP model source: $requests"
+          [ "$requests" -eq 0 ] || { echo "::error::llama-server tried to download a model"; exit 1; }
+
+          models="$RUNNER_TEMP/llama-models"
+          mkdir -p "$models"
+          curl -fsSL --retry 4 -o "$models/model.gguf" "$MODEL_URL"
+          echo "$MODEL_SHA256  $models/model.gguf" | sha256sum -c -
+
+          # Read-only root filesystem, no network, the model mounted read-only. The request comes
+          # from inside the container, because with no network nothing outside can reach it.
+          id=$(docker run -d --read-only --tmpfs /tmp --network none -v "$models:/models:ro" \
+                 "$image" -m /models/model.gguf -c 256)
+          trap 'docker logs "$id" | tail -20; docker rm -f "$id" >/dev/null' EXIT
+          for _ in $(seq 1 60); do
+            docker exec "$id" curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec "$id" curl -fsS http://127.0.0.1:8080/health
+          echo
+          answer=$(docker exec "$id" curl -fsS http://127.0.0.1:8080/completion \
+                     -H 'Content-Type: application/json' \
+                     -d '{"prompt": "Once upon a time", "n_predict": 8, "temperature": 0}')
+          echo "$answer"
+          content=$(printf '%s' "$answer" | python3 -c 'import json,sys; print(json.load(sys.stdin)["content"])')
+          [ -n "$content" ] || { echo "::error::the completion was empty"; exit 1; }
+          echo "llama-server answered with a read-only root filesystem and no network"

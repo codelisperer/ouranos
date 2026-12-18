@@ -85,9 +85,13 @@
        (find #\: line)))
 
 (defun split-manifest (lines)
-  "LINES as three lists: before `resources:', the section, and from the next top-level key on."
-  (let ((start (position "resources:" lines :test #'string=)))
-    (unless start (fail-usage "the manifest has no line `resources:'"))
+  "LINES as three lists: before `resources:', the section, and from the next top-level key on.
+The section starts at a line `resources:', or `resources: []' in a manifest that lists none yet."
+  (let ((start (position-if (lambda (line)
+                              (member (string-right-trim " " line) '("resources:" "resources: []")
+                                      :test #'string=))
+                            lines)))
+    (unless start (fail-usage "the manifest has no line `resources:' or `resources: []'"))
     (let ((end (or (position-if #'top-level-key-p lines :start (1+ start)) (length lines))))
       (values (subseq lines 0 start) (subseq lines start end) (subseq lines end)))))
 
@@ -128,13 +132,13 @@
            (lines (uiop:read-file-lines manifest)))
       (multiple-value-bind (before have after) (split-manifest lines)
         (cond ((equal have want)
-               (format t "~&hardening-manifest: ~A lists the ~D files in ~A.~%"
+               (format t "~&hardening-manifest: ~A lists the ~D file~:P in ~A.~%"
                        (uiop:native-namestring manifest) (length entries) (uiop:native-namestring dir))
                (uiop:quit 0))
               (write
                (with-open-file (out manifest :direction :output :if-exists :supersede)
                  (format out "~{~A~%~}" (append before want after)))
-               (format t "~&hardening-manifest: wrote ~D resources into ~A.~%"
+               (format t "~&hardening-manifest: wrote ~D resource~:P into ~A.~%"
                        (length entries) (uiop:native-namestring manifest))
                (uiop:quit 0))
               (t

@@ -1,0 +1,49 @@
+# The llama.cpp release the llama-server image is built from (#1462).
+#
+# Praxeon's offline deployment runs its models in llama.cpp's llama-server, in an image of its
+# own: deploy/llama-server/. praxeon/docs/licence-policy.md says why llama.cpp (#1455). The image
+# builds llama-server from source on UBI 9, so the build reads one file of ours: GitHub's archive
+# of `commit',
+#   https://github.com/ggml-org/llama.cpp/archive/<commit>.tar.gz
+# which Iron Bank downloads as a resource. GitHub does not promise that an archive's bytes stay
+# the same, so the check is not a SHA-256 of the archive. It is `tree', the commit's tree id: the
+# image's builder refuses to build unless the extracted files hash to it (scripts/tree-id.sh), as
+# for Coalton (coalton.pin) and SBCL (sbcl.pin). The hardening manifest still carries the
+# archive's SHA-256, because Iron Bank's format requires one; if GitHub changes the archive's
+# bytes, the manifest is rewritten and the tree check still holds.
+#
+# The tag v1.2.0 is the release GitHub's API gave as latest on 2026-12-18, published
+# 2026-12-16. `git ls-remote' gave the tag object d05926e610eaa78888e7ef07e34e8c2d3faa8a6c, which
+# points at this commit; `gh api repos/ggml-org/llama.cpp/git/commits/<commit>' gave this tree.
+# Two downloads of the archive that day were the same bytes, and its files hashed to this tree.
+#
+# llama.cpp is under the MIT licence (its LICENSE file at this commit).
+#
+# To adopt a new release:
+#   1. gh api repos/ggml-org/llama.cpp/releases/latest --jq .tag_name
+#   2. git ls-remote https://github.com/ggml-org/llama.cpp 'refs/tags/<tag>^{}' for the commit,
+#      and gh api repos/ggml-org/llama.cpp/git/commits/<commit> --jq .tree.sha for the tree
+#   3. update version, tag, commit and tree below, then run
+#      deploy/llama-server/fetch-sources.sh DIR and scripts/hardening-manifest.lisp DIR
+#      deploy/llama-server/hardening_manifest.yaml --write, and read the image job's result.
+#   4. Read the release's notes for a change to the build options the Dockerfile sets.
+
+version v1.2.0
+repo    https://github.com/ggml-org/llama.cpp
+tag     v1.2.0
+commit  7b923e60af99239b876f33c192b736623ab573cf
+tree    a9bae5759585c4ddb18a0978dbae7bb74018ecb4
+
+# --- staying current -------------------------------------------------------
+#
+# llama.cpp publishes security advisories on GitHub. REVIEWED is the date someone last read them
+# against this pin. On 2026-12-18 there were 13 (gh api repos/ggml-org/llama.cpp/security-advisories).
+# - Twelve name a fixed version. The three newest fixes are b8146 (GHSA-3p4r-fq3f-q74v), b7824
+#   (GHSA-96jg-mvhq-q7q7) and c78fb90 (GHSA-8947-pfff-2f3c), and GitHub's compare API gave each as
+#   an ancestor of this commit. The other nine are fixed in 2024 and 2025 releases, older than
+#   those three.
+# - GHSA-j8rj-fmpv-wcxw, remote code execution through the RPC backend, names no fixed version.
+#   The image is built with GGML_RPC=OFF, so it has no RPC backend.
+
+advisories https://github.com/ggml-org/llama.cpp/security/advisories
+reviewed   2026-12-18
