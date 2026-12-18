@@ -603,6 +603,10 @@ the intermediate a real server sends arrives as the second element."
       (is (typep (handler-case (progn (handshake client server) nil) (tls:tls-error (e) e))
                  'tls:tls-verify-error))
       (is (= 1 (length (car calls))))
+      ;; The server is told: the client's output holds a fatal alert, and the server's next read
+      ;; fails on it instead of waiting (#1452).
+      (move client server)
+      (signals tls:tls-error (tls:engine-read server))
       (signals tls:tls-error (tls:engine-write client (octets "must not be sent")))
       (signals tls:tls-error (tls:engine-read client)))))
 
@@ -773,3 +777,195 @@ the loop at +MAX-IDLE-READS+ with the response still buffered."
     (is-true (tls:ip-literal-p ip) "~A" ip))
   (dolist (name '("example.com" "pinned.test" "1.2.3" "1.2.3.4.5" "a.b.c.d"))
     (is-false (tls:ip-literal-p name) "~A" name)))
+
+;;; --- a certificate's validity, read from its DER (#125) ---------------------------------
+
+(test certificate-validity-reads-the-dates-the-certificate-was-issued-with
+  "Both encodings RFC 5280 uses: UTCTime for a year before 2050, GeneralizedTime from 2050."
+  (let ((key (tls:generate-private-key)))
+    (unwind-protect
+         (dolist (dates (list (list (encode-universal-time 0 0 12 1 3 2026 0)
+                                    (encode-universal-time 30 15 9 2 4 2027 0))
+                              (list (encode-universal-time 0 0 0 1 1 2049 0)
+                                    (encode-universal-time 59 59 23 31 12 2051 0))))
+           (destructuring-bind (not-before not-after) dates
+             (let ((chain (tls:make-certificate-chain
+                           (tls:issue-certificate :subject "CN=dates" :subject-key key
+                                                  :not-before not-before :not-after not-after))))
+               (unwind-protect
+                    (multiple-value-bind (before after)
+                        (tls:certificate-validity (tls:certificate-chain-der chain))
+                      (is (= not-before before) "not-before ~D, read ~D" not-before before)
+                      (is (= not-after after) "not-after ~D, read ~D" not-after after))
+                 (tls:free-certificate-chain chain)))))
+      (tls:free-private-key key)))
+  (signals error (tls:certificate-validity (coerce #(1 2 3) '(vector (unsigned-byte 8)))))
+  (signals error (tls:certificate-validity (coerce #(#x30 #x82 #xff) '(vector (unsigned-byte 8))))))
+
+;;; --- choosing the certificate by the name the client asks for (SNI, #125) ---------------
+
+(defun %named-pair (name)
+  "A certificate chain for NAME, signed by the test CA, and its key, as two values."
+  (let* ((key (tls:generate-private-key))
+         (pem (tls:issue-certificate :subject (format nil "CN=~A" name) :subject-key key
+                                     :issuer "CN=aion/tls test CA" :issuer-key (getf (pki) :ca-key)
+                                     :dns-name name)))
+    (values (tls:make-certificate-chain pem) key)))
+
+(defmacro %with-sni-config ((config calls pairs answer) &body body)
+  "Run BODY with CONFIG, a server config that presents the localhost certificate and has a
+server-name function. PAIRS is an alist of a.test's and b.test's chains and keys, as lists
+(NAME CHAIN KEY). The function pushes each name it is given onto (CAR CALLS) and returns what
+ANSWER, a function of the name and PAIRS, returns."
+  `(let* ((,pairs (mapcar (lambda (name)
+                            (multiple-value-bind (chain key) (%named-pair name)
+                              (list name chain key)))
+                          '("a.test" "b.test")))
+          (,calls (list '()))
+          (,config (tls:make-server-config
+                    (tls:make-certificate-chain (getf (pki) :cert-pem)) (getf (pki) :key)
+                    :server-name (lambda (name)
+                                   (push name (car ,calls))
+                                   (funcall ,answer name ,pairs)))))
+     (declare (ignorable ,calls ,pairs))
+     (unwind-protect (progn ,@body)
+       (tls:free-config ,config)
+       (loop for (nil chain key) in ,pairs
+             do (tls:free-certificate-chain chain) (tls:free-private-key key)))))
+
+(defun %by-name (name pairs)
+  "A server-name answer: the chain and key for NAME from PAIRS, or NIL for any other name."
+  (let ((pair (assoc name pairs :test #'string=)))
+    (if pair (values (second pair) (third pair)) nil)))
+
+(defun %connect (server-config client-config hostname)
+  "Handshake a new client engine under CLIENT-CONFIG asking for HOSTNAME with a new server
+engine under SERVER-CONFIG. Returns the DER of the leaf the client received, or the condition
+the first failing side signalled. When the server failed first, the second value is the
+condition the client's next ENGINE-HANDSHAKE signals once it has read what the server sent, or
+NIL if the client was not told."
+  (let ((client (tls:make-engine client-config :hostname hostname))
+        (server (tls:make-engine server-config)))
+    (unwind-protect
+         (handler-case (progn (handshake client server)
+                              (values (tls:engine-peer-certificate-der client) nil))
+           (error (e)
+             (move server client)
+             (values e (handler-case (progn (tls:engine-handshake client) nil)
+                         (error (e2) e2)))))
+      (tls:free-engine client)
+      (tls:free-engine server))))
+
+(test a-server-name-function-chooses-the-certificate-for-each-name
+  "Clients asking for a.test and b.test each get that name's certificate, checked by the leaf's
+DER, and the function sees each name as the client sent it."
+  (%with-sni-config (config calls pairs #'%by-name)
+    (let ((trusting (client-config)))
+      (unwind-protect
+           (dolist (name '("a.test" "b.test"))
+             (let ((received (%connect config trusting name))
+                   (expected (tls:certificate-chain-der (second (assoc name pairs :test #'string=)))))
+               (is (equalp expected received) "~A: received ~A" name received)))
+        (tls:free-config trusting)))
+    (is (equal '("b.test" "a.test") (car calls)) "the function was given ~S" (car calls))))
+
+(test a-hello-retry-request-does-not-call-the-server-name-function-twice
+  "The server accepts only secp384r1 for key exchange, and the mbedTLS client's first key share is
+x25519, so the server answers the first ClientHello with a HelloRetryRequest and mbedTLS runs the
+SNI callback again for the second one. The function is still called once, and the client still
+gets a.test's certificate."
+  (%with-sni-config (config calls pairs #'%by-name)
+    ;; mbedtls_ssl_conf_groups keeps the pointer, so the list lives as long as the config.
+    (let ((groups (cffi:foreign-alloc :uint16 :initial-contents '(#x0018 0)))
+          (trusting (client-config)))
+      (unwind-protect
+           (progn
+             (cffi:foreign-funcall "mbedtls_ssl_conf_groups"
+                                   :pointer (aion/tls::%pointer config) :pointer groups :void)
+             (let ((received (%connect config trusting "a.test")))
+               (is (equalp (tls:certificate-chain-der (second (assoc "a.test" pairs :test #'string=)))
+                           received)
+                   "received ~A" received)))
+        (tls:free-config trusting)
+        (cffi:foreign-free groups)))
+    (is (equal '("a.test") (car calls)) "the function was given ~S" (car calls))))
+
+(defun %leaf-der-of-pem (pem)
+  (let ((chain (tls:make-certificate-chain pem)))
+    (unwind-protect (tls:certificate-chain-der chain) (tls:free-certificate-chain chain))))
+
+(defun %accept-any (chain hostname)
+  (declare (ignore chain hostname))
+  t)
+
+(test a-client-that-sends-no-name-gets-the-default-and-the-function-is-not-called
+  "A client connecting by IP address sends no SNI (RFC 6066 allows only host names), so the
+server presents the certificate its config was made with."
+  (%with-sni-config (config calls pairs #'%by-name)
+    (let ((accepting (tls:make-verifying-client-config #'%accept-any)))
+      (unwind-protect
+           (is (equalp (%leaf-der-of-pem (getf (pki) :cert-pem))
+                       (%connect config accepting "127.0.0.1")))
+        (tls:free-config accepting)))
+    (is (null (car calls)) "the function was called with ~S" (car calls))))
+
+(test a-name-the-function-answers-nil-for-gets-the-default
+  (%with-sni-config (config calls pairs #'%by-name)
+    (let ((accepting (tls:make-verifying-client-config #'%accept-any)))
+      (unwind-protect
+           (is (equalp (%leaf-der-of-pem (getf (pki) :cert-pem))
+                       (%connect config accepting "c.test")))
+        (tls:free-config accepting)))
+    (is (equal '("c.test") (car calls)))))
+
+(test a-name-the-function-refuses-ends-the-handshake-with-unrecognized-name
+  "Both directions: the server reports MBEDTLS_ERR_SSL_UNRECOGNIZED_NAME, and the client is told
+by an alert rather than left waiting."
+  (%with-sni-config (config calls pairs (lambda (name pairs)
+                                          (declare (ignore pairs))
+                                          (if (string= name "c.test") :refuse nil)))
+    (let ((accepting (tls:make-verifying-client-config #'%accept-any))
+          (client nil) (server nil))
+      (unwind-protect
+           (progn
+             (setf client (tls:make-engine accepting :hostname "c.test")
+                   server (tls:make-engine config))
+             (is (eq :want-read (tls:engine-handshake client)))
+             (move client server)
+             (let ((e (handler-case (progn (tls:engine-handshake server) nil) (tls:tls-error (e) e))))
+               (is (and e (= (- #x7800) (tls:tls-error-code e))) "the server signalled ~A" e))
+             (move server client)
+             (let ((e (handler-case (progn (tls:engine-handshake client) nil) (tls:tls-error (e) e))))
+               (is (typep e 'tls:tls-error) "the client was not told; it got ~A" e)))
+        (when client (tls:free-engine client))
+        (when server (tls:free-engine server))
+        (tls:free-config accepting)))))
+
+(define-condition %test-name-refusal (error) ())
+
+(test a-condition-the-server-name-function-signals-reaches-the-caller-of-the-handshake
+  (%with-sni-config (config calls pairs (lambda (name pairs)
+                                          (declare (ignore name pairs))
+                                          (error '%test-name-refusal)))
+    (let ((trusting (client-config)))
+      (unwind-protect
+           (multiple-value-bind (failure told) (%connect config trusting "a.test")
+             (is (typep failure '%test-name-refusal) "the first failure was ~A" failure)
+             (is (typep told 'tls:tls-error) "the client was not told; it got ~A" told))
+        (tls:free-config trusting)))))
+
+(test a-server-name-function-that-returns-something-else-ends-the-handshake
+  (%with-sni-config (config calls pairs (lambda (name pairs)
+                                          (declare (ignore name pairs))
+                                          :default))
+    (let ((trusting (client-config)))
+      (unwind-protect
+           (is (typep (%connect config trusting "a.test") 'simple-error))
+        (tls:free-config trusting)))))
+
+(test a-server-name-that-is-not-a-function-is-refused
+  (let ((chain (tls:make-certificate-chain (getf (pki) :cert-pem))))
+    (unwind-protect
+         (dolist (bad (list t :refuse "a.test"))
+           (signals error (tls:make-server-config chain (getf (pki) :key) :server-name bad)))
+      (tls:free-certificate-chain chain))))

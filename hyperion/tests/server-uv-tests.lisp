@@ -1391,6 +1391,143 @@ inline dispatcher and must stay that way, or the guard has quietly outlawed stre
   (with-server (port (stream-app "a" "b"))
     (is (= 200 (status-of (stream-get port "GET / HTTP/1.1" "Host: x"))))))
 
+;;; --- open SSE streams hold workers (#1447) -----------------------------------
+
+(defun endless-sse-app (stop)
+  "/events is an SSE stream that writes a record every 50 ms until (CAR STOP) is true or the
+client has gone; anything else answers \"pong\" at once."
+  (lambda (env)
+    (if (string= "/events" (getf env :path-info))
+        (list 200 (list :content-type "text/event-stream")
+              (lambda (writer)
+                (loop until (car stop)
+                      do (funcall writer (format nil "data: x~%~%"))
+                         (sleep 0.05))))
+        (list 200 +ok+ '("pong")))))
+
+(defun open-sse-stream (port)
+  "Open /events on PORT and read until its first record arrives. Returns the socket, still
+open, and what was read."
+  (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (ports:with-deadline (+io-timeout+ (%what "GET /events" port))
+      (sock:socket-connect s #(127 0 0 1) port)
+      (let ((st (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8))))
+        (write-sequence (sb-ext:string-to-octets (req "GET /events HTTP/1.1" "Host: x")
+                                                 :external-format :latin-1)
+                        st)
+        (force-output st)
+        (values s (read-until st "data: x"))))))
+
+(test a-request-gets-503-at-once-when-open-sse-streams-hold-every-worker
+  "An SSE body never returns, so each open stream holds a worker. With as many streams open as
+there are workers, a request used to wait in the pool's queue until a stream ended, with no
+answer at all (#1447). It now gets 503 at once, a further stream gets 503 before any head,
+and a worker comes back to the pool once a stream's client has gone."
+  (let ((stop (list nil))
+        (sockets '()))
+    (unwind-protect
+         (with-server (port (endless-sse-app stop) :workers 2)
+           (dotimes (i 2)
+             (multiple-value-bind (s got) (open-sse-stream port)
+               (push s sockets)
+               (is (and (search "200 OK" got) (search "data: x" got))
+                   "stream ~D of 2 opened and sent a record: ~S" (1+ i) got)))
+           (let* ((start (get-internal-real-time))
+                  (r (get* port "GET /ping HTTP/1.1" "Host: x"))
+                  (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+             (is (= 503 (status-of r)) "a plain request while streams hold both workers: ~S" r)
+             (is (equal "1" (header-of r "Retry-After")) "the 503 says when to retry: ~S" r)
+             (is (< seconds 2) "the 503 came at once, not after a wait: ~,3F s" seconds))
+           (is (= 503 (status-of (get* port "GET /events HTTP/1.1" "Host: x")))
+               "a request for a third stream is refused before its handler runs")
+           ;; The stream's body sees the client has gone at its next write, within 50 ms, and
+           ;; its worker returns to the pool.
+           (sock:socket-close (pop sockets))
+           (let ((status (loop repeat 100
+                               for st = (status-of (get* port "GET /ping HTTP/1.1" "Host: x"))
+                               when (= 200 st) return st
+                               do (sleep 0.05))))
+             (is (eql 200 status) "a request is served once one stream has closed")))
+      (setf (car stop) t)
+      (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
+
+(defun %await (cell what &optional (ready (lambda () (car cell))))
+  "Wait until READY, by default (CAR CELL), is true, for at most +IO-TIMEOUT+ seconds, then
+signal naming WHAT."
+  (loop with deadline = (+ (get-internal-real-time) (* +io-timeout+ internal-time-units-per-second))
+        until (funcall ready)
+        do (when (> (get-internal-real-time) deadline)
+             (error "Timed out waiting for ~A." what))
+           (sleep 0.01)))
+
+(defun %send-request (port request)
+  "Connect to PORT and send REQUEST. Returns the socket and its stream, nothing read yet."
+  (let* ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (sock:socket-connect s #(127 0 0 1) port)
+    (let ((st (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8))))
+      (write-sequence (sb-ext:string-to-octets request :external-format :latin-1) st)
+      (force-output st)
+      (values s st))))
+
+(test a-stream-whose-handler-ran-and-found-no-worker-gets-503-with-retry-after
+  "A request for a stream is admitted while a worker is free, and its handler runs. By the time
+the handler returns, other streams may have claimed every worker. That stream is refused at
+the claim, before its head is written, with the same 503 and Retry-After the dispatcher sends,
+and its connection is closed (#1447). The handlers of streams S and X are held on gates, so
+the order is fixed rather than timed: one stream is open; S's handler starts on the second
+worker; X is admitted and queued; S is released and its claim takes the last worker, which
+its head arriving shows; then X is released and its claim fails."
+  (let* ((stop (list nil)) (gate-s (list nil)) (gate-x (list nil)) (s-running (list nil))
+         (app (lambda (env)
+                (let ((path (getf env :path-info)))
+                  (cond ((string= path "/events-s")
+                         (setf (car s-running) t)
+                         (%await gate-s "gate S"))
+                        ((string= path "/events-x") (%await gate-x "gate X")))
+                  (list 200 (list :content-type "text/event-stream")
+                        (lambda (writer)
+                          (loop until (car stop)
+                                do (funcall writer (format nil "data: x~%~%"))
+                                   (sleep 0.05)))))))
+         (sockets '()))
+    (unwind-protect
+         (let* ((server (srv:start app :port 0 :workers 2))
+                (port (srv:server-port server))
+                (pool (srv::server-workers server)))
+          (unwind-protect
+           (ports:with-deadline (+io-timeout+ (%what "GET /events-x" port))
+             (push (open-sse-stream port) sockets)
+             (multiple-value-bind (socket-s stream-s)
+                 (%send-request port (req "GET /events-s HTTP/1.1" "Host: x"))
+               (push socket-s sockets)
+               ;; S's handler holds the second worker before X is sent. Sent together, the two
+               ;; can reach different loops in either order, and X's handler would take it.
+               (%await s-running "S's handler to start")
+               (multiple-value-bind (socket-x stream-x)
+                   (%send-request port (req "GET /events-x HTTP/1.1" "Host: x"))
+                 (push socket-x sockets)
+                 ;; X is admitted before S is released: both workers are busy (stream 1's
+                 ;; body and S's handler) and X's handler is the one job waiting.
+                 (%await (list nil) "X's handler to be queued"
+                         (lambda () (and (= 2 (pool:pool-busy pool))
+                                         (= 1 (pool:pool-queued pool)))))
+                 (setf (car gate-s) t)
+                 (is (search "200 OK" (read-until stream-s "200 OK"))
+                     "stream S claimed the last worker and its head was written")
+                 (setf (car gate-x) t)
+                 (let ((r (read-response stream-x)))
+                   (is (= 503 (status-of r)) "stream X found no worker at its claim: ~S" r)
+                   (is (equal "1" (header-of r "Retry-After"))
+                       "its 503 says when to retry, as the dispatcher's does: ~S" r)
+                   (is (equal "close" (header-of r "Connection"))
+                       "its connection is closed: ~S" r)
+                   (is-true (peer-closed-p stream-x) "the server closed X's connection")))))
+            (setf (car stop) t (car gate-s) t (car gate-x) t)
+            (dolist (s sockets) (ignore-errors (sock:socket-close s)))
+            (srv:stop server)))
+      (setf (car stop) t (car gate-s) t (car gate-x) t)
+      (dolist (s sockets) (ignore-errors (sock:socket-close s))))))
+
 ;;; --- SSE end to end: feed -> records -> chunks -> socket -------------------
 
 (defun read-until (stream marker &key (limit 4096))
@@ -3231,6 +3368,211 @@ stubbed out, as in aion/uv's control for #877."
     (is (eq :freed (uv:loop-freed-p loop)) "a later STOP frees it")
     (is (null (srv::server-shards server)))
     (cffi:foreign-free handle)))
+
+;;; --- the transport (#125) ----------------------------------------------------
+;;;
+;;; Every octet server-uv sends or receives goes through the connection's transport, which is
+;;; what lets TLS be added as a transport without touching the HTTP code. The first test starts
+;;; the server with a transport that counts what passes through it, makes one request of each
+;;; kind of response, and compares the counts with what the client sent and received. A write
+;;; that reached the socket some other way would make the client's count larger than the
+;;; transport's. The second checks that what the server serves is what TRANSPORT-RECEIVE
+;;; returned, not what arrived on the socket, which is the property decryption depends on.
+
+(defclass %counting-transport (srv::plaintext-transport)
+  ((sent :initform 0 :accessor %sent)
+   (received :initform 0 :accessor %received)
+   (freed :initform 0 :accessor %freed))
+  (:documentation "The plaintext transport, counting octets each way and how often it is
+freed. One per connection, so a count belongs to one connection."))
+
+(defun %octet-count (octets)
+  "How many octets OCTETS, a vector or a list of vectors, puts on the wire."
+  (if (listp octets) (reduce #'+ octets :key #'length) (length octets)))
+
+(defmethod srv::transport-write :before ((tr %counting-transport) conn octets
+                                         &key on-complete on-error)
+  (declare (ignore conn on-complete on-error))
+  (incf (%sent tr) (%octet-count octets)))
+
+(defmethod srv::transport-receive :before ((tr %counting-transport) conn octets)
+  (declare (ignore conn))
+  (incf (%received tr) (length octets)))
+
+(defmethod srv::transport-free :after ((tr %counting-transport) conn)
+  (declare (ignore conn))
+  (incf (%freed tr)))
+
+(defun %call-with-transports (class function)
+  "Call FUNCTION with a function that returns the transports made so far, while a server
+started inside FUNCTION gives each connection a new instance of CLASS."
+  (let* ((made '())
+         (lock (bt:make-lock "transports"))
+         (srv::*%transport-maker*
+           (lambda (conn)
+             (declare (ignore conn))
+             (let ((tr (make-instance class)))
+               (bt:with-lock-held (lock) (push tr made))
+               tr))))
+    (funcall function (lambda () (bt:with-lock-held (lock) (copy-list made))))))
+
+(defun %wire-exchange (port pieces &key between pause)
+  "Write PIECES on one new connection, and read until the server closes it. Before each
+piece after the first, read until BETWEEN has arrived, when it is given, as a client waiting
+for 100 Continue does, and then sleep PAUSE seconds, when it is given, so that the server
+reads the pieces separately. Returns (values OCTETS-SENT OCTETS-RECEIVED TEXT-RECEIVED)."
+  (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp))
+        (sent 0)
+        (got (make-string-output-stream)))
+    (unwind-protect
+         (ports:with-deadline (+io-timeout+ (%what (first pieces) port))
+           (sock:socket-connect s #(127 0 0 1) port)
+           (let ((stream (sock:socket-make-stream s :input t :output t
+                                                    :element-type '(unsigned-byte 8))))
+             (loop for (piece . more) on pieces
+                   do (let ((octets (sb-ext:string-to-octets piece :external-format :latin-1)))
+                        (incf sent (length octets))
+                        (write-sequence octets stream)
+                        (force-output stream))
+                      (when (and more between)
+                        (write-string (read-until stream between) got))
+                      (when (and more pause)
+                        (sleep pause)))
+             (write-string (read-all stream) got)))
+      (ignore-errors (sock:socket-close s)))
+    (let ((text (get-output-stream-string got)))
+      (values sent (length text) text))))
+
+(test every-octet-the-server-sends-or-receives-goes-through-the-transport
+  "#125: one connection for each kind of response the server writes: a body, the head alone
+for HEAD, a streamed body, a file, an interim 100 Continue followed by the response, the 400
+for a request that is not HTTP, a streamed body to an HTTP/1.0 client (no chunk framing), the
+head alone of one (:CLOSE-DELIMITED), and a 101 whose connection is then written through
+UPGRADED-WRITE. The octets each client received equal those its
+connection's transport wrote, the octets each client sent equal those the transport received,
+and each transport is freed once, when its connection ends."
+  (%with-static-dir (dir file "a file body, served through the file pump")
+    (is (uiop:file-exists-p file) "the file the pump serves exists")
+    (%call-with-transports
+     '%counting-transport
+     (lambda (made)
+       (let ((app (lambda (env)
+                    (let ((path (getf env :path-info)))
+                      (cond ((string= path "/stream")
+                             (funcall (stream-app "alpha" "beta") env))
+                            ((string= path "/echo") (funcall (echo-body-app) env))
+                            ((string= path "/hello.txt") (funcall (static-app dir) env))
+                            ((string= path "/up")
+                             (list 101 (list :upgrade "x-test")
+                                   (srv:make-upgrade
+                                    (lambda (u)
+                                      (srv:upgraded-write
+                                       u (sb-ext:string-to-octets "taken over"
+                                                                  :external-format :latin-1)
+                                       :on-written (lambda () (srv:upgraded-close u)))))))
+                            (t (list 200 +ok+ (list "plain"))))))))
+         (with-server (port app)
+           (let ((exchanges
+                   (list (list (list (req "GET / HTTP/1.1" "Host: h" "Connection: close")))
+                         (list (list (req "HEAD / HTTP/1.1" "Host: h" "Connection: close")))
+                         (list (list (req "GET /stream HTTP/1.1" "Host: h" "Connection: close")))
+                         (list (list (req "GET /hello.txt HTTP/1.1" "Host: h"
+                                          "Connection: close")))
+                         (list (list (req "POST /echo HTTP/1.1" "Host: h" "Content-Length: 5"
+                                          "Expect: 100-continue" "Connection: close")
+                                     "abcde")
+                               :between +crlfcrlf+)
+                         (list (list (req "NOT A REQUEST LINE")))
+                         (list (list (req "GET /stream HTTP/1.0" "Host: h")))
+                         (list (list (req "HEAD /stream HTTP/1.0" "Host: h")))
+                         (list (list (req "GET /up HTTP/1.1" "Host: h" "Connection: Upgrade"
+                                          "Upgrade: x-test")))))
+                 (client-sent 0)
+                 (client-got 0)
+                 (texts '()))
+             (dolist (exchange exchanges)
+               (multiple-value-bind (sent got text) (apply #'%wire-exchange port exchange)
+                 (incf client-sent sent)
+                 (incf client-got got)
+                 (push text texts)))
+             (setf texts (nreverse texts))
+             (is (search "plain" (first texts)) "the body: ~S" (first texts))
+             (is (search "chunked" (third texts) :test #'char-equal) "the stream: ~S" (third texts))
+             (is (search "served through the file pump" (fourth texts))
+                 "the file: ~S" (fourth texts))
+             (is (and (search "100 Continue" (fifth texts)) (search "abcde" (fifth texts)))
+                 "the interim and the echo: ~S" (fifth texts))
+             (is (search " 400 " (sixth texts)) "the refusal: ~S" (sixth texts))
+             (is (and (search "alphabeta" (seventh texts))
+                      (not (search "chunked" (seventh texts) :test #'char-equal)))
+                 "the HTTP/1.0 stream, unframed: ~S" (seventh texts))
+             (is (and (search " 200 " (eighth texts)) (not (search "alpha" (eighth texts))))
+                 "the HTTP/1.0 HEAD of a stream, the head alone: ~S" (eighth texts))
+             (is (and (search " 101 " (ninth texts)) (search "taken over" (ninth texts)))
+                 "the 101 and what was written after it: ~S" (ninth texts))
+             (is (%wait-until (lambda ()
+                                (let ((all (funcall made)))
+                                  (and (= 9 (length all))
+                                       (every (lambda (tr) (plusp (%freed tr))) all)))))
+                 "nine connections, each with its own transport, all ended")
+             (let ((all (funcall made)))
+               (is (= client-got (reduce #'+ all :key #'%sent))
+                   "the client received ~D octets and the transports wrote ~D"
+                   client-got (reduce #'+ all :key #'%sent))
+               (is (= client-sent (reduce #'+ all :key #'%received))
+                   "the client sent ~D octets and the transports received ~D"
+                   client-sent (reduce #'+ all :key #'%received))
+               (is (every (lambda (tr) (= 1 (%freed tr))) all)
+                   "each transport is freed once: ~S" (mapcar #'%freed all))))))))))
+
+(defclass %rewriting-transport (srv::plaintext-transport)
+  ((held :initform "" :accessor %held
+         :documentation "The request head received so far, until it is complete.")
+   (passing :initform nil :accessor %passing
+            :documentation "True once the head has been rewritten; later octets pass through."))
+  (:documentation "The plaintext transport, except that it serves /after! where /before
+arrived. A stand-in for decryption: what is served must be what the transport returned. It
+holds the request head until the blank line that ends it has arrived, returning NIL until
+then, because TCP may deliver /before split across two reads."))
+
+(defmethod srv::transport-receive ((tr %rewriting-transport) conn octets)
+  (declare (ignore conn))
+  (if (%passing tr)
+      octets
+      (let ((text (concatenate 'string (%held tr)
+                               (sb-ext:octets-to-string octets :external-format :latin-1))))
+        (if (not (search +crlfcrlf+ text))
+            (progn (setf (%held tr) text) nil)
+            (let ((at (search "/before" text)))
+              (setf (%held tr) "" (%passing tr) t)
+              (sb-ext:string-to-octets
+               (if at
+                   (concatenate 'string (subseq text 0 at) "/after!"
+                                (subseq text (+ at (length "/before"))))
+                   text)
+               :external-format :latin-1))))))
+
+(test the-server-serves-what-the-transport-received-not-what-arrived
+  "#125: a TLS transport decrypts in TRANSPORT-RECEIVE, so the HTTP code must parse what that
+returns. Here the transport turns /before into /after!, and the app answers with the path it
+was given. The second request arrives in two writes, split inside /before, so the transport
+has to hold the first part. The control is the same request with no transport, which is
+answered /before."
+  (%call-with-transports
+   '%rewriting-transport
+   (lambda (made)
+     (declare (ignore made))
+     (with-server (port (echo-path-app))
+       (is (string= "/after!" (body-of (get* port "GET /before HTTP/1.1" "Host: h"))))
+       (let* ((request (req "GET /before HTTP/1.1" "Host: h" "Connection: close"))
+              (split (length "GET /bef"))
+              (text (nth-value 2 (%wire-exchange
+                                  port (list (subseq request 0 split) (subseq request split))
+                                  :pause 0.2))))
+         (is (search "/after!" text) "the request split inside /before: ~S" text)))))
+  (with-server (port (echo-path-app))
+    (is (string= "/before" (body-of (get* port "GET /before HTTP/1.1" "Host: h")))
+        "control: without the transport the path arrives as sent")))
 
 ;;; --- the request guard on :port 0 (#1037) ------------------------------------------------
 

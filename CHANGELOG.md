@@ -14,6 +14,94 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
+  whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
+  embedding and image providers, the llama-server tokenizer
+  (`praxeon/retrieval:make-llama-server-tokenizer`), which sends a section's text, and the Tika
+  parser (`praxeon/tika:make-tika-parser`), which sends the whole document. Before, such a provider followed a redirect to another path or
+  another loopback port, re-sending the request body, and sent an `https` request to `localhost`
+  through `HTTPS_PROXY`, unless it was made with `:stay-local t`.
+  - A `3xx` from a local server now signals `praxeon/conditions:provider-request-failed`. An app
+    whose local server redirects, for example from `/v1` to `/v1/`, sets the provider's base URL
+    to the address the server redirects to.
+  - An app that reached a local server through a proxy on purpose can no longer do so.
+  - A provider made with `:stay-local t` whose local server redirects to a host that is not
+    loopback still signals `aion/http-client:stay-local-refused`, naming the target, and not
+    `provider-request-failed`, so a fallback to another provider does not happen. The check is
+    the new exported interceptor `praxeon/llm:stay-local-redirect-interceptor`. A relative
+    `Location` is on the server's own host even when its query holds a URL, as in
+    `/v1/x?next=https://example.com/`, so that redirect is an ordinary `provider-request-failed`.
+  - The new exported function `praxeon/llm:local-request-arguments` returns the
+    `aion/http-client:make-request` arguments a provider's request is made with: `:stay-local t`
+    and `:follow-redirects 0` for a loopback URL, decided by the rule of
+    `praxeon/llm:endpoint-loopback-p` with no DNS lookup, and the provider's own `:stay-local`
+    otherwise.
+  - An app that worked around #1341 by turning off redirects or by using `http` for a local
+    provider no longer needs to.
+  - A streamed completion was not affected: its connection was already opened directly, with
+    no proxy and no redirects.
+
+- **On `hyperion/server-uv`, a request gets 503 at once when open SSE streams hold every worker,
+  instead of waiting with no answer until a stream ends** (#1447). A `text/event-stream`
+  response's body runs on a worker and does not return while the stream is open, so a server
+  can hold as many open SSE streams as it has workers: 2 by default
+  (`hyperion/server:default-workers`). Before this change, the next requests waited in the
+  pool's queue (`aion/pool`'s `*default-queue-limit*`, 256), so two browser tabs on a page with
+  one SSE stream each left the default server answering nothing else. Now
+  `hyperion/server-uv:pool-dispatch` answers `*busy-response*` (503, `Retry-After: 1`) while
+  streams hold every worker. A stream whose request was admitted but which finds every worker
+  taken when its handler returns gets the same 503 before its head is written, and its
+  connection is closed. The
+  server logs "SSE streams hold every worker" at warn when the last worker is taken. An app
+  whose pages hold SSE streams open sets `:workers` to at least the number of streams it
+  expects to be open at once, plus the workers its other requests need. WebSockets are not
+  affected, because an idle one holds no worker. `pool-dispatch` now returns a funcallable
+  instance rather than a plain closure; it is still a function and is called the same way. The
+  hyperion user guide has a section, "How many SSE streams `:uv` can hold open".
+
+- **`praxeon/llm`: an OpenAI-compatible chat or embedding provider no longer defaults to
+  `qwen2.5`, `text-embedding-3-small` or Ollama's `http://localhost:11434/v1`; a missing setting
+  signals `praxeon/conditions:missing-provider-setting`** (#1455). Before this change, a
+  deployment that left a setting out reached Ollama's port and asked for one of those models by
+  name. Now:
+  - the `openai`, `ollama`, `openrouter` and new `llama-cpp` backends have no default chat model
+    (`%oai-default-model` returns NIL for them), and no default embedding model;
+  - the generic `openai` backend has no default base URL, for chat or embeddings: its entry in
+    `+openai-compatible-impls+` is NIL, and `%default-base-url`, `make-openai-from-env`,
+    `make-openai-embeddings-from-env` and the `openai-compatible-embeddings` class no longer fall
+    back to Ollama's address. vLLM is served as `openai` with its own `PRAXEON_LLM_BASE_URL`;
+  - `ollama` still defaults to `http://localhost:11434/v1`, and `openrouter` still defaults to
+    `https://openrouter.ai/api/v1`, but neither has a default model any more. `meta`,
+    `openai-responses`, Anthropic and Voyage keep both their default addresses and their default
+    models.
+
+  An app that relied on a default sets `PRAXEON_<IMPL>_MODEL` or `PRAXEON_LLM_MODEL` for chat,
+  `PRAXEON_EMBED_MODEL` or `PRAXEON_<IMPL>_EMBED_MODEL` for embeddings, and
+  `PRAXEON_OPENAI_BASE_URL`, `PRAXEON_LLM_BASE_URL` or `PRAXEON_EMBED_BASE_URL` for the `openai`
+  backend. Code that makes `openai-compatible` or `openai-compatible-embeddings` directly passes
+  `:model`, and `:base-url` for `openai`. The new condition's readers are
+  `missing-provider-setting-impl`, `-role`, `-setting`, `-variables` and `-offline`, and its
+  report lists the variables that would supply the setting, as `missing-provider-key` does for
+  a key.
+
+- **`praxeon/llm` has a `llama-cpp` backend, for llama.cpp's `llama-server`, and an offline mode,
+  `PRAXEON_OFFLINE`** (#1455).
+  - `llama-cpp` serves chat (`PRAXEON_LLM_IMPL=llama-cpp`) and embeddings
+    (`PRAXEON_EMBED_IMPL=llama-cpp`). Its settings are `PRAXEON_LLAMA_CPP_MODEL`,
+    `PRAXEON_LLAMA_CPP_EMBED_MODEL`, `PRAXEON_LLAMA_CPP_BASE_URL` (default
+    `http://127.0.0.1:8080/v1`, llama-server's own address) and `PRAXEON_LLAMA_CPP_API_KEY`.
+  - While `PRAXEON_OFFLINE` is `1`, `true`, `yes` or `on`, a chat, embedding or rerank provider
+    made without a model named for it signals `missing-provider-setting`, with `-offline` true,
+    instead of using any backend's default model. This holds for a provider made with
+    `make-instance` as well as one made from the environment: `anthropic`, `voyage-embeddings`
+    and `voyage-reranker` without `:model` signal too. `praxeon/llm:offline-p` reads the
+    setting.
+  - An embedding or rerank backend whose name has a hyphen now reads variables with an
+    underscore in its place, as chat settings already did (`%env-name`):
+    `PRAXEON_LLAMA_CPP_EMBED_MODEL`, not `PRAXEON_LLAMA-CPP_EMBED_MODEL`.
+  - The praxeon user guide has a section, "A local llama.cpp server (`llama-cpp`), and offline
+    mode", with the flags llama-server should run with for this service.
+
 - **`mnemosyne` no longer loads a database driver; each backend is a system an app adds to its
   `:depends-on`** (#1427). An app that connects to SQLite adds `"mnemosyne/sqlite"`, an app that
   connects to Postgres adds `"mnemosyne/postgres"`, and an app that uses both adds both. No other
@@ -491,10 +579,12 @@ its tag.
   hyperion (dokimasia ADR-0001).
 - **aion/http-client: on Windows, `:read-timeout` ends a request up to 4 seconds late** (#537).
   A request sent with `send-request` without `:deadline`, and whose `make-request` has no
-  `:connect-address`, goes through dexador to WinHTTP. WinHTTP checks its receive timeout every 4
-  seconds, so the request fails at the first multiple of 4 seconds after the timeout: a
-  `:read-timeout` of 1 ends it at about 4 seconds, measured on Windows 11. A server that answers
-  within that time is answered normally. Nothing changed in the client; this is how it has always
+  `:connect-address`, goes through dexador to WinHTTP. WinHTTP acts on receive timeouts only when
+  a 4-second clock ticks, and every request in the process shares that clock, so a request fails
+  at the first tick after its timeout has passed: a `:read-timeout` of 1 ends it 1 to 5 seconds
+  after it was sent, depending on when it started, measured on Windows 11 and Windows Server 2025
+  (#1498 corrected this entry, which said "at about 4 seconds"). A server that answers within
+  that time is answered normally. Nothing changed in the client; this is how it has always
   behaved, and the new test `a-read-timeout-ends-a-request-the-server-answers-too-late` now checks
   the bound on every CI leg. **An app on Windows that needs a request to end close to its read
   timeout passes `send-request` a `:deadline`**, which the client enforces itself.
@@ -2358,6 +2448,253 @@ its tag.
     literal `<br/>` into the attribute before.
 
 ### Added
+
+- **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
+  service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
+  `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
+  libraries reached through `spinneret`, and systems that declare no `:license` or a permissive
+  licence the policy does not name. It also notes that `clack` loads `swank`.
+
+- **`praxeon/models`: a model manifest, checked at startup** (#1458). An offline deployment lists
+  every model file in an s-expression file named by `PRAXEON_MODEL_MANIFEST`, with its role, path,
+  size, SHA-256, source, revision, licence, origin and origin record. At startup,
+  `praxeon/models:verify-model-manifest-from-env` (or `verify-model-manifest`) checks each file's
+  size and SHA-256. It signals `unlisted-model-file` for a file in the model directory
+  (`PRAXEON_MODEL_DIR`, or the manifest's own directory) that the manifest does not list, and
+  `model-file-mismatch` for a missing file, a wrong size or a wrong digest. A malformed manifest,
+  or one followed by anything but comments and whitespace, signals `model-manifest-invalid`.
+  - Once verified, `praxeon/retrieval:deriver-of` adds the embedding file's digest to the
+    deriver, as `<model>/<width>/sha256:<digest>`. Existing embeddings of that model are made
+    again once, the first time a corpus is embedded after a manifest is introduced. The digests
+    are in `praxeon/llm:model-file-digest`, set by `praxeon/llm:set-model-file-digests`.
+- **`aion/evp`: SHA-256 computed by the system's OpenSSL 3 libcrypto** (#1458, #1463), for a hash
+  that decides something, so that it is inside a FIPS 140-3 boundary. It exports `sha256`,
+  `file-sha256`, which reads a file in fixed-size blocks and returns the digest and the bytes
+  read, `fips-enabled-p` and `libcrypto-version`. libcrypto is loaded on the first call:
+  `libcrypto.so.3` on Linux, Homebrew's OpenSSL 3 on macOS, `libcrypto-3-x64.dll` on Windows.
+  Without it, a call signals `aion/evp:evp-unavailable`.
+
+- **`hyperion/assets` vendors htmx's SSE extension, `htmx-ext-sse` 2.2.4, as `:htmx-sse`**
+  (#1479). `(hyperion/assets:url :htmx-sse)` gives its fingerprinted URL. A page that loads it
+  after htmx follows a `hyperion/sse:sse-response` stream with the attributes `hx-ext="sse"`,
+  `sse-connect`, `sse-swap` and `hx-trigger="sse:<event>"`, and no JavaScript of its own. An
+  app that wrote its own `EventSource` code, or Parenscript that calls `htmx.trigger` for each
+  event, can replace it with these attributes. The file is pinned in
+  `hyperion/assets/vendor/ASSETS.pin` and checked by `scripts/check-assets.lisp`. The hyperion
+  user guide has a section, "A page that updates itself: `hyperion/sse` with htmx's SSE
+  extension", which says how many workers a server needs for open pages, when to subscribe
+  with `:from :end`, and that each record's data is inserted as HTML.
+
+- **hyperion/server-uv serves HTTPS with one certificate: `start` takes `:tls`** (#125). Load the
+  opt-in system `hyperion/server-uv/tls`, make a set with
+  `hyperion/server-uv/tls:make-certificate-set`, and pass it as `:tls`:
+  - **The certificate and the key.** `:certificate` is a pathname or octets, PEM or DER. `:key` is
+    a pathname, octets, or an `aion/secret:secret` holding the PEM text, such as
+    `hades/credentials:fetch-credential` returns. A DER key is given as a pathname or octets.
+  - **Refusals.** A key that is not the leaf certificate's key, or a leaf that has expired, is
+    refused with `certificate-set-error`, which says why.
+  - **Ownership.** The server owns the set once `start` returns, and `stop` frees it.
+  - **Protocol.** TLS 1.2 is the minimum and 1.3 is enabled, renegotiation is off, and ALPN
+    accepts only `http/1.1`.
+  - **Handshake timeout.** A handshake that has not finished within
+    `*handshake-timeout-ms*` (10000; read when `start` is called) ends the connection. Once the
+    handshake finishes, the server's idle clock (`*keep-alive-timeout-ms*`) starts, so a client
+    that finishes the handshake and sends no request is closed like an idle keep-alive one.
+  - **Failures after the handshake.** A record the server cannot decrypt ends the connection
+    after the alert is sent, or after `*handshake-timeout-ms*` when the alert cannot be sent
+    because the client has stopped reading and earlier writes are still queued.
+  - **Closing.** A client's close_notify is answered with the server's close_notify before the
+    connection closes.
+  - **Logging.** A failed handshake is logged at info with the count of failures, mbedTLS's
+    description of the error and the remote address, never certificate or key material. A
+    record that fails after the handshake is logged the same way, with its own count.
+  - **Report.** `server-tls-report` returns where the certificate and key came from, the SHA-256
+    of the certificate file and of the leaf, the leaf's validity, the counts of completed,
+    failed and timed-out handshakes, and `:record-failures`, the count of connections ended by
+    a record that failed after the handshake.
+  - **Client certificates (mutual TLS, over #1452's `aion/tls`).** `make-certificate-set` takes
+    `:client-ca`, the CA certificates that may issue client certificates, as a pathname or
+    octets. With it the server requires every client to present a certificate that verifies
+    against them; a client without one is refused at the handshake, counted and logged, and the
+    app is not called. `:client-crl` (a pathname or octets) refuses certificates listed on it.
+    `:verify-client`, a function of the client's chain (DER octet vectors, the leaf first), runs
+    after those checks on the connection's loop thread and admits the client by returning true;
+    returning NIL or signalling refuses it. `:client-crl` and `:verify-client` are refused
+    without `:client-ca`. The report adds `:client-certificates` (`:required` or `:none`),
+    `:client-ca-source`, `:client-ca-sha256`, `:client-crl-sha256` and `:verify-client`.
+  - **The env of a request served over TLS** has `:url-scheme "https"`, and
+    `:tls-client-certificate` (the client's leaf certificate as DER octets) and
+    `:tls-client-subject` (its subject, such as `"CN=device one, O=Example"`), which are NIL when
+    the set has no `:client-ca`. `aion/tls:certificate-serial` reads the serial from the DER. A
+    server without `:tls` adds none of these keys, as before.
+  - **A certificate for each name a client asks for (SNI).** `make-certificate-set` takes
+    `:names`, a list of entries `(names :certificate C :key K :password P)`, where `names` is a
+    host name or a list of them and C, K and P are as for the default certificate. A client
+    whose ClientHello names one of them gets that entry's certificate. Names match without
+    regard to case, a name given exactly wins over a wildcard, and a wildcard such as
+    `*.example.com` covers one more label, so it matches `a.example.com` and not `example.com`
+    or `a.b.example.com`. A client that sends no name, such as one connecting by IP address,
+    gets the default certificate. `:sni-unknown` decides what a client whose name matches no
+    entry gets: `:default`, the default, serves the default certificate; `:refuse` ends the
+    handshake with the unrecognized_name alert, counted and logged as a failed handshake. Under
+    `:refuse`, list the default certificate's own names in an entry too, or they are refused.
+    Each entry is checked like the default certificate, and a name in two entries, an IP
+    address, a wildcard with fewer than two labels after it, or `:sni-unknown :refuse` without
+    `:names` is refused with `certificate-set-error`. The report adds `:names`, one plist per
+    entry with its names and the same provenance keys as the default certificate,
+    `:sni-unknown`, and `:unknown-names`, the count of handshakes whose name matched no entry.
+    The names clients ask for are never logged or kept.
+  - **Replacing the certificates of a running server.** `(reload-certificates server set)`
+    makes the server give `set`, made by `make-certificate-set`, to every connection it accepts
+    from then on, on all its loops, without a restart. Connections already open keep the set
+    they were accepted with and are not interrupted, and the replaced set is freed when its last
+    connection ends. A set with a certificate that has expired by the reload, a set already
+    given to a server, a freed set, or anything that is not a set is refused with
+    `certificate-set-error` and its reason, and the server goes on serving the set it had; a key
+    that is not its certificate's key is already refused by `make-certificate-set`. The server
+    owns the new set, and `stop` frees it. `server-tls-report` reports the set new connections
+    get, so its counts start at 0 after a reload. Each reload is logged at info with the old and
+    new leaf fingerprints. A reload on a server that has stopped is refused. A certificate set
+    serves one server: `start` refuses a set already given to a server, and a `start` that
+    signals gives the set back to the caller (through the new generic
+    `hyperion/server-uv:tls-unclaim`), who may start another server with it.
+  - **New in `aion/tls`:**
+    - `make-server-config` and `make-client-config` take `:alpn`, read back with
+      `config-alpn`;
+    - `make-server-config` takes `:server-name`, a function of the name a client asks for in
+      its ClientHello that returns a certificate chain and its key to present for that
+      handshake, NIL for the config's own, or `:refuse` to end the handshake with the
+      unrecognized_name alert. It is called once per handshake, also when a TLS 1.3
+      HelloRetryRequest makes the client send a second ClientHello;
+    - `engine-alpn-protocol` returns the protocol a handshake agreed on;
+    - `certificate-validity` reads a certificate's dates from its DER;
+    - every config turns renegotiation off explicitly.
+  - **For other transports.** `hyperion/server-uv` exports its transport protocol:
+    - the class `transport`;
+    - `transport-write`, `transport-receive`, `transport-saturated-p`,
+      `transport-shutdown-write`, `transport-free`, `transport-attach` and `transport-env`.
+      `transport-receive` returns an empty vector to say that the connection is ready for a
+      request, which starts the server's idle clock;
+    - `server-tls`.
+
+- **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).
+  Nothing in `aion/uv/net` reads or sets it. `hyperion/server-uv` keeps each connection's
+  transport there: every octet the server sends or receives now goes through that transport,
+  which for a server without TLS passes the bytes to `aion/uv/net` unchanged. This is the first
+  step towards `:tls` on `hyperion/server-uv:start`; a server's behaviour does not change.
+
+- **`aion/tls` supports mutual TLS: a server can require a client certificate, and a client can
+  present one** (#1452).
+  - `make-server-config` takes `:client-ca`, a `certificate-chain` of the CA certificates that may
+    issue client certificates. With it the server requires a client certificate that verifies
+    against them, is in date, and allows client authentication. Without it the server asks for no
+    client certificate, as before.
+  - `make-server-config` also takes `:client-crl`, the octets of one or more CRLs in PEM or DER,
+    and `:verify-client`, a function of the client's chain (a list of DER octet vectors, the leaf
+    first) that runs after the CA and CRL checks and accepts by returning true. Both are refused
+    without `:client-ca`.
+  - `make-client-config` takes `:own-chain` and `:own-key`, the certificate and key the client
+    presents. They must be given together, and a key that is not the certificate's is refused.
+    `make-verifying-client-config` cannot present a client certificate: its verifier runs after
+    the handshake, when the certificate would already have gone to a server the verifier might
+    then refuse.
+  - New functions: `certificate-subject` (the subject name as a string, such as
+    `"CN=client one, O=aion tests"`, of any length; one longer than 1023 characters signalled
+    before #125's review) and `certificate-serial` (the serial's octets), both on one
+    DER certificate such as an element of `engine-peer-certificate-chain-der`; and
+    `certificate-allows-usage-p`, which reads a certificate's extended key usage.
+  - `issue-certificate` takes `:extended-key-usage`, a list of `:server-auth` and `:client-auth`.
+    Without it no extended key usage extension is written, as before.
+  - Three changes to existing behaviour. A CA certificate from `issue-certificate :ca t` now also
+    has the cRLSign key usage, because mbedTLS refuses a CRL signed by a CA without it. And
+    `engine-handshake` now signals `tls-verify-error`, a subtype of `tls-error`, rather than plain
+    `tls-error` when a server got no client certificate or a certificate's extended key usage does
+    not allow its use; a handler for `tls-error` still catches both. And when the function of a
+    `make-verifying-client-config` or the server's `:verify-client` refuses a chain, the engine's
+    output now holds a fatal bad_certificate alert, so the peer's next read fails instead of
+    waiting for data.
+  - The mbedTLS library must be rebuilt (`sbcl --script scripts/build-mbedtls.lisp --force`),
+    because the C in `aion/src/tls/c/ouranos_tls.c` gained functions and `aion/tls:+shim-version+`
+    is now 4. The loader refuses a library built from the old file.
+
+- **`praxeon/retrieval` has `structure-chunker`, which cuts a section at its Markdown headings
+  and then into chunks that fit a token budget, counted in the embedding model's own tokens**
+  (#1457). A section within `:budget` tokens (default 512) stays one `:whole-section` chunk.
+  A longer one is split at its `#` to `######` heading lines, outside fenced code, and each
+  heading's text is packed into runs of whole paragraphs (`:whole-paragraph`); a paragraph over
+  the budget is cut into windows of `:budget` tokens overlapping by `:overlap` (default 64),
+  claiming `:window`. A chunk's sub-locator is its heading path, for example
+  `"Scope > Exclusions, part 2"`. Tokens come from a `model-tokenizer` through `token-starts`;
+  `make-llama-server-tokenizer` asks llama-server's `POST /tokenize` for them, and signals
+  `tokenizer-mismatch` when the pieces it returns do not spell the text. The chunker's id,
+  `structure/1:<tokenizer id>:<budget>:<overlap>`, changes with any setting, so a corpus is
+  re-chunked on its next sync. Offsets a tokenizer returns that are not offsets into the text
+  signal `bad-token-starts`. Each chunk's text is tokenized again on its own, because a
+  tokenizer can count part of a text differently from the whole, and a chunk over the budget
+  that way is cut again into `:window` chunks; a single character that needs more tokens than
+  the budget signals an error.
+
+- **`praxeon/retrieval` has a document parser protocol, `parse-document`, and the new opt-in
+  system `praxeon/tika` implements it with Apache Tika server** (#1457). `parse-document` takes
+  a file's bytes, or a pathname, with optional `:content-type` and `:name`, and returns a
+  `parsed-document` whose `parsed-document-text` has each heading as a Markdown heading line,
+  which `structure-chunker` splits at, and whose `parsed-document-metadata` is a hash table of
+  the parser's fields. `make-tika-parser` sends one `PUT /rmeta/html` per document and reads
+  the text and the metadata from that one reply; embedded documents, such as an email's
+  attachments, are left out. Code in `<pre>` becomes a fenced block, so a `#` line in it is not
+  a heading, and a line of ordinary text that would read as a heading or a fence gets a
+  backslash in front. Each table row is one paragraph, with its cells separated by `" | "`. The text is read from `X-TIKA:content` or, from Tika 4, `tk:content`; a
+  reply with neither signals `deliberation-failure`. A refusal from Tika signals
+  `provider-request-failed`, and so does a 200 reply that records a container exception
+  (`X-TIKA:EXCEPTION:container_exception` or `tk:exception:container-exception`), as Tika's
+  reply for an encrypted document does.
+
+- **`evaluate-retrieval` reports `:section-recall`, `:mrr` and `:ndcg` beside `:hits` and
+  `:recall`, `load-eval-questions` reads a labelled set from a JSON Lines file, and each passage
+  records the step that ranked it in `passage-stage`** (#1460). The new figures are the means
+  over the questions of recall@k, reciprocal rank and nDCG@k, from the new Coalton module
+  `praxeon/retrieval/metrics` (`recall-at`, `reciprocal-rank`, `ndcg-at`, `mean`); a section
+  counts once however many of its chunks came back. `make-eval-question` takes `:relevant`, a
+  list of `(document-id . section-id)`, for a question that more than one section answers, and
+  `eval-question-answers` returns a question's sections either way. A bad line in the file
+  signals `invalid-eval-question` with its line number. `passage-stage` is `:vector`,
+  `:keyword`, `:fused` or `:reranked`, and NIL from `retrieve-exact` and `retrieve-whole`. The
+  existing keys of `evaluate-retrieval`'s plists are unchanged. The user guide describes how to
+  measure answer quality with RAGAS offline, with its telemetry off.
+
+- **`praxeon/docs/fips.md` states the FIPS 140-3 boundary for the offline service** (#1463).
+  TLS terminates at a FIPS-mode proxy or ingress in front of the service, and the service
+  listens on plain HTTP inside the cluster; `aion/tls` is not on the FIPS path. The document
+  lists each use of Ironclad in the service and whether it is security-relevant. Signed grants
+  (`make-ed25519-verifier`, `decode-grant-token`) are not used in a FIPS deployment, because
+  Ed25519 is not an approved algorithm of the RHEL 9 OpenSSL FIPS provider (CMVP certificate
+  #5573). `aion/random` is to get a `RAND_bytes` backend for session ids, stream tickets, CSRF
+  tokens and quoting nonces. Database authentication is an open requirement, because
+  `cl-postgres` computes SCRAM-SHA-256 with Ironclad. Two safeguards are planned and not yet
+  in the service: a check at startup that OpenSSL selects the FIPS provider (#1484), which a
+  deployment does for now by calling `aion/evp:fips-enabled-p`, and a refusal of outbound calls
+  at runtime (#1459), which a deployment's egress rules provide for now.
+
+- **`cons sbom SYSTEM [--output FILE]` writes a CycloneDX 1.5 bill of materials for an ASDF
+  system, and `cons/sbom:sbom` returns it from Lisp** (#1461).
+  - Syft, which Iron Bank's pipeline runs, does not read ASDF systems or Quicklisp. This lists the
+    Lisp dependencies it misses.
+  - Each primary system the named system depends on becomes a component, with its `:version`
+    or Quicklisp release, its `:license`, its source and a SHA-256.
+  - A component from Quicklisp carries the dist's archive URL, archive MD5 and content SHA-1. A
+    component from another tree carries a SHA-256 over its `.asd` and component files, and that
+    tree's git remote and commit when it has them.
+  - SBCL contribs are `sbcl-contrib` components.
+  - The `:models` argument adds `machine-learning-model` components.
+  - The document has no timestamp, so the same graph gives the same bytes.
+  - The system `cons/sbom` needs `com.inuoe.jzon` and `ironclad`. Core `cons` does not load it.
+
+- **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).
+  Nothing in `aion/uv/net` reads or sets it. `hyperion/server-uv` keeps each connection's
+  transport there: every octet the server sends or receives now goes through that transport,
+  which for a server without TLS passes the bytes to `aion/uv/net` unchanged. This is the first
+  step towards `:tls` on `hyperion/server-uv:start`; a server's behaviour does not change.
+
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
