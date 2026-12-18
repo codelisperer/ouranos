@@ -2441,6 +2441,18 @@ its tag.
 
 ### Added
 
+- **`deploy/praxeon-service/` holds the Praxeon service image's Iron Bank hardening manifest and the
+  program the image runs** (#1462). `scripts/offline-sources.lisp` now also writes `URLS`, the
+  URL each file came from, with Quicklisp's `http://beta.quicklisp.org/` changed to `https://`.
+  `scripts/hardening-manifest.lisp SOURCES-DIR MANIFEST` checks the manifest's `resources:`
+  section against `URLS` and `SHA256SUMS` and exits 1 on a difference; with `--write` it rewrites
+  the section. `deploy/praxeon-service/build.lisp OUTPUT` builds the program. Until the service
+  exists (#1517), the program makes its startup checks and exits. It refuses to start when:
+  - `PRAXEON_OFFLINE` is off (exit 2);
+  - `PRAXEON_MODEL_MANIFEST` is unset, or the model files do not match it (exit 3);
+  - a provider's host is not allowed (exit 4);
+  - a provider cannot be made (exit 5).
+
 - **`coalton.pin` gains a `commit` line, the full id its `sha` abbreviates, and a `tree` line,
   that commit's git tree id** (#1462). Coalton extracted from GitHub's archive of the commit, which
   has no git history, is accepted when its files hash to `tree`, computed by the new

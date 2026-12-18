@@ -58,6 +58,10 @@
 
 (defvar *failures* '())
 
+(defvar *sources* '()
+  "(NAME . URL) for each file put in the directory, in the order they were checked. Written to
+DIR/URLS, which scripts/hardening-manifest.lisp reads with SHA256SUMS (#1462).")
+
 (defun fail (control &rest args)
   (let ((message (apply #'format nil control args)))
     (format t "~&  FAIL  ~A~%" message)
@@ -104,6 +108,15 @@
 (defun size-of (file)
   (with-open-file (in file :element-type '(unsigned-byte 8)) (file-length in)))
 
+(defun https-url (url)
+  "URL with Quicklisp's http:// host changed to https://. beta.quicklisp.org serves the same
+bytes over both (alexandria-20241012-git.tgz compared, 2026-12-17), and an image build's
+manifest should name https URLs. Any other URL is returned as it is."
+  (let ((http "http://beta.quicklisp.org/"))
+    (if (and (>= (length url) (length http)) (string= http url :end2 (length http)))
+        (concatenate 'string "https://beta.quicklisp.org/" (subseq url (length http)))
+        url)))
+
 (defun download (url file)
   "Download URL to FILE with curl. This script runs before a build, on a machine with network;
 nothing a build runs comes here."
@@ -117,7 +130,9 @@ nothing a build runs comes here."
   "Make DIR/NAME a file that CHECK accepts, downloading it from URL when it is missing or
 CHECK rejects the copy already there. CHECK returns NIL when the file is right, or a string
 saying how it is wrong."
-  (let ((file (merge-pathnames name dir)))
+  (let ((file (merge-pathnames name dir))
+        (url (https-url url)))
+    (push (cons name url) *sources*)
     (let ((problem (and (probe-file file) (funcall check file))))
       (when problem
         (format t "~&  ~A is in ~A, but ~A; downloading it again~%" name (uiop:native-namestring dir) problem)
@@ -307,8 +322,16 @@ network and accepts only when its files hash to coalton.pin's tree."
                                 (subseq url (1+ (position #\/ url :from-end t))))
                         url (sha256-check (pin-file-field pin-file "sha256")))))
 
+(defun write-urls (dir)
+  "Write DIR/URLS: for each file this run put in DIR, its name and the URL it came from, one per
+line, sorted by name. scripts/hardening-manifest.lisp reads it with SHA256SUMS."
+  (with-open-file (out (merge-pathnames "URLS" dir) :direction :output :if-exists :supersede)
+    (dolist (entry (sort (copy-list *sources*) #'string< :key #'car))
+      (format out "~A ~A~%" (car entry) (cdr entry)))))
+
 (defun write-sums (dir)
-  (let ((files (sort (remove-if (lambda (f) (string= (file-namestring f) "SHA256SUMS"))
+  (let ((files (sort (remove-if (lambda (f) (member (file-namestring f) '("SHA256SUMS" "URLS")
+                                                    :test #'string=))
                                 (uiop:directory-files dir))
                      #'string< :key #'file-namestring)))
     (with-open-file (out (merge-pathnames "SHA256SUMS" dir) :direction :output
@@ -330,6 +353,7 @@ network and accepts only when its files hash to coalton.pin's tree."
     (format t "~&Quicklisp releases~%") (quicklisp-archives dir)
     (format t "~&Coalton~%") (coalton-archive dir)
     (format t "~&Native libraries~%") (native-tarballs dir)
+    (write-urls dir)
     (let ((count (write-sums dir)))
       (cond (*failures*
              (format t "~&~%offline-sources: ~D problem~:P; ~A is not complete:~%~{  - ~A~%~}"
