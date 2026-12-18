@@ -65,5 +65,7 @@ that hides which scripts it is about.")
                              ;; #1086: an undefined call in a test's child script
                              (:file "child-scripts")
                              ;; #1099: a contrib a dumped image carries must load, or the dump stops
-                             (:file "bake-contribs"))))
+                             (:file "bake-contribs")
+                             ;; #1469: an offline build takes each file from one directory
+                             (:file "sources-dir"))))
   :perform (test-op (o c) (symbol-call :checkers/tests '#:run-tests)))

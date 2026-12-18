@@ -113,3 +113,26 @@
     (do-external-symbols (sym (find-package "AION/RANDOM")) (push (symbol-name sym) exported))
     (is-false (member "RANDOM" exported :test #'string=)
               "aion/random must not EXPORT a symbol named RANDOM; exports are ~S" exported)))
+
+(defmacro with-source-restored (&body body)
+  `(let ((aion/random::*source* aion/random::*os-source*))
+     ,@body))
+
+(test a-source-that-returns-the-wrong-octets-is-refused
+  ;; #1484. A source that returns fewer octets than asked for, or something that is not an octet
+  ;; vector, must not reach the caller: a secret with fewer octets has less entropy than its
+  ;; length claims.
+  (with-source-restored
+    (rnd:use-random-source :short (lambda (n) (make-array (1- n) :element-type '(unsigned-byte 8))))
+    (signals rnd:random-source-failed (rnd:random-octets 16))
+    (rnd:use-random-source :wrong-type (lambda (n) (make-string n)))
+    (signals rnd:random-source-failed (rnd:random-octets 16))
+    (rnd:use-random-source :os nil)
+    (is (eq :os (rnd:random-source)))
+    (is (= 16 (length (rnd:random-octets 16))))))
+
+(test use-random-source-refuses-a-name-without-a-function
+  (with-source-restored
+    (signals error (rnd:use-random-source :openssl nil))
+    (signals error (rnd:use-random-source :os (lambda (n) n)))
+    (is (eq :os (rnd:random-source)))))

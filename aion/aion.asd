@@ -1044,6 +1044,24 @@
                 :components ((:file "random-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :aion/random/tests :run-tests)))
 
+(defsystem "aion/random/openssl"
+  :description "OpenSSL's RAND_bytes as the source of aion/random, for FIPS deployments (#1484)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  ;; cffi only. libcrypto is the system's shared library, loaded by USE-OPENSSL-RANDOM and never
+  ;; built or carried here, so a machine without it still loads this system. Nothing loads it by
+  ;; default; a service that needs FIPS asks for it.
+  :depends-on ("aion/random" "cffi")
+  :components ((:file "src/random/openssl"))
+  :in-order-to ((test-op (test-op "aion/random/openssl/tests"))))
+
+(defsystem "aion/random/openssl/tests"
+  :description "Tests for aion/random/openssl: the octet count, a failing RAND_bytes, and which function produced the octets."
+  :depends-on ("aion/random" "aion/random/openssl" "cffi" "fiveam")
+  :components ((:file "tests/random/openssl-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :aion/random/openssl/tests :run-tests)))
+
 ;;; --- evp: SHA-256 computed by the system's OpenSSL, for checks that are security decisions ---
 
 (defsystem "aion/evp"

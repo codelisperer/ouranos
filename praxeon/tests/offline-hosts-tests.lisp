@@ -39,6 +39,8 @@
         (cons "voyage-reranker"
               (lambda () (make-instance 'llm:voyage-reranker :api-key "k" :model "m"
                                                              :base-url url)))
+        (cons "tei-reranker"
+              (lambda () (make-instance 'llm:tei-reranker :base-url url)))
         (cons "openai-images"
               (lambda () (praxeon/image:make-openai-images :api-key "k" :base-url url)))
         (cons "google-images"

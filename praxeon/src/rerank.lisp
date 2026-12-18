@@ -176,18 +176,112 @@ that alone exceeds the limit is sent in a batch of its own, so that the service 
         (unless (vectorp data)
           (error 'praxeon/conditions:deliberation-failure
                  :detail "rerank reply carried no `data' array"))
-        (loop for row across data
-              for index = (gethash "index" row)
-              do (push (cons (if (integerp index) (+ (car batch) index) index)
-                             (gethash "relevance_score" row))
-                       ranking))))
-    ;; Scores from separate requests are comparable: each is the model's relevance of one
-    ;; document to the query, not a rank within its request. A malformed entry is left for
-    ;; the :AROUND method to refuse, so it is not sorted here.
-    (if (every (lambda (e) (realp (cdr e))) ranking)
-        (stable-sort (sort ranking #'< :key (lambda (e) (if (integerp (car e)) (car e) -1)))
-                     #'> :key #'cdr)
-        ranking)))
+        (setf ranking (nconc (%batch-ranking batch data "relevance_score") ranking))))
+    (%ranking-by-score ranking)))
+
+(defun %batch-ranking (batch rows score-key)
+  "The (INDEX . SCORE) entries of one batch's reply ROWS, a vector of objects carrying `index' and
+SCORE-KEY, with each index moved from its position in the request to its position in the whole
+list. BATCH is (OFFSET . DOCUMENTS), as %RERANK-BATCHES makes it.
+
+EACH BATCH IS CHECKED AGAINST ITS OWN LENGTH BEFORE THE OFFSET IS ADDED. The :AROUND method's
+check sees only the combined ranking, and shifted indexes can pass it while being wrong: with four
+documents in requests of two, replies naming 0 and 2, then -1 and 1, shift to 0, 2, 1 and 3,
+which covers the whole list once while one request named a document it was not sent and the
+other a negative index."
+  (let ((entries (loop for row across rows
+                       collect (if (hash-table-p row)
+                                   (cons (gethash "index" row) (gethash score-key row))
+                                   (cons nil nil)))))
+    (%check-ranking entries (length (cdr batch)))
+    (mapcar (lambda (e) (cons (+ (car batch) (car e)) (cdr e))) entries)))
+
+(defun %ranking-by-score (ranking)
+  "RANKING, a list of (INDEX . SCORE) gathered from one or more requests, best score first, ties
+in document order. Scores from separate requests are comparable: each is the model's relevance of
+one document to the query, not a rank within its request. A malformed entry is left for the
+:AROUND method to refuse, so a list holding one is returned unsorted."
+  (if (every (lambda (e) (realp (cdr e))) ranking)
+      (stable-sort (sort ranking #'< :key (lambda (e) (if (integerp (car e)) (car e) -1)))
+                   #'> :key #'cdr)
+      ranking))
+
+;;; --- Text Embeddings Inference (#1456) ------------------------------------
+;;;
+;;; Hugging Face's Text Embeddings Inference (TEI) serves a reranker model at POST <base>/rerank.
+;;; The body has `query' and `texts', and the reply is a JSON array of objects carrying `index'
+;;; and `score' (RerankRequest and Rank in router/src/http/types.rs, read at TEI v1.10.1). Its
+;;; router listens on port 3000 by default.
+
+(defparameter *tei-rerank-max-documents* 32
+  "Documents per request. TEI refuses a request with more texts than its --max-client-batch-size,
+32 by default at v1.10.1.")
+
+(defclass tei-reranker (reranker)
+  ((base-url :initarg :base-url :initform "http://127.0.0.1:3000" :reader reranker-base-url)
+   (model :initarg :model :initform nil :reader reranker-model)
+   (api-key :initarg :api-key :initform nil :reader reranker-api-key)
+   (max-documents :initarg :max-documents :initform *tei-rerank-max-documents*
+                  :reader tei-reranker-max-documents)
+   (stay-local :initarg :stay-local :initform nil :reader provider-stay-local))
+  (:documentation "A Text Embeddings Inference server ranking with a reranker model, reached at
+BASE-URL/rerank, on this machine or the deployment's network. See the commentary above this class
+for the request and reply.
+
+MODEL IS NOT SENT. TEI ranks with the one model it was started with. MODEL names it for the logs
+only, and may be NIL. API-KEY, when set, is sent as a bearer token, which TEI checks when started
+with --api-key. Requests carry at most MAX-DOCUMENTS documents each. STAY-LOCAL is
+PROVIDER-STAY-LOCAL (#1293).
+
+`TRUNCATE: FALSE' IS SENT, NOT LEFT TO THE SERVER. TEI truncates an input over the model's limit
+unless the request says otherwise: it uses the request's `truncate' when present and its own
+--auto-truncate, true by default, when not (router/src/http/server.rs, read at v1.10.1). A
+truncated document is scored on its beginning alone, so an answer later in it is missed without
+any sign. With false, TEI refuses the request instead, as the Voyage reranker does with
+`truncation: false'."))
+
+(defmethod reranker-model-of ((r tei-reranker)) (reranker-model r))
+
+(defmethod rerank-request-body ((r tei-reranker) query documents)
+  (let ((body (make-hash-table :test #'equal)))
+    (setf (gethash "query" body) query
+          (gethash "texts" body) documents
+          ;; jzon writes NIL as false.
+          (gethash "truncate" body) nil)
+    body))
+
+(defmethod provider-endpoint ((r tei-reranker))
+  (parse-endpoint (reranker-base-url r)))
+
+;; Sends over HTTP, so PRAXEON_OFFLINE checks BASE-URL when the reranker is made, as it does for
+;; the Voyage reranker (#1459, #1493's review).
+(defmethod provider-url ((r tei-reranker)) (values (reranker-base-url r) t))
+
+(defmethod rerank-post ((r tei-reranker) body)
+  (let* ((payload (jzon:stringify body))
+         (url (%rerank-url r))
+         (headers (append '(("content-type" . "application/json"))
+                          (when (reranker-api-key r)
+                            (list (cons "authorization"
+                                        (format nil "Bearer ~A" (reranker-api-key r))))))))
+    (handler-case (jzon:parse (%post-json url headers payload
+                                          :stay-local (provider-stay-local r)))
+      (praxeon/conditions:praxeon-error (e) (error e))
+      ;; A STAY-LOCAL refusal is signalled as itself, not as a provider failure (#1293).
+      (http:stay-local-refused (e) (error e))
+      (error (e)
+        (error (%request-failure (format nil "rerank request to ~A failed" url) e))))))
+
+(defmethod rerank ((r tei-reranker) query documents)
+  (let ((ranking '()))
+    (dolist (batch (%rerank-batches query documents (tei-reranker-max-documents r)
+                                    most-positive-fixnum))
+      (let ((rows (rerank-post r (rerank-request-body r query (coerce (cdr batch) 'vector)))))
+        (unless (vectorp rows)
+          (error 'praxeon/conditions:deliberation-failure
+                 :detail "TEI rerank reply was not an array of {index, score}"))
+        (setf ranking (nconc (%batch-ranking batch rows "score") ranking))))
+    (%ranking-by-score ranking)))
 
 ;;; --- selection -------------------------------------------------------------
 
@@ -259,3 +353,14 @@ PRAXEON_<ROLE>_RERANK_API_KEY, PRAXEON_RERANK_API_KEY or PRAXEON_VOYAGE_API_KEY.
                                    (list "PRAXEON_RERANK_API_KEY" "PRAXEON_VOYAGE_API_KEY"))))))
 
 (register-reranker-impl "voyage" #'make-voyage-reranker-from-env)
+
+(defun make-tei-reranker-from-env ()
+  "A TEI-RERANKER, each setting found by %RERANK-ENV-FOR, the base URL defaulting to TEI's own
+address, http://127.0.0.1:3000. No key and no model are required: a local server usually has
+neither, and ranks with the model it was started with."
+  (make-instance 'tei-reranker
+                 :base-url (or (%rerank-env-for "tei" "BASE_URL") "http://127.0.0.1:3000")
+                 :model (%rerank-env-for "tei" "MODEL")
+                 :api-key (%rerank-env-for "tei" "API_KEY")))
+
+(register-reranker-impl "tei" #'make-tei-reranker-from-env)

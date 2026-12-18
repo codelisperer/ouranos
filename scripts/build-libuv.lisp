@@ -72,6 +72,7 @@
 
 (require :asdf)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
+(load (merge-pathnames "sources-dir.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; an offline build (#1469)
 (load (merge-pathnames "fs.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; aion/fs:delete-tree (#347)
 (load (merge-pathnames "built-from.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; the BUILT-FROM stamp (#977)
 
@@ -259,7 +260,8 @@ every Windows build log between the download and the checksum, where it reads li
   (let* ((tarball (merge-pathnames (format nil "libuv-v~A.tar.gz" version) *vendor*))
          (srcdir (merge-pathnames (format nil "src/libuv-v~A/" version) *vendor*)))
     (ensure-directories-exist *vendor*)
-    (unless (probe-file tarball)
+    (unless (or (probe-file tarball)
+                (sources-dir:take-from-sources-dir (file-namestring tarball) tarball))
       (format t "~&  fetching ~A~%" url)
       (finish-output)
       (fetch url tarball))

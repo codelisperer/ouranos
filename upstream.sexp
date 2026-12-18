@@ -102,6 +102,13 @@
  :held (:reason "aion/src/http-client/openssl.lisp patches cl+ssl for OpenSSL 4 until a dist includes cl-plus-ssl PR 202; a dist move is checked against that patch"
         :issue 706))
 
+;;; The client an offline build installs from OURANOS_SOURCES_DIR (#1469). The URL names the
+;;; client Quicklisp currently publishes; on 2026-12-17 it was 2021-02-13, the pinned one.
+(:name "Quicklisp client" :category :quicklisp
+ :where ((:env "scripts/versions.env" "QUICKLISP_CLIENT_VERSION"))
+ :upstream (:manual "http://beta.quicklisp.org/client/quicklisp.sexp")
+ :reviewed "2026-12-17")
+
 ;;; --- native libraries --------------------------------------------------------------------
 
 (:name "libuv" :category :native
@@ -369,6 +376,7 @@
          (:text ".github/workflows/desktop-release.yml" "uses: actions/checkout@" nil)
          (:text ".github/workflows/windows-arm64-probe.yml" "uses: actions/checkout@" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "uses: actions/checkout@" nil)
+         (:text ".github/workflows/release-source.yml" "uses: actions/checkout@" nil)
          (:text ".github/workflows/upstream.yml" "uses: actions/checkout@" nil)
          (:text ".github/workflows/sbcl-build.yml" "uses: actions/checkout@" nil))
  :upstream (:github-release "actions/checkout"))
@@ -386,12 +394,14 @@
          (:text ".github/workflows/desktop-release.yml" "uses: actions/upload-artifact@" nil)
          (:text ".github/workflows/windows-arm64-probe.yml" "uses: actions/upload-artifact@" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "uses: actions/upload-artifact@" nil)
+         (:text ".github/workflows/release-source.yml" "uses: actions/upload-artifact@" nil)
          (:text ".github/workflows/sbcl-build.yml" "uses: actions/upload-artifact@" nil))
  :upstream (:github-release "actions/upload-artifact"))
 
 (:name "actions/download-artifact" :category :ci
  :where ((:text ".github/workflows/desktop-release.yml" "uses: actions/download-artifact@" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "uses: actions/download-artifact@" nil)
+         (:text ".github/workflows/release-source.yml" "uses: actions/download-artifact@" nil)
          (:text ".github/workflows/sbcl-build.yml" "uses: actions/download-artifact@" nil))
  :upstream (:github-release "actions/download-artifact"))
 
@@ -404,6 +414,7 @@
          (:text ".github/workflows/verify.yml" "runs-on: ubuntu-" nil)
          (:text ".github/workflows/upstream.yml" "runs-on: ubuntu-" nil)
          (:text ".github/workflows/libuv-prebuilt.yml" "runs-on: ubuntu-" nil)
+         (:text ".github/workflows/release-source.yml" "runs-on: ubuntu-" nil)
          (:text ".github/workflows/sbcl-build.yml" "runs-on: ubuntu-" nil))
  :upstream (:manual "https://github.com/actions/runner-images")
  :reviewed "2026-10-24")

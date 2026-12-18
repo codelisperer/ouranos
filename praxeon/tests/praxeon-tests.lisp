@@ -3783,6 +3783,119 @@ or for one."
     (is (string= "rerank-2" (llm:reranker-model-of (llm:make-reranker-from-env)))
         "and does not reach other roles")))
 
+;;; A reranker served by Text Embeddings Inference (#1456).
+
+(test a-tei-rerank-request-is-query-and-texts-with-truncation-off
+  "#1456. The body is TEI's RerankRequest: `query' and `texts', and `truncate: false', because
+TEI otherwise truncates by default. No model, which TEI does not read."
+  (let* ((r (make-instance 'llm:tei-reranker))
+         (body (llm:rerank-request-body r "q" (vector "a" "b"))))
+    (is (string= "q" (gethash "query" body)))
+    (is (equalp #("a" "b") (gethash "texts" body)))
+    (is (equal '(nil t) (multiple-value-list (gethash "truncate" body))) "truncate is sent, as false")
+    (is (null (nth-value 1 (gethash "documents" body))))
+    (is (null (nth-value 1 (gethash "model" body))))
+    (is (search "\"truncate\":false" (jzon:stringify body)))))
+
+(test a-tei-reranker-posts-to-rerank-in-batches-and-ranks-across-them
+  "#1456, against a fake server answering in TEI's shape. With two documents a request, five
+documents go in three requests to <base>/rerank, each with the key as a bearer token. Each reply's
+indexes are within its own request, so they are moved to the document's position in the whole
+list, and the five scores are ranked together, best first."
+  (multiple-value-bind (port server)
+      (%serve-replies (list "[{\"index\":1,\"score\":0.9},{\"index\":0,\"score\":0.1}]"
+                            "[{\"index\":1,\"score\":0.95},{\"index\":0,\"score\":0.5}]"
+                            "[{\"index\":0,\"score\":0.3}]"))
+    (let* ((r (make-instance 'llm:tei-reranker :base-url (format nil "http://127.0.0.1:~D" port)
+                                               :api-key "local-key" :max-documents 2))
+           (ranking (llm:rerank r "which?" '("d0" "d1" "d2" "d3" "d4")))
+           (requests (aion/test-threads:join server :timeout 10)))
+      (is (equal '(3 1 2 4 0) (mapcar #'car ranking)))
+      (is (= 0.95d0 (cdr (first ranking))))
+      (is (= 3 (length requests)))
+      (is (every (lambda (q) (string= "POST /rerank HTTP/1.1" (first q))) requests))
+      (is (every (lambda (q) (string= "Bearer local-key"
+                                      (cdr (assoc "authorization" (second q) :test #'string=))))
+                 requests))
+      (is (equalp '(#("d0" "d1") #("d2" "d3") #("d4"))
+                  (mapcar (lambda (q) (gethash "texts" (jzon:parse (third q)))) requests)))
+      (is (every (lambda (q) (string= "which?" (gethash "query" (jzon:parse (third q))))) requests)))))
+
+(test a-tei-rerank-reply-that-is-not-an-array-is-refused
+  "#1456. A reply that is not TEI's array, such as an object with `results' from a server that
+answers in another format, is a DELIBERATION-FAILURE, not an empty ranking."
+  (multiple-value-bind (port server) (%serve-replies (list "{\"results\":[{\"index\":0,\"relevance_score\":1.0}]}"))
+    (let ((r (make-instance 'llm:tei-reranker :base-url (format nil "http://127.0.0.1:~D" port))))
+      (signals cnd:deliberation-failure (llm:rerank r "q" '("a")))
+      (aion/test-threads:join server :timeout 10))))
+
+(defclass canned-tei-reranker (llm:tei-reranker)
+  ((replies :initarg :replies :accessor canned-replies))
+  (:documentation "A TEI-RERANKER whose transport answers each request with the next of REPLIES,
+JSON text parsed as the real one would be, without a network."))
+
+(defmethod llm:rerank-post ((r canned-tei-reranker) body)
+  (declare (ignore body))
+  (jzon:parse (pop (canned-replies r))))
+
+(defclass canned-voyage-reranker (llm:voyage-reranker)
+  ((replies :initarg :replies :accessor canned-replies))
+  (:documentation "A VOYAGE-RERANKER answered the same way as CANNED-TEI-RERANKER."))
+
+(defmethod llm:rerank-post ((r canned-voyage-reranker) body)
+  (declare (ignore body))
+  (jzon:parse (pop (canned-replies r))))
+
+(test a-batch-whose-indexes-are-wrong-for-its-own-request-is-refused
+  "#1456, from review. Four documents in requests of two, answered with indexes 0 and 2, then
+-1 and 1. Shifted by each request's offset they become 0, 2, 1 and 3, which names each document
+once, so a check on the combined ranking passes them; only a check on each request's own reply
+refuses them. TEI and Voyage share that check. Control: valid indexes in the same requests are
+ranked."
+  (flet ((tei (&rest replies)
+           (make-instance 'canned-tei-reranker :replies replies :max-documents 2)))
+    (signals cnd:deliberation-failure
+      (llm:rerank (tei "[{\"index\":0,\"score\":0.9},{\"index\":2,\"score\":0.8}]"
+                       "[{\"index\":-1,\"score\":0.7},{\"index\":1,\"score\":0.6}]")
+                  "q" '("a" "b" "c" "d")))
+    (let ((llm::*voyage-rerank-max-documents* 2))
+      (signals cnd:deliberation-failure
+        (llm:rerank (make-instance
+                     'canned-voyage-reranker :api-key "k" :model "rerank-2.5"
+                     :replies (list "{\"data\":[{\"index\":0,\"relevance_score\":0.9},{\"index\":2,\"relevance_score\":0.8}]}"
+                                    "{\"data\":[{\"index\":-1,\"relevance_score\":0.7},{\"index\":1,\"relevance_score\":0.6}]}"))
+                    "q" '("a" "b" "c" "d"))))
+    (is (equal '(0 1 3 2)
+               (mapcar #'car (llm:rerank (tei "[{\"index\":0,\"score\":0.9},{\"index\":1,\"score\":0.8}]"
+                                              "[{\"index\":1,\"score\":0.7},{\"index\":0,\"score\":0.6}]")
+                                         "q" '("a" "b" "c" "d")))))))
+
+(test a-tei-reranker-comes-from-the-environment-without-a-key-or-model
+  "#1456. PRAXEON_RERANK_IMPL=tei makes a TEI-RERANKER at TEI's default address,
+http://127.0.0.1:3000, with no key and no model required, also in offline mode. A base URL set for
+the backend wins, and one set for every reranker wins over that. In offline mode the two hosts
+that are not loopback are allowed by PRAXEON_OFFLINE_HOSTS; control: a host that is not listed is
+refused when the reranker is made (#1493's review)."
+  (with-emb-env (("PRAXEON_RERANK_IMPL" "tei") ("PRAXEON_SEARCH_RERANK_IMPL" nil)
+                 ("PRAXEON_RERANK_BASE_URL" nil) ("PRAXEON_TEI_BASE_URL" nil)
+                 ("PRAXEON_RERANK_API_KEY" nil) ("PRAXEON_TEI_API_KEY" nil)
+                 ("PRAXEON_RERANK_MODEL" nil) ("PRAXEON_TEI_RERANK_MODEL" nil)
+                 ("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" "10.0.0.5,rerank.internal"))
+    (let ((dexador.util:*default-proxy* nil))
+      (let ((r (llm:make-reranker-from-env)))
+        (is (typep r 'llm:tei-reranker))
+        (is (string= "http://127.0.0.1:3000" (llm:reranker-base-url r)))
+        (is (null (llm:reranker-api-key r)))
+        (is (null (llm:reranker-model-of r))))
+      (setf (uiop:getenv "PRAXEON_TEI_BASE_URL") "http://10.0.0.5:3000")
+      (is (string= "http://10.0.0.5:3000" (llm:reranker-base-url (llm:make-reranker-from-env))))
+      (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://rerank.internal:80")
+      (is (string= "http://rerank.internal:80" (llm:reranker-base-url (llm:make-reranker-from-env))))
+      (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://rerank.example.invalid:80")
+      (is (equal '(:not-allowed "rerank.example.invalid")
+                 (%offline-refusal #'llm:make-reranker-from-env))
+          "control: a host that is not listed is refused when the reranker is made"))))
+
 (test the-batcher-keeps-order-and-never-drops-or-cuts-a-text
   "SPLIT-INTO-BATCHES is pure, so its edges are checked directly. A text over the token limit
 on its own gets a batch of its own, so that the service refuses it by name."

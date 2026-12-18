@@ -176,7 +176,7 @@
     :hyperion/list :hyperion/list-db
     ;; In-app notifications and their mnemosyne store (#792).
     :hyperion/notifications :hyperion/notifications-db
-    :aion/random
+    :aion/random :aion/random/openssl
     ;; SHA-256 through the system's libcrypto, for model checksums (#1458).
     :aion/evp
     ;; The credential wrapper (pre-publication issue 209) and its Coalton view. Two systems because
@@ -320,6 +320,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :hyperion/update-ui/tests
     ;; The CSPRNG behind session ids (pre-publication issue 95). A security primitive belongs inside the gate.
     :aion/random/tests
+    ;; RAND_bytes as aion/random's source, for FIPS deployments (#1484).
+    :aion/random/openssl/tests
     ;; SHA-256 through libcrypto (#1458): a hash that decides whether a model file may be loaded.
     :aion/evp/tests
     ;; Credential redaction (pre-publication issue 209) -- same argument as the CSPRNG above.

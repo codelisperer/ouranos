@@ -2463,6 +2463,84 @@ its tag.
 
 ### Added
 
+- **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
+  scripts and Quicklisp take every file from one directory and download nothing** (#1469).
+  `scripts/offline-sources.lisp DIR`, run once on a machine with network, fills the directory:
+  - the SBCL tarball;
+  - Quicklisp's client and the pinned dist's index files;
+  - the Quicklisp release archives the tree needs;
+  - Coalton at the pinned commit, as a git bundle;
+  - the libuv, mbedTLS, libgit2 and SQLite source tarballs.
+
+  It writes `SHA256SUMS`, which lists every file with its SHA-256. With the setting set, a missing
+  file stops the build with a message naming it, and each file is checked against its pin as a
+  download is. `setup.sh` installs no system packages in this mode. It also puts
+  `scripts/quicklisp-sources-dir.lisp` into Quicklisp's `local-init/`, so later Quicklisp
+  downloads, including bootstrap's and the gate's, come from the directory too. While the setting
+  is unset, that file lets Quicklisp download as before. `scripts/versions.env` gains
+  `QUICKLISP_CLIENT_VERSION`, `QUICKLISP_CLIENT_INFO_SHA256`, `QUICKLISP_DISTINFO_SHA256`,
+  `QUICKLISP_RELEASES_SHA256` and `QUICKLISP_SYSTEMS_SHA256`. When unset, nothing changes.
+
+- **Each release tag `v<version>` gets its source published as
+  `ouranos-<version>.tar.gz`, with `ouranos-<version>.tar.gz.sha256`, on the tag's GitHub
+  release** (#1468). The URL is
+  `https://github.com/codelisperer/ouranos/releases/download/v<version>/ouranos-<version>.tar.gz`.
+  `scripts/source-tarball.sh <tag>` builds the same bytes from the tag, so anyone can check a
+  download against it. An app or an image build that has to fetch Ouranos by URL and checksum,
+  instead of cloning it, can use these files. `.github/workflows/release-source.yml` publishes
+  them when a tag is pushed, after rebuilding the file from a second clone.
+
+- **`aion/random` can draw from OpenSSL's `RAND_bytes`, for FIPS deployments** (#1484).
+  - `(aion/random/openssl:use-openssl-random)` makes `random-octets`, `random-hex` and
+    `random-integer` draw from `RAND_bytes`. On a host in FIPS mode, that is the validated
+    module's DRBG.
+  - With `:require-fips t`, it refuses unless `openssl-fips-enabled-p` is true.
+  - It loads libcrypto when called. `AION_LIBCRYPTO` or `:library` names the file to load.
+    Every OpenSSL function is looked up in that file, even when another OpenSSL, such as
+    cl+ssl's, is already loaded in the process.
+  - An executable saved with `save-lisp-and-die` after `use-openssl-random` keeps working: the
+    function addresses are dropped when the image starts and looked up again in the libcrypto
+    loaded then, by a function in `sb-ext:*init-hooks*`.
+  - The new system is `aion/random/openssl`. Nothing loads it by default, and `aion/random`
+    still needs no OpenSSL.
+  - New in `aion/random`:
+    - `random-source` names the source in use: `:os` by default.
+    - `use-random-source` installs another source.
+    - `random-source-failed` is signalled when a source fails or returns anything but the
+      octets asked for. There is no fallback to another source and no shorter result.
+
+- **`praxeon/llm` can rerank with Hugging Face's Text Embeddings Inference, on your own machine or
+  network: `PRAXEON_RERANK_IMPL=tei`** (#1456).
+  - The server's address is `PRAXEON_TEI_BASE_URL` (default `http://127.0.0.1:3000`).
+    `PRAXEON_RERANK_BASE_URL` and `PRAXEON_<ROLE>_RERANK_BASE_URL` come first, as for Voyage.
+  - No key or model is needed, in offline mode too. A key in `PRAXEON_RERANK_API_KEY` or
+    `PRAXEON_TEI_API_KEY` is sent as a Bearer token. A model in `PRAXEON_RERANK_MODEL` or
+    `PRAXEON_TEI_RERANK_MODEL` is used in logs only.
+  - With `PRAXEON_OFFLINE=1`, a `tei-reranker` whose base URL is neither loopback nor named in
+    `PRAXEON_OFFLINE_HOSTS` is refused when it is made, with `offline-host-refused`, as the other
+    providers are.
+  - The new class is `praxeon/llm:tei-reranker`, with `tei-reranker-max-documents`. It posts
+    `query` and `texts` to `<base>/rerank`, with `truncate: false` so that the server refuses
+    an over-long document instead of scoring its beginning, and sends at most 32 documents per
+    request, the server's default limit.
+  - `tei-reranker` and `voyage-reranker` now check each request's reply against the documents
+    in that request before combining requests, and signal `deliberation-failure` for an index
+    outside it. Before, `voyage-reranker` checked only the combined ranking, which a reply with
+    wrong indexes in two requests could pass.
+
+- **`scripts/setup.ps1` can provision SBCL without downloading it** (#1216), as `setup.sh`
+  already can, for a machine where SourceForge refuses SBCL downloads.
+  - `-SbclMsi FILE` installs SBCL from an MSI you already have. setup checks FILE against
+    `SBCL_SHA256_X86_64_WINDOWS` or `SBCL_SHA256_ARM64_WINDOWS` in `scripts/versions.env` before
+    msiexec runs. On a mismatch it stops, prints both checksums and leaves the file where it is.
+    Nothing is downloaded for SBCL. When the pinned SBCL is installed already, FILE is not used;
+    when another version is installed, setup stops and says to uninstall it first.
+  - `-UseInstalledSbcl` never downloads or installs SBCL. setup uses the installed one only when
+    its `--version` is exactly `SBCL_VERSION`, and otherwise stops with the pinned and the found
+    version.
+  - The two options together are refused, with exit code 2. Without either, setup behaves as
+    before.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
@@ -2877,8 +2955,8 @@ its tag.
     when its `--version` is exactly `SBCL_VERSION`, and otherwise stops with the pinned and the
     found version; with `--check`, a different version is reported as missing.
 
-  Without either option setup behaves as before. `scripts/setup.ps1` does not have these options
-  yet.
+  Without either option setup behaves as before. `scripts/setup.ps1` has the same options as
+  `-SbclMsi` and `-UseInstalledSbcl` (entry above).
 
 - **`cons outdated` reports whether an app is current, and every new app records the Ouranos
   release it was made from in `ouranos.pin`** (#716). Run from an app's directory, `cons outdated`
