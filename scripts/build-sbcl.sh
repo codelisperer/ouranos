@@ -149,7 +149,11 @@ if [ -n "$source_archive" ]; then
   tar -xzf "$source_archive" -C "$src" --strip-components 1
   # The archive has .git-archive-version filled in by export-subst; the commit has the
   # template. Put the template back, so the files are the commit's, then compare trees.
-  if [ -f "$src/.git-archive-version" ]; then
+  # The entry is removed first, so that a symbolic link in its place is replaced rather than
+  # followed: the archive is not checked yet, and writing through a link would change a file
+  # outside the source.
+  if [ -e "$src/.git-archive-version" ] || [ -L "$src/.git-archive-version" ]; then
+    rm -f "$src/.git-archive-version"
     printf '$Format:%%(describe)$\n' > "$src/.git-archive-version"
   fi
   got=$(sh "$root/scripts/tree-id.sh" "$src")

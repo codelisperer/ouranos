@@ -16,8 +16,8 @@
 #      Dockerfile from its own copies of them (BASE_REGISTRY).
 #   5. The image is checked: its user is not root, its bill of materials is in it, and with a read-
 #      only root filesystem and no network it starts, makes its startup checks and exits 0, and
-#      refuses to start without its model manifest (exit 3) or with a model file that does not
-#      match it (exit 3).
+#      refuses to start without its model manifest (exit 3), with a model file that does not
+#      match it (exit 3), or with a provider at a host that is not allowed (exit 4).
 
 name: praxeon image
 
@@ -109,5 +109,12 @@ jobs:
           }
           expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
           expect 3
+          # A chat provider at a host that is not loopback and not in PRAXEON_OFFLINE_HOSTS is
+          # refused before any request (#1459), and the same host listed is accepted.
+          expect 4 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
+            -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1
+          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
+            -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1 \
+            -e PRAXEON_OFFLINE_HOSTS=llm.example.invalid
           printf 'x' >> "$models/embed.gguf"
           expect 3 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp

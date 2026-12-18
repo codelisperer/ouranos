@@ -79,9 +79,13 @@ temporary index with line endings unconverted, DIR's own .git excluded. NIL when
       (uiop:delete-directory-tree scratch :validate t :if-does-not-exist :ignore))))
 
 (defun git-head (dir)
-  (let ((out (ignore-errors
+  "DIR's HEAD commit when DIR is itself a git checkout, or NIL. A Coalton extracted from its
+archive into a directory inside another checkout, such as vendor/coalton, has no .git, and git
+run there would report the enclosing checkout's HEAD; so DIR must have its own .git."
+  (let ((out (and (probe-file (merge-pathnames ".git" (uiop:ensure-directory-pathname dir)))
+                  (ignore-errors
               (uiop:run-program (list "git" "-C" (namestring dir) "rev-parse" "HEAD")
-                                :output '(:string :stripped t) :ignore-error-status t))))
+                                :output '(:string :stripped t) :ignore-error-status t)))))
     (and out (plusp (length out)) out)))
 
 (asdf:initialize-source-registry

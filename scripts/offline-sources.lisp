@@ -35,6 +35,7 @@
 (require :asdf)
 (require :uiop)
 (require :sb-md5)
+(require :sb-posix)
 
 (defparameter *scripts*
   (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*)))
@@ -321,7 +322,11 @@ network and accepts only when its files hash to coalton.pin's tree."
 export-subst, so GitHub's archive has the tag name in it instead (sbcl.pin; #1462).
 scripts/build-sbcl.sh --source-archive does the same before its own check."
   (let ((file (merge-pathnames ".git-archive-version" top)))
-    (when (probe-file file)
+    ;; Deleted first, so that a symbolic link in its place is replaced rather than written
+    ;; through: the archive is not checked yet. LSTAT sees the link itself; PROBE-FILE would
+    ;; follow it.
+    (when (ignore-errors (sb-posix:lstat (uiop:native-namestring file)))
+      (sb-posix:unlink (uiop:native-namestring file))
       (with-open-file (out file :direction :output :if-exists :supersede)
         (format out "$Format:%(describe)$~%")))))
 

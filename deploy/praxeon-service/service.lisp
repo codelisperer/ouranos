@@ -17,7 +17,8 @@
 (cl:defpackage #:praxeon-service
   (:use #:cl)
   (:local-nicknames (#:llm #:praxeon/llm)
-                    (#:models #:praxeon/models))
+                    (#:models #:praxeon/models)
+                    (#:cnd #:praxeon/conditions))
   (:export #:main))
 
 (cl:in-package #:praxeon-service)
@@ -27,32 +28,29 @@
   (finish-output *error-output*)
   (uiop:quit code))
 
-(defun host-refusal-p (condition)
-  "Whether CONDITION is #1459's PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED. Looked up when the
-program runs, not when it is read, so this file also builds on a tree from before #1459 (PR
-#1500), where every provider error is exit 5."
-  (let ((type (find-symbol "OFFLINE-HOST-REFUSED" "PRAXEON/CONDITIONS")))
-    (and type (find-class type nil) (typep condition type))))
-
 (defun make-provider (kind make)
   "Call MAKE, which makes the provider KIND names, and return what it made. Refuses to start
-when the provider's host is not allowed (exit 4) or the provider cannot be made (exit 5)."
+when the provider's host is not allowed (exit 4) or the provider cannot be made (exit 5). The
+host check is #1459's: a provider made while PRAXEON_OFFLINE is on signals OFFLINE-HOST-REFUSED
+for a host that is not loopback and not in PRAXEON_OFFLINE_HOSTS. This file names that condition
+directly, so it does not build on a tree without the check."
   (handler-case (funcall make)
+    (cnd:offline-host-refused (c)
+      (refuse 4 "the ~A provider: ~A" kind c))
     (error (c)
-      (if (host-refusal-p c)
-          (refuse 4 "the ~A provider: ~A" kind c)
-          (refuse 5 "the ~A provider could not be made: ~A" kind c)))))
+      (refuse 5 "the ~A provider could not be made: ~A" kind c))))
 
 (defun main ()
   (unless (llm:offline-p)
     (refuse 2 "PRAXEON_OFFLINE is not on. This image runs offline only; set PRAXEON_OFFLINE=1."))
-  (unless (uiop:getenv "PRAXEON_MODEL_MANIFEST")
+  ;; GETENVP, as the helpers read settings: an empty value is unset.
+  (unless (uiop:getenvp "PRAXEON_MODEL_MANIFEST")
     (refuse 3 "PRAXEON_MODEL_MANIFEST is not set. Mount the models read-only with their manifest, and set it to the manifest's path."))
   (let ((manifest (handler-case (models:verify-model-manifest-from-env)
                     (error (c) (refuse 3 "the model files do not match their manifest: ~A" c)))))
     (make-provider "chat" #'llm:make-provider-from-env)
     (make-provider "embedding" #'llm:make-embedding-provider-from-env)
-    (let ((reranker (and (uiop:getenv "PRAXEON_RERANK_IMPL")
+    (let ((reranker (and (uiop:getenvp "PRAXEON_RERANK_IMPL")
                          (make-provider "reranker" #'llm:make-reranker-from-env))))
       (format t "~&praxeon-service: startup checks passed: PRAXEON_OFFLINE is on, ~D model file~:P match their manifest, and the chat and embedding providers~:[~; and the reranker~] were made at allowed hosts.~%"
               (length (models:manifest-models manifest)) reranker)

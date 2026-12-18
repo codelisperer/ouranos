@@ -55,11 +55,18 @@
     (let ((by-name (make-hash-table :test 'equal)))
       ;; SHA256SUMS lines are "HEX  NAME".
       (loop for (hex . name) in (read-pairs sums) do (setf (gethash name by-name) hex))
-      (sort (loop for (name . url) in (read-pairs urls)
-                  for hex = (gethash name by-name)
-                  unless hex do (fail-usage "~A is in URLS but not in SHA256SUMS" name)
-                  collect (list name url (string-downcase hex)))
-            #'string< :key #'first))))
+      (let ((entries (loop for (name . url) in (read-pairs urls)
+                           for hex = (gethash name by-name)
+                           unless hex do (fail-usage "~A is in URLS but not in SHA256SUMS" name)
+                           do (remhash name by-name)
+                           collect (list name url (string-downcase hex)))))
+        ;; The other direction: a file SHA256SUMS lists and URLS does not would otherwise be
+        ;; left out of the manifest with nothing said.
+        (let ((left (sort (loop for name being the hash-keys of by-name collect name) #'string<)))
+          (when left
+            (fail-usage "~{~A~^, ~} ~:[is~;are~] in SHA256SUMS but not in URLS"
+                        left (rest left))))
+        (sort entries #'string< :key #'first)))))
 
 (defun section-text (entries)
   (with-output-to-string (out)
