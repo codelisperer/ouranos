@@ -800,8 +800,9 @@
   :license "MIT"
   :version "0.0.0"
   ;; A layer over aion/uv's WATCH and timers, kept out of aion/uv so its sync-client defaults
-  ;; and policy stay out of the binding (#996).
-  :depends-on ("aion/uv")
+  ;; and policy stay out of the binding (#996). aion/fs for FILE-ATTRIBUTES, which tells it on
+  ;; Windows whether a file is a sync client's placeholder (#996, step 4).
+  :depends-on ("aion/uv" "aion/fs")
   :components ((:file "src/folder-watch"))
   :in-order-to ((test-op (test-op "aion/folder-watch/tests"))))
 

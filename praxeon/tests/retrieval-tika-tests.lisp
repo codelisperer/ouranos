@@ -218,3 +218,68 @@ was followed until the client stopped, so the server received 6 requests per cal
     (is (= 0 (length (aion/test-http:server-requests target)))
         "the second local server received ~D requests"
         (length (aion/test-http:server-requests target)))))
+
+;;; --- while PRAXEON_OFFLINE is on (#1459) ----------------------------------------------------
+
+(defun %call-with-offline (value thunk)
+  "Call THUNK with PRAXEON_OFFLINE set to VALUE, or unset for NIL, and PRAXEON_OFFLINE_HOSTS unset,
+restoring both after. Skips where SB-POSIX cannot write the C environment UIOP:GETENV reads."
+  (let* ((package (find-package "SB-POSIX"))
+         (set (and package (find-symbol "SETENV" package)))
+         (unset (and package (find-symbol "UNSETENV" package)))
+         (names '("PRAXEON_OFFLINE" "PRAXEON_OFFLINE_HOSTS")))
+    (if (not (and set unset (fboundp set) (fboundp unset)))
+        (skip "this build cannot write the C environment uiop:getenv reads")
+        (let ((saved (mapcar (lambda (name) (cons name (uiop:getenv name))) names)))
+          (unwind-protect
+               (progn (dolist (name names) (funcall unset name))
+                      (when value (funcall set "PRAXEON_OFFLINE" value 1))
+                      (funcall thunk))
+            (loop for (name . old) in saved
+                  do (if old (funcall set name old 1) (funcall unset name))))))))
+
+(defun %offline-refusal-reason (thunk)
+  "The REASON of the OFFLINE-HOST-REFUSED THUNK signals, (:OTHER condition) for any other error,
+or :RETURNED."
+  (handler-case (progn (funcall thunk) :returned)
+    (cnd:offline-host-refused (c) (cnd:offline-host-refused-reason c))
+    (error (e) (list :other e))))
+
+(test (a-tika-parser-and-a-tokenizer-are-checked-when-made-while-offline :suite chunkers)
+  "While PRAXEON_OFFLINE is on, MAKE-TIKA-PARSER and MAKE-LLAMA-SERVER-TOKENIZER refuse a host that
+is not allowed when they are called, as a provider's constructor does, and accept a loopback one
+(#1459, #1500's review). Control: with PRAXEON_OFFLINE off both are made at the same host."
+  (let ((makers (list (cons "Tika" (lambda (url) (praxeon/tika:make-tika-parser url)))
+                      (cons "the tokenizer" (lambda (url) (rt:make-llama-server-tokenizer url "m"))))))
+    (%call-with-offline "1"
+      (lambda ()
+        (loop for (name . make) in makers
+              do (is (eq :not-allowed
+                         (%offline-refusal-reason (lambda () (funcall make "http://parse.example.invalid:9998"))))
+                     "~A at a host that is not allowed" name)
+                 (is (eq :returned (%offline-refusal-reason (lambda () (funcall make "http://127.0.0.1:9998"))))
+                     "~A at a loopback host" name))))
+    (%call-with-offline nil
+      (lambda ()
+        (loop for (name . make) in makers
+              do (is (eq :returned
+                         (%offline-refusal-reason (lambda () (funcall make "http://parse.example.invalid:9998"))))
+                     "control: ~A is made with offline off" name))))))
+
+(test (an-offline-refusal-at-a-tika-or-tokenizer-request-is-signalled-as-itself :suite chunkers)
+  "A Tika parser or a tokenizer made before PRAXEON_OFFLINE was turned on, at a host that is not
+allowed, is refused at its request with OFFLINE-HOST-REFUSED itself, not wrapped as a
+PROVIDER-REQUEST-FAILED, whose message would carry the URL the refusal leaves out (#1500's
+review). The host is under .invalid, so nothing is connected to."
+  (let ((parser nil) (tokenizer nil))
+    (%call-with-offline nil
+      (lambda ()
+        (setf parser (praxeon/tika:make-tika-parser "http://parse.example.invalid:9998")
+              tokenizer (rt:make-llama-server-tokenizer "http://tokens.example.invalid:8080" "m"))))
+    (%call-with-offline "1"
+      (lambda ()
+        (is (eq :not-allowed
+                (%offline-refusal-reason
+                 (lambda () (rt:parse-document parser (make-array 1 :element-type '(unsigned-byte 8)))))))
+        (is (eq :not-allowed
+                (%offline-refusal-reason (lambda () (rt:token-starts tokenizer "Hi")))))))))

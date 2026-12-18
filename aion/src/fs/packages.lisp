@@ -13,5 +13,5 @@ link without a shell (#825), and which kind of Windows reparse point a path is (
            #:link-root-refused #:delete-tree-error
            #:delete-tree-error-operation #:delete-tree-error-code
            #:make-temporary-directory
-           #:reparse-kind #:reparse-tag #:reparse-tag-kind
+           #:reparse-kind #:reparse-tag #:reparse-tag-kind #:directory-entry-attributes
            #:reparse-kind-error #:reparse-kind-error-code))

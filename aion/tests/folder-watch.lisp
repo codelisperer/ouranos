@@ -38,12 +38,14 @@
   (uiop:native-namestring (merge-pathnames name dir)))
 
 (defun call-with-watched-folder (function &key setup (settle +settle+) (ignore :defaults)
-                                               report-existing also (recursive t) path)
+                                               report-existing also (recursive t) path
+                                               (mode :watch) (interval 2))
   "Make a fresh folder, call SETUP with it, watch it, and call FUNCTION with the folder and a
 function that returns the events reported so far, oldest first, as (KIND NAME SIZE). ALSO, when
 given, is called on the loop thread with each event and the FOLDER-WATCHER after the event is
 recorded; the watcher is passed because *WATCHER* is bound on the test's thread only. PATH, when
-given, is called with the folder and returns what to watch instead of the folder."
+given, is called with the folder and returns what to watch instead of the folder. MODE and
+INTERVAL are passed to WATCH-FOLDER."
   (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
         (loop (uv:make-loop))
         (events '())
@@ -63,7 +65,8 @@ given, is called with the folder and returns what to watch instead of the folder
                                               events))
                                       (when also (funcall also e (car watcher-box))))
                                     :settle settle :ignore ignore :recursive recursive
-                                    :report-existing report-existing)))
+                                    :report-existing report-existing
+                                    :mode mode :interval interval)))
              (setf (car watcher-box) *watcher*)
              (uv:start-loop-thread loop)
              ;; Give the watch a moment to be armed before changing anything, as aion/uv's own
@@ -585,3 +588,494 @@ tick's events through, and then stop a timer already closed."
     (dolist (name '("a.txt" "b.txt" "c.txt")) (%write dir name name))
     (sleep (* 4 +settle+))
     (is (= 1 (length (funcall events))) "one event, then stopped: ~S" (funcall events))))
+
+;;; --- subfolders, with one watch each on Linux (#996, step 2) -----------------------------
+
+(defun %subwatch-names (watcher)
+  "The subfolders WATCHER has a watch of its own on, sorted, read on the loop thread. Empty on
+macOS and Windows, whose watch is recursive."
+  (let ((names '()))
+    (%on-loop (lambda ()
+                (maphash (lambda (prefix w) (declare (ignore w)) (push prefix names))
+                         (aion/folder-watch::folder-watcher-subwatches watcher))))
+    (sort names #'string<)))
+
+(defun %per-folder-p ()
+  (not (or (uiop:os-macosx-p) (uiop:os-windows-p))))
+
+(test a-file-written-later-in-a-subfolder-made-after-the-watch-started-is-reported
+  "The subfolder's creation is reported by the watch on its parent, which scans it. The second
+file is written after that scan, so only a watch on the subfolder itself can report it; on Linux
+that is the watch this step adds."
+  (with-watched-folder (dir events)
+    (%write dir "made/first.txt" "1")
+    (%wait events (lambda (e) (%settled e "made/first.txt")))
+    (sleep (* 2 +settle+))
+    (%write dir "made/second.txt" "22")
+    (let ((seen (%wait events (lambda (e) (%settled e "made/second.txt")))))
+      (is (equal '((:settled "made/first.txt" 1) (:settled "made/second.txt" 2)) seen) "~S" seen))
+    (when (%per-folder-p)
+      (is (equal '("made/") (%subwatch-names *watcher*))))))
+
+(test a-folder-tree-made-and-filled-at-once-is-watched-at-every-depth
+  "mkdir -p and a write straight after: the deepest folder can be filled before any watch on it
+exists, which the scan after each watch is added covers. A later write at each depth is then
+reported by that depth's watch."
+  (with-watched-folder (dir events)
+    (%write dir "a/b/c/deep.txt" "deep")
+    (%wait events (lambda (e) (%settled e "a/b/c/deep.txt")))
+    (sleep (* 2 +settle+))
+    (dolist (name '("a/one.txt" "a/b/two.txt" "a/b/c/three.txt"))
+      (%write dir name name))
+    (let ((seen (%wait events (lambda (e) (= 4 (length e))))))
+      (is (equal '("a/b/c/deep.txt" "a/b/c/three.txt" "a/b/two.txt" "a/one.txt")
+                 (sort (mapcar #'second seen) #'string<))
+          "~S" seen))
+    (when (%per-folder-p)
+      (is (equal '("a/" "a/b/" "a/b/c/") (%subwatch-names *watcher*))))))
+
+(test subfolders-that-exist-at-the-start-are-watched
+  (with-watched-folder (dir events :setup (lambda (d) (%write d "old/er/x.txt" "x")))
+    (when (%per-folder-p)
+      (is (equal '("old/" "old/er/") (%subwatch-names *watcher*))))
+    (%write dir "old/er/y.txt" "yy")
+    (let ((seen (%wait events (lambda (e) (%settled e "old/er/y.txt")))))
+      (is (equal '((:settled "old/er/y.txt" 2)) seen) "~S" seen))))
+
+(test an-ignored-subfolder-gets-no-watch
+  (with-watched-folder (dir events :setup (lambda (d)
+                                            (%write d ".dropbox.cache/part" "p")
+                                            (%write d "kept/k.txt" "k")))
+    (when (%per-folder-p)
+      (is (equal '("kept/") (%subwatch-names *watcher*))))
+    (%write dir ".dropbox.cache/more" "m")
+    (%write dir "kept/l.txt" "l")
+    (let ((seen (%wait events (lambda (e) (%settled e "kept/l.txt")))))
+      (sleep (* 2 +settle+))
+      (setf seen (funcall events))
+      (is (equal '((:settled "kept/l.txt" 1)) seen) "~S" seen))))
+
+(test a-deleted-or-renamed-subfolder-has-its-watches-closed-and-the-new-name-is-watched
+  (with-watched-folder (dir events :setup (lambda (d)
+                                            (%write d "gone/inner/x.txt" "x")
+                                            (%write d "sub/a.txt" "a")))
+    (when (%per-folder-p)
+      (is (equal '("gone/" "gone/inner/" "sub/") (%subwatch-names *watcher*))))
+    (aion/fs:delete-tree (merge-pathnames "gone/" dir))
+    (uv:rename-path (%native dir "sub") (%native dir "moved"))
+    (sleep (* 3 +settle+))
+    (when (%per-folder-p)
+      (is (equal '("moved/") (%subwatch-names *watcher*))
+          "the deleted tree's watches and the old name's are closed"))
+    (%write dir "moved/new.txt" "new")
+    (let ((seen (%wait events (lambda (e) (%settled e "moved/new.txt")))))
+      (is (%settled seen "moved/new.txt") "a write under the new name is reported by it: ~S" seen)
+      (is (null (%settled seen "sub/new.txt")) "and not under the old name: ~S" seen))))
+
+(test stopping-the-watch-closes-every-subfolder-watch
+  "The loop's own handles are read before the loop is closed, since closing it closes whatever is
+left: every filesystem watch, the folder's and each subfolder's, must be closing already
+(Copilot's review of #1509: a check of the table alone passed with the subfolders' watches left
+open)."
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (%write dir "p/q/r.txt" "r")
+           (let ((watcher (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :settle +settle+)))
+             (is (= (if (%per-folder-p) 2 0)
+                    (hash-table-count (aion/folder-watch::folder-watcher-subwatches watcher))))
+             (fw:stop-folder-watch watcher)
+             (let ((watches (remove :fs-event (uv:loop-handles loop)
+                                    :key #'uv:handle-info-kind :test-not #'eq)))
+               (is (= (if (%per-folder-p) 3 1) (length watches))
+                   "the folder's watch and one for each subfolder: ~S" watches)
+               (is (every #'uv:handle-info-closing watches) "every one is closing: ~S" watches))))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
+
+(defun %while-the-loop-is-held (function)
+  "Call FUNCTION while the watched loop's thread is kept busy, so the events FUNCTION causes are
+handled together after it returns, as they are on a loop busy with other work."
+  (let ((held (sb-thread:make-semaphore)) (release (sb-thread:make-semaphore)))
+    (uv:submit *loop* (lambda ()
+                        (sb-thread:signal-semaphore held)
+                        (sb-thread:wait-on-semaphore release :timeout 10)))
+    (sb-thread:wait-on-semaphore held :timeout 10)
+    (unwind-protect (funcall function)
+      (sb-thread:signal-semaphore release))))
+
+(test a-subfolder-moved-out-and-replaced-is-watched-at-the-new-folder
+  "Copilot's review of #1509: an inotify watch follows the directory, so a subfolder moved out
+and replaced by a new one of the same name, before the loop handled either event, kept a watch on
+the old directory. A write in the new folder was then missed, and a write in the old one, now
+outside the watched folder, was reported under the new one's name."
+  (let ((outside (aion/fs:make-temporary-directory "folder-watch-outside")))
+    (unwind-protect
+         (with-watched-folder (dir events :setup (lambda (d) (%write d "sub/inner/a.txt" "a")))
+           (%while-the-loop-is-held
+            (lambda ()
+              (uv:rename-path (%native dir "sub") (%native outside "old"))
+              (ensure-directories-exist (merge-pathnames "sub/inner/" dir))))
+           (sleep (* 3 +settle+))
+           (when (%per-folder-p)
+             (is (equal '("sub/" "sub/inner/") (%subwatch-names *watcher*))))
+           (%write outside "old/ghost.txt" "ghost")
+           (%write outside "old/inner/ghost.txt" "ghost")
+           (%write dir "sub/later.txt" "later")
+           (%write dir "sub/inner/deeper.txt" "deeper")
+           (%wait events (lambda (e) (and (%settled e "sub/later.txt")
+                                          (%settled e "sub/inner/deeper.txt"))))
+           (sleep (* 2 +settle+))
+           (let ((seen (funcall events)))
+             (is (%settled seen "sub/later.txt") "a write in the new folder: ~S" seen)
+             (is (%settled seen "sub/inner/deeper.txt") "and in a folder under it: ~S" seen)
+             (is (null (or (%settled seen "sub/ghost.txt") (%settled seen "sub/inner/ghost.txt")))
+                 "nothing from the old folder: ~S" seen)))
+      (ignore-errors (aion/fs:delete-tree outside)))))
+
+(defun %subwatch-handle (watcher prefix)
+  "The aion/uv watcher WATCHER keeps on the subfolder PREFIX, read on the loop thread, or NIL."
+  (let ((handle nil))
+    (%on-loop (lambda ()
+                (setf handle (car (gethash prefix (fw::folder-watcher-subwatches watcher))))))
+    handle))
+
+(defun %path-parts (native)
+  "The components of the native path NATIVE, split at / and also at \\ on Windows."
+  (remove "" (uiop:split-string native :separator (if (uiop:os-windows-p) "/\\" "/"))
+          :test #'string=))
+
+(test a-subfolder-that-cannot-be-statted-during-a-rescan-keeps-its-watch
+  "Copilot's review of #1509: a rescan closed the watch of a subfolder whose stat failed for a
+moment, as if the subfolder had gone, and nothing watched it again. The stat of kept/ itself is
+made to fail with EACCES during one rescan."
+  (let ((original fw::*%file-info*)
+        (fail nil))
+    (unwind-protect
+         (progn
+           (setf fw::*%file-info*
+                 (lambda (path)
+                   (if (and fail (string= "kept" (car (last (%path-parts path)))))
+                       (error 'uv:permission-denied :code -13 :name "EACCES"
+                                                    :message "not readable now"
+                                                    :operation :file-info :path path)
+                       (funcall original path))))
+           (with-watched-folder (dir events :setup (lambda (d) (%write d "kept/a.txt" "a")))
+             (let* ((watcher *watcher*)
+                    (before (%subwatch-handle watcher "kept/")))
+               (setf fail t)
+               (%on-loop (lambda () (fw::%rescan watcher)))
+               (setf fail nil)
+               (when (%per-folder-p)
+                 (is (equal '("kept/") (%subwatch-names watcher)))
+                 ;; The same watch, not one closed and made again by the rescan's scan.
+                 (is (eq before (%subwatch-handle watcher "kept/")))))
+             (%write dir "kept/b.txt" "bb")
+             (let ((seen (%wait events (lambda (e) (%settled e "kept/b.txt")))))
+               (is (equal '((:settled "kept/b.txt" 2)) seen) "~S" seen))))
+      (setf fw::*%file-info* original))))
+
+;;; --- found in review of train 116 ------------------------------------------------------------
+
+(test an-event-on-the-watched-folder-itself-adds-no-watch-and-no-names-with-a-leading-slash
+  "Copilot's review of train 116: on Linux, an event about the watched folder itself, such as a
+change to its permissions, comes from the folder's own watch with an empty name. That name was
+taken for a file in the folder, and %TOUCH scanned the folder as the subfolder \"/\", which put a
+second watch on it and on each subfolder, and reported later changes twice, once with a leading
+/. The empty-name event is recorded as it arrives, so the test knows it happened; then a write in
+the folder and one in a subfolder are each reported once, under their own names."
+  (if (not (%per-folder-p))
+      (skip "only Linux reports an event on the watched folder itself with an empty name")
+      (let ((root-events 0)
+            (lock (sb-thread:make-mutex :name "root events")))
+        (sb-int:encapsulate 'fw::%on-raw-event 'count-root-events
+                            (lambda (function fw events filename &optional (prefix ""))
+                              (when (and (equal filename "") (equal prefix ""))
+                                (sb-thread:with-mutex (lock) (incf root-events)))
+                              (funcall function fw events filename prefix)))
+        (unwind-protect
+             (with-watched-folder (dir events :setup (lambda (d) (%write d "sub/x.txt" "x")))
+               (uiop:run-program (list "chmod" "700" (uiop:native-namestring dir)))
+               (loop repeat 100
+                     until (plusp (sb-thread:with-mutex (lock) root-events))
+                     do (sleep 0.05))
+               (is (plusp root-events) "the chmod gave an event on the folder with an empty name")
+               (sleep (* 3 +settle+))
+               (is (equal '("sub/") (%subwatch-names *watcher*))
+                   "no second watch on the folder or its subfolder: ~S" (%subwatch-names *watcher*))
+               (%write dir "file.txt" "f")
+               (%write dir "sub/y.txt" "yy")
+               (%wait events (lambda (e) (and (%settled e "file.txt") (%settled e "sub/y.txt"))))
+               (sleep (* 3 +settle+))
+               (let ((seen (funcall events)))
+                 (is (equal '((:settled "file.txt" 1) (:settled "sub/y.txt" 2))
+                            (sort (copy-list seen) #'string< :key #'second))
+                     "each file once, under its own name: ~S" seen)
+                 (is (notany (lambda (e) (uiop:string-prefix-p "/" (second e))) seen)
+                     "no name with a leading /: ~S" seen)))
+          (sb-int:unencapsulate 'fw::%on-raw-event 'count-root-events)))))
+
+;;; --- polling (#996, step 3) --------------------------------------------------------------
+
+(defparameter +poll-interval+ 0.2)
+
+(defun %live (kind loop)
+  "LOOP's handles of KIND that are active and not closing."
+  (remove-if-not (lambda (h) (and (eq kind (uv:handle-info-kind h))
+                                   (uv:handle-info-active h)
+                                   (not (uv:handle-info-closing h))))
+                 (uv:loop-handles loop)))
+
+(defun %timers (loop)
+  "All of LOOP's timer handles, active or not. A test that checks cleanup asserts each one is
+closing before it closes the loop, since UV:CLOSE-LOOP would close a leaked one itself, and a
+timer that was made but never started is not active, so %LIVE cannot see it leak (Copilot's
+review of #1512)."
+  (remove :timer (uv:loop-handles loop) :key #'uv:handle-info-kind :test-not #'eq))
+
+(test polling-makes-no-filesystem-watch-and-stop-closes-its-timer
+  "With :MODE :POLL nothing on the loop is a filesystem watch, so the polling tests below cannot
+pass through one. The poll timer is running, and STOP-FOLDER-WATCH closes it."
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (%write dir "p/q/r.txt" "r")
+           (let ((watcher (fw:watch-folder loop dir (lambda (e) (declare (ignore e)))
+                                           :mode :poll :interval +poll-interval+)))
+             (is (null (remove :fs-event (uv:loop-handles loop)
+                               :key #'uv:handle-info-kind :test-not #'eq))
+                 "no filesystem watch: ~S" (uv:loop-handles loop))
+             (is (zerop (hash-table-count (fw::folder-watcher-subwatches watcher))))
+             (is (= 1 (length (%live :timer loop))) "the poll timer runs: ~S" (uv:loop-handles loop))
+             (fw:stop-folder-watch watcher)
+             (let ((timers (%timers loop)))
+               (is (= 2 (length timers)) "the poll timer and the settle timer: ~S" timers)
+               (is (every #'uv:handle-info-closing timers) "stop closes both: ~S" timers))))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
+
+(test polling-reports-new-changed-and-removed-files-at-any-depth
+  (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                   :setup (lambda (d) (%write d "old.txt" "o")))
+    (%write dir "new.txt" "nn")
+    (%write dir "a/b/deep.txt" "ddd")
+    (%write dir "old.txt" "oooo")
+    (let ((seen (%wait events (lambda (e) (= 3 (length e))))))
+      (is (equal '((:settled "a/b/deep.txt" 3) (:settled "new.txt" 2) (:settled "old.txt" 4))
+                 (sort (copy-list seen) #'string< :key #'second))
+          "~S" seen))
+    (delete-file (merge-pathnames "new.txt" dir))
+    (let ((seen (%wait events (lambda (e) (= 4 (length e))))))
+      (is (equal '(:removed "new.txt" nil) (fourth seen)) "~S" seen))))
+
+(test polling-without-recursive-does-not-look-in-subfolders
+  (with-watched-folder (dir events :mode :poll :interval +poll-interval+ :recursive nil)
+    (%write dir "sub/inside.txt" "i")
+    (%write dir "top.txt" "t")
+    (%wait events (lambda (e) (%settled e "top.txt")))
+    (sleep (* 4 +poll-interval+))
+    (is (equal '((:settled "top.txt" 1)) (funcall events)) "~S" (funcall events))))
+
+(test polling-a-folder-on-a-share-that-refuses-for-a-moment-does-not-report-its-files-removed
+  "A poll rescans every INTERVAL, so a share that refuses requests for a moment is met by a poll,
+which cannot see the files there and puts them in the pending table as missing. They must not be
+reported removed, and then settled again when the share answers. Here the listing of held/, and
+the stat of held/ and of every file in it, fail with EACCES for 1.5 s, several polls and settle
+periods; free.txt, outside it, is written meanwhile and settles."
+  (let ((list-original fw::*%list-directory*)
+        (stat-original fw::*%file-info*)
+        (until nil))
+    (flet ((refused-p (path)
+             (and until (< (get-internal-real-time) until)
+                  (member "held" (%path-parts path) :test #'string=)))
+           (refuse (operation path)
+             (error 'uv:permission-denied :code -13 :name "EACCES" :message "not readable now"
+                                          :operation operation :path path)))
+      (unwind-protect
+           (progn
+             (setf fw::*%list-directory*
+                   (lambda (path)
+                     (if (refused-p path) (refuse :list-directory path) (funcall list-original path)))
+                   fw::*%file-info*
+                   (lambda (path)
+                     (if (refused-p path) (refuse :file-info path) (funcall stat-original path))))
+             (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                              :setup (lambda (d) (%write d "held/x.txt" "x")))
+               (setf until (+ (get-internal-real-time) (* 1.5 internal-time-units-per-second)))
+               (%write dir "free.txt" "f")
+               (sleep 2.5)
+               (%write dir "held/y.txt" "yy")
+               (%wait events (lambda (e) (%settled e "held/y.txt")))
+               (sleep (* 2 +settle+))
+               (let ((seen (funcall events)))
+                 (is (equal '((:settled "free.txt" 1) (:settled "held/y.txt" 2)) seen)
+                     "x.txt is neither removed nor reported again: ~S" seen))))
+        (setf fw::*%list-directory* list-original
+              fw::*%file-info* stat-original)))))
+
+(test polling-reports-a-changed-file-in-a-folder-that-cannot-be-listed
+  "While held/ cannot be listed, its files can still be statted, as when a share refuses to list
+a folder for a while. A poll does not see held/x.txt, so it stats it, and a change to it is
+reported while the listing still fails. Putting it in the pending table as missing instead would
+restart its quiet period at every poll, and it would not be reported until the listing works
+again (Copilot's review of #1512)."
+  (let ((list-original fw::*%list-directory*)
+        (until nil))
+    (unwind-protect
+         (progn
+           (setf fw::*%list-directory*
+                 (lambda (path)
+                   (if (and until (< (get-internal-real-time) until)
+                            (member "held" (%path-parts path) :test #'string=))
+                       (error 'uv:permission-denied :code -13 :name "EACCES"
+                                                    :message "not listable now"
+                                                    :operation :list-directory :path path)
+                       (funcall list-original path))))
+           (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                            :setup (lambda (d) (%write d "held/x.txt" "x")))
+             (setf until (+ (get-internal-real-time) (* 4 internal-time-units-per-second)))
+             (sleep (* 2 +poll-interval+))
+             (%write dir "held/x.txt" "xxx")
+             (let ((seen (%wait events (lambda (e) (%settled e "held/x.txt")) :timeout 3)))
+               (is (< (get-internal-real-time) until) "reported while held/ cannot be listed")
+               (is (equal '((:settled "held/x.txt" 3)) seen) "~S" seen))))
+      (setf fw::*%list-directory* list-original))))
+
+(test polling-a-folder-that-does-not-exist-signals-and-leaves-nothing
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (signals uv:file-not-found
+             (fw:watch-folder loop (merge-pathnames "absent/" dir) (lambda (e) (declare (ignore e)))
+                              :mode :poll :interval +poll-interval+))
+           (let ((timers (%timers loop)))
+             (is (= 1 (length timers)) "the settle timer was made before the error: ~S" timers)
+             (is (every #'uv:handle-info-closing timers) "and is closing: ~S" timers)))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
+
+(test the-mode-and-interval-are-checked
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (signals type-error
+             (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :mode :auto))
+           (signals type-error
+             (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :mode :poll :interval 0)))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
+
+;;; --- placeholders (#996, step 4) ---------------------------------------------------------
+
+#+win32
+(defun %set-offline (path)
+  "Add FILE_ATTRIBUTE_OFFLINE to the file at PATH, which any program may set, so the real
+GetFileAttributesW path is tested without a sync client."
+  (let ((native (uiop:native-namestring path)))
+    (assert (/= 0 (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "SetFileAttributesW"
+                                          (function sb-alien:int
+                                                    (sb-alien:c-string :external-format :utf-16le)
+                                                    (sb-alien:unsigned 32)))
+                   native
+                   (logior #x1000 (aion/fs::%attributes native)))))))
+
+(defun %placeholders-reported (&key mode)
+  "Watch a folder holding plain.txt, cloud.txt, offline.txt (with FILE_ATTRIBUTE_OFFLINE set on
+Windows), linked.txt and broken.txt, report them all, then remove plain.txt. The hooks make
+cloud.txt look like a placeholder: on Windows it becomes a cloud reparse point with
+:RECALL-ON-OPEN, which no ordinary program can set and which Windows reports only in a folder's
+listing, and on macOS its stat flags gain SF_DATALESS, which chflags cannot set. On Windows
+linked.txt becomes a symbolic link, whose own attributes say nothing about its target. Asking for
+broken.txt's attributes fails, which only Windows does. Returns each event as (KIND NAME PLACEHOLDER), sorted by name, removals
+last."
+  (let ((attributes-original fw::*%file-attributes*)
+        (stat-original fw::*%file-info*))
+    (flet ((named-p (path name) (string= name (car (last (%path-parts path))))))
+      (unwind-protect
+           (progn
+             (setf fw::*%file-attributes*
+                   (lambda (path)
+                     (cond ((named-p path "broken.txt")
+                            (error 'aion/fs:file-attributes-error :pathname path :code 5))
+                           ((named-p path "cloud.txt")
+                            (values (append '(:reparse-point) (funcall attributes-original path)
+                                            '(:recall-on-open))
+                                    #x9000001A))
+                           ((named-p path "linked.txt")
+                            (values (cons :reparse-point (funcall attributes-original path))
+                                    #xA000000C))
+                           (t (funcall attributes-original path))))
+                   fw::*%file-info*
+                   (lambda (path)
+                     (let ((info (funcall stat-original path)))
+                       (if (named-p path "cloud.txt")
+                           (let ((copy (copy-structure info)))
+                             (setf (uv:file-info-flags copy)
+                                   (logior fw::+sf-dataless+ (uv:file-info-flags info)))
+                             copy)
+                           info))))
+             (let ((seen '()) (lock (sb-thread:make-mutex :name "placeholders")))
+               (with-watched-folder (dir events :mode (or mode :watch) :interval +poll-interval+
+                                                :report-existing t
+                                                :setup (lambda (d)
+                                                         (dolist (n '("plain.txt" "cloud.txt"
+                                                                      "offline.txt" "linked.txt"
+                                                                      "broken.txt"))
+                                                           (%write d n "data"))
+                                                         #+win32 (%set-offline
+                                                                  (merge-pathnames "offline.txt" d)))
+                                                :also (lambda (e fw)
+                                                        (declare (ignore fw))
+                                                        (sb-thread:with-mutex (lock)
+                                                          (push (list (fw:folder-event-kind e)
+                                                                      (fw:folder-event-name e)
+                                                                      (fw:folder-event-placeholder e))
+                                                                seen))))
+                 (%wait events (lambda (e) (= 5 (length e))))
+                 (delete-file (merge-pathnames "plain.txt" dir))
+                 (%wait events (lambda (e) (= 6 (length e)))))
+               (sb-thread:with-mutex (lock)
+                 (let ((all (reverse seen)))
+                   (append (sort (remove :removed all :key #'first) #'string< :key #'second)
+                           (remove :settled all :key #'first))))))
+        (setf fw::*%file-attributes* attributes-original
+              fw::*%file-info* stat-original)))))
+
+(defun %expected-placeholders ()
+  (cond ((uiop:os-windows-p)
+         '((:settled "broken.txt" :unknown) (:settled "cloud.txt" t) (:settled "linked.txt" :unknown)
+           (:settled "offline.txt" t) (:settled "plain.txt" nil) (:removed "plain.txt" :unknown)))
+        ((uiop:os-macosx-p)
+         '((:settled "broken.txt" nil) (:settled "cloud.txt" t) (:settled "linked.txt" nil)
+           (:settled "offline.txt" nil) (:settled "plain.txt" nil) (:removed "plain.txt" :unknown)))
+        (t
+         '((:settled "broken.txt" :unknown) (:settled "cloud.txt" :unknown)
+           (:settled "linked.txt" :unknown) (:settled "offline.txt" :unknown)
+           (:settled "plain.txt" :unknown)
+           (:removed "plain.txt" :unknown)))))
+
+(test a-settled-file-says-whether-it-is-a-placeholder
+  "PLACEHOLDER is T for a file whose data a sync client has not downloaded, NIL for an ordinary
+file, and :UNKNOWN where the OS gives no way to tell (Linux), where the check failed, and for a
+removal, and on Windows for a symbolic link. offline.txt has the real FILE_ATTRIBUTE_OFFLINE on
+Windows, read through the real directory-listing query."
+  (let ((seen (%placeholders-reported)))
+    (is (equal (%expected-placeholders) seen) "~S" seen)))
+
+(test a-polled-file-says-whether-it-is-a-placeholder
+  (let ((seen (%placeholders-reported :mode :poll)))
+    (is (equal (%expected-placeholders) seen) "~S" seen)))
+
+(test the-placeholder-attributes-are-the-cloud-and-offline-bits
+  "The two recall bits cannot be set by an ordinary program, so their decoding is checked here
+against the values in the Windows headers: FILE_ATTRIBUTE_RECALL_ON_OPEN #x40000,
+FILE_ATTRIBUTE_PINNED #x80000, FILE_ATTRIBUTE_UNPINNED #x100000,
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS #x400000."
+  (is (equal '(:offline :recall-on-open :pinned :unpinned :recall-on-data-access)
+             (aion/fs::%attribute-names #x5C1000)))
+  (is (subsetp fw::+placeholder-attributes+ (aion/fs::%attribute-names #x441000))))

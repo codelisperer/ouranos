@@ -14,6 +14,28 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon`: while `PRAXEON_OFFLINE` is on, a provider sends only to a loopback host or a host
+  named in the new setting `PRAXEON_OFFLINE_HOSTS`** (#1459). Any other host signals the new
+  condition `praxeon/conditions:offline-host-refused`, when the provider is made and again for
+  each request.
+  - The check covers every chat, embedding, rerank and image provider, whether made from the
+    environment or with `make-instance`, and the Tika parser (`praxeon/tika:make-tika-parser`)
+    and the llama-server tokenizer (`praxeon/retrieval:make-llama-server-tokenizer`). A provider
+    that sends over HTTP and is made with no URL, such as `:base-url nil`, is refused with reason
+    `:unparseable`. An offline deployment whose providers use in-cluster
+    service names lists them in `PRAXEON_OFFLINE_HOSTS`, comma-separated. Entries are compared
+    with the host exactly, ignoring case.
+  - While offline, a listed host that is not loopback is refused, with reason `:proxy`, when
+    `HTTPS_PROXY` or `HTTP_PROXY` would carry the request. A request to an allowed host follows
+    no redirect.
+  - The refusal is not a `provider-request-failed`, so a fallback to another provider does not
+    happen.
+  - New exports: `praxeon/llm:check-offline-url`, `praxeon/llm:offline-hosts`,
+    `praxeon/llm:provider-url`, which returns the URL and whether the provider sends over HTTP
+    at all, and the readers `offline-host-refused-host`,
+    `offline-host-refused-url` and `offline-host-refused-reason`.
+  - Nothing changes while `PRAXEON_OFFLINE` is off.
+
 - **`praxeon/llm`: a provider whose endpoint is loopback follows no redirect and uses no proxy,
   whether or not it was made with `:stay-local t`** (#1341). This covers chat, streamed chat,
   embedding and image providers, the llama-server tokenizer
@@ -2681,12 +2703,6 @@ its tag.
   - The document has no timestamp, so the same graph gives the same bytes.
   - The system `cons/sbom` needs `com.inuoe.jzon` and `ironclad`. Core `cons` does not load it.
 
-- **aion/uv/net: a connection has a `connection-data` slot for the code that owns it** (#125).
-  Nothing in `aion/uv/net` reads or sets it. `hyperion/server-uv` keeps each connection's
-  transport there: every octet the server sends or receives now goes through that transport,
-  which for a server without TLS passes the bytes to `aion/uv/net` unchanged. This is the first
-  step towards `:tls` on `hyperion/server-uv:start`; a server's behaviour does not change.
-
 
 - **A macOS desktop app can be both compressed and signed: `ouranos-dump:dump-core` takes
   `:compression`, and `scripts/build-desktop-app.lisp` takes `--compress`** (#1428). Before,
@@ -3603,9 +3619,60 @@ its tag.
   - `:report-existing` reports the files already there. `stop-folder-watch` stops it, also from
     inside the function.
 
-  On Linux, subfolders are not watched yet (a scan still descends into them), and there is no
-  polling fallback or placeholder detection yet; those are #996's later steps. An app that
-  debounced `aion/uv:watch` itself can use this instead.
+  `folder-event-placeholder` is filled in by #996's step 4, below. An app that debounced
+  `aion/uv:watch` itself can use this instead.
+
+- **aion/folder-watch: on Linux, a recursive `watch-folder` sees changes in subfolders** (#996,
+  step 2). inotify watches one directory, so the watcher now keeps one `aion/uv` watch for each
+  subfolder that is not ignored, as macOS and Windows already did through their recursive
+  watch. A new subfolder's watch is added before the subfolder is listed, so a folder tree made
+  and filled at once, as by `mkdir -p` followed by a write, is reported at every depth. A
+  subfolder that is deleted or renamed has its watches closed, and its new name gets one. A
+  subfolder moved out and replaced by a new folder of the same name is watched at the new folder,
+  not the old one. A subfolder whose state cannot be read for a moment keeps its watch.
+  `stop-folder-watch` closes them all. A subfolder that cannot be watched, for example when
+  `fs.inotify.max_user_watches` is reached, is recorded once with
+  `aion/uv:note-callback-error` and tried again at its next scan; until then its files are seen
+  only by scans. A watch made with `:recursive nil` is unchanged.
+
+- **aion/folder-watch: `watch-folder` can poll instead of watching, with `:mode :poll`** (#996,
+  step 3). `:mode :poll` makes no operating-system watch: a timer rescans the whole folder every
+  `:interval` seconds (default 2), and files settle and are reported as with `:mode :watch`, the
+  default, so a change is reported between `:settle` and `:interval` plus `:settle` seconds after
+  it is made. Use it for a folder on a network share, a FUSE mount or another path whose watch
+  registers and then reports nothing. Each poll lists every folder and stats every file that is
+  not ignored. A file a poll cannot see because its folder refused the listing is statted
+  instead: it is reported removed only if the stat says it does not exist, and a change to it is
+  still reported. Polling is never chosen
+  automatically; the header of `aion/src/folder-watch.lisp` says why. A folder that does not
+  exist signals `aion/uv:file-not-found` in both modes.
+
+- **aion/folder-watch: `folder-event-placeholder` says whether a settled file is a sync client's
+  placeholder whose data has not been downloaded** (#996, step 4). It is `t` for a placeholder,
+  `nil` for an ordinary file, and `:unknown` where the OS gives no way to tell or the check
+  failed, and for every `:removed` event. An app can skip reading a placeholder, since reading it
+  makes the sync client download it. On Windows it is `t` when the new
+  `aion/fs:directory-entry-attributes` reports `:offline`, `:recall-on-open` or
+  `:recall-on-data-access`; asking opens nothing. A symbolic link or other reparse point that is
+  not a cloud file gives `:unknown` on Windows, because its attributes describe the link, not the
+  file it points to. On macOS it is `t` when the stat flags include `SF_DATALESS`, which File
+  Provider clients set; the stat follows a link. On Linux it is always `:unknown`. Tested on
+  Windows with a real `FILE_ATTRIBUTE_OFFLINE` file; the recall attributes and `SF_DATALESS`
+  cannot be set by an ordinary program, so they are tested through a substituted attribute or
+  stat function, not on a real placeholder.
+- **`aion/fs:file-attributes` reports `:recall-on-open`, `:pinned`, `:unpinned` and
+  `:recall-on-data-access`** (#996, step 4), the attributes OneDrive and other cloud sync clients
+  set: a file with either recall attribute is a placeholder, `:pinned` is "always keep on this
+  device" and `:unpinned` is "free up space". They come after `:encrypted` in the list. Windows
+  documents `FILE_ATTRIBUTE_RECALL_ON_OPEN` as appearing only in a folder's listing, so
+  `file-attributes`, which asks `GetFileAttributesW`, does not report `:recall-on-open`.
+- **`aion/fs:directory-entry-attributes` reads a path's Windows attributes from its folder's
+  listing** (#996, step 4), with `FindFirstFileW`, which opens nothing. It returns the keywords
+  `file-attributes` uses, `:recall-on-open` included, and the reparse tag as a second value, or
+  `nil` when the path is not a reparse point. It signals `aion/fs:file-attributes-error` when
+  Windows cannot answer, and an error on Linux and macOS.
+- **`aion/uv:file-info-flags`** (#996, step 4): the stat's `st_flags`, which libuv fills in on
+  macOS and the BSDs. It is 0 on Linux and Windows.
 
 - **`mnemosyne/query:sql` renders Microsoft Access (Jet/ACE) SQL with `:dialect :jet`**
   (#1061). `:limit` renders as `SELECT TOP n`, with `n` written into the SQL, so it must be a

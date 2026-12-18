@@ -257,6 +257,27 @@ with the real expectations back, ENSURE-AVAILABLE returns T and libuv counts as 
         (is (plusp (uv:file-info-mtime info))))
       (is (eq :directory (uv:file-info-kind (uv:file-info *scratch*)))))))
 
+(test file-info-carries-st-flags-from-libuv
+  "FILE-INFO-FLAGS is st_flags as libuv returns it (#996, step 4). A uv_stat_t with st_flags set
+to SF_DATALESS and a user flag is converted by the same function a stat uses, so dropping the
+field fails here on every OS (Copilot's review of #1515). On macOS a real file made hidden with
+chflags, which any user can do, carries UF_HIDDEN (#x8000) through a real stat; elsewhere a real
+file's flags are 0, since libuv does not fill the field in."
+  (cffi:with-foreign-object (statbuf '(:struct aion/uv/ffi::uv-stat-t))
+    (dotimes (i (cffi:foreign-type-size '(:struct aion/uv/ffi::uv-stat-t)))
+      (setf (cffi:mem-aref statbuf :uint8 i) 0))
+    (setf (cffi:foreign-slot-value statbuf '(:struct aion/uv/ffi::uv-stat-t) 'aion/uv/ffi::st-flags)
+          #x40008000)
+    (is (= #x40008000 (uv:file-info-flags (aion/uv::statbuf->file-info statbuf)))))
+  (with-scratch
+    (let ((path (scratch "flags.txt")))
+      (uv:write-file path "f")
+      (cond ((uiop:os-macosx-p)
+             (uiop:run-program (list "chflags" "hidden" (uiop:native-namestring path)))
+             (is (logtest #x8000 (uv:file-info-flags (uv:file-info path)))
+                 "UF_HIDDEN: ~X" (uv:file-info-flags (uv:file-info path))))
+            (t (is (= 0 (uv:file-info-flags (uv:file-info path)))))))))
+
 (test missing-file-signals-file-not-found
   (signals uv:file-not-found (uv:read-file "/definitely/not/here"))
   (handler-case (uv:read-file "/definitely/not/here")

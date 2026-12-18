@@ -25,7 +25,10 @@
 (defun %call-with-model-env (bindings thunk)
   "Call THUNK with every PRAXEON_ variable unset except BINDINGS, a list of (NAME VALUE), and
 restore the environment after. Every variable is cleared, not a list of the ones these tests
-read, so a developer's own configuration cannot change a result (#1476's review)."
+read, so a developer's own configuration cannot change a result (#1476's review). For the same
+reason THUNK runs with no proxy: dexador reads HTTPS_PROXY and HTTP_PROXY when it loads, and while
+PRAXEON_OFFLINE is on a proxy makes a listed host that is not loopback refused (#1459). A test
+about the proxy binds DEXADOR.UTIL:*DEFAULT-PROXY* itself, inside this."
   (if (not (%emb-env-writable-p))
       (skip "this build cannot write the C environment uiop:getenv reads")
       (let ((saved (mapcar (lambda (name) (cons name (uiop:getenv name))) (%praxeon-variables)))
@@ -35,7 +38,8 @@ read, so a developer's own configuration cannot change a result (#1476's review)
              (progn
                (dolist (entry saved) (funcall unset (car entry)))
                (loop for (name value) in bindings do (funcall set name value 1))
-               (funcall thunk))
+               (let ((dexador.util:*default-proxy* nil))
+                 (funcall thunk)))
           (dolist (name (%praxeon-variables)) (funcall unset name))
           (dolist (entry saved) (funcall set (car entry) (cdr entry) 1))))))
 
@@ -130,6 +134,10 @@ read, so a developer's own configuration cannot change a result (#1476's review)
 
 ;;; --- PRAXEON_OFFLINE --------------------------------------------------------
 
+(defparameter +vendor-hosts+ "api.meta.ai,api.anthropic.com,api.voyageai.com"
+  "The hosted vendors' hosts, allowed in PRAXEON_OFFLINE_HOSTS by the tests below that are about
+the model rule, so that #1459's host check does not refuse those providers first.")
+
 (test offline-p-reads-praxeon-offline
   (dolist (value '("1" "true" "TRUE" "yes" "on" " On "))
     (with-model-env (("PRAXEON_OFFLINE" value))
@@ -141,23 +149,23 @@ read, so a developer's own configuration cannot change a result (#1476's review)
     (is-false (llm:offline-p) "unset is off")))
 
 (test offline-no-default-model-is-used-for-any-backend
-  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_LLM_IMPL" "meta") ("PRAXEON_META_API_KEY" "k"))
+  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" +vendor-hosts+) ("PRAXEON_LLM_IMPL" "meta") ("PRAXEON_META_API_KEY" "k"))
     (is (equal '("meta" "model" ("PRAXEON_META_MODEL" "PRAXEON_LLM_MODEL") t)
                (%missing #'llm:make-provider-from-env))
         "meta's own default is not used offline")
     (setf (uiop:getenv "PRAXEON_META_MODEL") "named")
     (is (string= "named" (llm:model-of (llm:make-provider-from-env))) "a named model is"))
-  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_LLM_IMPL" "anthropic")
+  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" +vendor-hosts+) ("PRAXEON_LLM_IMPL" "anthropic")
                    ("PRAXEON_ANTHROPIC_API_KEY" "k"))
     (is (equal '("anthropic" "model") (subseq (%missing #'llm:make-provider-from-env) 0 2))
         "nor Anthropic's"))
-  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_EMBED_IMPL" "voyage")
+  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" +vendor-hosts+) ("PRAXEON_EMBED_IMPL" "voyage")
                    ("PRAXEON_VOYAGE_API_KEY" "k"))
     (is (equal '("voyage" "embedding model"
                  ("PRAXEON_EMBED_MODEL" "PRAXEON_VOYAGE_EMBED_MODEL") t)
                (%missing #'llm:make-embedding-provider-from-env))
         "nor an embedding backend's"))
-  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_RERANK_IMPL" "voyage")
+  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" +vendor-hosts+) ("PRAXEON_RERANK_IMPL" "voyage")
                    ("PRAXEON_VOYAGE_API_KEY" "k"))
     (is (equal '("voyage" "rerank model"
                  ("PRAXEON_RERANK_MODEL" "PRAXEON_VOYAGE_RERANK_MODEL") t)
@@ -176,7 +184,7 @@ read, so a developer's own configuration cannot change a result (#1476's review)
 (test offline-a-provider-made-directly-uses-no-default-model-either
   "MAKE-INSTANCE without :MODEL is held to the same rule as the -FROM-ENV constructors, for the
 three classes that have a model of their own (#1476's review)."
-  (with-model-env (("PRAXEON_OFFLINE" "1"))
+  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" +vendor-hosts+))
     ;; With PRAXEON_LLM_IMPL unset the shared backend is anthropic, so PRAXEON_LLM_MODEL applies.
     (is (equal '("anthropic" "model" (":MODEL" "PRAXEON_ANTHROPIC_MODEL" "PRAXEON_LLM_MODEL") t)
                (%missing (lambda () (make-instance 'llm:anthropic :api-key "k")))))
@@ -196,7 +204,7 @@ three classes that have a model of their own (#1476's review)."
                                                                  :api-key "k"))))))
 
 (test the-missing-setting-report-names-the-variables-and-says-why
-  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_LLM_IMPL" "meta") ("PRAXEON_META_API_KEY" "k"))
+  (with-model-env (("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" +vendor-hosts+) ("PRAXEON_LLM_IMPL" "meta") ("PRAXEON_META_API_KEY" "k"))
     (let ((text (handler-case (progn (llm:make-provider-from-env) "")
                   (cnd:missing-provider-setting (c) (princ-to-string c)))))
       (is (search "PRAXEON_META_MODEL" text) "~A" text)
