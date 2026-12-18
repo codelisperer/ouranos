@@ -63,7 +63,10 @@
            #:stream-write-failed #:stream-write-failed-reason
            #:*stream-write-timeout-seconds*
            #:*file-chunk-bytes* #:*file-write-observer*
-           #:server #:server-p #:server-host #:server-port
+           #:server #:server-p #:server-host #:server-port #:server-tls
+           #:transport #:transport-write #:transport-receive #:transport-saturated-p
+           #:transport-shutdown-write #:transport-free #:transport-attach #:transport-env
+           #:tls-transport-maker #:tls-release #:tls-unclaim
            #:server-loops #:server-loop-connections #:*default-loops* #:*default-scheme*
            #:*dispatch* #:*max-body-octets* #:*max-head-octets* #:*max-chunk-overhead-octets*
            #:*max-requests-per-connection* #:*keep-alive-timeout-ms* #:*inline-dispatch*
@@ -324,6 +327,115 @@ silently become two octets and the Content-Length we just computed would be wron
 is ISO-8859-1 by definition (RFC 9112), so this is the encoding that round-trips it."
   (sb-ext:string-to-octets string :external-format :latin-1))
 
+;;; --- the transport (#125) ----------------------------------------------------
+;;;
+;;; Every byte server-uv sends or receives goes through the connection's TRANSPORT: %SEND,
+;;; %SATURATED-P and %SHUTDOWN-WRITE below, TRANSPORT-RECEIVE in the read callback, and
+;;; TRANSPORT-FREE in %FINISH. The plaintext transport passes bytes to aion/uv/net unchanged,
+;;; and is what every connection uses unless START was given another. TLS is the other one:
+;;; it encrypts in TRANSPORT-WRITE, decrypts in TRANSPORT-RECEIVE, sends close_notify before
+;;; the half-close and frees its mbedTLS state in TRANSPORT-FREE, and nothing else in this
+;;; file needs to know. A connection's transport is kept in NET:CONNECTION-DATA, because most
+;;; of the writers below are given only the connection.
+
+(defclass transport () ()
+  (:documentation "How a connection's bytes reach the socket. See the section header."))
+
+(defclass plaintext-transport (transport) ()
+  (:documentation "Bytes go to the socket as they are: HTTP without TLS."))
+
+(defparameter +plaintext+ (make-instance 'plaintext-transport)
+  "The one plaintext transport. It holds no state, so every connection can share it.")
+
+(defgeneric transport-write (transport conn octets &key on-complete on-error)
+  (:documentation "Queue OCTETS, or a list of octet vectors written as one, on CONN.
+ON-COMPLETE and ON-ERROR are NET:WRITE-BYTES' callbacks, and run on the loop thread."))
+
+(defgeneric transport-receive (transport conn octets)
+  (:documentation "OCTETS arrived on CONN. Returns the octets to serve, or NIL when there are
+none yet, as when a TLS record is still incomplete. An empty vector says that CONN is now ready
+for a request and none has arrived, as when a TLS handshake has just finished: the server then
+starts its idle clock, which NIL does not do."))
+
+(defgeneric transport-saturated-p (transport conn)
+  (:documentation "Whether CONN has queued more than it should, so its producer must wait."))
+
+(defgeneric transport-shutdown-write (transport conn &key on-complete on-error)
+  (:documentation "End CONN's sending side once what is queued has gone out."))
+
+(defgeneric transport-free (transport conn)
+  (:documentation "Release whatever TRANSPORT holds for CONN. Called once, from %FINISH,
+before the handle is closed."))
+
+(defgeneric transport-attach (transport conn &key finish peer-ended)
+  (:documentation "Called once when CONN is accepted, on its loop thread, before anything is
+read. FINISH, a function of no arguments, ends the connection at once, as an error does;
+PEER-ENDED, also of no arguments, ends it as the peer's end-of-stream does. A TLS transport
+calls FINISH for a handshake that fails or takes too long, and PEER-ENDED for close_notify.")
+  (:method ((transport transport) conn &key finish peer-ended)
+    (declare (ignore conn finish peer-ended))
+    nil))
+
+(defgeneric transport-env (transport conn)
+  (:documentation "Keys and values TRANSPORT adds to the env of each request read on CONN, as a
+plist, or NIL. Called on CONN's loop thread when a request's env is made. The TLS transport adds
+:URL-SCHEME \"https\" and the client's certificate, when the server asked for one.")
+  (:method ((transport transport) conn)
+    (declare (ignore conn))
+    nil))
+
+(defgeneric tls-transport-maker (tls)
+  (:documentation "For START's :TLS: a function of an accepted connection that returns its
+TRANSPORT. The methods are in the system hyperion/server-uv/tls, which this file does not load,
+so that a server without TLS loads no TLS library.")
+  (:method (tls)
+    (error "hyperion/server-uv: :TLS ~S needs the system hyperion/server-uv/tls loaded, which provides MAKE-CERTIFICATE-SET" tls)))
+
+(defgeneric tls-release (tls)
+  (:documentation "Free what START's :TLS holds, once STOP has ended every connection.")
+  (:method (tls) (declare (ignore tls)) nil))
+
+(defgeneric tls-unclaim (tls)
+  (:documentation "START signalled after TLS-TRANSPORT-MAKER took TLS, so the caller owns it
+again: undo what TLS-TRANSPORT-MAKER did to claim it, without freeing it.")
+  (:method (tls) (declare (ignore tls)) nil))
+
+(defmethod transport-write ((transport plaintext-transport) conn octets &key on-complete on-error)
+  (net:write-bytes conn octets :on-complete on-complete :on-error on-error))
+
+(defmethod transport-receive ((transport plaintext-transport) conn octets)
+  (declare (ignore conn))
+  octets)
+
+(defmethod transport-saturated-p ((transport plaintext-transport) conn)
+  (net:saturated-p conn))
+
+(defmethod transport-shutdown-write ((transport plaintext-transport) conn &key on-complete on-error)
+  (net:shutdown-write conn :on-complete on-complete :on-error on-error))
+
+(defmethod transport-free ((transport plaintext-transport) conn)
+  (declare (ignore conn))
+  nil)
+
+(defun %transport (conn)
+  "CONN's transport: the one START gave it, or +PLAINTEXT+."
+  (or (net:connection-data conn) +plaintext+))
+
+(defun %send (conn octets &key on-complete on-error)
+  "Write OCTETS on CONN through its transport. Every write in this file is a call to this."
+  (transport-write (%transport conn) conn octets :on-complete on-complete :on-error on-error))
+
+(defun %saturated-p (conn)
+  (transport-saturated-p (%transport conn) conn))
+
+(defun %shutdown-write (conn &key on-complete on-error)
+  (transport-shutdown-write (%transport conn) conn :on-complete on-complete :on-error on-error))
+
+(defvar *%transport-maker* nil
+  "NIL, or a function of an accepted connection that returns its TRANSPORT. START reads it
+once, on the thread that calls START, so a test can bind it around START (#125). The :TLS
+option will be the first caller that sets one.")
+
 (defun %body-octets (body)
   "A Ring response body as octets. A string is UTF-8 (what a handler means by a string); an
 octet vector passes through; NIL is empty; a PATHNAME is read from disk.
@@ -488,14 +600,14 @@ as pieces, not joined into a new vector first (#430)."
   (multiple-value-bind (pieces reason) (%encode-response status headers body keep-alive)
     (cond
       (pieces
-       (net:write-bytes conn pieces)
+       (%send conn pieces)
        keep-alive)
       (t
        ;; The handler produced a header we will not put on the wire. That is a bug in the
        ;; application, reported as a 500 -- never sanitised, never sent. NIL, because
        ;; H1:ENCODE-ERROR says Connection: close and the socket has to agree with it.
        (log:warn "server-uv: response refused" :reason reason)
-       (net:write-bytes conn (%latin1 (h1:encode-error 500)))
+       (%send conn (%latin1 (h1:encode-error 500)))
        nil))))
 
 (defun %write-head-only (conn status headers length keep-alive)
@@ -520,11 +632,11 @@ octets as the start of the next response, so a body here would have been taken f
                      status (%head-strings headers 'h1:encode-head-flat) length keep-alive)))))
     (cond
       ((h1:encode-ok? encoded)
-       (net:write-bytes conn (%latin1 (h1:encode-text encoded)))
+       (%send conn (%latin1 (h1:encode-text encoded)))
        (and keep-alive (not (eq length :close-delimited))))
       (t
        (log:warn "server-uv: response refused" :reason (h1:encode-reason encoded))
-       (net:write-bytes conn (%latin1 (h1:encode-error 500)))
+       (%send conn (%latin1 (h1:encode-error 500)))
        nil))))
 
 (defun %file-size (path)
@@ -568,7 +680,7 @@ case's work early, never decide something differently."
       result))
 
 (defun %write-error (conn status)
-  (net:write-bytes conn (%latin1 (h1:encode-error status))))
+  (%send conn (%latin1 (h1:encode-error status))))
 
 (defparameter +crlf-octets+
   (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(13 10))
@@ -652,7 +764,7 @@ Three writes would be three small segments on the wire, and the terminating one 
 the write Nagle holds -- the 44 ms defect ADR-0011 measured. One write per chunk instead, of
 three pieces that NET:WRITE-BYTES copies into one buffer (#430)."
   (when (eq (so-framing so) :close)
-    (net:write-bytes (so-conn so) octets
+    (%send (so-conn so) octets
                      :on-complete (lambda (&rest _) (declare (ignore _))
                                     (%stream-settle so))
                      :on-error (lambda (&rest _) (declare (ignore _))
@@ -664,12 +776,12 @@ three pieces that NET:WRITE-BYTES copies into one buffer (#430)."
       ;; thing ENCODE-CHUNK-HEADER rejects. Checked rather than assumed, because an
       ;; unframed write here desynchronises the connection instead of failing.
       (error 'stream-write-failed :reason (h1:encode-reason header)))
-    (net:write-bytes (so-conn so)
-                     (list (%latin1 (h1:encode-text header)) octets +crlf-octets+)
-                     :on-complete (lambda (&rest _) (declare (ignore _))
-                                    (%stream-settle so))
-                     :on-error (lambda (&rest _) (declare (ignore _))
-                                 (%stream-settle so)))))
+    (%send (so-conn so)
+           (list (%latin1 (h1:encode-text header)) octets +crlf-octets+)
+           :on-complete (lambda (&rest _) (declare (ignore _))
+                          (%stream-settle so))
+           :on-error (lambda (&rest _) (declare (ignore _))
+                       (%stream-settle so)))))
 
 (defun %stream-settle (so)
   "One outstanding write finished, however it finished. Wakes a waiting producer."
@@ -683,7 +795,7 @@ Called only off the loop thread. On the loop thread this cannot be done and must
 faked: the thread that would drain the queue is the thread that would be waiting, so
 waiting there is a deadlock rather than a delay. The loop-thread path lets the write queue
 grow instead -- which is the inline dispatcher's documented cost, not a new one."
-  (when (net:saturated-p (so-conn so))
+  (when (%saturated-p (so-conn so))
     (let ((sem (so-settled so)))
       (unless (bt:wait-on-semaphore sem :timeout *stream-write-timeout-seconds*)
         (error 'stream-write-failed
@@ -769,7 +881,7 @@ server no way to say so. The failure is still logged."
         ((and ok (eq (so-framing so) :close))
          (%close-after conn state))
         (ok
-         (net:write-bytes conn (%latin1 (coalton:coalton h1:last-chunk)))
+         (%send conn (%latin1 (coalton:coalton h1:last-chunk)))
          (if (so-keep-alive so)
              (%resume conn (so-app so) state)
              (%close-after conn state)))
@@ -831,11 +943,11 @@ message."
       ((and (%sse-response-p headers) (eq (%dispatcher state) *inline-dispatch*))
        (log:error "server-uv: refused an SSE stream on the loop thread"
                   :fix "set *DISPATCH* to (POOL-DISPATCH (POOL:MAKE-POOL ...))")
-       (net:write-bytes conn (%latin1 (h1:encode-error 500)))
+       (%send conn (%latin1 (h1:encode-error 500)))
        nil)
       ((not (h1:encode-ok? encoded))
        (log:warn "server-uv: streaming response refused" :reason (h1:encode-reason encoded))
-       (net:write-bytes conn (%latin1 (h1:encode-error 500)))
+       (%send conn (%latin1 (h1:encode-error 500)))
        nil)
       ;; AN SSE STREAM HOLDS A WORKER UNTIL IT ENDS (#1447). When streams already hold every
       ;; worker, the body would wait in the pool's queue behind them, under a 200 head, with
@@ -851,7 +963,7 @@ message."
        ;; write signals, that continuation is never reached, so the claim is released here.
        (let ((written nil))
          (unwind-protect
-              (progn (net:write-bytes conn (%latin1 (h1:encode-text encoded)))
+              (progn (%send conn (%latin1 (h1:encode-text encoded)))
                      (setf written t))
            (when (and counted (not written))
              (%release-stream-worker dispatcher))))
@@ -982,11 +1094,11 @@ the whole body was held in memory."
           (incf (fo-written fo) (length body))
           (when *file-write-observer*
             (funcall *file-write-observer* (length body)))
-          (net:write-bytes (fo-conn fo) buffer
-                           :on-complete (lambda (&rest _) (declare (ignore _))
-                                          (%file-continue fo))
-                           :on-error (lambda (&rest _) (declare (ignore _))
-                                       (%file-finish fo)))))))
+          (%send (fo-conn fo) buffer
+                 :on-complete (lambda (&rest _) (declare (ignore _))
+                                (%file-continue fo))
+                 :on-error (lambda (&rest _) (declare (ignore _))
+                             (%file-finish fo)))))))
 
 (defun %file-continue (fo)
   "One piece has settled; read and write the next. LOOP THREAD ONLY -- a write callback runs
@@ -1093,7 +1205,7 @@ it on the way out."
        ;; application bug, reported as a 500 and never sanitised. NIL, because
        ;; H1:ENCODE-ERROR says Connection: close and the socket must agree.
        (log:warn "server-uv: response refused" :reason (h1:encode-reason encoded))
-       (net:write-bytes conn (%latin1 (h1:encode-error 500)))
+       (%send conn (%latin1 (h1:encode-error 500)))
        nil)
       (t
        ;; THE REQUEST IS STILL IN FLIGHT, and saying so is what keeps a pipelined peer
@@ -1398,6 +1510,11 @@ Idempotent, and the only place a connection's handle is closed."
     (%timer-release state)
     (let ((live (conn-state-live state)))
       (when live (remhash conn live)))
+    (let ((transport (%transport conn)))
+      (setf (net:connection-data conn) nil)
+      (handler-case (transport-free transport conn)
+        (error (e)
+          (log:warn "server-uv: freeing a connection's transport failed" :condition (type-of e)))))
     (ignore-errors (uv:close-handle conn))
     (let ((u (conn-state-upgraded state)))
       (when u (%upgraded-finished u)))))
@@ -1421,21 +1538,21 @@ already ended its side, otherwise when it does or after a grace period. Once onl
   (unless (or (conn-state-closed state) (conn-state-shutdown state))
     (setf (conn-state-shutdown state) :pending)
     (handler-case
-        (net:shutdown-write conn
-                            :on-complete (lambda (size)
-                                           (declare (ignore size))
-                                           (setf (conn-state-shutdown state) :done)
-                                           ;; Already finished -- by STOP, or by an error
-                                           ;; while the shutdown was pending: nothing to
-                                           ;; wait for, and a linger timer made now would
-                                           ;; never be released.
-                                           (unless (conn-state-closed state)
-                                             (if (conn-state-peer-ended state)
-                                                 (%finish conn state)
-                                                 (%linger conn state))))
-                            :on-error (lambda (e)
-                                        (declare (ignore e))
-                                        (%finish conn state)))
+        (%shutdown-write conn
+                         :on-complete (lambda (size)
+                                        (declare (ignore size))
+                                        (setf (conn-state-shutdown state) :done)
+                                        ;; Already finished -- by STOP, or by an error
+                                        ;; while the shutdown was pending: nothing to
+                                        ;; wait for, and a linger timer made now would
+                                        ;; never be released.
+                                        (unless (conn-state-closed state)
+                                          (if (conn-state-peer-ended state)
+                                              (%finish conn state)
+                                              (%linger conn state))))
+                         :on-error (lambda (e)
+                                     (declare (ignore e))
+                                     (%finish conn state)))
       (error () (%finish conn state)))))
 
 (defun %peer-ended (conn state)
@@ -1655,7 +1772,7 @@ body, and the buffer index just past the trailer section."
 checked rather than assumed -- an unframed string on the wire desynchronises the connection."
   (let ((encoded (h1:encode-interim status)))
     (when (h1:encode-ok? encoded)
-      (net:write-bytes conn (%latin1 (h1:encode-text encoded))))))
+      (%send conn (%latin1 (h1:encode-text encoded))))))
 
 (defun %complete (conn app state result keep-alive &optional head-request)
   "Write the response for the request in flight, then resume the connection.
@@ -1697,7 +1814,7 @@ written into a closed socket."
                      (%complete-response conn app state (encoded-result result) keep-alive
                                          head-request)
                      (handler-case
-                         (progn (net:write-bytes conn (encoded-pieces result))
+                         (progn (%send conn (encoded-pieces result))
                                 (encoded-keep-alive result))
                        (error (e)
                          (log:error "server-uv: response could not be written"
@@ -1800,7 +1917,8 @@ one level up."
   (setf (conn-state-in-flight state) t
         (conn-state-http-1-0 state) (string= "HTTP/1.0" (h1:head-version head)))
   (multiple-value-bind (host port) (%peer conn state)
-    (let* ((env (%env head (and (plusp (length body-octets)) body-octets) (or host "") port))
+    (let* ((env (append (%env head (and (plusp (length body-octets)) body-octets) (or host "") port)
+                        (transport-env (%transport conn) conn)))
            (head-request (string= "HEAD" (h1:head-method head)))
            (loop* (net:connection-loop conn))
            ;; K ROUTES ITSELF ONTO THE LOOP THREAD, so a dispatcher may call it from
@@ -2006,7 +2124,7 @@ connection closes is dropped, because the peer is gone."
                (if (or (upgraded-closed upgraded) (conn-state-done (upgraded-state upgraded)))
                    (%upgraded-written upgraded n)
                    (handler-case
-                       (net:write-bytes conn octets
+                       (%send conn octets
                                         :on-complete (lambda (&rest args)
                                                        (declare (ignore args))
                                                        (%upgraded-written upgraded n)
@@ -2107,7 +2225,7 @@ NIL after a 500 when the response cannot take the connection over."
        nil)
       (t
        (when encoded
-         (net:write-bytes conn (%latin1 (h1:encode-text encoded))))
+         (%send conn (%latin1 (h1:encode-text encoded))))
        ;; HTTP is over on this connection: no idle clock, because the new protocol keeps its
        ;; own, and the octets the peer sent after the request are the new protocol's first.
        (%timer-release state)
@@ -2329,7 +2447,9 @@ connections it owns, CONN -> CONN-STATE, touched only on its thread."
   ;; Connections accepted by the first loop and not yet adopted by the loop they were
   ;; handed to (:HANDOFF), in the CAR. They are in no shard's LIVE table meanwhile, so a
   ;; drain counts them here.
-  (handoffs (list 0)))
+  (handoffs (list 0))
+  ;; START's :TLS, or NIL for plain HTTP (#125). STOP releases it with TLS-RELEASE.
+  (tls nil))
 
 (defun server-loops (server)
   "SERVER's loops, first to last."
@@ -2345,7 +2465,25 @@ connections it owns, CONN -> CONN-STATE, touched only on its thread."
 spread of connections across its loops (#463)."
   (loop for shard across (server-shards server) collect (shard-accepted shard)))
 
-(defun start (app &key (host "127.0.0.1") (port 8080) workers loops scheme)
+(defun %make-shards (count tls)
+  "A vector of COUNT shards, each with a new loop. START has already claimed TLS when this runs,
+and its cleanup is not in place yet, so if making a loop signals, this closes the loops it made
+and gives TLS back with TLS-UNCLAIM before the error leaves. Without that, a failed START left
+the set claimed, and the next START with it was refused (#125's review)."
+  (let ((made '())
+        (done nil))
+    (unwind-protect
+         (prog1 (coerce (loop for i below count
+                              collect (let ((l (uv:make-loop)))
+                                        (push l made)
+                                        (%make-shard :index i :loop l)))
+                        'vector)
+           (setf done t))
+      (unless done
+        (dolist (l made) (ignore-errors (uv:close-loop l)))
+        (when tls (tls-unclaim tls))))))
+
+(defun start (app &key (host "127.0.0.1") (port 8080) workers loops scheme tls)
   "Serve APP -- a Ring handler, (lambda (env) -> (status headers body)) -- on HOST:PORT.
 
 Returns a SERVER; STOP it. PORT 0 asks the OS to choose, and SERVER-PORT reports what it
@@ -2363,7 +2501,12 @@ concurrency an app written for one loop never had, so START refuses it.
 
 TCP_NODELAY is on for every accepted connection (aion/uv/net's default). That is the
 structural fix for the residual p99 straggler ADR-0011 recorded and could not reach through
-Clack -- owning the socket is what makes it available at all."
+Clack -- owning the socket is what makes it available at all.
+
+TLS, when given, makes the server speak HTTPS: a certificate set from
+HYPERION/SERVER-UV/TLS:MAKE-CERTIFICATE-SET, which needs that system loaded (#125). The server
+owns the set from the moment START returns, and STOP frees it. If START signals, the caller
+still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server a new set."
   (check-type workers (or null (integer 1)))
   (let* ((loops-from (if loops :start-argument nil))
          (requested (or loops (multiple-value-bind (n source) (%default-loop-count workers)
@@ -2373,10 +2516,9 @@ Clack -- owning the socket is what makes it available at all."
                         (%resolve-scheme (or scheme *default-scheme*) requested)))
          (loops (if (eq scheme :single) 1 requested))
          (drain (list nil))
+         (transport-maker (if tls (tls-transport-maker tls) *%transport-maker*))
          (handoffs (list 0))
-         (shards (coerce (loop for i below loops
-                               collect (%make-shard :index i :loop (uv:make-loop)))
-                         'vector))
+         (shards (%make-shards loops tls))
          ;; Set below, once the binds have succeeded. The connection callbacks read it only
          ;; after the loop threads start, which is after that.
          (workers-pool nil)
@@ -2386,6 +2528,7 @@ Clack -- owning the socket is what makes it available at all."
       (%note-one-loop requested))
     (when (and (> loops 1) (null workers) (eq *dispatch* *inline-dispatch*))
       (map nil (lambda (shard) (ignore-errors (uv:close-loop (shard-loop shard)))) shards)
+      (when tls (tls-unclaim tls))
       (error "hyperion/server-uv: ~D loops need :WORKERS (or a pool *DISPATCH*); the inline dispatcher would run handlers on ~:*~D threads at once" loops))
     (labels ((serve-connection (shard conn)
                ;; ON SHARD'S LOOP THREAD: the connection is SHARD's from here on.
@@ -2393,10 +2536,16 @@ Clack -- owning the socket is what makes it available at all."
                (let ((state (%make-conn-state :live (shard-live shard) :dispatch dispatch
                                               :drain drain)))
                  (setf (gethash conn (shard-live shard)) state)
+                 (when transport-maker
+                   (setf (net:connection-data conn) (funcall transport-maker conn))
+                   (transport-attach (%transport conn) conn
+                                     :finish (lambda () (%finish conn state))
+                                     :peer-ended (lambda () (%peer-ended conn state))))
                  (net:start-reading
                   conn
                   (lambda (octets connection)
-                    (%serve connection app state octets))
+                    (let ((plain (transport-receive (%transport connection) connection octets)))
+                      (when plain (%serve connection app state plain))))
                   ;; Both ways the peer can end the connection reach %FINISH, which releases
                   ;; the timer (a live timer holds the loop open) and closes the handle (#262).
                   ;; The orderly one goes through %SHUTDOWN first.
@@ -2473,7 +2622,7 @@ Clack -- owning the socket is what makes it available at all."
                                                 :scheme scheme)
                (prog1 (%make-server :shards shards :host bound-host :port bound-port
                                     :scheme scheme :workers workers-pool :drain drain
-                                    :handoffs handoffs)
+                                    :handoffs handoffs :tls tls)
                  (setf started t))))
         ;; START has not returned a SERVER, so the caller has nothing to STOP: release what
         ;; was made here. Closing a loop closes its listener and stops its thread if it runs.
@@ -2488,7 +2637,8 @@ Clack -- owning the socket is what makes it available at all."
                          (log:warn "server-uv: a loop could not be closed after START failed"
                                    :shard i :condition (log:condition-type e)))))
           (when workers-pool
-            (%stop-workers workers-pool)))))))
+            (%stop-workers workers-pool))
+          (when tls (tls-unclaim tls)))))))
 
 (defparameter *stop-wait-seconds* 5
   "How long STOP waits for the loop threads to close the listeners and the open connections
@@ -2680,6 +2830,12 @@ once (#463)."
     (when (server-workers server)
       (%stop-workers (server-workers server) (if overdue 0.1 *stop-wait-seconds*))
       (setf (server-workers server) nil))
+    ;; Every connection has been through %FINISH, which freed its transport, unless a shard is
+    ;; stuck and kept for a later STOP; its connections may still hold the TLS state.
+    (when (and (server-tls server) (null (server-shards server)))
+      (let ((tls (server-tls server)))
+        (setf (server-tls server) nil)
+        (tls-release tls)))
     server))
 
 (defun %stop-workers (workers &optional (wait *stop-wait-seconds*))

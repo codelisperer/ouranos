@@ -16,6 +16,7 @@
 (defconstant +transport-stream+ 0)
 (defconstant +preset-default+ 0)
 (defconstant +verify-none+ 0)
+(defconstant +renegotiation-disabled+ 0)
 (defconstant +verify-optional+ 1)
 (defconstant +verify-required+ 2)
 (defconstant +err-want-read+ (- #x6900))
@@ -26,12 +27,15 @@
 (defconstant +err-bad-protocol-version+ (- #x6E80))
 (defconstant +err-no-client-certificate+ (- #x7480))
 (defconstant +err-bad-certificate+ (- #x7A00))
+(defconstant +err-unrecognized-name+ (- #x7800))
 ;;; mbedtls_ssl_protocol_version
 (defconstant +tls-1.2+ #x0303 "TLS 1.2, as mbedTLS encodes a protocol version.")
 (defconstant +tls-1.3+ #x0304 "TLS 1.3, as mbedTLS encodes a protocol version.")
 
 ;;; include/mbedtls/x509.h and x509_crt.h
 (defconstant +err-x509-cert-verify-failed+ (- #x2700))
+;; MBEDTLS_ERR_X509_BUFFER_TOO_SMALL, which mbedTLS 4 defines as PSA_ERROR_BUFFER_TOO_SMALL.
+(defconstant +err-x509-buffer-too-small+ -138)
 (defconstant +x509-crt-version-3+ 2)
 (defconstant +ku-digital-signature+ #x80)
 (defconstant +ku-key-cert-sign+ #x04)
@@ -112,6 +116,15 @@
 (cffi:defcfun ("mbedtls_ssl_get_verify_result" %ssl-get-verify-result) :uint32 (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_peer_cert" %ssl-get-peer-cert) :pointer (ssl :pointer))
 (cffi:defcfun ("mbedtls_ssl_get_ciphersuite" %ssl-get-ciphersuite) :string (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_conf_renegotiation" %ssl-conf-renegotiation) :void
+  (conf :pointer) (renegotiation :int))
+(cffi:defcfun ("mbedtls_ssl_conf_alpn_protocols" %ssl-conf-alpn-protocols) :int
+  (conf :pointer) (protos :pointer))
+(cffi:defcfun ("mbedtls_ssl_get_alpn_protocol" %ssl-get-alpn-protocol) :pointer (ssl :pointer))
+(cffi:defcfun ("mbedtls_ssl_conf_sni" %ssl-conf-sni) :void
+  (conf :pointer) (f-sni :pointer) (p-sni :pointer))
+(cffi:defcfun ("mbedtls_ssl_set_hs_own_cert" %ssl-set-hs-own-cert) :int
+  (ssl :pointer) (crt :pointer) (key :pointer))
 
 (cffi:defcfun ("mbedtls_x509_crt_parse" %x509-crt-parse) :int
   (crt :pointer) (buf :pointer) (len :size))
