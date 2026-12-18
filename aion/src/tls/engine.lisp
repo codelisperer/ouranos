@@ -37,6 +37,10 @@
    (hostname :initarg :hostname :initform nil :reader %hostname)
    ;; For a config with a verifier: T once it has accepted the peer's chain (#536, #1452).
    (verified :initform nil :accessor %verified)
+   ;; On a client whose config has a verifier: the condition for a refusal the verifier made
+   ;; during the handshake, held until ENGINE-HANDSHAKE can signal it outside mbedTLS's frames
+   ;; (#1530).
+   (verifier-condition :initform nil :accessor %verifier-condition)
    ;; A condition the config's server-name function signalled, held until ENGINE-HANDSHAKE can
    ;; signal it outside mbedTLS's frames (#125).
    (server-name-condition :initform nil :accessor %server-name-condition)
@@ -128,6 +132,53 @@ on with the handshake, or a non-zero value to end it with the unrecognized_name 
                (setf (%server-name-answer engine) (cons name code))
                code)))))))
 
+;;; --- a client's verifier, run while the server's certificate is being processed (#1530) ----
+;;;
+;;; mbedTLS calls the verify callback set with mbedtls_ssl_set_verify once for each certificate
+;;; of the chain it built, the leaf last, at depth 0. On a client that happens while the
+;;; server's Certificate message is processed, which in TLS 1.2 and TLS 1.3 alike is before the
+;;; client writes a Certificate message of its own. Running the verifier there means a server it
+;;; refuses never receives the client's certificate.
+;;;
+;;; The config verifies optionally with no CA certificates, so the chain mbedTLS built has no
+;;; trusted root and is made only of what the server sent. The leaf is the first certificate the
+;;; server sent, and the certificates after it in that list are the rest of what it sent, which
+;;; is the chain ENGINE-PEER-CERTIFICATE-CHAIN-DER returns once the handshake is over.
+;;;
+;;; A non-zero return from the callback ends the handshake even with optional verification, and
+;;; mbedTLS then sends the server a fatal access_denied alert. A zero return with flags set would
+;;; not: optional verification ignores flags, so refusing through the flags would let the
+;;; handshake go on.
+
+(defun %crt-list-der (crt)
+  "The DER octets of CRT and of every certificate after it in its list, as a list."
+  (loop for c = crt then (%crt-next c)
+        until (cffi:null-pointer-p c)
+        collect (%crt-pointer-der c)))
+
+(cffi:defcallback %verify-callback :int
+    ((context :pointer) (crt :pointer) (depth :int) (flags :pointer))
+  (declare (ignore flags))
+  (let ((engine (%engine-by-id (cffi:mem-ref context :intptr))))
+    (cond ((null engine) +err-x509-fatal-error+)
+          ((/= depth 0) 0)
+          ((%verified engine) 0)
+          (t
+           ;; Nothing may unwind through mbedTLS's frames. A refusal, or a condition the verifier
+           ;; signals, is kept on the engine, and ENGINE-HANDSHAKE signals it once mbedTLS has
+           ;; returned.
+           (handler-case
+               (let ((chain (%crt-list-der crt)))
+                 (cond ((%call-verifier engine chain)
+                        (setf (%verified engine) t)
+                        0)
+                       (t
+                        (setf (%verifier-condition engine) (%refusal-condition engine chain))
+                        +err-x509-fatal-error+)))
+             (serious-condition (c)
+               (setf (%verifier-condition engine) c)
+               +err-x509-fatal-error+))))))
+
 ;;; --- making and freeing ----------------------------------------------------------------
 
 (defun make-engine (config &key hostname)
@@ -153,6 +204,12 @@ accept any certificate the trusted CAs signed, for any name."
       ;; way to verify against a name it does not also send.
       (when (and hostname (not (and (config-verifier config) (ip-literal-p hostname))))
         (%check (%ssl-set-hostname ssl hostname) "mbedtls_ssl_set_hostname"))
+      ;; A client's verifier runs while the server's certificate is processed (#1530). A server's
+      ;; verifier, from :VERIFY-CLIENT, still runs after the handshake: it decides only about a
+      ;; chain that has already verified against :CLIENT-CA, and mbedTLS calls this callback
+      ;; before it has decided that.
+      (when (and (config-verifier config) (eq (config-endpoint config) :client))
+        (%ssl-set-verify ssl (cffi:callback %verify-callback) context))
       (%ssl-set-bio ssl context (cffi:callback %bio-send) (cffi:callback %bio-recv)
                     (cffi:null-pointer)))
     engine))
@@ -225,6 +282,10 @@ alert telling the peer so is then in the output."
   (let ((code (let ((*running-engine* engine)) (%ssl-handshake (%ssl engine)))))
     (cond ((zerop code) (%run-verifier engine) :done)
           ((or (= code +err-want-read+) (= code +err-want-write+)) :want-read)
+          ((%verifier-condition engine)
+           (let ((c (%verifier-condition engine)))
+             (setf (%verifier-condition engine) nil)
+             (error c)))
           ((%server-name-condition engine)
            (let ((c (%server-name-condition engine)))
              (setf (%server-name-condition engine) nil)
@@ -250,29 +311,41 @@ matters more than whether the alert could be written."
   (ignore-errors
    (%ssl-send-alert-message (%ssl engine) +alert-level-fatal+ +alert-bad-certificate+)))
 
-(defun %run-verifier (engine)
-  "Once per engine whose config has a verifier: give it the peer's chain, and on a client the
-hostname too, and mark the engine verified only when it accepts. A condition it signals goes to
-the caller. When it refuses, either way, a fatal alert for the peer is in the output."
+(defun %call-verifier (engine chain)
+  "Whether ENGINE's config's verifier accepts CHAIN, a list of DER octet vectors, leaf first. A
+client's verifier is also given the engine's hostname. An empty CHAIN is refused without asking."
   (let ((verify (config-verifier (%config engine))))
-    (when (and verify (not (%verified engine)))
-      (let* ((chain (engine-peer-certificate-chain-der engine))
-             (accepted nil))
-        (unwind-protect
-             (setf accepted (and chain
-                                 (if (eq (config-endpoint (%config engine)) :client)
-                                     (funcall verify chain (%hostname engine))
-                                     (funcall verify chain))))
-          (unless accepted (%send-refusal-alert engine)))
-        (unless accepted
-          (error 'tls-verify-error
-                 :code 0 :operation "the caller's certificate verifier" :flags 0
-                 :description (if chain
-                                  (format nil "the verifier refused the ~A's certificate chain"
-                                          (%peer-word engine))
-                                  (format nil "the ~A presented no certificate"
-                                          (%peer-word engine))))))
-      (setf (%verified engine) t))))
+    (and chain
+         (if (eq (config-endpoint (%config engine)) :client)
+             (funcall verify chain (%hostname engine))
+             (funcall verify chain)))))
+
+(defun %refusal-condition (engine chain)
+  "The TLS-VERIFY-ERROR for a verifier that refused CHAIN by returning NIL, or for a peer that
+presented no chain."
+  (make-condition 'tls-verify-error
+                  :code 0 :operation "the caller's certificate verifier" :flags 0
+                  :description (if chain
+                                   (format nil "the verifier refused the ~A's certificate chain"
+                                           (%peer-word engine))
+                                   (format nil "the ~A presented no certificate"
+                                           (%peer-word engine)))))
+
+(defun %run-verifier (engine)
+  "Once the handshake is over, for an engine whose config has a verifier that has not yet
+accepted: give it the peer's chain, and mark the engine verified only when it accepts. A client's
+verifier has normally run already, during the handshake (#1530); this covers a handshake in which
+mbedTLS processed no certificate from the server. A condition the verifier signals goes to the
+caller. When it refuses, either way, a fatal alert for the peer is in the output."
+  (when (and (config-verifier (%config engine)) (not (%verified engine)))
+    (let* ((chain (engine-peer-certificate-chain-der engine))
+           (accepted nil))
+      (unwind-protect
+           (setf accepted (%call-verifier engine chain))
+        (unless accepted (%send-refusal-alert engine)))
+      (unless accepted
+        (error (%refusal-condition engine chain))))
+    (setf (%verified engine) t)))
 
 (defun %require-verified (engine)
   (when (and (config-verifier (%config engine)) (not (%verified engine)))
