@@ -387,11 +387,17 @@ resources:
     validation:
       type: "sha256"
       value: "9cad59398e760032de0053cafcfdcf16eb437caf1a20d65668a8e3b726485da4"
-  - url: "https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.11/sbcl-2.6.11-x86-64-linux-binary.tar.bz2"
-    filename: "sbcl-2.6.11-x86-64-linux-binary.tar.bz2"
+  - url: "https://downloads.sourceforge.net/project/sbcl/sbcl/2.5.5/sbcl-2.5.5-x86-64-linux-binary.tar.bz2"
+    filename: "sbcl-2.5.5-x86-64-linux-binary.tar.bz2"
     validation:
       type: "sha256"
-      value: "acce0d9dc21925a43668ff127d7cd322cde14ffb359b87144569805185a68dae"
+      value: "3c77e7d674c6720d56e6dd16ab61890c52b123bde9babace71b2a6cbfce0a0cd"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/codelisperer/sbcl/archive/deb779f4c2a8997a4d7aae4882e95cb90a718215.tar.gz"
+    filename: "sbcl-deb779f4c2a8997a4d7aae4882e95cb90a718215.tar.gz"
+    validation:
+      type: "sha256"
+      value: "bbfdfd23498626fe2e86ed6f9051a6d5fd4d823c13b83e884ec7f76ec89546b9"
   - url: "https://beta.quicklisp.org/archive/serapeum/2026-01-01/serapeum-20260101-git.tgz"
     filename: "serapeum-20260101-git.tgz"
     validation:

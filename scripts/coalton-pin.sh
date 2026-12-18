@@ -35,7 +35,7 @@ commit=$(awk '/^commit[[:space:]]/ {print $2; exit}' "$pin" 2>/dev/null || true)
 tree=$(awk '/^tree[[:space:]]/ {print $2; exit}' "$pin" 2>/dev/null || true)
 
 if [ ! -d "$dir/.git" ] && [ -d "$dir" ] && [ -n "$tree" ]; then
-  have=$(sh "$root/scripts/coalton-tree.sh" "$dir" 2>/dev/null || echo "")
+  have=$(sh "$root/scripts/tree-id.sh" "$dir" 2>/dev/null || echo "")
   [ "$have" = "$tree" ] || fail "Coalton at $dir has no git history and its files hash to ${have:-nothing}, not the pinned tree $tree. $fix"
   printf '==> Coalton at %s is the pinned %s (from its archive: tree %s).\n' "$dir" "$ref" "$tree"
   exit 0

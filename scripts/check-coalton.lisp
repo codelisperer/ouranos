@@ -17,7 +17,7 @@
 ;;;; must be the full id and the tree of the commit `sha` names, so the three lines cannot drift
 ;;;; apart. A Coalton extracted from GitHub's archive of the commit has no git history (an
 ;;;; offline build); it passes when its files hash to the `tree` line, computed the way
-;;;; scripts/coalton-tree.sh computes it.
+;;;; scripts/tree-id.sh computes it.
 
 (require :asdf)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
@@ -64,7 +64,7 @@
     (eql code 0)))
 
 (defun files-tree (dir)
-  "The git tree id of the files under DIR, as scripts/coalton-tree.sh computes it: added to a
+  "The git tree id of the files under DIR, as scripts/tree-id.sh computes it: added to a
 temporary index with line endings unconverted, DIR's own .git excluded. NIL when git fails."
   (let ((scratch (uiop:ensure-directory-pathname
                   (format nil "~Acoalton-tree-~36R/" (uiop:native-namestring (uiop:temporary-directory))
@@ -74,7 +74,7 @@ temporary index with line endings unconverted, DIR's own .git excluded. NIL when
                (work (uiop:native-namestring dir)))
            (and (git-succeeds-p "init" "--quiet" "--bare" git-dir)
                 (git-succeeds-p "-C" work (format nil "--git-dir=~A" git-dir) "--work-tree=."
-                                "-c" "core.autocrlf=false" "-c" "core.bare=false" "add" "--all" ".")
+                                "-c" "core.autocrlf=false" "-c" "core.bare=false" "add" "--all" "--force" ".")
                 (git-output (format nil "--git-dir=~A" git-dir) "write-tree")))
       (uiop:delete-directory-tree scratch :validate t :if-does-not-exist :ignore))))
 

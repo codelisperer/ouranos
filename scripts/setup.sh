@@ -554,14 +554,14 @@ pin_quicklisp_dist() {
 # Offline (OURANOS_SOURCES_DIR), Coalton comes from GitHub's archive of the pinned commit,
 # coalton-<commit>.tar.gz, and not from a git clone (#1462). The archive is extracted beside
 # $coalton_dir and accepted only if its files hash to coalton.pin's tree id
-# (scripts/coalton-tree.sh). A file of the right name with other contents is refused.
+# (scripts/tree-id.sh). A file of the right name with other contents is refused.
 install_coalton_offline() {
   if [ -z "$COALTON_COMMIT" ] || [ -z "$COALTON_TREE" ]; then
     echo "setup.sh: coalton.pin has no 'commit' or no 'tree' line, which an offline build needs to check Coalton's archive" >&2
     exit 1
   fi
   if [ -d "$coalton_dir" ]; then
-    _have=$(sh "$root/scripts/coalton-tree.sh" "$coalton_dir" 2>/dev/null || echo "")
+    _have=$(sh "$root/scripts/tree-id.sh" "$coalton_dir" 2>/dev/null || echo "")
     if [ "$_have" = "$COALTON_TREE" ]; then note "Coalton already at the pinned $COALTON_REF (tree $COALTON_TREE)"; return 0; fi
     echo "setup.sh: $coalton_dir exists and is not the pinned Coalton $COALTON_REF (its files hash to ${_have:-nothing}, the pin's tree is $COALTON_TREE). Offline, setup does not replace it; move it aside and run setup again." >&2
     exit 1
@@ -579,7 +579,7 @@ install_coalton_offline() {
   tar -xzf "$_archive" -C "$_unpack"
   _top="$_unpack/coalton-$COALTON_COMMIT"
   [ -d "$_top" ] || { echo "setup.sh: $_archive does not hold the directory coalton-$COALTON_COMMIT" >&2; rm -rf "${_unpack:?}"; exit 1; }
-  _have=$(sh "$root/scripts/coalton-tree.sh" "$_top")
+  _have=$(sh "$root/scripts/tree-id.sh" "$_top")
   if [ "$_have" != "$COALTON_TREE" ]; then
     rm -rf "${_unpack:?}"
     echo "setup.sh: the files in $_archive hash to the tree $_have, and coalton.pin's tree is $COALTON_TREE, so it is not Coalton at $COALTON_REF. It was not used." >&2
@@ -784,7 +784,7 @@ run_doctor() {
     elif [ -z "$want" ]; then need "Coalton pin $COALTON_REF not in $coalton_dir" "./scripts/setup.sh   (fetches, or the remote is wrong)"
     else need "Coalton is at $(echo "$ch" | cut -c1-8), pin says $COALTON_REF" "./scripts/setup.sh"; fi
   elif [ -d "$coalton_dir" ] && [ -n "$COALTON_TREE" ] &&
-       [ "$(sh "$root/scripts/coalton-tree.sh" "$coalton_dir" 2>/dev/null)" = "$COALTON_TREE" ]; then
+       [ "$(sh "$root/scripts/tree-id.sh" "$coalton_dir" 2>/dev/null)" = "$COALTON_TREE" ]; then
     # Installed from the archive (offline, #1462): no git history, so the files are hashed.
     printf '  PASS    Coalton at %s (pinned %s, from its archive: tree %s)\n' "$coalton_dir" "$COALTON_REF" "$COALTON_TREE"
   else need "Coalton checkout" "./scripts/setup.sh"; fi
@@ -882,6 +882,16 @@ else
   note "SBCL $v present"
 fi
 export_sbcl_env
+# The SBCL just installed or found has to run on this system. A binary built against a newer
+# glibc than the system's fails in the dynamic loader before printing anything, and the first
+# step to notice used to be the Quicklisp one, whose message blamed client-info.sexp (#1462).
+_sbcl_said=$("$(sbcl_bin)" --non-interactive --no-sysinit --no-userinit --eval '(sb-ext:exit)' 2>&1) || {
+  echo "setup.sh: the SBCL at $(sbcl_bin) does not run on this system. It said:" >&2
+  printf '%s\n' "$_sbcl_said" | sed 's/^/           /' >&2
+  echo "         A line naming GLIBC_x.y means the binary needs a newer glibc than this system has;" >&2
+  echo "         scripts/build-sbcl.sh builds the pinned SBCL from source on it." >&2
+  exit 1
+}
 install_system_libs
 [ -f "$ql_home/setup.lisp" ] || install_quicklisp
 [ -z "$sources_dir" ] || install_quicklisp_hook

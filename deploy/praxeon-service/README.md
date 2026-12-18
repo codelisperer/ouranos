@@ -1,0 +1,99 @@
+# The Praxeon offline service image
+
+This directory builds a container image of the Praxeon service that runs with no network
+access to anything outside its own deployment (#1462). It is laid out the way Iron Bank, the
+DoD's hardened-container repository, expects a project, so that it can be submitted there.
+The same files also build the image anywhere else.
+
+| File | What it is |
+|---|---|
+| `Dockerfile` | Two stages: a builder on UBI 9 and the runtime on UBI 9 minimal. |
+| `hardening_manifest.yaml` | Iron Bank's manifest: the image's name, tags, base images, labels, and `resources:`, every file the build reads with its URL and SHA-256. |
+| `service.lisp` | The program the image runs. |
+| `build.lisp` | Builds `service.lisp` into an executable. |
+| `make-context.sh` | Lays out a build context the way Iron Bank does, for a build outside Iron Bank. |
+
+## What the image runs
+
+The service itself is #1517. Until it exists, the program makes the checks the service will
+make when it starts, prints what passed, and exits 0. It refuses to start, with a message that
+names the setting to fix, when:
+
+| Exit | Cause |
+|---|---|
+| 2 | `PRAXEON_OFFLINE` is not on. The image sets it to 1. |
+| 3 | `PRAXEON_MODEL_MANIFEST` is not set, or a model file's size or SHA-256 differs from the manifest (#1458). |
+| 4 | A provider's URL names a host that is not loopback and not in `PRAXEON_OFFLINE_HOSTS` (#1459). |
+| 5 | A provider cannot be made for another reason, such as a missing model setting. |
+
+The chat provider and the embedding provider are always made. The reranker is made when
+`PRAXEON_RERANK_IMPL` is set. They are configured with the usual `PRAXEON_*` settings; see
+[`praxeon/docs/user-guide.md`](../../praxeon/docs/user-guide.md).
+
+The image holds no models. Mount them read-only with their manifest, and set
+`PRAXEON_MODEL_MANIFEST` to the manifest's path in the container, so that a model update does
+not rebuild the image.
+
+The image runs as user 1001. Its root filesystem can be read-only: the program writes only to
+`/tmp`, so give it a tmpfs there:
+
+```sh
+docker run --rm --read-only --tmpfs /tmp --network none \
+  -v /srv/models:/models:ro -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
+  -e PRAXEON_LLM_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_MODEL=... \
+  -e PRAXEON_EMBED_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_EMBED_MODEL=... \
+  praxeon-service
+```
+
+The bill of materials for everything the program loads is `/usr/share/praxeon/sbom.cdx.json`
+(CycloneDX, written by `bin/cons sbom`, #1461).
+
+## How it is built
+
+The build downloads nothing of its own. Every file it reads is listed in
+`hardening_manifest.yaml`. Iron Bank downloads each file, checks its SHA-256 and puts it in the
+build context under its file name. The builder stage copies them to `/sources` and builds with
+`OURANOS_SOURCES_DIR=/sources` (#1469):
+
+1. SBCL is built from its source. The pinned SBCL binary needs glibc 2.38 and UBI 9 has 2.34, so
+   it cannot run there. The SBCL binary named by `sbcl.pin`'s `xc-host` lines runs on 2.34 and
+   compiles the first build, and the first build compiles the second.
+   `scripts/build-sbcl.sh --source-archive` refuses an archive whose files do not hash to
+   `sbcl.pin`'s `tree` line.
+2. `scripts/setup.sh --use-installed-sbcl` installs Quicklisp and the pinned dist from the
+   sources. It installs Coalton from its archive, checked against `coalton.pin`'s `tree` line.
+3. `bootstrap.lisp` builds the tree, `bin/cons sbom` writes the bill of materials, and
+   `build.lisp` builds the program.
+
+The builder installs a compiler, `git` and a few tools with `dnf`. It has not been confirmed
+whether Iron Bank's build lets `dnf` reach its Red Hat repository mirror (#1462).
+
+The Ouranos source comes in as `ouranos-src.tar.gz`, a tarball of the tree with one top-level
+directory. In Iron Bank that will be a release's source tarball (#1468). It is not in the
+manifest's `resources:` yet, because no release has published one.
+
+## Building it outside Iron Bank
+
+On Linux with network, from the root of a checkout, after `scripts/setup.sh`:
+
+```sh
+sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp --sbcl-from-source /tmp/sources
+sbcl --script scripts/hardening-manifest.lisp /tmp/sources deploy/praxeon-service/hardening_manifest.yaml
+deploy/praxeon-service/make-context.sh /tmp/sources /tmp/context
+docker build -t praxeon-service \
+  --build-arg BASE_REGISTRY=registry.access.redhat.com \
+  --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
+  /tmp/context
+```
+
+The second command exits 1 and lists every difference when the manifest no longer matches the
+files. After a pin changes, rewrite the manifest's `resources:` with `--write` and commit it.
+`make-context.sh` puts the checkout's committed files, `git archive HEAD`, into
+`ouranos-src.tar.gz`, so commit a change before building it.
+
+`.github/workflows/praxeon-image.yml` runs these steps. It runs on pull requests that change
+`deploy/`, weekly, and when dispatched. It then checks the image:
+- its user is not root;
+- its bill of materials is present;
+- with a read-only root filesystem and no network, it exits 0 with a valid model manifest and
+  exits 3 without one or with a changed model file.

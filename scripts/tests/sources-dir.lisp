@@ -179,20 +179,21 @@ Skipped when this image has no Quicklisp, because the file is only ever loaded b
                     :output '(:string :stripped t) :error-output nil))
 
 (defun %tree-hash-of (dir)
-  "What scripts/coalton-tree.sh prints for DIR."
-  (uiop:run-program (list "sh" (uiop:native-namestring (merge-pathnames "coalton-tree.sh" *scripts*))
+  "What scripts/tree-id.sh prints for DIR."
+  (uiop:run-program (list "sh" (uiop:native-namestring (merge-pathnames "tree-id.sh" *scripts*))
                           (uiop:native-namestring dir))
                     :output '(:string :stripped t) :error-output nil))
 
 (test coalton-tree-of-an-extracted-archive-is-its-commit-s-tree
-  "scripts/coalton-tree.sh prints, for the files `git archive' writes for a commit, the tree id
+  "scripts/tree-id.sh prints, for the files `git archive' writes for a commit, the tree id
 `git rev-parse <commit>^{tree}' gives. That equality is what an offline build relies on to
-accept Coalton's archive (#1462). The fixture commit has a nested file, an executable file and a
-file with CRLF line endings, the three things an id computed from the files could get wrong. The
+accept Coalton's and SBCL's archives (#1462). The fixture commit has a nested file, an executable
+file, a file with CRLF line endings, and a file its own .gitignore matches but which is tracked,
+as SBCL's tools-for-build/avx2.c is: the things an id computed from the files could get wrong. The
 same files with one byte changed give another id, so the script reads the contents. Run on a
 checkout, it leaves the checkout's own .git out and gives the commit's tree too."
   (if (uiop:os-windows-p)
-      (skip "coalton-tree.sh is a POSIX shell script for the Linux offline build")
+      (skip "tree-id.sh is a POSIX shell script for the Linux offline build")
       (let* ((root (%fresh-tree))
              (repo (merge-pathnames "repo/" root))
              (out (merge-pathnames "out/" root)))
@@ -200,17 +201,21 @@ checkout, it leaves the checkout's own .git out and gives the commit's tree too.
         (%write-octets (merge-pathnames "run.sh" repo) (sb-ext:string-to-octets (format nil "#!/bin/sh~%")))
         (%write-octets (merge-pathnames "crlf.txt" repo)
                        (sb-ext:string-to-octets (coerce '(#\l #\i #\n #\e #\Return #\Newline) 'string)))
+        (%write-octets (merge-pathnames ".gitignore" repo) (sb-ext:string-to-octets (format nil "/ignored*~%")))
+        (%write-octets (merge-pathnames "ignored.c" repo) (sb-ext:string-to-octets (format nil "int x;~%")))
         ;; Executable on disk, as a script in a real checkout is, so the checkout's files and
         ;; the commit agree about it.
         (uiop:run-program (list "chmod" "+x" (uiop:native-namestring (merge-pathnames "run.sh" repo))))
         (%git-in repo "init" "--quiet")
         (%git-in repo "-c" "core.autocrlf=false" "add" "--all")
+        (%git-in repo "-c" "core.autocrlf=false" "add" "--force" "ignored.c")
         (%git-in repo "-c" "user.name=t" "-c" "user.email=t@t.invalid" "commit" "--quiet" "-m" "fixture")
         (let ((tree (%git-in repo "rev-parse" "HEAD^{tree}")))
           (ensure-directories-exist out)
           (uiop:run-program (format nil "git -C '~A' -c core.autocrlf=false archive --format=tar HEAD | tar -xf - -C '~A'"
                                     (uiop:native-namestring repo) (uiop:native-namestring out))
                             :output nil :error-output nil)
+          (is (probe-file (merge-pathnames "ignored.c" out)) "the archive has the tracked file .gitignore matches")
           (is (string= tree (%tree-hash-of out)) "the extracted files hash to the commit's tree")
           (is (string= tree (%tree-hash-of repo)) "the checkout, .git left out, hashes to the same tree")
           (%write-octets (merge-pathnames "src/a.lisp" out) (sb-ext:string-to-octets (format nil "(b)~%")))

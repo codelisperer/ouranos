@@ -2441,22 +2441,40 @@ its tag.
 
 ### Added
 
-- **`deploy/praxeon-service/` holds the Praxeon service image's Iron Bank hardening manifest and the
-  program the image runs** (#1462). `scripts/offline-sources.lisp` now also writes `URLS`, the
-  URL each file came from, with Quicklisp's `http://beta.quicklisp.org/` changed to `https://`.
-  `scripts/hardening-manifest.lisp SOURCES-DIR MANIFEST` checks the manifest's `resources:`
-  section against `URLS` and `SHA256SUMS` and exits 1 on a difference; with `--write` it rewrites
-  the section. `deploy/praxeon-service/build.lisp OUTPUT` builds the program. Until the service
-  exists (#1517), the program makes its startup checks and exits. It refuses to start when:
-  - `PRAXEON_OFFLINE` is off (exit 2);
-  - `PRAXEON_MODEL_MANIFEST` is unset, or the model files do not match it (exit 3);
-  - a provider's host is not allowed (exit 4);
-  - a provider cannot be made (exit 5).
+- **`deploy/praxeon-service/` builds the Praxeon offline service image from a `Dockerfile` with an
+  Iron Bank `hardening_manifest.yaml`** (#1462). Its README says how to build and check it.
+  - The image is built on UBI 9 and runs on UBI 9 minimal, as user 1001, with a read-only root
+    filesystem. Its bill of materials is `/usr/share/praxeon/sbom.cdx.json`.
+  - Until the service exists (#1517), the program the image runs makes its startup checks and
+    exits. It refuses to start when:
+    - `PRAXEON_OFFLINE` is off (exit 2);
+    - `PRAXEON_MODEL_MANIFEST` is unset, or the model files do not match it (exit 3);
+    - a provider's host is not allowed (exit 4);
+    - a provider cannot be made (exit 5).
+  - `scripts/offline-sources.lisp` now writes `URLS`, the URL each file came from, alongside
+    `SHA256SUMS`. Both list only the files that run checked. Quicklisp's `http://` URLs are
+    recorded and fetched as `https://`.
+  - `scripts/offline-sources.lisp --sbcl-from-source DIR` fetches what is needed to build SBCL in
+    place of the pinned binary, for a system whose glibc is older than 2.38.
+  - `scripts/hardening-manifest.lisp SOURCES-DIR MANIFEST` exits 1 when the manifest's `resources:`
+    differ from those files; `--write` rewrites them.
+  - `.github/workflows/praxeon-image.yml` builds and checks the image on pull requests that touch
+    `deploy/`, weekly, and when dispatched.
+
+- **SBCL can be built without network from GitHub's archive of the pinned commit:
+  `scripts/build-sbcl.sh --source-archive FILE`** (#1462). `sbcl.pin` gains:
+  - `tree`, the commit's tree id. The extracted files must hash to it.
+  - `xc-host-version`, `xc-host-url` and `xc-host-sha256`: SBCL 2.5.5's binary, which runs on
+    glibc 2.34 and compiles the first build. The pinned 2.6.11 binary needs glibc 2.38.
+
+- **`scripts/setup.sh` stops with the loader's message when the SBCL it installed cannot run** (#1462).
+  For example, a binary that needs a newer glibc. Before this, the first message came from the
+  Quicklisp step and blamed `client-info.sexp`.
 
 - **`coalton.pin` gains a `commit` line, the full id its `sha` abbreviates, and a `tree` line,
   that commit's git tree id** (#1462). Coalton extracted from GitHub's archive of the commit, which
   has no git history, is accepted when its files hash to `tree`, computed by the new
-  `scripts/coalton-tree.sh DIR`. `scripts/check-coalton.lisp`, `scripts/coalton-pin.sh` and
+  `scripts/tree-id.sh DIR`. `scripts/check-coalton.lisp`, `scripts/coalton-pin.sh` and
   `setup.sh`'s doctor accept such a Coalton, where they reported a missing or non-git checkout
   before. With a git checkout, `check-coalton.lisp`, `coalton-pin.sh` and `coalton-pin.ps1` fail when
   `commit` or `tree` is not the full id or the tree of the commit `sha` names. When adopting a new

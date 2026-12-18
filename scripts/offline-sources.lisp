@@ -1,13 +1,18 @@
 ;;;; offline-sources.lisp --- put every file an offline build reads into one directory (#1469)
 ;;;;
-;;;;   sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp DIR
+;;;;   sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp [--sbcl-from-source] DIR
 ;;;;
 ;;;; Run it on a Linux machine with network, after scripts/setup.sh. It fills DIR with every
 ;;;; file setup.sh and bootstrap.lisp would otherwise download, under the name each of them
 ;;;; looks for, so that with OURANOS_SOURCES_DIR=DIR they build the tree with networking
 ;;;; disabled:
 ;;;;
-;;;;   - the SBCL x86-64 Linux tarball (SBCL_VERSION in scripts/versions.env);
+;;;;   - the SBCL x86-64 Linux tarball (SBCL_VERSION in scripts/versions.env), or, with
+;;;;     --sbcl-from-source, what scripts/build-sbcl.sh --source-archive needs to build that SBCL
+;;;;     instead: GitHub's archive of sbcl.pin's commit, checked by its tree as Coalton's is, and
+;;;;     the SBCL binary sbcl.pin's xc-host lines name, which compiles the first build. The
+;;;;     Praxeon service image uses these, because the pinned binary needs a newer glibc than its
+;;;;     UBI 9 builder has (#1462);
 ;;;;   - Quicklisp's client files (QUICKLISP_CLIENT_VERSION), and the index files of the dist
 ;;;;     QUICKLISP_DIST pins;
 ;;;;   - the Quicklisp release archives the tree needs, and no others: every third-party
@@ -21,8 +26,9 @@
 ;;;; the SHA-256 client-info.sexp gives, or, for a release archive, against the size and MD5
 ;;;; releases.txt gives. A file already in DIR that passes is kept, and one that fails is
 ;;;; replaced. The script then writes DIR/SHA256SUMS, one line per file in the format
-;;;; `sha256sum -c' reads, and prints it. That list is the set of resources an image build
-;;;; declares (#1462).
+;;;; `sha256sum -c' reads, and DIR/URLS, each file's name and the URL it came from. Both list the
+;;;; files this run checked and nothing else in DIR. Together they are the set of resources an
+;;;; image build declares (#1462); scripts/hardening-manifest.lisp reads them.
 ;;;;
 ;;;; Exit 0 when every file is in DIR and checked, 1 otherwise.
 
@@ -270,12 +276,13 @@ the directory, and a name already taken is tried again with another random suffi
         (when (nth-value 1 (ensure-directories-exist dir))
           (return dir))))))
 
-(defun coalton-archive-check (commit tree)
-  "A check, for ENSURE-FILE, that an archive holds Coalton at COMMIT: extracted, its directory
-coalton-COMMIT must hash to TREE, coalton.pin's tree id, as scripts/coalton-tree.sh computes it
-(#1462). The archive's own bytes are not pinned, because GitHub makes them on request and does not
-promise they stay the same; the tree id comes from the files, so it holds if only the compression
-changes."
+(defun archive-tree-check (top tree pin &key restore)
+  "A check, for ENSURE-FILE, that a GitHub archive holds a commit's files: extracted, its
+directory TOP must hash to TREE, the tree id in the file PIN, as scripts/tree-id.sh computes it
+(#1462). RESTORE, when given, is called with TOP's pathname first, to put back a file the archive
+changed from the commit (see sbcl.pin). The archive's own bytes are not pinned, because GitHub
+makes them on request and does not promise they stay the same; the tree id comes from the files,
+so it holds if only the compression changes."
   (lambda (file)
     (let ((unpack (fresh-temporary-directory "coalton-archive-check")))
       (unwind-protect
@@ -284,17 +291,18 @@ changes."
                                                "-C" (uiop:native-namestring unpack))
                                          :ignore-error-status t :output nil :error-output nil))))
                "it does not extract with tar -xzf"
-               (let* ((top (merge-pathnames (format nil "coalton-~A/" commit) unpack))
+               (let* ((top (merge-pathnames (format nil "~A/" top) unpack))
                       (got (and (uiop:directory-exists-p top)
+                                (progn (when restore (funcall restore top)) t)
                                 (uiop:run-program (list "sh" (uiop:native-namestring
-                                                              (merge-pathnames "coalton-tree.sh" cl-user::*scripts*))
+                                                              (merge-pathnames "tree-id.sh" cl-user::*scripts*))
                                                         (uiop:native-namestring top))
                                                   :output '(:string :stripped t)
                                                   :ignore-error-status t))))
                  (cond ((not (uiop:directory-exists-p top))
-                        (format nil "it holds no directory coalton-~A" commit))
+                        (format nil "it holds no directory ~A" (car (last (pathname-directory top)))))
                        ((not (equal got tree))
-                        (format nil "its files hash to the tree ~A, and coalton.pin's tree is ~A" got tree)))))
+                        (format nil "its files hash to the tree ~A, and ~A's tree is ~A" got pin tree)))))
         (uiop:delete-directory-tree unpack :validate t :if-does-not-exist :ignore)))))
 
 (defun coalton-archive (dir)
@@ -306,7 +314,29 @@ network and accepts only when its files hash to coalton.pin's tree."
                  (error () "https://github.com/coalton-lang/coalton"))))
     (ensure-file dir (format nil "coalton-~A.tar.gz" commit)
                  (format nil "~A/archive/~A.tar.gz" repo commit)
-                 (coalton-archive-check commit tree))))
+                 (archive-tree-check (format nil "coalton-~A" commit) tree "coalton.pin"))))
+
+(defun restore-sbcl-archive-version (top)
+  "Put back the .git-archive-version that SBCL's commit holds. Its .gitattributes marks the file
+export-subst, so GitHub's archive has the tag name in it instead (sbcl.pin; #1462).
+scripts/build-sbcl.sh --source-archive does the same before its own check."
+  (let ((file (merge-pathnames ".git-archive-version" top)))
+    (when (probe-file file)
+      (with-open-file (out file :direction :output :if-exists :supersede)
+        (format out "$Format:%(describe)$~%")))))
+
+(defun sbcl-source-files (dir)
+  "What scripts/build-sbcl.sh --source-archive needs: GitHub's archive of sbcl.pin's commit, checked
+by sbcl.pin's tree line, and the SBCL binary sbcl.pin's xc-host lines name, checked by its SHA-256."
+  (let ((commit (pin-file-field "sbcl.pin" "commit"))
+        (repo (pin-file-field "sbcl.pin" "repo"))
+        (xc-url (pin-file-field "sbcl.pin" "xc-host-url")))
+    (ensure-file dir (format nil "sbcl-~A.tar.gz" commit)
+                 (format nil "~A/archive/~A.tar.gz" repo commit)
+                 (archive-tree-check (format nil "sbcl-~A" commit) (pin-file-field "sbcl.pin" "tree")
+                                     "sbcl.pin" :restore #'restore-sbcl-archive-version))
+    (ensure-file dir (subseq xc-url (1+ (position #\/ xc-url :from-end t))) xc-url
+                 (sha256-check (pin-file-field "sbcl.pin" "xc-host-sha256")))))
 
 (defun native-tarballs (dir)
   ;; Each name is the one that library's build script looks for (TAKE-FROM-SOURCES-DIR in
@@ -330,10 +360,12 @@ line, sorted by name. scripts/hardening-manifest.lisp reads it with SHA256SUMS."
       (format out "~A ~A~%" (car entry) (cdr entry)))))
 
 (defun write-sums (dir)
-  (let ((files (sort (remove-if (lambda (f) (member (file-namestring f) '("SHA256SUMS" "URLS")
-                                                    :test #'string=))
-                                (uiop:directory-files dir))
-                     #'string< :key #'file-namestring)))
+  "Write DIR/SHA256SUMS for the files this run checked, sorted by name. A file in DIR that this run
+did not ask for, such as the SBCL binary left by a run without --sbcl-from-source, is not listed."
+  (let ((files (remove-if-not #'probe-file
+                              (mapcar (lambda (name) (merge-pathnames name dir))
+                                      (sort (remove-duplicates (mapcar #'car *sources*) :test #'string=)
+                                            #'string<)))))
     (with-open-file (out (merge-pathnames "SHA256SUMS" dir) :direction :output
                                                             :if-exists :supersede)
       (dolist (file files)
@@ -341,29 +373,31 @@ line, sorted by name. scripts/hardening-manifest.lisp reads it with SHA256SUMS."
     (length files)))
 
 (defun main (args)
-  (unless (= (length args) 1)
-    (format *error-output* "~&usage: sbcl --script scripts/offline-sources.lisp DIR~%")
-    (uiop:quit 2))
-  (let ((dir (uiop:ensure-directory-pathname (uiop:parse-native-namestring (first args)))))
-    (ensure-directories-exist dir)
-    (setf dir (truename dir))
-    (format t "~&offline-sources: filling ~A~%" (uiop:native-namestring dir))
-    (format t "~&SBCL~%") (sbcl-files dir)
-    (format t "~&Quicklisp client and dist~%") (quicklisp-client-files dir) (quicklisp-index-files dir)
-    (format t "~&Quicklisp releases~%") (quicklisp-archives dir)
-    (format t "~&Coalton~%") (coalton-archive dir)
-    (format t "~&Native libraries~%") (native-tarballs dir)
-    (write-urls dir)
-    (let ((count (write-sums dir)))
-      (cond (*failures*
-             (format t "~&~%offline-sources: ~D problem~:P; ~A is not complete:~%~{  - ~A~%~}"
-                     (length *failures*) (uiop:native-namestring dir) (reverse *failures*))
-             (uiop:quit 1))
-            (t
-             (format t "~&~%offline-sources: ~D files in ~A, listed with their SHA-256 in SHA256SUMS.~%"
-                     count (uiop:native-namestring dir))
-             (format t "Build with: OURANOS_SOURCES_DIR=~A scripts/setup.sh, then bootstrap.lisp.~%"
-                     (uiop:native-namestring dir))
-             (uiop:quit 0))))))
+  (let ((from-source (and (equal (first args) "--sbcl-from-source") (pop args) t)))
+    (unless (and (= (length args) 1) (not (uiop:string-prefix-p "--" (first args))))
+      (format *error-output* "~&usage: sbcl --script scripts/offline-sources.lisp [--sbcl-from-source] DIR~%")
+      (uiop:quit 2))
+    (let ((dir (uiop:ensure-directory-pathname (uiop:parse-native-namestring (first args)))))
+      (ensure-directories-exist dir)
+      (setf dir (truename dir))
+      (format t "~&offline-sources: filling ~A~%" (uiop:native-namestring dir))
+      (cond (from-source (format t "~&SBCL source, and the SBCL that compiles it~%") (sbcl-source-files dir))
+            (t (format t "~&SBCL~%") (sbcl-files dir)))
+      (format t "~&Quicklisp client and dist~%") (quicklisp-client-files dir) (quicklisp-index-files dir)
+      (format t "~&Quicklisp releases~%") (quicklisp-archives dir)
+      (format t "~&Coalton~%") (coalton-archive dir)
+      (format t "~&Native libraries~%") (native-tarballs dir)
+      (write-urls dir)
+      (let ((count (write-sums dir)))
+        (cond (*failures*
+               (format t "~&~%offline-sources: ~D problem~:P; ~A is not complete:~%~{  - ~A~%~}"
+                       (length *failures*) (uiop:native-namestring dir) (reverse *failures*))
+               (uiop:quit 1))
+              (t
+               (format t "~&~%offline-sources: ~D files in ~A, listed with their SHA-256 in SHA256SUMS.~%"
+                       count (uiop:native-namestring dir))
+               (format t "Build with: OURANOS_SOURCES_DIR=~A scripts/setup.sh, then bootstrap.lisp.~%"
+                       (uiop:native-namestring dir))
+               (uiop:quit 0)))))))
 
 (main (uiop:command-line-arguments))
