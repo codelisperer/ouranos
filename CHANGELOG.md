@@ -2134,6 +2134,15 @@ its tag.
   given first octet was cleared, so `:serial #(#x80 1)` became `00 01`. It is now `00 80 01`,
   which is what `certificate-serial` returns for it.
 
+
+- **Building an app with `scripts/build-desktop-app.lisp` no longer prints four undefined-function
+  STYLE-WARNINGs from Ouranos files** (#1453). `scripts/fs.lisp` loads
+  `aion/src/fs/delete-tree.lisp`, and `build-desktop-app.lisp` and `tree-natives.lisp` load
+  `scripts/carry-natives.lisp`, as source, one form at a time, so a call above its definition
+  warned: `aion/fs::%native` twice, and `ouranos-carry::%relink-files` and
+  `ouranos-carry:open-carried-libraries`. `%native` now comes before the conditions that call it,
+  and `carry-natives.lisp` declaims the other two. An app that filtered these warnings out of its
+  build log can stop.
 - **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
   longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
   wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from

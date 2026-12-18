@@ -28,6 +28,17 @@
 
 (in-package #:aion/fs)
 
+;;; Above the conditions, whose reports call it: scripts/fs.lisp loads this file as source,
+;;; one form at a time, and a call to a function not yet defined then warns (#1453).
+(defun %native (path)
+  "PATH's native name without a trailing separator, which Windows and POSIX both need to name a
+directory, or a link to one, as the entry itself. The name is AION/PATH:NATIVE-NAME's: a string
+is used as written, so [ ] * ? and, on Linux and macOS, a backslash are ordinary characters in it
+(#349, #1096). Only a separator is trimmed: / and \\ on Windows, / alone on Linux and macOS,
+where \\ is an ordinary character and a name may end in it. Trimming it there turned b\\ into b,
+another folder (the hub's review of #1101)."
+  (string-right-trim (path:separators) (path:native-name path)))
+
 (define-condition link-root-refused (file-error)
   ()
   (:report (lambda (c s)
@@ -45,15 +56,6 @@ or symbolic link."))
                      (%native (file-error-pathname c))
                      (delete-tree-error-code c))))
   (:documentation "An entry DELETE-TREE could not remove. The tree is left partly removed."))
-
-(defun %native (path)
-  "PATH's native name without a trailing separator, which Windows and POSIX both need to name a
-directory, or a link to one, as the entry itself. The name is AION/PATH:NATIVE-NAME's: a string
-is used as written, so [ ] * ? and, on Linux and macOS, a backslash are ordinary characters in it
-(#349, #1096). Only a separator is trimmed: / and \\ on Windows, / alone on Linux and macOS,
-where \\ is an ordinary character and a name may end in it. Trimming it there turned b\\ into b,
-another folder (the hub's review of #1101)."
-  (string-right-trim (path:separators) (path:native-name path)))
 
 ;;; --- asking the operating system -------------------------------------------------------
 
