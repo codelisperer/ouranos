@@ -131,3 +131,73 @@ function and a function that reads the count."
           (progn
             (signals rnd:random-source-failed (ossl:use-openssl-random :require-fips t))
             (is (eq :os (rnd:random-source))))))))
+
+;;; --- #1487's review: no address survives a saved image ------------------------------------
+
+(defun %saved-openssl-image (core &key without-init-hook)
+  "Save, from a fresh image, an executable CORE that has called USE-OPENSSL-RANDOM. The saving
+image prints \"SAVED <address>\", the address of RAND_bytes it kept. Run, CORE prints \"CACHED
+<address or NIL>\", what it holds for RAND_bytes before any call, and \"FRESH <address>\", RAND_bytes
+looked up in the library as loaded now. Without WITHOUT-INIT-HOOK it then draws 16 octets and
+asks for the FIPS mode, and prints \"USED <address>\", \"DRAWN <count>\" and \"FIPS done\".
+WITHOUT-INIT-HOOK removes %FORGET-ADDRESSES from SB-EXT:*INIT-HOOKS* before the save, for the
+control, and CORE then calls nothing, because the address it holds may point anywhere. Returns
+the saving image's output."
+  (uiop:run-program
+   (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+         "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+         "--eval" "(require :asdf)"
+         "--eval" (format nil "(load ~S)"
+                          (uiop:native-namestring
+                           (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+         "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :aion/random/openssl))"
+         "--eval" "(aion/random/openssl:use-openssl-random)"
+         "--eval" "(format t \"~&SAVED ~A~%\" (cdr (assoc \"RAND_bytes\" aion/random/openssl::*addresses* :test #'string=)))"
+         "--eval" (if without-init-hook
+                      "(setf sb-ext:*init-hooks* (remove 'aion/random/openssl::%forget-addresses sb-ext:*init-hooks*))"
+                      "t")
+         "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel (lambda () (let ((ossl (find-package \"AION/RANDOM/OPENSSL\"))) (flet ((v (name) (symbol-value (find-symbol name ossl))) (f (name) (symbol-function (find-symbol name ossl)))) (format t \"~~&CACHED ~~A~~%\" (cdr (assoc \"RAND_bytes\" (v \"*ADDRESSES*\") :test #'string=))) (format t \"~~&FRESH ~~A~~%\" (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LIBCRYPTO-PATH*\") \"RAND_bytes\")) ~:[(format t \"~~&DRAWN ~~A~~%\" (length (aion/random:random-octets 16))) (format t \"~~&USED ~~A~~%\" (cdr (assoc \"RAND_bytes\" (v \"*ADDRESSES*\") :test #'string=))) (aion/random/openssl:openssl-fips-enabled-p) (format t \"~~&FIPS done~~%\")~;~]) (finish-output) (sb-ext:exit :code 0))))"
+                          (uiop:native-namestring core) without-init-hook))
+   :output :string :error-output :output :ignore-error-status t))
+
+(defun %line-value (prefix output)
+  "The text after PREFIX and a space on the first line of OUTPUT that starts with PREFIX, or NIL."
+  (let ((line (find-if (lambda (l) (uiop:string-prefix-p (concatenate 'string prefix " ") l))
+                       (uiop:split-string output :separator '(#\Newline #\Return)))))
+    (and line (subseq line (1+ (length prefix))))))
+
+(test an-image-saved-after-use-openssl-random-looks-the-addresses-up-again
+  "An image saved after USE-OPENSSL-RANDOM starts with no address kept from before the save, and its
+first draw and FIPS check use RAND_bytes as the library is loaded in the new process. Control: the
+same image saved without %FORGET-ADDRESSES in SB-EXT:*INIT-HOOKS* still holds the address from
+before the save, which is the stale pointer the hook exists to drop."
+  (with-libcrypto
+    (let* ((directory (uiop:ensure-directory-pathname
+                       (merge-pathnames (format nil "aion-1487-~D-~D/" (get-universal-time)
+                                                (random 1000000000 (make-random-state t)))
+                                        (uiop:temporary-directory))))
+           (core (merge-pathnames "openssl-random" directory))
+           (control (merge-pathnames "openssl-random-control" directory)))
+      (unwind-protect
+           (progn
+             (ensure-directories-exist directory)
+             (let ((saved (%line-value "SAVED" (%saved-openssl-image core)))
+                   (saved-control (%line-value "SAVED" (%saved-openssl-image control :without-init-hook t))))
+               (is (and (probe-file core) (probe-file control)) "both images were saved")
+               (is (and saved (string/= saved "NIL")) "the saving image kept an address: ~A" saved)
+               (let ((out (uiop:run-program (list (uiop:native-namestring core))
+                                            :output :string :error-output :output
+                                            :ignore-error-status t)))
+                 (is (equal "NIL" (%line-value "CACHED" out))
+                     "no address survives the save: ~A" out)
+                 (is (equal "16" (%line-value "DRAWN" out)) "the first draw works: ~A" out)
+                 (is (equal (%line-value "FRESH" out) (%line-value "USED" out))
+                     "the draw used RAND_bytes as loaded in this process: ~A" out)
+                 (is (%line-value "FIPS" out) "the FIPS check returns: ~A" out))
+               (let ((out (uiop:run-program (list (uiop:native-namestring control))
+                                            :output :string :error-output :output
+                                            :ignore-error-status t)))
+                 (is (equal saved-control (%line-value "CACHED" out))
+                     "control: without the hook the address from before the save is still held: ~A"
+                     out))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

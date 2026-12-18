@@ -2498,6 +2498,9 @@ its tag.
   - It loads libcrypto when called. `AION_LIBCRYPTO` or `:library` names the file to load.
     Every OpenSSL function is looked up in that file, even when another OpenSSL, such as
     cl+ssl's, is already loaded in the process.
+  - An executable saved with `save-lisp-and-die` after `use-openssl-random` keeps working: the
+    function addresses are dropped when the image starts and looked up again in the libcrypto
+    loaded then, by a function in `sb-ext:*init-hooks*`.
   - The new system is `aion/random/openssl`. Nothing loads it by default, and `aion/random`
     still needs no OpenSSL.
   - New in `aion/random`:
@@ -2513,6 +2516,9 @@ its tag.
   - No key or model is needed, in offline mode too. A key in `PRAXEON_RERANK_API_KEY` or
     `PRAXEON_TEI_API_KEY` is sent as a Bearer token. A model in `PRAXEON_RERANK_MODEL` or
     `PRAXEON_TEI_RERANK_MODEL` is used in logs only.
+  - With `PRAXEON_OFFLINE=1`, a `tei-reranker` whose base URL is neither loopback nor named in
+    `PRAXEON_OFFLINE_HOSTS` is refused when it is made, with `offline-host-refused`, as the other
+    providers are.
   - The new class is `praxeon/llm:tei-reranker`, with `tei-reranker-max-documents`. It posts
     `query` and `texts` to `<base>/rerank`, with `truncate: false` so that the server refuses
     an over-long document instead of scoring its beginning, and sends at most 32 documents per
