@@ -2463,6 +2463,19 @@ its tag.
 
 ### Added
 
+- **`scripts/setup.ps1` can provision SBCL without downloading it** (#1216), as `setup.sh`
+  already can, for a machine where SourceForge refuses SBCL downloads.
+  - `-SbclMsi FILE` installs SBCL from an MSI you already have. setup checks FILE against
+    `SBCL_SHA256_X86_64_WINDOWS` or `SBCL_SHA256_ARM64_WINDOWS` in `scripts/versions.env` before
+    msiexec runs. On a mismatch it stops, prints both checksums and leaves the file where it is.
+    Nothing is downloaded for SBCL. When the pinned SBCL is installed already, FILE is not used;
+    when another version is installed, setup stops and says to uninstall it first.
+  - `-UseInstalledSbcl` never downloads or installs SBCL. setup uses the installed one only when
+    its `--version` is exactly `SBCL_VERSION`, and otherwise stops with the pinned and the found
+    version.
+  - The two options together are refused, with exit code 2. Without either, setup behaves as
+    before.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
@@ -2877,8 +2890,8 @@ its tag.
     when its `--version` is exactly `SBCL_VERSION`, and otherwise stops with the pinned and the
     found version; with `--check`, a different version is reported as missing.
 
-  Without either option setup behaves as before. `scripts/setup.ps1` does not have these options
-  yet.
+  Without either option setup behaves as before. `scripts/setup.ps1` has the same options as
+  `-SbclMsi` and `-UseInstalledSbcl` (entry above).
 
 - **`cons outdated` reports whether an app is current, and every new app records the Ouranos
   release it was made from in `ouranos.pin`** (#716). Run from an app's directory, `cons outdated`
