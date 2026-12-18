@@ -2506,6 +2506,22 @@ its tag.
     - `random-source-failed` is signalled when a source fails or returns anything but the
       octets asked for. There is no fallback to another source and no shorter result.
 
+- **`praxeon/llm` can rerank with Hugging Face's Text Embeddings Inference, on your own machine or
+  network: `PRAXEON_RERANK_IMPL=tei`** (#1456).
+  - The server's address is `PRAXEON_TEI_BASE_URL` (default `http://127.0.0.1:3000`).
+    `PRAXEON_RERANK_BASE_URL` and `PRAXEON_<ROLE>_RERANK_BASE_URL` come first, as for Voyage.
+  - No key or model is needed, in offline mode too. A key in `PRAXEON_RERANK_API_KEY` or
+    `PRAXEON_TEI_API_KEY` is sent as a Bearer token. A model in `PRAXEON_RERANK_MODEL` or
+    `PRAXEON_TEI_RERANK_MODEL` is used in logs only.
+  - The new class is `praxeon/llm:tei-reranker`, with `tei-reranker-max-documents`. It posts
+    `query` and `texts` to `<base>/rerank`, with `truncate: false` so that the server refuses
+    an over-long document instead of scoring its beginning, and sends at most 32 documents per
+    request, the server's default limit.
+  - `tei-reranker` and `voyage-reranker` now check each request's reply against the documents
+    in that request before combining requests, and signal `deliberation-failure` for an index
+    outside it. Before, `voyage-reranker` checked only the combined ranking, which a reply with
+    wrong indexes in two requests could pass.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
