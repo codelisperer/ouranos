@@ -485,7 +485,11 @@ a changed file in that folder would never be reported (Copilot's review of #1512
 Linux one of its subfolders, whose watch reports names relative to that subfolder."
   (unless (folder-watcher-stopped fw)
     (cond
-      ((null filename)
+      ;; On Linux, an event with an empty name from the watch on the folder itself is about the
+      ;; folder, for the reason given for a subfolder below. Taken as a name, "" made %TOUCH scan
+      ;; the folder as the subfolder "/", which put a second watch on it and reported every file
+      ;; twice, once with a leading / (Copilot's review of train 116). A rescan finds what changed.
+      ((or (null filename) (and (string= filename "") (string= prefix "")))
        (%rescan fw))
       ;; On Linux, an event with an empty name from a subfolder's watch is about the subfolder
       ;; itself: libuv gives the last component of the watched path, and that path ends in /.

@@ -776,6 +776,46 @@ made to fail with EACCES during one rescan."
                (is (equal '((:settled "kept/b.txt" 2)) seen) "~S" seen))))
       (setf fw::*%file-info* original))))
 
+;;; --- found in review of train 116 ------------------------------------------------------------
+
+(test an-event-on-the-watched-folder-itself-adds-no-watch-and-no-names-with-a-leading-slash
+  "Copilot's review of train 116: on Linux, an event about the watched folder itself, such as a
+change to its permissions, comes from the folder's own watch with an empty name. That name was
+taken for a file in the folder, and %TOUCH scanned the folder as the subfolder \"/\", which put a
+second watch on it and on each subfolder, and reported later changes twice, once with a leading
+/. The empty-name event is recorded as it arrives, so the test knows it happened; then a write in
+the folder and one in a subfolder are each reported once, under their own names."
+  (if (not (%per-folder-p))
+      (skip "only Linux reports an event on the watched folder itself with an empty name")
+      (let ((root-events 0)
+            (lock (sb-thread:make-mutex :name "root events")))
+        (sb-int:encapsulate 'fw::%on-raw-event 'count-root-events
+                            (lambda (function fw events filename &optional (prefix ""))
+                              (when (and (equal filename "") (equal prefix ""))
+                                (sb-thread:with-mutex (lock) (incf root-events)))
+                              (funcall function fw events filename prefix)))
+        (unwind-protect
+             (with-watched-folder (dir events :setup (lambda (d) (%write d "sub/x.txt" "x")))
+               (uiop:run-program (list "chmod" "700" (uiop:native-namestring dir)))
+               (loop repeat 100
+                     until (plusp (sb-thread:with-mutex (lock) root-events))
+                     do (sleep 0.05))
+               (is (plusp root-events) "the chmod gave an event on the folder with an empty name")
+               (sleep (* 3 +settle+))
+               (is (equal '("sub/") (%subwatch-names *watcher*))
+                   "no second watch on the folder or its subfolder: ~S" (%subwatch-names *watcher*))
+               (%write dir "file.txt" "f")
+               (%write dir "sub/y.txt" "yy")
+               (%wait events (lambda (e) (and (%settled e "file.txt") (%settled e "sub/y.txt"))))
+               (sleep (* 3 +settle+))
+               (let ((seen (funcall events)))
+                 (is (equal '((:settled "file.txt" 1) (:settled "sub/y.txt" 2))
+                            (sort (copy-list seen) #'string< :key #'second))
+                     "each file once, under its own name: ~S" seen)
+                 (is (notany (lambda (e) (uiop:string-prefix-p "/" (second e))) seen)
+                     "no name with a leading /: ~S" seen)))
+          (sb-int:unencapsulate 'fw::%on-raw-event 'count-root-events)))))
+
 ;;; --- polling (#996, step 3) --------------------------------------------------------------
 
 (defparameter +poll-interval+ 0.2)
