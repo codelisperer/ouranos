@@ -2481,6 +2481,15 @@ its tag.
   `QUICKLISP_CLIENT_VERSION`, `QUICKLISP_CLIENT_INFO_SHA256`, `QUICKLISP_DISTINFO_SHA256`,
   `QUICKLISP_RELEASES_SHA256` and `QUICKLISP_SYSTEMS_SHA256`. When unset, nothing changes.
 
+- **Each release tag `v<version>` gets its source published as
+  `ouranos-<version>.tar.gz`, with `ouranos-<version>.tar.gz.sha256`, on the tag's GitHub
+  release** (#1468). The URL is
+  `https://github.com/codelisperer/ouranos/releases/download/v<version>/ouranos-<version>.tar.gz`.
+  `scripts/source-tarball.sh <tag>` builds the same bytes from the tag, so anyone can check a
+  download against it. An app or an image build that has to fetch Ouranos by URL and checksum,
+  instead of cloning it, can use these files. `.github/workflows/release-source.yml` publishes
+  them when a tag is pushed, after rebuilding the file from a second clone.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
