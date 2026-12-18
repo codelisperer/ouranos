@@ -344,3 +344,114 @@ beside it is the control."
              (is (equal "CN=short, O=aion tests" (subject-of "CN=short,O=aion tests"))
                  "control: a short subject")))
       (tls:free-private-key key))))
+
+;;; --- serials in DER's shortest form (#1519) ----------------------------------------------
+;;;
+;;; ISSUE-CERTIFICATE once kept a leading zero octet in about one serial in 256, and OpenSSL
+;;; refuses to load such a certificate while mbedTLS reads it. The default serial's octets come
+;;; through TLS::*%SERIAL-SOURCE*, so these tests give it the first octets that need fixing on
+;;; every run.
+
+(defun %der-minimal-positive-p (serial)
+  "Whether SERIAL, the content octets of a DER INTEGER, is a positive number in the fewest
+octets: a zero first octet only before an octet with its top bit set, and no top bit set in the
+first octet."
+  (and (plusp (length serial))
+       (if (zerop (aref serial 0))
+           (and (> (length serial) 1) (logbitp 7 (aref serial 1)))
+           (not (logbitp 7 (aref serial 0))))))
+
+(defun %fixed-octets (first)
+  "Sixteen octets: FIRST, then #x11 for the rest."
+  (let ((octets (make-array 16 :element-type '(unsigned-byte 8) :initial-element #x11)))
+    (replace octets first)
+    octets))
+
+(defun %self-signed (&rest keys)
+  "The PEM of a self-signed CA certificate issued with KEYS."
+  (let ((key (tls:generate-private-key)))
+    (unwind-protect
+         (apply #'tls:issue-certificate :subject "CN=serial test" :subject-key key :ca t keys)
+      (tls:free-private-key key))))
+
+(defun %serial-from-source (first)
+  "The serial of a certificate issued with no :SERIAL while the random octets start with FIRST."
+  (let ((tls::*%serial-source* (lambda (n) (assert (= n 16)) (%fixed-octets first))))
+    (tls:certificate-serial (der-of (%self-signed)))))
+
+(defparameter +first-octets-that-needed-fixing+
+  '((#x00 #x01) (#x00 #x00) (#x80 #x01) (#x80 #x80) (#xff #xff) (#xc0 #x00) (#x3f #x01) (#x7f #x00))
+  "The first two random octets of a default serial. Before #1519, the first four gave a serial
+with a leading zero octet that DER does not allow.")
+
+(test a-default-serial-is-in-der-s-shortest-form-whatever-the-random-octets-are
+  (dolist (first +first-octets-that-needed-fixing+)
+    (let ((serial (%serial-from-source first)))
+      (is (%der-minimal-positive-p serial)
+          "random octets starting ~{~2,'0X~^ ~} gave serial ~{~2,'0X~^ ~}"
+          first (coerce serial 'list))
+      (is (= 16 (length serial)) "the serial is 16 octets, got ~D" (length serial))
+      (is (<= #x40 (aref serial 0) #x7f) "the first octet is between #x40 and #x7F, got ~2,'0X"
+          (aref serial 0))
+      ;; Provenance: the octets after the first are the source's, so the serial came from it.
+      (is (equalp (subseq (%fixed-octets first) 1) (subseq serial 1))
+          "the serial after its first octet is the random octets after theirs"))))
+
+(test a-given-serial-is-written-in-der-s-shortest-form
+  (flet ((serial-for (octets) (tls:certificate-serial (der-of (%self-signed :serial octets)))))
+    (is (equalp #(1 2 3 4 5) (serial-for #(1 2 3 4 5)))
+        "control: a serial already in that form is kept")
+    (is (equalp #(1 2) (serial-for #(0 1 2))) "a needless leading zero octet is dropped")
+    (is (equalp #(1 2) (serial-for #(0 0 0 1 2))) "and so are several")
+    (is (equalp #(0 #x80 1) (serial-for #(#x80 1)))
+        "a first octet with its top bit set gets a zero before it")
+    (is (equalp #(0 #x80 1) (serial-for #(0 0 #x80 1))) "and only the one zero octet it needs")
+    (is (equalp (make-array 20 :initial-element #x7f)
+                (serial-for (make-array 20 :element-type '(unsigned-byte 8) :initial-element #x7f)))
+        "control: 20 octets are allowed")
+    (signals error (%self-signed :serial #(0 0)))
+    (signals error (%self-signed :serial (make-array 20 :element-type '(unsigned-byte 8)
+                                                         :initial-element #x80)))))
+
+(defun %openssl ()
+  "\"openssl\" when that program runs on this machine, else NIL."
+  (handler-case
+      (progn (uiop:run-program '("openssl" "version") :output nil :error-output nil) "openssl")
+    (error () nil)))
+
+(defun %openssl-reads-der-p (der)
+  "Whether `openssl x509` loads the certificate DER, and what it printed."
+  (uiop:with-temporary-file (:stream out :pathname path :type "der" :direction :output
+                             :element-type '(unsigned-byte 8))
+    (write-sequence der out)
+    :close-stream
+    (multiple-value-bind (output error-output code)
+        (uiop:run-program (list "openssl" "x509" "-inform" "DER" "-noout" "-serial"
+                                "-in" (uiop:native-namestring path))
+                          :output :string :error-output :string :ignore-error-status t)
+      (values (eql 0 code) (concatenate 'string output error-output)))))
+
+(test openssl-loads-certificates-whose-random-serial-needed-fixing
+  "OpenSSL is the reader that refused these certificates, so ask it. The control takes a
+certificate it loads and puts a needless zero octet into its serial, in place of the serial's
+first octet so that no length changes, and checks that OpenSSL refuses that: this check can see
+the failure #1519 is about. OpenSSL does not check the signature when it only loads the
+certificate, so the change to the signed octets does not matter here."
+  (if (null (%openssl))
+      (skip "openssl is not on this machine, so only the encoding was checked")
+      (progn
+        (dolist (first +first-octets-that-needed-fixing+)
+          (let ((tls::*%serial-source* (lambda (n) (declare (ignore n)) (%fixed-octets first))))
+            (multiple-value-bind (ok said) (%openssl-reads-der-p (der-of (%self-signed)))
+              (is (eq t ok) "openssl loads the certificate from random octets ~{~2,'0X~^ ~}: ~A"
+                  first said))))
+        (let* ((serial (%fixed-octets '(#x11 #x01)))
+               (der (copy-seq (der-of (%self-signed :serial serial))))
+               (at (search serial der)))
+          (is (eq t (%openssl-reads-der-p der)) "control: openssl loads the certificate as issued")
+          (is (integerp at) "the serial's octets are found in the certificate")
+          (when at
+            (setf (aref der at) 0)
+            (multiple-value-bind (ok said) (%openssl-reads-der-p der)
+              (is (not ok) "openssl refuses the serial 00 01 11 ..., which DER does not allow: ~A"
+                  said)))))))

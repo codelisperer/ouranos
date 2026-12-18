@@ -2124,6 +2124,16 @@ its tag.
 
 ### Fixed
 
+- **`aion/tls:issue-certificate` writes every serial in DER's shortest form, so OpenSSL loads
+  every certificate it issues** (#1519). About one certificate in 256 used to get a serial with a
+  needless leading zero octet. mbedTLS read it, but OpenSSL 3 refused to load the certificate, so
+  curl on Linux and macOS failed with "error adding trust anchors". A default serial is now 16
+  random octets with the first between `#x40` and `#x7F`. A `:serial` the caller gives is read as
+  an unsigned number: leading zero octets are dropped, a zero octet is added before a first octet
+  whose top bit is set, and a zero serial or one over 20 octets signals. Before, the top bit of a
+  given first octet was cleared, so `:serial #(#x80 1)` became `00 01`. It is now `00 80 01`,
+  which is what `certificate-serial` returns for it.
+
 - **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
   longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
   wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from
