@@ -122,16 +122,19 @@ PEER-CERTIFICATE-DER ALPN-PROTOCOL). Signals the handshake's TLS-ERROR."
                 (multiple-value-bind (socket stream) (%connect port)
                   (unwind-protect
                        (ports:with-deadline (+io-timeout+ "an HTTPS GET")
-                         (let* ((tls-stream (tls:make-tls-stream stream config :hostname hostname))
-                                (engine (tls:tls-stream-engine tls-stream)))
-                           (write-sequence (sb-ext:string-to-octets +request+ :external-format :latin-1)
-                                           tls-stream)
-                           (force-output tls-stream)
-                           (let ((peer (tls:engine-peer-certificate-der engine))
-                                 (protocol (tls:engine-alpn-protocol engine))
-                                 (text (%read-all tls-stream)))
-                             (ignore-errors (close tls-stream))
-                             (values text peer protocol))))
+                         ;; Closed on every exit: a refusal can signal after the handshake, on
+                         ;; the first read, and an unclosed stream leaves its engine registered.
+                         (let ((tls-stream (tls:make-tls-stream stream config :hostname hostname)))
+                           (unwind-protect
+                                (let ((engine (tls:tls-stream-engine tls-stream)))
+                                  (write-sequence (sb-ext:string-to-octets +request+ :external-format :latin-1)
+                                                  tls-stream)
+                                  (force-output tls-stream)
+                                  (let ((peer (tls:engine-peer-certificate-der engine))
+                                        (protocol (tls:engine-alpn-protocol engine))
+                                        (text (%read-all tls-stream)))
+                                    (values text peer protocol)))
+                             (ignore-errors (close tls-stream)))))
                     (ignore-errors (sock:socket-close socket))))
              (tls:free-config config)))
       (when own (tls:free-certificate-chain own))
@@ -1139,3 +1142,132 @@ certificate, and the first set is kept until that connection ends."
         (is (not (%set-freed-p late)) "and the set stays the caller's")
         (https:free-certificate-set late)))
     (is (%set-freed-p set))))
+
+;;; --- found in review of #125 -----------------------------------------------------------
+
+(test an-accept-that-counted-a-set-a-reload-then-replaced-retries-on-the-new-set
+  "An accept counts the current set as in use and then checks that it is still current. Here
+the accept is held between the two, the set is replaced and retired by a reload, and then the
+accept goes on. It finds the set replaced, lets go of it, which frees it, and uses the new set.
+The other reload tests cannot see this: each reloads before the accept or after it has finished.
+Without the check, the connection would start on the replaced set."
+  (let* ((engines-before (%live-engines))
+         (one (make-pki)) (two (make-pki))
+         (first-set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one)))
+         (second-set (https:make-certificate-set :certificate (pki-cert-path two) :key (pki-key-path two)))
+         (counted (sb-thread:make-semaphore :name "accept counted the first set"))
+         (resume (sb-thread:make-semaphore :name "accept may go on"))
+         (held nil)
+         (result nil))
+    (with-https-server (server port first-set)
+      (setf https::*%acquire-counted-hook*
+            (lambda (set)
+              (when (and (eq set first-set) (not held))
+                (setf held t)
+                (sb-thread:signal-semaphore counted)
+                (sb-thread:wait-on-semaphore resume :timeout +io-timeout+))))
+      (unwind-protect
+           (let ((client
+                   ;; INTERRUPTS: a test thread that makes one request and ends; nothing
+                   ;; interrupts it.
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (setf result (multiple-value-list
+                                    (ignore-errors (https-get port (pki-ca-pem two) :accept-any t)))))
+                    :name "held client")))
+             (is (sb-thread:wait-on-semaphore counted :timeout +io-timeout+)
+                 "the accept was held after it counted the first set")
+             (https:reload-certificates server second-set)
+             (is (not (%set-freed-p first-set))
+                 "the reload left the first set alone, because the held accept had counted it")
+             (sb-thread:signal-semaphore resume)
+             (sb-thread:join-thread client :default nil :timeout (* 2 +io-timeout+))
+             (is (search "hello over tls" (or (first result) "")) "the response: ~S" (first result))
+             (is (equalp (%leaf-der (pki-cert-pem two)) (second result))
+                 "the held accept used the second set")
+             (is (%set-freed-p first-set) "the first set was freed when the accept let go of it")
+             (is (= 1 (https::%counts-freed (https::%counts first-set))) "and it was freed once"))
+        (setf https::*%acquire-counted-hook* nil)
+        (sb-thread:signal-semaphore resume))
+      (is (not (%set-freed-p second-set)) "the second set is being served"))
+    (is (%set-freed-p second-set) "STOP freed the second set")
+    (is (= engines-before (%live-engines))
+        "live engines: ~D before, ~D after" engines-before (%live-engines))))
+
+(defun %long-subject-parts ()
+  "Five different attributes of 210 characters each. mbedTLS's certificate writer keeps one value
+for each attribute type, and refuses a value over 256 characters."
+  (loop for name in '("CN" "O" "OU" "L" "ST")
+        for letter across "doulst"
+        collect (format nil "~A=~A" name (make-string 210 :initial-element letter))))
+
+(test a-client-certificate-with-a-subject-over-1024-characters-is-admitted-and-the-app-reads-it
+  "The server reads the subject of a verified client's certificate once the handshake is done.
+A subject over 1023 characters made that read signal, and the server closed the client as a
+record failure. The client with a short subject from the same CA is the control."
+  (with-pkis (pki cpki)
+    (let* ((parts (%long-subject-parts))
+           (expected (format nil "~{~A~^, ~}" parts))
+           (key (tls:generate-private-key)))
+      (unwind-protect
+           (let ((pem (tls:issue-certificate :subject (format nil "~{~A~^,~}" parts)
+                                             :subject-key key
+                                             :issuer "CN=Client CA" :issuer-key (client-pki-ca-key cpki)
+                                             :extended-key-usage '(:client-auth))))
+             (is (< 1023 (length expected)) "the subject is ~D characters" (length expected))
+             (with-https-server (server port (%mutual-set pki cpki) :app #'%who-app)
+               (multiple-value-bind (refused text)
+                   (%refused-p (lambda () (https-get port (pki-ca-pem pki) :own-cert-pem pem :own-key key)))
+                 (is (not refused) "the client with the long subject is answered")
+                 (is (search (format nil "subject=~A certificate=" expected) (or text ""))
+                     "the app reads the whole subject"))
+               (multiple-value-bind (refused text)
+                   (%refused-p (lambda () (https-get port (pki-ca-pem pki)
+                                                     :own-cert-pem (client-pki-one-pem cpki)
+                                                     :own-key (client-pki-one-key cpki))))
+                 (is (not refused) "control: the short subject is answered")
+                 (is (search "subject=CN=device one, O=uv tls tests" (or text ""))))
+               (is (zerop (%report-value server :record-failures))
+                   "no connection ended as a record failure: ~S" (https:server-tls-report server))))
+        (tls:free-private-key key)))))
+
+(test a-start-whose-loop-cannot-be-made-gives-the-set-back
+  "START claims the set before it makes its loops. When making a loop signals, START has to give
+the set back, or the next START with that set is refused as already given to a server. The
+failure is forced on the first loop, and where a server runs two loops, on the second too."
+  (let* ((one (make-pki))
+         (set (https:make-certificate-set :certificate (pki-cert-path one) :key (pki-key-path one))))
+    (dolist (fail-at #+win32 '(1) #-win32 '(1 2))
+      (let ((calls 0))
+        (sb-int:encapsulate 'aion/uv:make-loop 'fail-for-test
+                            (lambda (f &rest args)
+                              (if (= (incf calls) fail-at)
+                                  (error "forced: no loop ~D" fail-at)
+                                  (apply f args))))
+        (unwind-protect
+             (let ((e (handler-case (progn (srv:stop (srv:start #'%app :port 0 :tls set
+                                                                       :loops 2 :workers 1))
+                                           nil)
+                        (error (e) e))))
+               (is (and e (search "forced" (princ-to-string e)))
+                   "START signalled the forced failure at loop ~D: ~A" fail-at e))
+          (sb-int:unencapsulate 'aion/uv:make-loop 'fail-for-test))))
+    (is (not (%set-freed-p set)) "the set is still the caller's, unfreed")
+    (with-https-server (server port set)
+      (is (equalp (%leaf-der (pki-cert-pem one)) (nth-value 1 (https-get port (pki-ca-pem one))))
+          "the set starts a server after the failed STARTs"))
+    (is (%set-freed-p set))))
+
+(test a-client-refused-after-its-handshake-leaves-no-engine-registered
+  "Under TLS 1.3 a client without a certificate finishes its side of the handshake, and the
+server's refusal reaches it on its first read. HTTPS-GET has to close its stream then too, or
+the client's engine stays registered."
+  (with-pkis (pki cpki)
+    (with-https-server (server port (%mutual-set pki cpki))
+      (let ((before (%live-engines)))
+        (is (%refused-p (lambda () (https-get port (pki-ca-pem pki))))
+            "a client with no certificate is refused")
+        (is (%wait-until (lambda () (= before (%live-engines))))
+            "live engines: ~D before, ~D after" before (%live-engines))
+        (is (%wait-until (lambda () (= 1 (%report-value server :handshake-failures))))
+            "the refusal is counted: ~S" (https:server-tls-report server))))))

@@ -320,3 +320,27 @@ a certificate's serial, as CERTIFICATE-SERIAL returns them) as revoked."
       (is (equal '(t t) (usages :server-auth :client-auth))))
     (signals error (tls:issue-certificate :subject "CN=eku" :subject-key key
                                           :extended-key-usage '(:code-signing)))))
+
+(test certificate-subject-reads-a-subject-longer-than-1024-characters
+  "A client certificate's subject can be any length, for example through many attributes.
+CERTIFICATE-SUBJECT read it into a fixed buffer of 1024 octets and signalled for a longer one,
+which made hyperion's server close a client it had verified (#125's review). The short subject
+beside it is the control."
+  (let ((key (tls:generate-private-key)))
+    (unwind-protect
+         (flet ((subject-of (subject)
+                  (tls:certificate-subject
+                   (der-of (tls:issue-certificate :subject subject :subject-key key)))))
+           ;; Five different attributes, because mbedTLS's certificate writer keeps one value
+           ;; for each attribute type. Each value is 210 characters, under mbedTLS's limit of
+           ;; 256 for one value.
+           (let* ((parts (loop for name in '("CN" "O" "OU" "L" "ST")
+                               for letter across "coulst"
+                               collect (format nil "~A=~A" name (make-string 210 :initial-element letter))))
+                  (written (format nil "~{~A~^,~}" parts))
+                  (expected (format nil "~{~A~^, ~}" parts)))
+             (is (< 1024 (length expected)) "the subject is ~D characters" (length expected))
+             (is (equal expected (subject-of written)))
+             (is (equal "CN=short, O=aion tests" (subject-of "CN=short,O=aion tests"))
+                 "control: a short subject")))
+      (tls:free-private-key key))))

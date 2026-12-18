@@ -241,8 +241,9 @@
   :license "MIT"
   ;; aion/tls/tests for ISSUE-CRL: mbedTLS cannot write a CRL, and that suite has the one
   ;; encoder of them in the tree (#1452).
+  ;; aion/uv for MAKE-LOOP, which one test wraps to make START fail while making its loops.
   :depends-on ("hyperion/server-uv/tls" "hyperion/server-uv" "aion/tls" "aion/tls/tests"
-               "aion/secret" "aion/log" "aion/fs" "hyperion/test-ports" "ironclad" "fiveam"
+               "aion/secret" "aion/log" "aion/fs" "aion/uv" "hyperion/test-ports" "ironclad" "fiveam"
                (:require "sb-bsd-sockets"))
   :serial t
   :components ((:file "tests/server-uv-tls-tests"))

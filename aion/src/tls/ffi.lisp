@@ -34,6 +34,8 @@
 
 ;;; include/mbedtls/x509.h and x509_crt.h
 (defconstant +err-x509-cert-verify-failed+ (- #x2700))
+;; MBEDTLS_ERR_X509_BUFFER_TOO_SMALL, which mbedTLS 4 defines as PSA_ERROR_BUFFER_TOO_SMALL.
+(defconstant +err-x509-buffer-too-small+ -138)
 (defconstant +x509-crt-version-3+ 2)
 (defconstant +ku-digital-signature+ #x80)
 (defconstant +ku-key-cert-sign+ #x04)
