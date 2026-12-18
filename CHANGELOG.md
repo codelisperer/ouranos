@@ -2490,6 +2490,22 @@ its tag.
   instead of cloning it, can use these files. `.github/workflows/release-source.yml` publishes
   them when a tag is pushed, after rebuilding the file from a second clone.
 
+- **`aion/random` can draw from OpenSSL's `RAND_bytes`, for FIPS deployments** (#1484).
+  - `(aion/random/openssl:use-openssl-random)` makes `random-octets`, `random-hex` and
+    `random-integer` draw from `RAND_bytes`. On a host in FIPS mode, that is the validated
+    module's DRBG.
+  - With `:require-fips t`, it refuses unless `openssl-fips-enabled-p` is true.
+  - It loads libcrypto when called. `AION_LIBCRYPTO` or `:library` names the file to load.
+    Every OpenSSL function is looked up in that file, even when another OpenSSL, such as
+    cl+ssl's, is already loaded in the process.
+  - The new system is `aion/random/openssl`. Nothing loads it by default, and `aion/random`
+    still needs no OpenSSL.
+  - New in `aion/random`:
+    - `random-source` names the source in use: `:os` by default.
+    - `use-random-source` installs another source.
+    - `random-source-failed` is signalled when a source fails or returns anything but the
+      octets asked for. There is no fallback to another source and no shorter result.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL

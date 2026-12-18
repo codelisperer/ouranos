@@ -94,7 +94,7 @@ predict, would let a party do something it is not allowed to do.
 |---|---|---|---|
 | Model manifest (#1458) | SHA-256 of each model file, checked at startup | yes: it decides which file llama-server may load | through OpenSSL's EVP interface, written as part of #1458 |
 | `praxeon/src/ceiling.lisp`, `aion/signature` | Ed25519 verification of a signed spend grant (Ironclad) | yes: it decides what an agent may spend | signed grants are not used in a FIPS deployment; see "Signed grants and random numbers" |
-| `aion/random`: session ids and stream tickets in `praxeon/src/web-session.lisp`, the quoting nonce in `praxeon/src/source.lisp`, hyperion's session ids (`hyperion/src/session.lisp`) and CSRF tokens (`hyperion/src/csrf.lisp`) | random octets from Ironclad's `:os` generator, which reads `/dev/urandom` | yes: a session id or ticket is a bearer secret, a CSRF token must not be guessable by another site, and the nonce must not be guessable by the text it quotes | a backend that calls OpenSSL's `RAND_bytes`; see "Signed grants and random numbers" |
+| `aion/random`: session ids and stream tickets in `praxeon/src/web-session.lisp`, the quoting nonce in `praxeon/src/source.lisp`, hyperion's session ids (`hyperion/src/session.lisp`) and CSRF tokens (`hyperion/src/csrf.lisp`) | random octets from Ironclad's `:os` generator, which reads `/dev/urandom` | yes: a session id or ticket is a bearer secret, a CSRF token must not be guessable by another site, and the nonce must not be guessable by the text it quotes | call `aion/random/openssl:use-openssl-random` at start, with `:require-fips t` (#1484); see "Signed grants and random numbers" |
 | `aion/random`: a held turn's id (`praxeon/src/hold.lisp`), trace and span ids (`praxeon/src/trace/tracer.lisp`), the image file name (`praxeon/src/image.lisp`), the start probe's nonce (`hyperion/src/server.lisp`), the page epoch (`praxeon/src/web.lisp`) | random octets, as above | no: each is an identifier that must be unique, and none grants access by itself. A held turn is continued only by its own principal (`wrong-principal`) | none |
 | `praxeon/src/results.lisp` | a result handle, 8 random octets from Ironclad's default generator | no: a handle finds a result only in its own conversation (`find-result`) | none |
 | `praxeon/src/retrieval/corpus.lisp` | SHA-256 of a section's text, as its fingerprint, and of a table and corpus name, as an advisory lock key (Ironclad) | no: a collision would make one section look unchanged or two corpora share a lock. Nobody outside the service chooses these inputs to gain anything | none |
@@ -123,12 +123,19 @@ until it is moved to OpenSSL.
   locally has no provider bill for a ceiling to bound. A signed grant usable under FIPS needs a grant format with an approved
   signature, such as ECDSA P-256 through OpenSSL. That would be a new format, and it is not
   planned.
-- **Random numbers for secrets should come from OpenSSL.** `aion/random` reads the kernel's
-  generator through Ironclad. The validated module's own DRBG, an AES-256 CTR_DRBG, is reached
-  through `RAND_bytes`, according to the #5573 security policy, section 2.8. Before the service
-  is certified, `aion/random` needs a backend that calls `RAND_bytes` on Linux. It is used
-  where session ids, stream tickets and quoting nonces are made. This is filed as follow-up
-  work on #1463.
+- **Random numbers for secrets come from OpenSSL once the service asks for it.** By default
+  `aion/random` reads the kernel's generator through Ironclad. The validated module's own DRBG,
+  an AES-256 CTR_DRBG, is reached through `RAND_bytes`, according to the #5573 security policy,
+  section 2.8. The service calls `(aion/random/openssl:use-openssl-random :require-fips t)` once
+  at start (#1484), and from then on every octet `aion/random` returns, for session ids, stream
+  tickets and quoting nonces among the rest, comes from `RAND_bytes`.
+  - The call refuses, and leaves the source unchanged, when libcrypto cannot be loaded, when
+    `RAND_bytes` fails, or when `EVP_default_properties_is_fips_enabled` says the FIPS provider is
+    not in use.
+  - A later failure of `RAND_bytes` signals `aion/random:random-source-failed`. It never falls
+    back to the kernel's generator or returns fewer octets.
+  - It is not the default on Linux: `aion/random` must load without OpenSSL for the desktop
+    builds, and whether FIPS applies depends on the deployment, not on the operating system.
 
 ## Certificate status
 
