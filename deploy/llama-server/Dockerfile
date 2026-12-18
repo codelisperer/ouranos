@@ -95,6 +95,14 @@ USER 1001
 EXPOSE 8080
 
 # llama-server listens on 8080 on every interface, for the Praxeon service in the same cluster.
-# The model and its options are given as arguments, for example
+#   --offline   it never downloads. LLAMA_OPENSSL=OFF removes only HTTPS: without this flag,
+#               `--model-url http://...' or `-hf' over plain HTTP still fetches a model
+#               (measured on #1522: the server sent a request to a local HTTP server).
+#   --no-ui     no chat UI (there is none in this build, but the server would offer the route).
+#   --no-slots  no /slots endpoint, which shows the requests being processed.
+# These are the flags praxeon/docs/user-guide.md lists for this server. The model and its other
+# options are given as arguments, for example
 #   -m /models/chat.gguf
-ENTRYPOINT ["/usr/local/lib/llama-server/llama-server", "--host", "0.0.0.0", "--port", "8080", "--no-ui"]
+# Give --api-key-file too where anything besides the Praxeon service can reach the port.
+ENTRYPOINT ["/usr/local/lib/llama-server/llama-server", "--host", "0.0.0.0", "--port", "8080", \
+            "--offline", "--no-ui", "--no-slots"]

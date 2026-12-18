@@ -19,7 +19,7 @@ This is the CPU build. A CUDA build is planned and is not here yet.
 | Build option | Why |
 |---|---|
 | `GGML_RPC=OFF` | No RPC backend. Advisory GHSA-j8rj-fmpv-wcxw, remote code execution through it, names no fixed version. `--rpc` is still listed in `--help`, because llama.cpp lists it in every build, but this build refuses it with "RPC not supported in this build". |
-| `LLAMA_OPENSSL=OFF` | No HTTPS client or server. llama-server serves plain HTTP inside the cluster (`praxeon/docs/fips.md`). |
+| `LLAMA_OPENSSL=OFF` | No HTTPS client or server. llama-server serves plain HTTP inside the cluster (`praxeon/docs/fips.md`). This does not stop a download over plain HTTP; `--offline` does (below). |
 | `LLAMA_BUILD_UI=OFF`, `LLAMA_USE_PREBUILT_UI=OFF` | No chat UI. The prebuilt UI is downloaded during the build, and Praxeon uses only the HTTP API. The image also starts llama-server with `--no-ui`. |
 | `LLAMA_CONNECT=OFF` | No `llama-connect` tool, which downloads a prebuilt binary. |
 | `GGML_OPENMP=OFF` | ggml's own thread pool instead of OpenMP, so the runtime image needs no `libgomp`. |
@@ -38,6 +38,13 @@ anywhere in llama.cpp's build would fail the build there rather than happen.
 
 The image runs as user 1001. Its root filesystem can be read-only. It listens on port 8080 on
 every interface. Models are not in the image: mount them read-only and name one with `-m`.
+
+The entrypoint starts llama-server with the flags `praxeon/docs/user-guide.md` lists for it:
+- `--offline`, so it never downloads a model, over HTTP or otherwise;
+- `--no-ui`;
+- `--no-slots`, which turns off the `/slots` endpoint.
+
+Add `--api-key-file` where anything other than the Praxeon service can reach the port.
 
 ```sh
 docker run --rm --read-only --tmpfs /tmp -p 8080:8080 \
@@ -67,6 +74,7 @@ requests that change `deploy/` or `llama-cpp.pin`, weekly, and when dispatched. 
 the image:
 - its user is not root;
 - `--rpc` is refused, and there is no RPC backend library;
+- asked for a model over plain HTTP, it sends no request to the server it was given;
 - with a read-only root filesystem and no network, it loads llama.cpp's tiny test model, reports
   healthy, and answers a completion request.
 

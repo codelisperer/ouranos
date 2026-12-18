@@ -2467,7 +2467,8 @@ its tag.
   `llama-cpp.pin`, as an image for Praxeon's offline deployment, with an Iron Bank
   `hardening_manifest.yaml`** (#1462). Its README says how to build and run it.
   - It is built without the RPC backend, HTTPS, the chat UI or `llama-connect`. It runs on UBI 9
-    minimal as user 1001, with a read-only root filesystem.
+    minimal as user 1001, with a read-only root filesystem. It starts llama-server with
+    `--offline --no-ui --no-slots`.
   - The build refuses llama.cpp's archive unless its files hash to the pin's `tree` line.
   - `deploy/llama-server/fetch-sources.sh DIR` fetches and checks the archive for
     `scripts/hardening-manifest.lisp`, which now also accepts a manifest whose section reads

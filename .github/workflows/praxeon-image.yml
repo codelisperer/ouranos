@@ -195,6 +195,19 @@ jobs:
           fi
           echo "no RPC backend"
 
+          # It never downloads a model (--offline in the entrypoint). LLAMA_OPENSSL=OFF removes only
+          # HTTPS, so this asks for a model over plain HTTP from a server that logs every request,
+          # in the same network namespace, and expects that server to receive none.
+          srv=$(docker run -d --network none registry.access.redhat.com/ubi9/ubi:9.9 \
+                  python3 -u -m http.server 8000 --bind 127.0.0.1)
+          sleep 3
+          docker run --rm --read-only --tmpfs /tmp --network container:"$srv" "$image" \
+            -mu http://127.0.0.1:8000/model.gguf >/dev/null 2>&1 || true
+          requests=$(docker logs "$srv" 2>&1 | grep -cE '"(GET|HEAD) ' || true)
+          docker rm -f "$srv" >/dev/null
+          echo "requests to the local HTTP model source: $requests"
+          [ "$requests" -eq 0 ] || { echo "::error::llama-server tried to download a model"; exit 1; }
+
           models="$RUNNER_TEMP/llama-models"
           mkdir -p "$models"
           curl -fsSL --retry 4 -o "$models/model.gguf" "$MODEL_URL"
