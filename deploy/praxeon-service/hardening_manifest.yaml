@@ -6,12 +6,13 @@
 # The `resources:' section is written by scripts/hardening-manifest.lisp from a directory that
 # scripts/offline-sources.lisp filled, and CI fails when it no longer matches (#1462). Do not edit
 # that section by hand; run:
-#   sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp DIR
+#   sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp --sbcl-from-source DIR
 #   sbcl --script scripts/hardening-manifest.lisp DIR deploy/praxeon-service/hardening_manifest.yaml --write
 #
-# Not decided yet, and left out instead of guessed:
-#   - `maintainers': whoever owns the Iron Bank onboarding, which the maintainer has not ruled
-#     on (#1462, recommendation 2).
+# Left out until they exist, instead of guessed:
+#   - `maintainers': the project's maintainer will own the Iron Bank onboarding, under a
+#     repo1 account that does not exist yet (#1462, recommendation 2). The entry is added
+#     when that account exists.
 #   - The Ouranos source tarball of the release the image is built from (#1468). Until releases
 #     publish it, the CI build copies this checkout's files instead.
 apiVersion: v1

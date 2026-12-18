@@ -2463,6 +2463,22 @@ its tag.
 
 ### Added
 
+- **`deploy/llama-server/` builds llama.cpp's `llama-server` for CPU from the release in the new
+  `llama-cpp.pin`, as an image for Praxeon's offline deployment, with an Iron Bank
+  `hardening_manifest.yaml`** (#1462). Its README says how to build and run it.
+  - It is built without the RPC backend, HTTPS, the chat UI or `llama-connect`. It runs on UBI 9
+    minimal as user 1001, with a read-only root filesystem.
+  - The build refuses llama.cpp's archive unless its files hash to the pin's `tree` line.
+  - `deploy/llama-server/fetch-sources.sh DIR` fetches and checks the archive for
+    `scripts/hardening-manifest.lisp`, which now also accepts a manifest whose section reads
+    `resources: []`.
+  - `.github/workflows/praxeon-image.yml` gains a `llama-server` job. With no network, the image
+    loads a small model and answers a completion request.
+
+- **The Praxeon service image's program prints the SBCL that built it as its first line**
+  (`praxeon-service: built with SBCL 2.6.11`), and the image job checks it against `sbcl.pin`. The
+  job also checks that the runtime image holds no SBCL and no `/build` (#1462).
+
 - **`deploy/praxeon-service/` builds the Praxeon offline service image from a `Dockerfile` with an
   Iron Bank `hardening_manifest.yaml`** (#1462). Its README says how to build and check it.
   - The image is built on UBI 9 and runs on UBI 9 minimal, as user 1001, with a read-only root

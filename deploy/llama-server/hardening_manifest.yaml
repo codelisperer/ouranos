@@ -1,0 +1,54 @@
+# Iron Bank hardening manifest for the llama-server image of Praxeon's offline deployment (#1462).
+#
+# The format is Iron Bank's: https://docs-ironbank.dso.mil/hardening/manifest/ (source:
+# repo1.dso.mil/dsop/ironbank-docs, docs/hardening/manifest.md, read 2026-12-17).
+#
+# The `resources:' section is written by scripts/hardening-manifest.lisp from a directory that
+# deploy/llama-server/fetch-sources.sh filled, and CI fails when it no longer matches. Do not edit
+# that section by hand; run:
+#   deploy/llama-server/fetch-sources.sh DIR
+#   sbcl --script scripts/hardening-manifest.lisp DIR deploy/llama-server/hardening_manifest.yaml --write
+#
+# The build context also needs two files from this repository, as project files beside the
+# Dockerfile: llama-cpp.pin and scripts/tree-id.sh (deploy/llama-server/make-context.sh copies
+# them).
+#
+# Left out until it exists, instead of guessed:
+#   - `maintainers': the project's maintainer will own the Iron Bank onboarding, under a repo1
+#     account that does not exist yet (#1462, recommendation 2). The entry is added when that
+#     account exists.
+apiVersion: v1
+
+name: "opensource/codelisperer/llama-server"
+
+# The first tag is the authoritative one and `latest' is last, as Iron Bank's documentation says.
+# It is the llama.cpp release the image is built from (llama-cpp.pin).
+tags:
+  - "v1.2.0"
+  - "latest"
+
+args:
+  BASE_IMAGE: "redhat/ubi/ubi9-minimal"
+  BASE_TAG: "9.9"
+  BUILDER_IMAGE: "redhat/ubi/ubi9"
+  BUILDER_TAG: "9.9"
+
+labels:
+  org.opencontainers.image.title: "llama-server"
+  org.opencontainers.image.description: "llama.cpp's llama-server, built for CPU without its RPC backend, HTTPS, model downloads or chat UI, to serve local models to Praxeon's offline service"
+  org.opencontainers.image.licenses: "MIT"
+  org.opencontainers.image.url: "https://github.com/codelisperer/ouranos"
+  org.opencontainers.image.vendor: "codelisperer"
+  org.opencontainers.image.version: "v1.2.0"
+  mil.dso.ironbank.image.keywords: "llm,inference,llama.cpp,offline"
+  mil.dso.ironbank.image.type: "opensource"
+  mil.dso.ironbank.product.name: "llama-server"
+
+resources:
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/ggml-org/llama.cpp/archive/7b923e60af99239b876f33c192b736623ab573cf.tar.gz"
+    filename: "llama.cpp-7b923e60af99239b876f33c192b736623ab573cf.tar.gz"
+    validation:
+      type: "sha256"
+      value: "f9de435f3b356d0be32198a3db551c100dcf2f6a4c85afb9c0f69a986a422fc0"
+maintainers: []

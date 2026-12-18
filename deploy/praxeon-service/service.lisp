@@ -9,7 +9,7 @@
 ;;;;   - PRAXEON_MODEL_MANIFEST is not set, or the model files do not match it (exit 3, #1458);
 ;;;;   - a provider's URL is not an allowed host (exit 4, #1459);
 ;;;;   - a provider cannot be made for another reason, such as a missing model setting (exit 5).
-;;;; Otherwise it prints what it checked and exits 0.
+;;;; Otherwise it prints what it checked and exits 0. Its first line names the SBCL that built it.
 ;;;;
 ;;;; It reads no document and no question, and it prints no URL: a condition's report names a
 ;;;; host or a file, never a payload.
@@ -41,6 +41,9 @@ directly, so it does not build on a tree without the check."
       (refuse 5 "the ~A provider could not be made: ~A" kind c))))
 
 (defun main ()
+  ;; Which SBCL compiled this program, first, so a log and the image check (#1462) can read it.
+  (format t "~&praxeon-service: built with ~A ~A~%" (lisp-implementation-type) (lisp-implementation-version))
+  (finish-output)
   (unless (llm:offline-p)
     (refuse 2 "PRAXEON_OFFLINE is not on. This image runs offline only; set PRAXEON_OFFLINE=1."))
   ;; GETENVP, as the helpers read settings: an empty value is unset.

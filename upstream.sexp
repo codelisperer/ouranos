@@ -473,11 +473,35 @@
  :upstream (:manual "https://github.com/pgvector/pgvector/tags")
  :reviewed "2026-10-24")
 
+;; llama.cpp, which the llama-server image builds from source (#1462). The manifest's version label
+;; names the same release; its first tag does too, but no place form here can tell that tag from
+;; `latest', so the label is the one checked.
+(:name "llama.cpp" :category :native
+ :where ((:field "llama-cpp.pin" "version")
+         (:field "llama-cpp.pin" "tag")
+         (:text "deploy/llama-server/hardening_manifest.yaml" "org.opencontainers.image.version: \"" "\""))
+ :upstream (:github-release "ggml-org/llama.cpp"))
+
 ;;; --- containers --------------------------------------------------------------------------
 
 (:name "pgvector test image" :category :container
  :where ((:text "docker-compose.test.yml" "image: pgvector/pgvector:" "@"))
  :upstream (:docker "pgvector/pgvector"))
+
+;; The UBI 9 images the Praxeon service and llama-server images build on and run on (#1462). In
+;; Iron Bank the same tags come from its own registry. 9.9 was the version ubi9-minimal:latest
+;; reported on 2026-12-17.
+(:name "UBI 9 base images" :category :container
+ :where ((:text "deploy/praxeon-service/Dockerfile" "ARG BUILDER_TAG=" nil)
+         (:text "deploy/praxeon-service/Dockerfile" "ARG BASE_TAG=" nil)
+         (:text "deploy/praxeon-service/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
+         (:text "deploy/praxeon-service/hardening_manifest.yaml" "BASE_TAG: \"" "\"")
+         (:text "deploy/llama-server/Dockerfile" "ARG BUILDER_TAG=" nil)
+         (:text "deploy/llama-server/Dockerfile" "ARG BASE_TAG=" nil)
+         (:text "deploy/llama-server/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
+         (:text "deploy/llama-server/hardening_manifest.yaml" "BASE_TAG: \"" "\""))
+ :upstream (:manual "https://catalog.redhat.com/en/software/base-images")
+ :reviewed "2026-12-17")
 
 (:name "clean-machine base image" :category :container
  :where ((:text "scripts/verify-clean-machine.sh" "image=ubuntu:" nil))
