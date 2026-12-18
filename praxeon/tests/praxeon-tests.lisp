@@ -3873,21 +3873,28 @@ ranked."
 (test a-tei-reranker-comes-from-the-environment-without-a-key-or-model
   "#1456. PRAXEON_RERANK_IMPL=tei makes a TEI-RERANKER at TEI's default address,
 http://127.0.0.1:3000, with no key and no model required, also in offline mode. A base URL set for
-the backend wins, and one set for every reranker wins over that."
+the backend wins, and one set for every reranker wins over that. In offline mode the two hosts
+that are not loopback are allowed by PRAXEON_OFFLINE_HOSTS; control: a host that is not listed is
+refused when the reranker is made (#1493's review)."
   (with-emb-env (("PRAXEON_RERANK_IMPL" "tei") ("PRAXEON_SEARCH_RERANK_IMPL" nil)
                  ("PRAXEON_RERANK_BASE_URL" nil) ("PRAXEON_TEI_BASE_URL" nil)
                  ("PRAXEON_RERANK_API_KEY" nil) ("PRAXEON_TEI_API_KEY" nil)
                  ("PRAXEON_RERANK_MODEL" nil) ("PRAXEON_TEI_RERANK_MODEL" nil)
-                 ("PRAXEON_OFFLINE" "1"))
-    (let ((r (llm:make-reranker-from-env)))
-      (is (typep r 'llm:tei-reranker))
-      (is (string= "http://127.0.0.1:3000" (llm:reranker-base-url r)))
-      (is (null (llm:reranker-api-key r)))
-      (is (null (llm:reranker-model-of r))))
-    (setf (uiop:getenv "PRAXEON_TEI_BASE_URL") "http://10.0.0.5:3000")
-    (is (string= "http://10.0.0.5:3000" (llm:reranker-base-url (llm:make-reranker-from-env))))
-    (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://rerank.internal:80")
-    (is (string= "http://rerank.internal:80" (llm:reranker-base-url (llm:make-reranker-from-env))))))
+                 ("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" "10.0.0.5,rerank.internal"))
+    (let ((dexador.util:*default-proxy* nil))
+      (let ((r (llm:make-reranker-from-env)))
+        (is (typep r 'llm:tei-reranker))
+        (is (string= "http://127.0.0.1:3000" (llm:reranker-base-url r)))
+        (is (null (llm:reranker-api-key r)))
+        (is (null (llm:reranker-model-of r))))
+      (setf (uiop:getenv "PRAXEON_TEI_BASE_URL") "http://10.0.0.5:3000")
+      (is (string= "http://10.0.0.5:3000" (llm:reranker-base-url (llm:make-reranker-from-env))))
+      (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://rerank.internal:80")
+      (is (string= "http://rerank.internal:80" (llm:reranker-base-url (llm:make-reranker-from-env))))
+      (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://rerank.example.invalid:80")
+      (is (equal '(:not-allowed "rerank.example.invalid")
+                 (%offline-refusal #'llm:make-reranker-from-env))
+          "control: a host that is not listed is refused when the reranker is made"))))
 
 (test the-batcher-keeps-order-and-never-drops-or-cuts-a-text
   "SPLIT-INTO-BATCHES is pure, so its edges are checked directly. A text over the token limit

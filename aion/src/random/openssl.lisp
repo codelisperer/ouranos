@@ -30,6 +30,13 @@
 ;;;; RAND_bytes could come from different libraries. LOAD-LIBCRYPTO asks the loaded file's own
 ;;;; handle for each function (dlsym, or GetProcAddress on Windows), as aion/libgit's
 ;;;; %ADDRESS-IN-LIBRARY does, and keeps the addresses.
+;;;;
+;;;; NO ADDRESS IS KEPT ACROSS A SAVED IMAGE (#1487's review). An image saved with
+;;;; SAVE-LISP-AND-DIE after LOAD-LIBCRYPTO reopens libcrypto when it starts, usually at another
+;;;; address, so an address kept from before the save would call into whatever is there now.
+;;;; %FORGET-ADDRESSES, in SB-EXT:*INIT-HOOKS*, drops them when an image starts, and the next call
+;;;; looks each one up again in the library at the path LOAD-LIBCRYPTO recorded. aion/evp keeps no
+;;;; address at all, and aion/retry resets its random state the same way.
 
 (cl:defpackage #:aion/random/openssl
   (:use #:cl)
@@ -54,9 +61,21 @@
   "The C functions this file calls. Only RAND_bytes is required; the others may be absent from an
 older OpenSSL, and the code that uses them says so.")
 
+(defvar *libcrypto-path* nil
+  "The file *LIBCRYPTO* was loaded from, as a string. Set by LOAD-LIBCRYPTO together with
+*LIBCRYPTO*, and used to look the addresses up again after an image starts.")
+
 (defvar *addresses* nil
   "An alist from each name in *ENTRY-POINTS* to its address in *LIBCRYPTO*, as an integer, or NIL
-when that library does not define it. Set by LOAD-LIBCRYPTO together with *LIBCRYPTO*.")
+when that library does not define it. NIL as a whole until the addresses have been looked up in
+this process: LOAD-LIBCRYPTO sets it, and %FORGET-ADDRESSES clears it when an image starts.")
+
+(defun %forget-addresses ()
+  "Drop the addresses looked up before this image was saved, so the next call looks them up in the
+library as it is loaded now. Run when an image starts."
+  (setf *addresses* nil))
+
+(pushnew '%forget-addresses sb-ext:*init-hooks*)
 
 (defun %sb-alien (name)
   "The SB-ALIEN internal NAME, looked up when called and never written as a symbol: a Windows
@@ -83,6 +102,10 @@ that library's own handle, not the whole process (aion/libgit's %ADDRESS-IN-LIBR
                        #-windows (funcall (%sb-alien "DLSYM") handle name))))
     (and address (not (zerop (sb-sys:sap-int address))) (sb-sys:sap-int address))))
 
+(defun %look-up-addresses (path)
+  "The alist *ADDRESSES* holds, for the library loaded from PATH."
+  (mapcar (lambda (name) (cons name (%address-in-library path name))) *entry-points*))
+
 (defun load-libcrypto (&optional (library (uiop:getenv "AION_LIBCRYPTO")))
   "Load libcrypto if it is not loaded. LIBRARY, when it is a non-empty string, is the file to load;
 otherwise the names in this file's header are tried. Returns T, or NIL and a string saying why it
@@ -96,10 +119,10 @@ next call."
                              (cffi:load-foreign-library 'libcrypto)))
                  (path (cffi:foreign-library-pathname loaded))
                  (path (if (pathnamep path) (namestring path) path))
-                 (addresses (mapcar (lambda (name) (cons name (%address-in-library path name)))
-                                    *entry-points*)))
+                 (addresses (%look-up-addresses path)))
             (if (cdr (assoc "RAND_bytes" addresses :test #'string=))
                 (progn (setf *addresses* addresses
+                             *libcrypto-path* path
                              *libcrypto* loaded)
                        t)
                 (values nil (format nil "~A was loaded, but RAND_bytes could not be found in it" path))))
@@ -109,7 +132,10 @@ next call."
 (defun %symbol (name)
   "NAME's address in the libcrypto LOAD-LIBCRYPTO loaded, as a pointer, or NIL when that library is
 not loaded or does not define NAME."
-  (let ((address (and *libcrypto* (cdr (assoc name *addresses* :test #'string=)))))
+  (let ((address (and *libcrypto*
+                       (cdr (assoc name (or *addresses*
+                                            (setf *addresses* (%look-up-addresses *libcrypto-path*)))
+                                   :test #'string=)))))
     (and address (cffi:make-pointer address))))
 
 (defun %call-rand-bytes (buffer n)

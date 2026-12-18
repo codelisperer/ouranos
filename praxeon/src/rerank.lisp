@@ -253,6 +253,10 @@ any sign. With false, TEI refuses the request instead, as the Voyage reranker do
 (defmethod provider-endpoint ((r tei-reranker))
   (parse-endpoint (reranker-base-url r)))
 
+;; Sends over HTTP, so PRAXEON_OFFLINE checks BASE-URL when the reranker is made, as it does for
+;; the Voyage reranker (#1459, #1493's review).
+(defmethod provider-url ((r tei-reranker)) (values (reranker-base-url r) t))
+
 (defmethod rerank-post ((r tei-reranker) body)
   (let* ((payload (jzon:stringify body))
          (url (%rerank-url r))
