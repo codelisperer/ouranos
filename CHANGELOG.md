@@ -3603,8 +3603,8 @@ its tag.
   - `:report-existing` reports the files already there. `stop-folder-watch` stops it, also from
     inside the function.
 
-  There is no polling fallback or placeholder detection yet; those are #996's later steps. An
-  app that debounced `aion/uv:watch` itself can use this instead.
+  There is no placeholder detection yet; that is #996's step 4. An app that debounced
+  `aion/uv:watch` itself can use this instead.
 
 - **aion/folder-watch: on Linux, a recursive `watch-folder` sees changes in subfolders** (#996,
   step 2). inotify watches one directory, so the watcher now keeps one `aion/uv` watch for each
@@ -3618,6 +3618,18 @@ its tag.
   `fs.inotify.max_user_watches` is reached, is recorded once with
   `aion/uv:note-callback-error` and tried again at its next scan; until then its files are seen
   only by scans. A watch made with `:recursive nil` is unchanged.
+
+- **aion/folder-watch: `watch-folder` can poll instead of watching, with `:mode :poll`** (#996,
+  step 3). `:mode :poll` makes no operating-system watch: a timer rescans the whole folder every
+  `:interval` seconds (default 2), and files settle and are reported as with `:mode :watch`, the
+  default, so a change is reported between `:settle` and `:interval` plus `:settle` seconds after
+  it is made. Use it for a folder on a network share, a FUSE mount or another path whose watch
+  registers and then reports nothing. Each poll lists every folder and stats every file that is
+  not ignored. A file a poll cannot see because its folder refused the listing is statted
+  instead: it is reported removed only if the stat says it does not exist, and a change to it is
+  still reported. Polling is never chosen
+  automatically; the header of `aion/src/folder-watch.lisp` says why. A folder that does not
+  exist signals `aion/uv:file-not-found` in both modes.
 
 - **`mnemosyne/query:sql` renders Microsoft Access (Jet/ACE) SQL with `:dialect :jet`**
   (#1061). `:limit` renders as `SELECT TOP n`, with `n` written into the SQL, so it must be a

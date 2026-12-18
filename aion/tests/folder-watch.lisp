@@ -38,12 +38,14 @@
   (uiop:native-namestring (merge-pathnames name dir)))
 
 (defun call-with-watched-folder (function &key setup (settle +settle+) (ignore :defaults)
-                                               report-existing also (recursive t) path)
+                                               report-existing also (recursive t) path
+                                               (mode :watch) (interval 2))
   "Make a fresh folder, call SETUP with it, watch it, and call FUNCTION with the folder and a
 function that returns the events reported so far, oldest first, as (KIND NAME SIZE). ALSO, when
 given, is called on the loop thread with each event and the FOLDER-WATCHER after the event is
 recorded; the watcher is passed because *WATCHER* is bound on the test's thread only. PATH, when
-given, is called with the folder and returns what to watch instead of the folder."
+given, is called with the folder and returns what to watch instead of the folder. MODE and
+INTERVAL are passed to WATCH-FOLDER."
   (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
         (loop (uv:make-loop))
         (events '())
@@ -63,7 +65,8 @@ given, is called with the folder and returns what to watch instead of the folder
                                               events))
                                       (when also (funcall also e (car watcher-box))))
                                     :settle settle :ignore ignore :recursive recursive
-                                    :report-existing report-existing)))
+                                    :report-existing report-existing
+                                    :mode mode :interval interval)))
              (setf (car watcher-box) *watcher*)
              (uv:start-loop-thread loop)
              ;; Give the watch a moment to be armed before changing anything, as aion/uv's own
@@ -772,3 +775,156 @@ made to fail with EACCES during one rescan."
              (let ((seen (%wait events (lambda (e) (%settled e "kept/b.txt")))))
                (is (equal '((:settled "kept/b.txt" 2)) seen) "~S" seen))))
       (setf fw::*%file-info* original))))
+
+;;; --- polling (#996, step 3) --------------------------------------------------------------
+
+(defparameter +poll-interval+ 0.2)
+
+(defun %live (kind loop)
+  "LOOP's handles of KIND that are active and not closing."
+  (remove-if-not (lambda (h) (and (eq kind (uv:handle-info-kind h))
+                                   (uv:handle-info-active h)
+                                   (not (uv:handle-info-closing h))))
+                 (uv:loop-handles loop)))
+
+(defun %timers (loop)
+  "All of LOOP's timer handles, active or not. A test that checks cleanup asserts each one is
+closing before it closes the loop, since UV:CLOSE-LOOP would close a leaked one itself, and a
+timer that was made but never started is not active, so %LIVE cannot see it leak (Copilot's
+review of #1512)."
+  (remove :timer (uv:loop-handles loop) :key #'uv:handle-info-kind :test-not #'eq))
+
+(test polling-makes-no-filesystem-watch-and-stop-closes-its-timer
+  "With :MODE :POLL nothing on the loop is a filesystem watch, so the polling tests below cannot
+pass through one. The poll timer is running, and STOP-FOLDER-WATCH closes it."
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (%write dir "p/q/r.txt" "r")
+           (let ((watcher (fw:watch-folder loop dir (lambda (e) (declare (ignore e)))
+                                           :mode :poll :interval +poll-interval+)))
+             (is (null (remove :fs-event (uv:loop-handles loop)
+                               :key #'uv:handle-info-kind :test-not #'eq))
+                 "no filesystem watch: ~S" (uv:loop-handles loop))
+             (is (zerop (hash-table-count (fw::folder-watcher-subwatches watcher))))
+             (is (= 1 (length (%live :timer loop))) "the poll timer runs: ~S" (uv:loop-handles loop))
+             (fw:stop-folder-watch watcher)
+             (let ((timers (%timers loop)))
+               (is (= 2 (length timers)) "the poll timer and the settle timer: ~S" timers)
+               (is (every #'uv:handle-info-closing timers) "stop closes both: ~S" timers))))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
+
+(test polling-reports-new-changed-and-removed-files-at-any-depth
+  (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                   :setup (lambda (d) (%write d "old.txt" "o")))
+    (%write dir "new.txt" "nn")
+    (%write dir "a/b/deep.txt" "ddd")
+    (%write dir "old.txt" "oooo")
+    (let ((seen (%wait events (lambda (e) (= 3 (length e))))))
+      (is (equal '((:settled "a/b/deep.txt" 3) (:settled "new.txt" 2) (:settled "old.txt" 4))
+                 (sort (copy-list seen) #'string< :key #'second))
+          "~S" seen))
+    (delete-file (merge-pathnames "new.txt" dir))
+    (let ((seen (%wait events (lambda (e) (= 4 (length e))))))
+      (is (equal '(:removed "new.txt" nil) (fourth seen)) "~S" seen))))
+
+(test polling-without-recursive-does-not-look-in-subfolders
+  (with-watched-folder (dir events :mode :poll :interval +poll-interval+ :recursive nil)
+    (%write dir "sub/inside.txt" "i")
+    (%write dir "top.txt" "t")
+    (%wait events (lambda (e) (%settled e "top.txt")))
+    (sleep (* 4 +poll-interval+))
+    (is (equal '((:settled "top.txt" 1)) (funcall events)) "~S" (funcall events))))
+
+(test polling-a-folder-on-a-share-that-refuses-for-a-moment-does-not-report-its-files-removed
+  "A poll rescans every INTERVAL, so a share that refuses requests for a moment is met by a poll,
+which cannot see the files there and puts them in the pending table as missing. They must not be
+reported removed, and then settled again when the share answers. Here the listing of held/, and
+the stat of held/ and of every file in it, fail with EACCES for 1.5 s, several polls and settle
+periods; free.txt, outside it, is written meanwhile and settles."
+  (let ((list-original fw::*%list-directory*)
+        (stat-original fw::*%file-info*)
+        (until nil))
+    (flet ((refused-p (path)
+             (and until (< (get-internal-real-time) until)
+                  (member "held" (%path-parts path) :test #'string=)))
+           (refuse (operation path)
+             (error 'uv:permission-denied :code -13 :name "EACCES" :message "not readable now"
+                                          :operation operation :path path)))
+      (unwind-protect
+           (progn
+             (setf fw::*%list-directory*
+                   (lambda (path)
+                     (if (refused-p path) (refuse :list-directory path) (funcall list-original path)))
+                   fw::*%file-info*
+                   (lambda (path)
+                     (if (refused-p path) (refuse :file-info path) (funcall stat-original path))))
+             (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                              :setup (lambda (d) (%write d "held/x.txt" "x")))
+               (setf until (+ (get-internal-real-time) (* 1.5 internal-time-units-per-second)))
+               (%write dir "free.txt" "f")
+               (sleep 2.5)
+               (%write dir "held/y.txt" "yy")
+               (%wait events (lambda (e) (%settled e "held/y.txt")))
+               (sleep (* 2 +settle+))
+               (let ((seen (funcall events)))
+                 (is (equal '((:settled "free.txt" 1) (:settled "held/y.txt" 2)) seen)
+                     "x.txt is neither removed nor reported again: ~S" seen))))
+        (setf fw::*%list-directory* list-original
+              fw::*%file-info* stat-original)))))
+
+(test polling-reports-a-changed-file-in-a-folder-that-cannot-be-listed
+  "While held/ cannot be listed, its files can still be statted, as when a share refuses to list
+a folder for a while. A poll does not see held/x.txt, so it stats it, and a change to it is
+reported while the listing still fails. Putting it in the pending table as missing instead would
+restart its quiet period at every poll, and it would not be reported until the listing works
+again (Copilot's review of #1512)."
+  (let ((list-original fw::*%list-directory*)
+        (until nil))
+    (unwind-protect
+         (progn
+           (setf fw::*%list-directory*
+                 (lambda (path)
+                   (if (and until (< (get-internal-real-time) until)
+                            (member "held" (%path-parts path) :test #'string=))
+                       (error 'uv:permission-denied :code -13 :name "EACCES"
+                                                    :message "not listable now"
+                                                    :operation :list-directory :path path)
+                       (funcall list-original path))))
+           (with-watched-folder (dir events :mode :poll :interval +poll-interval+
+                                            :setup (lambda (d) (%write d "held/x.txt" "x")))
+             (setf until (+ (get-internal-real-time) (* 4 internal-time-units-per-second)))
+             (sleep (* 2 +poll-interval+))
+             (%write dir "held/x.txt" "xxx")
+             (let ((seen (%wait events (lambda (e) (%settled e "held/x.txt")) :timeout 3)))
+               (is (< (get-internal-real-time) until) "reported while held/ cannot be listed")
+               (is (equal '((:settled "held/x.txt" 3)) seen) "~S" seen))))
+      (setf fw::*%list-directory* list-original))))
+
+(test polling-a-folder-that-does-not-exist-signals-and-leaves-nothing
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (signals uv:file-not-found
+             (fw:watch-folder loop (merge-pathnames "absent/" dir) (lambda (e) (declare (ignore e)))
+                              :mode :poll :interval +poll-interval+))
+           (let ((timers (%timers loop)))
+             (is (= 1 (length timers)) "the settle timer was made before the error: ~S" timers)
+             (is (every #'uv:handle-info-closing timers) "and is closing: ~S" timers)))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
+
+(test the-mode-and-interval-are-checked
+  (let ((dir (aion/fs:make-temporary-directory "folder-watch-test"))
+        (loop (uv:make-loop)))
+    (unwind-protect
+         (progn
+           (signals type-error
+             (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :mode :auto))
+           (signals type-error
+             (fw:watch-folder loop dir (lambda (e) (declare (ignore e))) :mode :poll :interval 0)))
+      (uv:close-loop loop)
+      (ignore-errors (aion/fs:delete-tree dir)))))
