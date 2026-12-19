@@ -5,7 +5,8 @@ This directory builds the image that serves local models to the Praxeon offline 
 [`llama-cpp.pin`](../../llama-cpp.pin) names. The layout is the one Iron Bank expects, as in
 [`deploy/praxeon-service`](../praxeon-service/README.md).
 
-This is the CPU build. A CUDA build is planned and is not here yet.
+This is the CPU build, and the default. A CUDA build for hosts with an NVIDIA GPU is in
+[`deploy/llama-server-cuda`](../llama-server-cuda/README.md).
 
 | File | What it is |
 |---|---|

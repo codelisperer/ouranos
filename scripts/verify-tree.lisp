@@ -203,6 +203,8 @@
     :praxeon/trace
     ;; Agent evaluations and their example dataset (#1224).
     :praxeon/eval :praxeon/examples/eval
+    ;; Personas: the record, its file, its version and local stores (#1547).
+    :praxeon/persona :praxeon/persona-db
     ;; The job scheduler and its database store (#689).
     :aion/schedule :mnemosyne/jobs
     ;; Test support: one migrated SQLite template per run, a copy per test (#1047). Its
@@ -288,6 +290,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; Agent evaluations (#1224), registered in the commit that adds them. The agent and the
     ;; rubric grader's judge are stub providers, so it runs on every leg with no network.
     :praxeon/eval/tests
+    :praxeon/persona/tests
+    :praxeon/persona-db/tests
     ;; Dev sidecars (#700): in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; The OAuth client and its routes (#527 part 2), registered in the commit that adds them.
     ;; Their authorization server runs on 127.0.0.1 in the test image.
@@ -381,6 +385,8 @@ decision someone made, not an accident -- which is the difference that matters."
     :hyperion/clack-handler-uv
     ;; WebSockets on server-uv (#376).
     :hyperion/server-uv/websocket
+    ;; htmx's WebSocket extension on it (#1551).
+    :hyperion/htmx-ws
     ;; The scheduler's libuv driver (#689).
     :aion/schedule/uv
     ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
@@ -397,6 +403,7 @@ not evidence of anything.")
   '(:aion/uv/tests :aion/uv/net/tests :aion/uv/process/tests
     :hyperion/server-uv/tests :hyperion/clack-handler-uv/tests
     :hyperion/server-uv/websocket/tests
+    :hyperion/htmx-ws/tests
     :aion/schedule/uv/tests
     :aion/folder-watch/tests
     ;; Suites that serve real requests (#373). They declared clack-handler-hunchentoot and ran
@@ -649,7 +656,8 @@ the section reports and why."
   "The uv axis is off. One cause only: the caller did not ask for it."
   (format t "  off     ~a axis~34tthis host CAN answer these; the caller declined~%" name)
   (dolist (s '(:aion/uv :aion/uv/net :aion/uv/process :hyperion/server-uv
-               :hyperion/clack-handler-uv :hyperion/server-uv/websocket))
+               :hyperion/clack-handler-uv :hyperion/server-uv/websocket
+               :hyperion/htmx-ws))
     (format t "          ~(~a~)~%" s))
   (format t "          OURANOS_WITH_UV is unset. Set it to 1 to include them (needs scripts/build-libuv.lisp to have run).~%")
   (format t "          With it, and OURANOS_WITH_TLS, these also run:~%")
@@ -970,6 +978,7 @@ it, hades/credentials/tests on Windows, macOS and Linux.")
     (:mnemosyne/jobs/tests "postgres")
     (:praxeon/memory-db/tests "postgres")
     (:praxeon/results-db/tests "postgres")
+    (:praxeon/persona-db/tests "postgres")
     (:praxeon/retrieval/tests "postgres")
     (:hyperion/list-db/tests "postgres")
     (:hyperion/notifications-db/tests "postgres"))

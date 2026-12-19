@@ -79,6 +79,12 @@ rejected. That includes a model whose licence is allowed but whose origin is unk
 
 - **Ollama is excluded,** because of its attack surface (#1455). The inference server is
   llama.cpp's `llama-server`, or vLLM where GPU throughput matters.
+- **The CUDA llama-server image carries NVIDIA's licence.** `deploy/llama-server-cuda/` (#1542)
+  builds on NVIDIA's CUDA base image and installs NVIDIA's compiler and cuBLAS RPMs. They are not
+  open source: each RPM's header says "NVIDIA Proprietary", and the base image carries the
+  "NVIDIA Deep Learning Container License" at `/NGC-DL-CONTAINER-LICENSE`. The maintainer accepted
+  NVIDIA's licence for the CUDA image when approving #1542. The CPU image,
+  `deploy/llama-server/`, has no NVIDIA code and stays the default.
 - **OCR uses Tesseract, not RapidOCR.** RapidOCR's models are derived from Baidu's PaddleOCR, so
   they fall under the model-origin rule.
 
