@@ -387,6 +387,32 @@ not end with one, and its segments are letters, digits, `-`, `_` and `.`. `:dev`
 prefix, because the hot-reload poller reads `/api/reload-epoch` and `/api/dev-error`, outside it.
 `start` and `serve-forever` do not take `:prefix`: they serve one app on its own server.
 
+### An assistant pane in an app's own page (`praxeon/assistant-pane`)
+
+`praxeon/assistant-pane` puts an assistant with personas into a page of the app's, in
+`hyperion/kit/pane`'s pane, which the user floats, docks on the right or minimizes (#1544). Each
+persona is its own chat, a `make-app` under `/assistant/p/<id>`, shown in an iframe in the pane.
+
+```lisp
+(defparameter *pane*
+  (praxeon/assistant-pane:make-assistant-pane
+   :personas '((:id "planner" :name "Planner" :accent "#2942ff" :initials "PL")
+               (:id "editor" :name "Editor" :accent "#ffd84d" :initials "ED"))
+   :agent-for (lambda (id) (make-agent-for-persona id))   ; a new agent each call
+   :conversation-key (lambda (env) (signed-in-user-id env))
+   :status (lambda (env) (declare (ignore env)) (my-backend-status))
+   :settings-href "/settings"))
+
+;; In the page: (praxeon/assistant-pane:assistant-pane-head *pane*) in the <head>, after htmx,
+;; and (praxeon/assistant-pane:assistant-pane *pane* env) at the end of the <body>.
+;; The server: (praxeon/assistant-pane:wrap-assistant-pane *pane* app).
+```
+
+The status line shows fixed words, which `:status-texts` replaces, and only when the backend is
+not installed, signed out or at a usage limit. `:classify-error` tells the pane which errors
+that end a turn mean signed out or a usage limit. The example `praxeon/examples/assistant-pane`
+runs a page with two personas on agents that call no model.
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —

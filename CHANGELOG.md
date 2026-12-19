@@ -2482,6 +2482,30 @@ its tag.
 
 ### Added
 
+- **`praxeon/assistant-pane`: an assistant with personas in a pane that floats over the page,
+  docks on the right, or minimizes** (#1544). `make-assistant-pane` makes it, `assistant-pane`
+  writes it into a page (with `assistant-pane-head` in the `<head>`), and `wrap-assistant-pane`
+  (or `assistant-pane-app`) answers its requests, all under one path, `/assistant` by default.
+  - **Personas.** `:personas` is a list of plists in the shape of `praxeon/persona:persona-choices`
+    (#1547), or a function of the request that returns one, and `:agent-for` is a function of a
+    persona's id that returns a new agent. Each persona is its own `praxeon/web` chat under
+    `/assistant/p/<id>`, made the first time it is asked for and shown in an iframe in the pane;
+    the user switches persona from a picker in the pane's header, and the browser remembers the
+    one it was left on. A path whose id is not `[A-Za-z0-9_-]+`, or names a persona the request
+    was not offered, gets 404 and makes nothing.
+  - **The backend's state.** `:status`, a function returning `:not-installed`, `:logged-out`,
+    `:ready` or `:unknown`, is called when the pane's body loads, and `:classify-error` sorts the
+    error that ended a turn into `:logged-out`, `(:usage-limit reset)` or nothing. The status line
+    then shows fixed words from `*status-texts*`, never a command's output, an account name or
+    an email, with a link to `:settings-href`, and the chats are inert until it clears; a usage
+    limit shows its reset time in the browser's time zone and clears at that time.
+    `clear-backend-state` forgets a user's recorded state.
+  - **Styling.** `:pane-options` goes to `hyperion/kit/pane:floating-pane`, `:web-options` to
+    each persona's `make-app` (`:theme-css` styles the chat), `:header` and `:footer` add the
+    app's own controls, and the host page's styles are in the cascade layer `hy-assistant`, with
+    `--hy-assistant-*` custom properties.
+  - The example `praxeon/examples/assistant-pane` serves a page with two personas on agents that
+    call no model.
 - **`praxeon/web:make-app` takes `:prefix`, and the app then answers only under that path**
   (#1544). With `:prefix "/assistant/helper"`, the chat page is at `/assistant/helper`, its routes
   are `/assistant/helper/api/message` and the rest, and its vendored assets are under the prefix

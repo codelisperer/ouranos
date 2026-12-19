@@ -197,6 +197,9 @@
     ;; loads here on its own, so a dependency it uses but does not declare is not hidden by
     ;; praxeon/web loading it first. Its tests are in praxeon/web/tests.
     :praxeon/chat-ui
+    ;; The assistant pane (#1544): personas, each a praxeon/web app under its own prefix, in
+    ;; hyperion/kit's pane. Its suite starts a server, so it is in +UV-TEST-SYSTEMS+.
+    :praxeon/assistant-pane
     ;; The MCP client and its OAuth sign-in (#527).
     :praxeon/mcp :aion/oauth :hyperion/oauth
     ;; OpenTelemetry spans from the event stream (#1225).
@@ -382,7 +385,10 @@ decision someone made, not an accident -- which is the difference that matters."
     ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
     ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
     ;; built on, declares no server and is in +SYSTEMS+.
-    :praxeon/examples/ouranos-ide)
+    :praxeon/examples/ouranos-ide
+    ;; The assistant pane's example (#1544), here for the same reason: it depends on
+    ;; hyperion/server-uv.
+    :praxeon/examples/assistant-pane)
   "The libuv-backed systems. Absent from +SYSTEMS+ because they need
 scripts/build-libuv.lisp to have run first, so on a machine without it their absence is
 not evidence of anything.")
@@ -409,6 +415,9 @@ not evidence of anything.")
     ;; compiled; nothing EXERCISED it, so elise hand-rolled a sleep loop around a blocking
     ;; entry that did not exist and no check count ever moved.
     :praxeon/web/tests
+    ;; The assistant pane's suite (#1544), here because its browser test serves the host page
+    ;; on server-uv.
+    :praxeon/assistant-pane/tests
     ;; The Ouranos IDE example's suite (#1218), here with the example because it starts the IDE
     ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
     ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in

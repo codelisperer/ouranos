@@ -627,6 +627,36 @@
                "spinneret" "parenscript")
   :components ((:file "src/chat-ui")))
 
+;;; An assistant with personas, each its own praxeon/web chat, in hyperion/kit's pane that
+;;; floats, docks on the right or minimizes (#1544).
+(defsystem "praxeon/assistant-pane"
+  :description "An assistant with personas in a pane that floats, docks on the right or minimizes."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon" "praxeon/web"         ; one praxeon/web app per persona, under a prefix
+               "hyperion" "hyperion/kit"       ; the router, and the pane
+               "hyperion/assets"               ; kit.css, served under the pane's prefix
+               "spinneret" "parenscript")
+  :components ((:file "src/assistant-pane"))
+  :in-order-to ((test-op (test-op "praxeon/assistant-pane/tests"))))
+
+(defsystem "praxeon/examples/assistant-pane"
+  :description "An example host page with praxeon/assistant-pane, on agents that call no model."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon" "praxeon/assistant-pane" "hyperion" "hyperion/assets" "spinneret"
+               "hyperion/server-uv")              ; the server the example starts
+  :components ((:module "examples/assistant-pane" :components ((:file "assistant-pane")))))
+
+(defsystem "praxeon/assistant-pane/tests"
+  :description "Test suite for praxeon/assistant-pane."
+  :depends-on ("praxeon/assistant-pane" "praxeon" "hyperion" "fiveam" "plump"
+               ;; The host page in a headless browser, as praxeon/web's embed test runs it.
+               "hyperion/assets/tests" "hyperion/test-ports" "aion/cdp" "hyperion/server-uv"
+               "praxeon/examples/assistant-pane")  ; the example's page renders
+  :components ((:module "tests" :components ((:file "assistant-pane-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/assistant-pane/tests :run-tests)))
+
 ;;; A web + REST surface for Praxeon agents (HTMX UI). The server backend is
 ;;; the APPLICATION's choice and is declared by the application -- this system deliberately
 ;;; declares none (pre-publication issue 139/ADR-0011, applied here by pre-publication issue 218). See the :depends-on comment below.
