@@ -2482,6 +2482,23 @@ its tag.
 
 ### Added
 
+- **htmx's WebSocket extension is vendored as `:htmx-ws`, and `hyperion/htmx-ws` serves a page
+  that uses it (#1551).** `(hyperion/assets:url :htmx-ws)` gives `htmx-ext-ws` 2.0.4, pinned in
+  `ASSETS.pin` and checked by `scripts/check-assets.lisp`. `hyperion/htmx-ws:ws-response`, in the
+  new opt-in system `hyperion/htmx-ws`, answers `ws-connect` on `:uv`:
+  - it sends each item of a `hyperion/feed` subscription or `hyperion/channel` cursor (`:source`)
+    as HTML from `:render`, which the extension swaps into the page by id;
+  - it calls `:on-send` with a `sent` for each message a `ws-send` form sends, read with
+    `sent-value`, `sent-all`, `sent-header`, `sent-session` and `sent-websocket`, and answered
+    with `send-fragment`.
+
+  The handshake is refused with 403 from another origin, by
+  `hyperion/server-uv/websocket:same-origin-p`. A message is handled under the session
+  `wrap-session` put on the handshake. With `:store`, a message after its session has ended
+  closes the socket with 1008, and a message that is not a JSON object of form values closes it
+  with 1007. One thread shared by every socket does the sending, so an idle socket holds no
+  worker. The hyperion user guide has a section on when to choose this over SSE.
+
 - **`deploy/llama-server/` builds llama.cpp's `llama-server` for CPU from the release in the new
   `llama-cpp.pin`, as an image for Praxeon's offline deployment, with an Iron Bank
   `hardening_manifest.yaml`** (#1462). Its README says how to build and run it.
