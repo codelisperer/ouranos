@@ -23,6 +23,24 @@ its tag.
   several prefixes on one origin share none of them, and Stop in one stops only its own turn. The
   default, `""`, serves the app at the root as before. `:dev` is refused with a prefix, and so is
   a prefix that ends with `/` or has characters other than letters, digits, `-`, `_` and `.`.
+  With a `:dictionary`, the `lang` cookie a `?lang=` link sets has the prefix as its `Path`, so a
+  language chosen in one app does not change the host's or another app's. An app under a prefix
+  answers with `X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self';
+  base-uri 'self'; object-src 'none'` unless a response sets either itself, so the host's own pages
+  can show it in an iframe behind `hyperion/server`'s default headers, which forbid framing, and
+  no other site's can. With no prefix, the headers are left as they were.
+
+### Changed
+
+- **`praxeon/web` refuses, with 403, a write from a page of another origin that carries only the
+  app's cookies** (#1544). A request other than GET, HEAD or OPTIONS is refused when its
+  `Sec-Fetch-Site` is not `same-origin` or, without that header, when its `Origin` does not name
+  the request's `Host`, unless it carries an `Authorization: Grant` or `Authorization: Session`
+  credential, as the embed surface's loader does. Before, any site could post a form to
+  `/api/message` or `/api/cancel` and start or stop a turn in the user's conversation, because the
+  browser sends the app's cookies with it. A program that sends neither header is answered as
+  before. An app that posts to its chat from a page on another origin without a credential has to
+  use the embed surface's grant and session instead.
 
 ## v0.1.8 — 2026-12-19
 

@@ -1,10 +1,12 @@
 ;;;; web-prefix-tests.lisp --- an app served under a path prefix (#1544)
 ;;;;
-;;;; praxeon/assistant-pane serves one praxeon/web app per persona, each under its own prefix on
-;;;; the host app's origin. These tests check the conditions that arrangement depends on: the app
-;;;; writes no URL outside its prefix, answers nothing outside it, refuses a prefix it cannot
-;;;; serve, and shares no session, stream ticket or running turn with an app under another
-;;;; prefix. The apps are the echo and grant apps of web-tests.lisp.
+;;;; An app can serve several praxeon/web apps, one per persona for example, each under its own
+;;;; prefix on the host app's origin. These tests check the conditions that arrangement depends
+;;;; on: the app writes no URL outside its prefix, answers nothing outside it, refuses a prefix it
+;;;; cannot serve, shares no session, stream ticket or running turn with an app under another
+;;;; prefix, scopes its lang cookie to its prefix, and may be framed by its own origin only. The
+;;;; refusal of a write from another site is tested here too, with a prefix and without. The apps
+;;;; are the echo and grant apps of web-tests.lisp.
 
 (cl:in-package #:praxeon/web/tests)
 
@@ -182,3 +184,92 @@ the session, the ticket and Stop each work in the app that issued them."
         (is (null (search "Stopped." other)) "b's turn shows as stopped"))
       (%call b :post "/pane/b/api/cancel" :query "who=u")
       (is-true (await (lambda () (search "Stopped." (poll b "/pane/b"))))))))
+
+(test the-lang-cookie-of-an-app-under-a-prefix-has-the-prefix-as-its-path
+  "A ?lang= choice in an app under a prefix sets the lang cookie with the prefix as its Path, so it
+does not change the language of the host app or of an app under another prefix. Control: an app
+with no prefix sets it on /, and a request without ?lang= sets none."
+  (let* ((dictionary (hyperion/i18n:make-dictionary
+                      (com.inuoe.jzon:parse "{\"en\":{},\"es\":{}}")))
+         (prefixed (web:make-app :agent (quiet-agent) :dictionary dictionary :prefix "/pane/a"))
+         (plain (web:make-app :agent (quiet-agent) :dictionary dictionary)))
+    (flet ((cookie (app path query)
+             (multiple-value-bind (status headers) (%call app :get path :query query)
+               (is (eql 200 status) "~A?~A was ~A" path query status)
+               (getf headers :set-cookie))))
+      (let ((set (cookie prefixed "/pane/a/" "lang=es")))
+        (is (search "lang=es;" set) "~S" set)
+        (is (search "Path=/pane/a;" set) "the cookie is not kept to the prefix: ~S" set))
+      (let ((set (cookie plain "/" "lang=es")))
+        (is (search "Path=/;" set) "control: ~S" set))
+      (is (null (cookie prefixed "/pane/a/" nil)) "a request without ?lang= set the cookie"))))
+
+(defun %counting-app (counter &rest keys)
+  "An app whose turn adds 1 to (CAR COUNTER) and answers \"ok\". KEYS go to MAKE-APP."
+  (apply #'web:make-app
+         :responder (lambda (agent message locale)
+                      (declare (ignore agent message locale))
+                      (sb-ext:atomic-incf (car counter))
+                      "ok")
+         keys))
+
+(defun %post-message (app prefix headers)
+  (values (%call app :post (format nil "~A/api/message" prefix)
+                 :json "{\"message\":\"hi\"}" :headers headers)))
+
+(test a-write-from-another-site-is-refused-and-starts-no-turn
+  "A POST from a page of another origin, by Sec-Fetch-Site or, without it, by an Origin that is not
+the Host, is 403 and runs no turn, with a prefix and without one. Controls: the same POST from
+this origin, from a program that sends neither header, and with an Authorization credential, which
+a browser never adds by itself, is not refused; and a cross-site GET of the page is answered."
+  (dolist (prefix '("" "/assistant/helper"))
+    (let* ((counter (list 0))
+           (app (if (string= prefix "")
+                    (%counting-app counter)
+                    (%counting-app counter :prefix prefix))))
+      (dolist (headers '((("sec-fetch-site" . "cross-site"))
+                         (("sec-fetch-site" . "same-site"))
+                         (("sec-fetch-site" . "none"))
+                         (("origin" . "https://evil.example") ("host" . "app.example"))
+                         (("origin" . "null") ("host" . "app.example"))
+                         ;; Sec-Fetch-Site decides when both are sent.
+                         (("sec-fetch-site" . "cross-site") ("origin" . "https://app.example")
+                          ("host" . "app.example"))))
+        (is (eql 403 (%post-message app prefix headers))
+            "prefix ~S, ~S was answered" prefix headers))
+      (is (eql 403 (nth-value 0 (%call app :post (format nil "~A/api/cancel" prefix)
+                                       :headers '(("sec-fetch-site" . "cross-site")))))
+          "prefix ~S: a cross-site Stop was answered" prefix)
+      (is (eql 0 (car counter)) "prefix ~S: a refused request ran ~D turn(s)" prefix (car counter))
+      ;; Controls.
+      (dolist (headers '((("sec-fetch-site" . "same-origin"))
+                         (("origin" . "https://app.example") ("host" . "app.example"))
+                         ()))
+        (is (eql 200 (%post-message app prefix headers))
+            "control, prefix ~S: ~S refused" prefix headers))
+      (is (eql 3 (car counter)) "control, prefix ~S: ~D turns ran" prefix (car counter))
+      (is (not (eql 403 (nth-value 0 (%call app :post (format nil "~A/embed/session" prefix)
+                                            :authorization "Grant not-a-valid-token"
+                                            :headers '(("sec-fetch-site" . "cross-site"))))))
+          "control, prefix ~S: a cross-site request with a Grant credential was refused" prefix)
+      (is (eql 200 (nth-value 0 (%call app :get (if (string= prefix "") "/" prefix)
+                                       :headers '(("sec-fetch-site" . "cross-site")))))
+          "control, prefix ~S: a cross-site GET of the page was refused" prefix))))
+
+(test an-app-under-a-prefix-may-be-framed-by-this-origin-only
+  "Behind hyperion/server's default security headers, which forbid framing, an app under a prefix
+says that this origin may frame it and no other, once each. Control: the same app with no prefix
+keeps the default, DENY."
+  (let ((under (hyperion/security-headers:wrap-security-headers
+                (%echo-app :prefix "/assistant/helper")))
+        (root (hyperion/security-headers:wrap-security-headers (%echo-app))))
+    (multiple-value-bind (status headers) (%call under :get "/assistant/helper")
+      (is (eql 200 status))
+      (is (equal "SAMEORIGIN" (getf headers :x-frame-options)) "~S" headers)
+      (is (search "frame-ancestors 'self'" (or (getf headers :content-security-policy) ""))
+          "~S" (getf headers :content-security-policy))
+      (is (= 1 (loop for (k nil) on headers by #'cddr count (eq k :x-frame-options)))
+          "two X-Frame-Options headers: ~S" headers))
+    (multiple-value-bind (status headers) (%call root :get "/")
+      (is (eql 200 status))
+      (is (equal "DENY" (getf headers :x-frame-options)) "control: ~S" headers))))

@@ -117,6 +117,64 @@ alone is the app's root, as is the prefix followed by `/'."
            (list* :path-info (subseq path n) env))
           (t nil))))
 
+(defun %authority (origin)
+  "The host and port of ORIGIN, an Origin header such as \"https://app.example.com:8443\", or NIL
+for one that is not http or https."
+  (let ((rest (cond ((eql 0 (search "https://" origin)) (subseq origin 8))
+                    ((eql 0 (search "http://" origin)) (subseq origin 7)))))
+    (and rest (subseq rest 0 (position #\/ rest)))))
+
+(defun %cross-site-p (env)
+  "True when ENV is a browser's request from a page of another origin. Sec-Fetch-Site, which a
+page cannot set, decides when the browser sends it; otherwise Origin must name this request's
+Host. A request with neither, which no current browser sends for a POST, is from a program, not a
+page."
+  (let ((site (http:request-header env "sec-fetch-site"))
+        (origin (http:request-header env "origin")))
+    (cond (site (not (string-equal site "same-origin")))
+          (origin (let ((authority (%authority origin))
+                        (host (http:request-header env "host")))
+                    (not (and authority host (string-equal authority host)))))
+          (t nil))))
+
+(defun %refused-cross-site-p (env)
+  "Is ENV a write that a page of another origin made with this app's cookie alone? Such a request
+is refused (403), because a browser sends the app's session cookie with a form any site posts
+here, and the cookie may be all that names the user's conversation. A request that is not a
+write (GET, HEAD, OPTIONS) is not refused, and neither is one carrying an `Authorization: Grant'
+or `Authorization: Session' credential, which a browser never adds by itself: the embed surface's
+loader sends those from the host's page, which is often on another origin."
+  (and (not (member (getf env :request-method) '(:get :head :options)))
+       (null (%authorization env "Grant"))
+       (null (%authorization env "Session"))
+       (%cross-site-p env)))
+
+(defun %cross-site-refusal ()
+  (list 403 '(:content-type "text/plain; charset=utf-8")
+        (list "Forbidden: a request from another site.")))
+
+(defparameter +prefixed-frame-policy+ "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+  "The Content-Security-Policy of an app served under a prefix: hyperion/security-headers'
+default, with frame-ancestors allowing this origin instead of none.")
+
+(defun %frameable-by-this-origin (response)
+  "RESPONSE with X-Frame-Options SAMEORIGIN and +PREFIXED-FRAME-POLICY+, unless it set either
+itself. hyperion/server sends X-Frame-Options DENY and frame-ancestors 'none' on every response
+by default and does not replace a header a response sets, so these let the host's own pages
+show the app in an iframe, and no other site's. A response that is not a status, headers and body
+list, such as a stream, is returned as it is."
+  (flet ((has (headers key) (loop for (k nil) on headers by #'cddr thereis (eq k key))))
+    (if (and (consp response) (= (length response) 3) (listp (second response)))
+        (destructuring-bind (status headers body) response
+          (list status
+                (append headers
+                        (unless (has headers :x-frame-options)
+                          (list :x-frame-options "SAMEORIGIN"))
+                        (unless (has headers :content-security-policy)
+                          (list :content-security-policy +prefixed-frame-policy+)))
+                body))
+        response)))
+
 (defparameter *stream-check-seconds* 5
   "How often an open /api/events stream checks that its session is still open, and ends when it
 is not.")
@@ -335,7 +393,8 @@ intro, and footer without this layer knowing its dictionary. NIL stays NIL."
 to persist an explicit choice. Returns (values LOCALE SET-COOKIE-or-NIL). Without a
 DICTIONARY the app isn't localized: (values NIL NIL) and content strings pass
 through unchanged. Mirrors a consuming app's web layer -- ?lang= > cookie >
-Accept-Language > default; an explicit ?lang= is written back to the lang cookie."
+Accept-Language > default; an explicit ?lang= is written back to the lang cookie, whose
+Path is the app's prefix, or / for an app with none."
   (if dictionary
       (let* ((param (http:query-param env "lang"))
              ;; Call the low-level NEGOTIATE-LOCALE directly (?lang= > cookie >
@@ -349,7 +408,11 @@ Accept-Language > default; an explicit ?lang= is written back to the lang cookie
                           :cookie (http:cookie env "lang")
                           :accept-language (http:request-header env "accept-language"))
                          (i18n:default-locale dictionary))))
-        (values locale (and param (i18n:lang-cookie locale))))
+        ;; An app under a prefix keeps its language to its own paths, so a choice made in it
+        ;; does not change the language of the host app or of an app under another prefix.
+        (values locale (and param (i18n:lang-cookie locale :path (if (string= *url-prefix* "")
+                                                                         "/"
+                                                                         *url-prefix*)))))
       (values nil nil)))
 
 (defun %lang-switcher (locale locales)
@@ -1311,9 +1374,19 @@ the route, a request outside PREFIX is answered 404, and every URL the page, its
 stream and the embed loader write starts with PREFIX. So several apps can be served on one
 origin, each under its own prefix, with no request of one reaching another. Each app keeps its
 own conversations, sessions and stream tickets, so a session or ticket from one is refused by the
-others, and Stop in one cancels only its own turn. PREFIX starts with `/', does not end with one,
-and its segments are letters, digits, `-', `_' and `.'. :DEV cannot be used with a prefix,
-because the hot-reload poller reads fixed paths."
+others, and Stop in one cancels only its own turn. With a :DICTIONARY, the lang cookie a ?lang=
+link sets has PREFIX as its Path, so a language chosen in one app does not change another's or
+the host app's. An app under a prefix is usually shown in an iframe on the host's pages, so its
+responses tell the browser that pages of this origin may frame it and no other site's
+(%FRAMEABLE-BY-THIS-ORIGIN), unless a response sets X-Frame-Options or Content-Security-Policy
+itself. PREFIX starts with `/', does not end with one, and its segments are letters, digits, `-',
+`_' and `.'. :DEV cannot be used with a prefix, because the hot-reload poller reads fixed paths.
+
+REQUESTS FROM OTHER SITES. A request that writes (anything but GET, HEAD and OPTIONS) from a page
+of another origin, by its Sec-Fetch-Site or Origin header, is refused with 403 unless it carries
+an `Authorization: Grant' or `Authorization: Session' credential (%REFUSED-CROSS-SITE-P). With a
+prefix or without, a browser sends this app's cookies with a form any site posts here, so a turn
+could otherwise be started or stopped in the user's conversation from another site."
   (cond ((not (%prefix-p prefix))
          (error "praxeon/web: :PREFIX must be \"\" or a path such as \"/assistant/helper\": a `/' before each segment, none at the end, and segments of letters, digits, `-', `_' and `.'. Not ~S." prefix))
         ((and dev (string/= prefix ""))
@@ -1680,10 +1753,14 @@ because the hot-reload poller reads fixed paths."
        ;; and Parenscript formatting vars for the whole request (see hyperion/output).
        (let ((env (%strip-prefix env prefix))
              (*url-prefix* prefix))
-         (if (null env)
-             (list 404 '(:content-type "text/plain; charset=utf-8") (list "Not Found"))
-             (out:with-output-style (style)
-               (router:dispatch routes env)))))
+         (cond ((null env)
+                (list 404 '(:content-type "text/plain; charset=utf-8") (list "Not Found")))
+               ((%refused-cross-site-p env) (%cross-site-refusal))
+               (t (let ((response (out:with-output-style (style)
+                                    (router:dispatch routes env))))
+                    (if (string= prefix "")
+                        response
+                        (%frameable-by-this-origin response)))))))
      conversation-count)))
 
 ;;; --------------------------------------------------------------------------
