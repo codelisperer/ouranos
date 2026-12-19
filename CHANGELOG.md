@@ -37,7 +37,9 @@ its tag.
   `wrap-assistant` puts it in front of the host app. Under its prefix, `GET personas` lists the
   personas the request may see, `GET status` answers `{"state", "resets_at"}` from the
   `praxeon/agent-backend` conditions that ended the user's turns (and with `?check=1` from
-  `backend-status`, at most once in 30 seconds per backend, `*check-seconds*`), and `p/ID/` is
+  `backend-status`, at most once in 30 seconds per backend and one at a time, `*check-seconds*`,
+  with a request waiting at most `*check-deadline-seconds*` for it), a request with no user gets
+  403 from both, and `p/ID/` is
   each persona's `praxeon/web` service surface, Stop (`api/cancel`) included.
   `clear-backend-state` forgets a user's recorded state. Stop does not yet interrupt a turn run by
   an agent-backend session (#1562).

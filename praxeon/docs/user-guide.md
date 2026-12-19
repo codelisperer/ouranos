@@ -434,11 +434,16 @@ The routes, all under the prefix:
   command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
   and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
-  is forgotten at its reset time, and `clear-backend-state` forgets a user's state. With
-  `?check=1`, the assistant also asks `:backend` for its `backend-status`, at most once in 30
-  seconds per backend (`*check-seconds*`), because a check can start a process; a request inside
-  that time gets the state the last check found. A check that finds the backend ready forgets a
-  recorded sign-out.
+  is forgotten at its reset time, a sign-out after the conversations' idle time
+  (`:conversation-idle-seconds`, 1800 by default), and `clear-backend-state` forgets a user's
+  state at once. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
+  check can start a process, so it runs at most once in 30 seconds per backend
+  (`*check-seconds*`) and never while a check of that backend is still running; a request in
+  between gets the state the last check found. A request waits for a check at most 10 seconds
+  (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
+  sign-out was recorded and finds the backend ready forgets the sign-out.
+- A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
+  and starts no check.
 - Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with
   `:surface :service` and that prefix, so its routes are the ones in "The chat as a JSON
   service" above: `POST /assistant/p/ID/api/conversations`,

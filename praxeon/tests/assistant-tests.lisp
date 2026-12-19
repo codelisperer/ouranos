@@ -41,12 +41,14 @@
           when (> (get-internal-real-time) deadline) return nil
           do (sleep interval))))
 
-(defun %call (app method path &key query json user)
+(defun %call (app method path &key query json user headers)
   "Call APP with a request for METHOD and PATH from USER, the X-User header, accepting JSON as an
-app's own panel does. Returns (values STATUS HEADERS BODY), BODY a string."
+app's own panel does. HEADERS is an alist of more request headers by lowercase name. Returns
+(values STATUS HEADERS BODY), BODY a string."
   (let* ((headers (let ((h (make-hash-table :test 'equal)))
                     (when user (setf (gethash "x-user" h) user))
                     (setf (gethash "accept" h) "application/json")
+                    (loop for (name . value) in headers do (setf (gethash name h) value))
                     h))
          (env (list :request-method method :path-info path :query-string query
                     :headers headers :content-type (and json "application/json"))))
@@ -183,7 +185,11 @@ as a parsed object, with the conversation's id as a second value."
     (is (eql 404 (%call app :post "/assistant/p/ops/api/conversations" :user "u1")))
     (is (eql 0 (car made)) "a user's request for an operator's persona made an agent")
     (is (equal '("hi" "echo: hi") (%texts (%say app "ops" "operator" "hi"))))
-    (is (equal '("ops") (cdr made)))))
+    (is (equal '("ops") (cdr made)))
+    ;; Now that the operator's persona has an app, a user's request still does not reach it.
+    (is (eql 404 (%call app :post "/assistant/p/ops/api/conversations" :user "u1")))
+    (is (eql 404 (%call app :post "/assistant/p/ops/api/cancel" :user "u1")))
+    (is (eql 1 (car made)) "a user's request reached the operator's persona's app: ~S" made)))
 
 ;;; --- the personas' conversations --------------------------------------------------------
 
@@ -230,7 +236,37 @@ as a parsed object, with the conversation's id as a second value."
                                   :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
         (is (equal "cancelled" (and ended (gethash "outcome" ended))))))))
 
+(test a-write-from-another-site-is-refused-and-starts-no-turn
+  (let ((app (as:assistant-app (%assistant))))
+    (let* ((root "/assistant/p/lead/api/conversations")
+           (id (gethash "id" (nth-value 1 (%json-call app :post root :user "u1"))))
+           (events (format nil "~A/~A/events" root id)))
+      (dolist (headers '((("sec-fetch-site" . "cross-site"))
+                         (("origin" . "https://elsewhere.example") ("host" . "app.example"))))
+        (is (eql 403 (%call app :post (format nil "~A/~A/messages" root id) :user "u1"
+                            :json "{\"message\": \"hi\"}" :headers headers))
+            "a message from another site was answered: ~S" headers)
+        (is (eql 403 (%call app :post "/assistant/p/lead/api/cancel" :user "u1" :headers headers))
+            "a cancel from another site was answered: ~S" headers))
+      (sleep 0.2)
+      (let ((update (nth-value 1 (%json-call app :get events :query "after=0" :user "u1"))))
+        (is (equalp #() (gethash "items" update)) "a turn started: ~S" (gethash "items" update))
+        (is (eq nil (gethash "running" update))))
+      ;; The same message from the app's own page is answered.
+      (is (eql 202 (%call app :post (format nil "~A/~A/messages" root id) :user "u1"
+                          :json "{\"message\": \"hi\"}"
+                          :headers '(("sec-fetch-site" . "same-origin"))))))))
+
 ;;; --- the status route -------------------------------------------------------------------
+
+(test a-request-with-no-user-gets-403-and-starts-no-check
+  (let* ((backend (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend backend))))
+    (is (eql 403 (%call app :get "/assistant/status" :query "check=1")))
+    (is (eql 403 (%call app :get "/assistant/personas")))
+    (is (eql 0 (%fake-calls backend)) "a request with no user started a check")
+    (is (eql 200 (%call app :get "/assistant/status" :user "u1" :query "check=1")))
+    (is (eql 1 (%fake-calls backend)))))
 
 (test status-is-ready-with-nothing-recorded-and-no-backend
   (let ((app (as:assistant-app (%assistant))))
@@ -291,12 +327,87 @@ as a parsed object, with the conversation's id as a second value."
     (is (eql 2 (%fake-calls backend)))))
 
 (test a-check-that-finds-the-backend-ready-forgets-a-recorded-sign-out
-  (let* ((backend (make-instance '%fake-backend :state :ready))
-         (app (as:assistant-app (%assistant :backend backend))))
+  (let* ((now 1000)
+         (backend (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend backend :clock (lambda () now)))))
     (%say app "lead" "u1" "signed-out")
     (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+    (setf now 1001)
     (is (equal "ready" (gethash "state" (%status app "u1" t))))
     (is (equal "ready" (gethash "state" (%status app "u1"))))))
+
+(test a-ready-check-from-before-a-sign-out-does-not-forget-it
+  (let* ((now 1000)
+         (backend (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend backend :clock (lambda () now)))))
+    (is (equal "ready" (gethash "state" (%status app "u1" t))) "the check at 1000 is ready")
+    (setf now 1005)
+    (%say app "lead" "u1" "signed-out")
+    (setf now 1010)
+    (is (equal "logged-out" (gethash "state" (%status app "u1" t)))
+        "the cached check from 1000 forgot a sign-out recorded at 1005")
+    (is (eql 1 (%fake-calls backend)))
+    (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+    ;; A check that starts after the sign-out and finds the backend ready forgets it.
+    (setf now 1030)
+    (is (equal "ready" (gethash "state" (%status app "u1" t))))
+    (is (eql 2 (%fake-calls backend)))))
+
+;;; A backend whose status call waits until RELEASED is set, or 3 seconds, then is :READY, as a
+;;; CLI that hangs would wait.
+(defclass %slow-backend (ab:agent-backend)
+  ((released :initform nil :accessor %slow-released)
+   (calls :initform 0 :accessor %slow-calls)))
+
+(defmethod ab:backend-status ((b %slow-backend))
+  (incf (%slow-calls b))
+  (let ((deadline (+ (get-internal-real-time) (* 3 internal-time-units-per-second))))
+    (loop until (or (%slow-released b) (> (get-internal-real-time) deadline))
+          do (sleep 0.01)))
+  (ab:make-status :ready))
+
+(test a-check-that-hangs-answers-unknown-and-no-second-check-starts-while-it-runs
+  (let* ((now 1000)
+         (backend (make-instance '%slow-backend))
+         (app (as:assistant-app (%assistant :backend backend :clock (lambda () now))))
+         (as:*check-deadline-seconds* 0.3)
+         (started (get-internal-real-time)))
+    (is (equal "unknown" (gethash "state" (%status app "u1" t))))
+    (is (< (- (get-internal-real-time) started) (* 2 internal-time-units-per-second))
+        "the request waited for the check past its deadline")
+    (is (eql 1 (%slow-calls backend)))
+    ;; Past the thirty seconds, with the first check still running: no second check starts.
+    (setf now 1040)
+    (is (equal "unknown" (gethash "state" (%status app "u1" t))))
+    (is (eql 1 (%slow-calls backend)) "a second check started while the first ran")
+    (setf (%slow-released backend) t)
+    ;; Once the first check has ended, the next request, past thirty seconds of it, starts
+    ;; another, which is not held up.
+    (is-true (await (lambda () (equal "ready" (gethash "state" (%status app "u1" t))))))
+    (is (eql 2 (%slow-calls backend)))))
+
+(test a-clock-that-goes-back-does-not-delay-the-next-check
+  (let* ((now 1000)
+         (backend (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend backend :clock (lambda () now)))))
+    (%status app "u1" t)
+    (is (eql 1 (%fake-calls backend)))
+    (setf now 900)
+    (%status app "u1" t)
+    (is (eql 2 (%fake-calls backend)) "a clock that went back held off the check")))
+
+(test recorded-states-are-removed-after-the-idle-time
+  (let* ((now 1000)
+         (a (%assistant :clock (lambda () now)))
+         (app (as:assistant-app a)))
+    (%say app "lead" "u1" "signed-out")
+    (is (eql 1 (hash-table-count (praxeon/assistant::%a-states a))))
+    (setf now (+ 1000 1801))
+    (%say app "lead" "u2" "signed-out")
+    (is (eql 1 (hash-table-count (praxeon/assistant::%a-states a)))
+        "u1's state, recorded more than the idle time ago, is still held")
+    (is (equal "ready" (gethash "state" (%status app "u1"))))
+    (is (equal "logged-out" (gethash "state" (%status app "u2"))))))
 
 (test with-several-backends-any-ready-one-makes-the-assistant-ready
   (let* ((first (make-instance '%fake-backend :state :logged-out))

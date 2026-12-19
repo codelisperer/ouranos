@@ -691,6 +691,7 @@
   :license "MIT"
   :depends-on ("praxeon" "praxeon/web"       ; one praxeon/web service app per persona, under a prefix
                "praxeon/agent-backend"       ; the backend's state and the conditions that set it
+               "aion/dynamic"                ; unblock-interrupts in a backend check's thread
                "com.inuoe.jzon")             ; the personas and status routes' JSON
   :components ((:file "src/assistant"))
   :in-order-to ((test-op (test-op "praxeon/assistant/tests"))))

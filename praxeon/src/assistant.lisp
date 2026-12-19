@@ -34,8 +34,12 @@
 ;;;; a version, an account name or an address. It reports what was recorded for this user, from
 ;;;; the conditions that ended their turns (:CLASSIFY-ERROR, by default BACKEND-ERROR-STATE), and
 ;;;; with ?check=1 the state `praxeon/agent-backend:backend-status' gives for :BACKEND. A check
-;;;; can start a process, so each backend is checked at most once in *CHECK-SECONDS*; a request
-;;;; inside that time gets the state the last check found.
+;;;; can start a process, so each backend is checked at most once in *CHECK-SECONDS* and never
+;;;; while a check of it is still running; a request inside that time gets the state the last
+;;;; check found. A request waits for a check at most *CHECK-DEADLINE-SECONDS* and then answers
+;;;; "unknown". A request with no user (:CONVERSATION-KEY returns NIL) gets 403 from the personas
+;;;; and status routes, and starts no check. A signed-out or not-installed state is forgotten
+;;;; after the conversations' idle time, and a usage limit at its reset time.
 ;;;;
 ;;;; STOP. POST PREFIX/p/ID/api/cancel stops a turn that praxeon's own agent loop runs. It does
 ;;;; not yet interrupt a turn run by an agent-backend session, such as the Claude Code CLI's
@@ -51,13 +55,17 @@
    "An assistant with personas, each its own praxeon/web conversation, served as a JSON API
     under one prefix for an app's own chat panel (#1544).")
   (:export #:make-assistant #:assistant-app #:wrap-assistant #:clear-backend-state
-           #:backend-error-state #:persona-id-p #:*check-seconds*))
+           #:backend-error-state #:persona-id-p #:*check-seconds* #:*check-deadline-seconds*))
 
 (in-package #:praxeon/assistant)
 
 (defparameter *check-seconds* 30
   "The least time, in seconds, between two calls of BACKEND-STATUS for one backend. A status
 request with ?check=1 inside that time gets the state the last call found.")
+
+(defparameter *check-deadline-seconds* 10
+  "How long a status request waits for a call of BACKEND-STATUS before it answers \"unknown\". The
+call goes on in its own thread, and no other call for that backend starts until it ends.")
 
 (defparameter +web-option-keys+
   '(:transport :gate :dictionary :conversation-idle-seconds)
@@ -131,8 +139,8 @@ only dots."
   (clock #'get-universal-time)
   (apps (make-hash-table :test 'equal))                  ; persona id -> praxeon/web app
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> its user key
-  (states (make-hash-table :test 'equal))                ; user key -> a recorded state
-  (checks (make-hash-table :test 'eq))                   ; backend -> (checked-at . state)
+  (states (make-hash-table :test 'equal))                ; user key -> (state . recorded-at)
+  (checks (make-hash-table :test 'eq))                   ; backend -> its %CHECK
   (lock (sb-thread:make-mutex :name "praxeon-assistant")))
 
 (defmethod print-object ((a assistant) stream)
@@ -225,62 +233,115 @@ sign in again."
   (or (member state '(:logged-out :not-installed))
       (and (consp state) (eq (first state) :usage-limit) (integerp (second state)))))
 
+(defun %idle-seconds (a)
+  (getf (%a-web-options a) :conversation-idle-seconds 1800))
+
+(defun %expired-p (a entry now)
+  "True when ENTRY, a recorded (STATE . RECORDED-AT), no longer holds at NOW: a usage limit whose
+reset time has passed, or a signed-out or not-installed state recorded more than the
+conversations' idle time ago."
+  (destructuring-bind (state . at) entry
+    (if (consp state)
+        (<= (second state) now)
+        (> (- now at) (%idle-seconds a)))))
+
 (defun %record (a agent condition)
-  "Record for AGENT's user what :CLASSIFY-ERROR says CONDITION means, if anything."
+  "Record for AGENT's user, with the time, what :CLASSIFY-ERROR says CONDITION means, if anything.
+Expired states of every user are removed at the same time, so the table holds only users whose
+turns failed recently."
   (let ((state (ignore-errors (funcall (%a-classify-error a) condition))))
     (when (%state-p state)
-      (sb-thread:with-mutex ((%a-lock a))
-        (multiple-value-bind (key found) (gethash agent (%a-agents a))
-          (when found
-            (setf (gethash key (%a-states a)) state)))))))
+      (let ((now (funcall (%a-clock a))))
+        (sb-thread:with-mutex ((%a-lock a))
+          (multiple-value-bind (key found) (gethash agent (%a-agents a))
+            (when found
+              (let ((states (%a-states a)) (old '()))
+                (maphash (lambda (k entry) (when (%expired-p a entry now) (push k old))) states)
+                (dolist (k old) (remhash k states))
+                (setf (gethash key states) (cons state now))))))))))
 
-(defun %recorded (a key)
-  "The state recorded for KEY, with a usage limit whose reset time has passed forgotten."
-  (sb-thread:with-mutex ((%a-lock a))
-    (let ((state (gethash key (%a-states a))))
-      (if (and (consp state) (<= (second state) (funcall (%a-clock a))))
-          (progn (remhash key (%a-states a)) nil)
-          state))))
+;;; A backend's last check: when it started, what it found, and the thread of a check still
+;;; running, or NIL.
+(defstruct (%check (:constructor %make-check ()))
+  (at nil) (state :unknown) (thread nil))
 
 (defun %backend-check (a backend)
-  "BACKEND's state, :READY, :NOT-INSTALLED, :LOGGED-OUT or :UNKNOWN, from BACKEND-STATUS at most
-once in *CHECK-SECONDS*; inside that time, the state the last call found. A call that signals is
-:UNKNOWN. Only the state is kept, never the status's note or version."
-  (let ((now (funcall (%a-clock a))))
+  "BACKEND's state, :READY, :NOT-INSTALLED, :LOGGED-OUT or :UNKNOWN, and as a second value the
+time the check that found it started, or NIL when no check has finished. BACKEND-STATUS is called
+at most once in *CHECK-SECONDS*, and never while a call for BACKEND is still running; otherwise
+this is the last check's state. A clock that has gone back since the last check does not delay
+the next. A call runs in its own thread, and a request waits for it at most
+*CHECK-DEADLINE-SECONDS*, then answers :UNKNOWN. A call that signals finds :UNKNOWN. Only the
+state is kept, never the status's note or version."
+  (let ((now (funcall (%a-clock a)))
+        (thread nil))
     (sb-thread:with-mutex ((%a-lock a))
-      (let ((last (gethash backend (%a-checks a))))
-        (when (and last (< (- now (car last)) *check-seconds*))
-          (return-from %backend-check (cdr last)))
-        ;; Recorded before the call, so a second request while this one runs does not start
-        ;; another check.
-        (setf (gethash backend (%a-checks a)) (cons now (if last (cdr last) :unknown)))))
-    (let ((state (handler-case (ab:status-state (ab:backend-status backend))
-                   (error () :unknown))))
-      (sb-thread:with-mutex ((%a-lock a))
-        (setf (gethash backend (%a-checks a)) (cons now state)))
-      state)))
+      (let ((c (or (gethash backend (%a-checks a))
+                   (setf (gethash backend (%a-checks a)) (%make-check)))))
+        (when (or (%check-thread c)
+                  (and (%check-at c) (<= 0 (- now (%check-at c))) (< (- now (%check-at c)) *check-seconds*)))
+          (return-from %backend-check (values (%check-state c) (%check-at c))))
+        (setf thread
+              (sb-thread:make-thread
+               (lambda ()
+                 (aion/dynamic:unblock-interrupts)
+                 (let ((state :unknown))
+                   (unwind-protect
+                        (setf state (handler-case (ab:status-state (ab:backend-status backend))
+                                      (error () :unknown)))
+                     (sb-thread:with-mutex ((%a-lock a))
+                       (setf (%check-at c) now
+                             (%check-state c) state
+                             (%check-thread c) nil)))
+                   state))
+               :name "praxeon-assistant backend check")
+              (%check-thread c) thread)))
+    (let ((state (sb-thread:join-thread thread :default :timeout
+                                               :timeout *check-deadline-seconds*)))
+      (if (eq state :timeout)
+          (values :unknown nil)
+          (values state now)))))
 
 (defun %checked (a)
-  "The backends' state, in the app's order: :READY when any is ready, otherwise the first's;
-NIL when there is no backend."
-  (let ((states (mapcar (lambda (b) (%backend-check a b)) (%a-backends a))))
+  "The backends' state, in the app's order: :READY when any is ready, otherwise the first's; NIL
+when there is no backend. As a second value, for :READY, the latest start time of a check that
+found a backend ready."
+  (let ((ready-at nil) (states '()))
+    (dolist (b (%a-backends a))
+      (multiple-value-bind (state at) (%backend-check a b)
+        (push state states)
+        (when (and (eq state :ready) at)
+          (setf ready-at (if ready-at (max ready-at at) at)))))
+    (setf states (nreverse states))
     (cond ((null states) nil)
-          ((member :ready states) :ready)
+          ((member :ready states) (values :ready ready-at))
           (t (first states)))))
 
 (defun %status (a key check)
   "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, (:USAGE-LIMIT RESET),
-:UNKNOWN or :READY. With CHECK the backends are asked (%BACKEND-CHECK); when they say :READY, a
-recorded signed-out or not-installed state is forgotten, because the user has fixed it."
-  (let ((recorded (and key (%recorded a key)))
-        (checked (and check (%checked a))))
-    (when (and (eq checked :ready) (member recorded '(:logged-out :not-installed)))
-      (clear-backend-state a key)
-      (setf recorded nil))
-    (cond ((member checked '(:not-installed :logged-out)) checked)
-          (recorded recorded)
-          ((eq checked :unknown) :unknown)
-          (t :ready))))
+:UNKNOWN or :READY. With CHECK the backends are asked (%BACKEND-CHECK). A recorded signed-out or
+not-installed state is forgotten when a check that started after it was recorded found a backend
+ready, because the user has fixed it; a check from before the record says nothing about it. The
+comparison and the removal are made under one hold of the lock."
+  (multiple-value-bind (checked ready-at) (and check (%checked a))
+    (let ((recorded
+            (let ((now (funcall (%a-clock a))))
+              (sb-thread:with-mutex ((%a-lock a))
+                (let ((entry (gethash key (%a-states a))))
+                  (cond ((null entry) nil)
+                        ((%expired-p a entry now)
+                         (remhash key (%a-states a))
+                         nil)
+                        ((and (eq checked :ready) ready-at
+                              (member (car entry) '(:logged-out :not-installed))
+                              (> ready-at (cdr entry)))
+                         (remhash key (%a-states a))
+                         nil)
+                        (t (car entry))))))))
+      (cond ((member checked '(:not-installed :logged-out)) checked)
+            (recorded recorded)
+            ((eq checked :unknown) :unknown)
+            (t :ready)))))
 
 ;;; --- the personas' apps ----------------------------------------------------------------
 
@@ -340,6 +401,9 @@ condition that ends a turn offered to %RECORD first."
         (setf (gethash "initials" o) (getf p :initials)))
     o))
 
+(defun %no-user ()
+  (%json 403 (%object "error" "this request has no user")))
+
 (defun %personas-response (a env)
   (let ((personas (%personas a env)))
     (%json 200 (%object "personas" (coerce (mapcar #'%persona-object personas) 'vector)
@@ -350,9 +414,8 @@ condition that ends a turn offered to %RECORD first."
   (let ((query (getf env :query-string)))
     (and query (member "check=1" (uiop:split-string query :separator "&") :test #'string=))))
 
-(defun %status-response (a env)
-  (let* ((key (funcall (%a-conversation-key a) env))
-         (state (%status a key (%check-requested-p env))))
+(defun %status-response (a env key)
+  (let ((state (%status a key (%check-requested-p env))))
     (%json 200 (if (consp state)
                    (%object "state" "usage-limit" "resets_at" (- (second state) +unix-epoch+))
                    (%object "state" (string-downcase (symbol-name state)) "resets_at" 'null)))))
@@ -366,7 +429,7 @@ condition that ends a turn offered to %RECORD first."
 (defun assistant-app (assistant)
   "A Clack app that answers ASSISTANT's routes, all under its prefix (see this file's header),
 and 404 for any other path. PREFIX/personas and PREFIX/status answer GET only, and 405 to any
-other method."
+other method; a request for which :CONVERSATION-KEY gives no user gets 403."
   (let* ((a assistant)
          (prefix (%a-prefix a))
          (personas-path (format nil "~A/personas" prefix))
@@ -377,9 +440,13 @@ other method."
             (get-p (member (getf env :request-method) '(:get :head))))
         (cond
           ((or (string= path personas-path) (string= path status-path))
-           (cond ((not get-p) (%json 405 (%object "error" "method not allowed") :allow "GET"))
-                 ((string= path personas-path) (%personas-response a env))
-                 (t (%status-response a env))))
+           ;; The user is asked for first, so a request with none, such as one another site's
+           ;; page makes with an <img>, gets nothing and starts no backend check.
+           (let ((key (and get-p (funcall (%a-conversation-key a) env))))
+             (cond ((not get-p) (%json 405 (%object "error" "method not allowed") :allow "GET"))
+                   ((null key) (%no-user))
+                   ((string= path personas-path) (%personas-response a env))
+                   (t (%status-response a env key)))))
           ((%starts-with persona-root path)
            (let* ((rest (subseq path (length persona-root)))
                   (id (subseq rest 0 (position #\/ rest))))
