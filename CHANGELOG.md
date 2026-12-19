@@ -2474,8 +2474,11 @@ its tag.
     with a reason keyword, such as `:too-large` or `:format`, and a sentence naming the limit.
   - **The PNG** is uncompressed, which keeps it free of a new dependency. A grey index card at
     200 DPI is about 600 KB.
-  - **The library.** `scripts/fetch-pdfium.lisp` fetches it, pinned and sha256-checked by the root
-    `pdfium.pin`, into `vendor/pdfium/`. It is loaded from `AION_PDFIUM_LIBRARY`, from beside the
+  - **The library.** The binaries are built by bblanchon/pdfium-binaries, not by this
+    repository, and hosted by this repository: its release `pdfium-chromium-8100` holds
+    byte-identical copies of that project's `chromium/8100` archives. `scripts/fetch-pdfium.lisp`
+    downloads from there, checks the archive against its sha256 in the root `pdfium.pin`, and
+    unpacks it into `vendor/pdfium/`. It is loaded from `AION_PDFIUM_LIBRARY`, from beside the
     image, or from there. A desktop bundle carries it, with the licences in its `licenses/`
     directory. If no copy is found, `pdfium-not-found` says to run the fetch script. With
     `OURANOS_SOURCES_DIR` set (#1469), the fetch script takes the archive from that directory,

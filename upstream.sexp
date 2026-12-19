@@ -129,6 +129,8 @@
  :upstream (:github-release "libgit2/libgit2"))
 
 ;;; pdfium is fetched prebuilt (#997); the release's tag is the version, such as chromium/8100.
+;;; New versions come from bblanchon/pdfium-binaries, which builds them; the archives the tree
+;;; downloads are copies in this repository's release pdfium-<version> (see pdfium.pin).
 (:name "pdfium" :category :native
  :where ((:field "pdfium.pin" "version"))
  :upstream (:github-release "bblanchon/pdfium-binaries"))

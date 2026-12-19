@@ -13,8 +13,13 @@
 # publishes no checksums of its own, so they record what was reviewed and must not change
 # without a new review. The release was 16 days old when it was pinned.
 #
-# The archives are fetched from
-# https://github.com/bblanchon/pdfium-binaries/releases/download/<version>/pdfium-<os>-<cpu>.tgz.
+# The archives are built by bblanchon/pdfium-binaries and hosted by this repository. The
+# release pdfium-<version, / made -> of codelisperer/ouranos holds byte-identical copies of the
+# upstream release's six archives (the maintainer's ruling of 2026-12-18, #997), and
+# scripts/fetch-pdfium.lisp downloads from
+# https://github.com/codelisperer/ouranos/releases/download/pdfium-chromium-8100/pdfium-<os>-<cpu>.tgz.
+# Moving `version' therefore means: download the new upstream archives, review them and record
+# their sha256 here, then create the matching pdfium-<version> release with those same files.
 #
 # Licences: pdfium-binaries' build scripts are MIT (the archive's LICENSE); pdfium is
 # BSD-3-Clause; the libraries built into it (abseil, dragonbox, freetype, harfbuzz, icu, lcms,

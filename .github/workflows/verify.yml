@@ -388,7 +388,8 @@ jobs:
         run: sbcl --dynamic-space-size 4096 --script scripts/build-libgit2.lisp
 
       # pdfium is fetched, not built (#997): pdfium.pin names a release of
-      # bblanchon/pdfium-binaries and the sha256 of each platform's archive, which
+      # bblanchon/pdfium-binaries, copied into this repository's release pdfium-<version>, and
+      # the sha256 of each platform's archive, which
       # fetch-pdfium.lisp checks before it unpacks anything. Needed before the verify step,
       # which sets OURANOS_WITH_PDFIUM=1 and runs aion/pdfium's suite.
       - name: Fetch the pinned pdfium
@@ -878,7 +879,8 @@ jobs:
         run: sbcl --dynamic-space-size 4096 --script scripts/build-libgit2.lisp
 
       # pdfium is fetched, not built (#997): pdfium.pin names a release of
-      # bblanchon/pdfium-binaries and the sha256 of each platform's archive, which
+      # bblanchon/pdfium-binaries, copied into this repository's release pdfium-<version>, and
+      # the sha256 of each platform's archive, which
       # fetch-pdfium.lisp checks before it unpacks anything. Needed before the verify step,
       # which sets OURANOS_WITH_PDFIUM=1 and runs aion/pdfium's suite.
       - name: Fetch the pinned pdfium

@@ -280,6 +280,16 @@ pinned build has `pdf_enable_v8 = false` and `pdf_enable_xfa = false`, recorded 
 The release pinned was 16 days old when it was pinned, not the newest, so it had been public
 for some time before we trusted it.
 
+**Where the archives are downloaded from.** The binaries are built by `bblanchon/pdfium-binaries`
+and hosted by this repository. The maintainer ruled on 2026-12-18 (#997) that the pinned archives
+are copied into a release of `codelisperer/ouranos`, `pdfium-chromium-8100` for `chromium/8100`,
+and that `scripts/fetch-pdfium.lisp` downloads them from there, as the prebuilt Windows libuv.dll
+is downloaded from this repository's `libuv-v<version>` release. The copies are byte-identical to
+the upstream assets, and each is still checked against `pdfium.pin`. This makes the download host
+ours. It does not make the build ours: the first point above is unchanged. Building pdfium in this
+repository's own workflow was the other option considered; it was not chosen, and would be a
+separate issue.
+
 **3. How it is still carried.** As every other library is, by decisions 1, 2 and 4:
 - `aion/pdfium` loads it lazily, and `scripts/lazy-natives.lisp` lists it, so the bundler wakes
   it, carries the file beside the executable, and closes it before the dump.
@@ -298,6 +308,9 @@ for some time before we trusted it.
 - Check each archive's `args.gn` still has V8 and XFA off, and that its `LICENSE` and
   `licenses/` still hold only permissive licences.
 - Set `reviewed` to the date.
+- Create this repository's release `pdfium-<version>`, with `/` made `-`, holding those same six
+  archives under their upstream names, with `--latest=false` so the framework's latest release is
+  unchanged. Download them back from it and check them against the pin before pushing the pin.
 - CI's legs then fetch and test the new archives against the new sha256s; `check-upstream
   --online` reports when the pin falls behind.
 

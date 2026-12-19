@@ -15,6 +15,12 @@
 ;;;; own sources, and the sha256 of each platform's archive, computed when the pin was reviewed.
 ;;;; The archive is checked against it every time, including one already here.
 ;;;;
+;;;; BUILT BY bblanchon/pdfium-binaries, HOSTED BY US. The archives are downloaded from a release
+;;;; of this repository, pdfium-<version with / as ->, such as pdfium-chromium-8100. That release
+;;;; holds byte-identical copies of the upstream release's archives, by the maintainer's ruling of
+;;;; 2026-12-18 on #997, so the download host is ours. The binaries inside are still that
+;;;; project's build, not ours.
+;;;;
 ;;;; The archive for this machine is chosen from the operating system and the processor:
 ;;;; win, linux or mac, and x64 or arm64.
 ;;;;
@@ -31,9 +37,15 @@
                       (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))
 (defparameter *vendor* (merge-pathnames "vendor/pdfium/" *root*))
 
-(defparameter *releases* "https://github.com/bblanchon/pdfium-binaries/releases/download/"
-  "Where a release's archives are: this, the pin's version (a tag such as chromium/8100), a
-slash, and the archive's name. Built from the version, so the pin names it once.")
+(defparameter *releases* "https://github.com/codelisperer/ouranos/releases/download/"
+  "Where the archives are: this repository's releases. The URL is this, the release tag (see
+RELEASE-TAG), a slash, and the archive's name. Built from the pin's version, so the pin names
+it once.")
+
+(defun release-tag (version)
+  "This repository's release tag holding the copies of pdfium-binaries' release VERSION: pdfium-
+and VERSION with each slash made a hyphen, so chromium/8100 is pdfium-chromium-8100."
+  (format nil "pdfium-~A" (substitute #\- #\/ version)))
 
 (defun pin-field (name)
   "The value of NAME in pdfium.pin, or NIL. Lines are `name value', # comments."
@@ -211,7 +223,7 @@ other platforms' archives put their library and where the loader looks."
           (progn
             (when (probe-file *vendor*)
               (aion/fs:delete-tree *vendor* :if-does-not-exist :ignore))
-            (let ((archive (ensure-archive (format nil "~A~A/~A.tgz" *releases* version asset) sha)))
+            (let ((archive (ensure-archive (format nil "~A~A/~A.tgz" *releases* (release-tag version) asset) sha)))
               (unpack archive)
               (with-open-file (out (stamp-path) :direction :output :if-exists :supersede)
                 (write-string (stamp-text version asset sha) out))
