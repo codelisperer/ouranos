@@ -7,7 +7,7 @@
 
 (cl:defpackage #:aion/random/openssl/tests
   (:use #:cl #:fiveam)
-  (:local-nicknames (#:rnd #:aion/random) (#:ossl #:aion/random/openssl))
+  (:local-nicknames (#:rnd #:aion/random) (#:ossl #:aion/random/openssl) (#:evp #:aion/evp))
   (:export #:run-tests))
 
 (in-package #:aion/random/openssl/tests)
@@ -112,7 +112,8 @@ function and a function that reads the count."
 
 (test a-library-that-cannot-be-loaded-leaves-the-source-unchanged
   (with-source-restored
-    (let ((aion/random/openssl::*libcrypto* nil))
+    (let ((aion/evp::*loaded* nil)
+          (aion/evp::*loaded-path* nil))
       (handler-case
           (progn (ossl:use-openssl-random :library "/nonexistent/libcrypto-for-a-test.so")
                  (fail "USE-OPENSSL-RANDOM accepted a library that does not exist"))
@@ -152,11 +153,11 @@ the saving image's output."
                            (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
          "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :aion/random/openssl))"
          "--eval" "(aion/random/openssl:use-openssl-random)"
-         "--eval" "(format t \"~&SAVED ~A~%\" (cdr (assoc \"RAND_bytes\" aion/random/openssl::*addresses* :test #'string=)))"
+         "--eval" "(format t \"~&SAVED ~A~%\" (gethash \"RAND_bytes\" aion/evp::*addresses*))"
          "--eval" (if without-init-hook
-                      "(setf sb-ext:*init-hooks* (remove 'aion/random/openssl::%forget-addresses sb-ext:*init-hooks*))"
+                      "(setf sb-ext:*init-hooks* (remove 'aion/evp::%forget-addresses sb-ext:*init-hooks*))"
                       "t")
-         "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel (lambda () (let ((ossl (find-package \"AION/RANDOM/OPENSSL\"))) (flet ((v (name) (symbol-value (find-symbol name ossl))) (f (name) (symbol-function (find-symbol name ossl)))) (format t \"~~&CACHED ~~A~~%\" (cdr (assoc \"RAND_bytes\" (v \"*ADDRESSES*\") :test #'string=))) (format t \"~~&FRESH ~~A~~%\" (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LIBCRYPTO-PATH*\") \"RAND_bytes\")) ~:[(format t \"~~&DRAWN ~~A~~%\" (length (aion/random:random-octets 16))) (format t \"~~&USED ~~A~~%\" (cdr (assoc \"RAND_bytes\" (v \"*ADDRESSES*\") :test #'string=))) (aion/random/openssl:openssl-fips-enabled-p) (format t \"~~&FIPS done~~%\")~;~]) (finish-output) (sb-ext:exit :code 0))))"
+         "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel (lambda () (let ((evp (find-package \"AION/EVP\"))) (flet ((v (name) (symbol-value (find-symbol name evp))) (f (name) (symbol-function (find-symbol name evp)))) (format t \"~~&CACHED ~~A~~%\" (gethash \"RAND_bytes\" (v \"*ADDRESSES*\"))) (format t \"~~&FRESH ~~A~~%\" (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LOADED-PATH*\") \"RAND_bytes\")) ~:[(format t \"~~&DRAWN ~~A~~%\" (length (aion/random:random-octets 16))) (format t \"~~&USED ~~A~~%\" (gethash \"RAND_bytes\" (v \"*ADDRESSES*\"))) (aion/random/openssl:openssl-fips-enabled-p) (format t \"~~&FIPS done~~%\")~;~]) (finish-output) (sb-ext:exit :code 0))))"
                           (uiop:native-namestring core) without-init-hook))
    :output :string :error-output :output :ignore-error-status t))
 
@@ -201,3 +202,27 @@ before the save, which is the stale pointer the hook exists to drop."
                      "control: without the hook the address from before the save is still held: ~A"
                      out))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+;;; --- #1535: one libcrypto and one FIPS answer, shared with aion/evp ------------------------
+
+(test random-and-evp-use-one-libcrypto-and-give-one-fips-answer
+  "RAND_bytes is looked up in the libcrypto aion/evp loaded, and OPENSSL-FIPS-ENABLED-P gives the
+answer AION/EVP:FIPS-ENABLED-P gives."
+  (with-libcrypto
+    (is (cffi:pointer-eq (evp:libcrypto-function "RAND_bytes")
+                         (aion/random/openssl::%symbol "RAND_bytes")))
+    (let ((fips (nth-value 0 (ossl:openssl-fips-enabled-p))))
+      (is (eq (evp:fips-enabled-p) fips)))))
+
+(test a-second-libcrypto-is-refused-and-the-source-is-unchanged
+  "Once libcrypto is loaded, USE-OPENSSL-RANDOM naming another file signals and leaves the source as
+it was, rather than load a second library whose FIPS answer could differ."
+  (with-libcrypto
+    (with-source-restored
+      (handler-case
+          (progn (ossl:use-openssl-random :library "/nonexistent/aion-1535-libcrypto.so.3")
+                 (fail "a second libcrypto was accepted"))
+        (rnd:random-source-failed (c)
+          (is-true (search "already loaded" (rnd:random-source-failed-reason c))
+                   "~A" (rnd:random-source-failed-reason c))))
+      (is (eq :os (rnd:random-source))))))

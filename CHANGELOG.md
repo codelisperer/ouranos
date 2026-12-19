@@ -14,6 +14,29 @@ its tag.
 
 ### An app may have to act
 
+- **`aion/random/openssl` loads libcrypto through `aion/evp`, so a process uses one libcrypto
+  and gets one answer to whether FIPS is on** (part of #1535). Before this, each system loaded
+  its own copy, and `openssl-fips-enabled-p` could describe a different library from the one
+  `aion/evp:fips-enabled-p` described.
+  - `aion/evp` exports `load-libcrypto` and `libcrypto-function`. `load-libcrypto` takes an
+    optional file name and returns the path it loaded.
+  - `aion/evp` now reads `AION_LIBCRYPTO`. When that variable or `load-libcrypto`'s argument
+    names a file, only that file is tried. Before, `aion/evp` ignored the variable.
+  - Once a libcrypto is loaded, naming a different file signals `aion/evp:evp-unavailable`,
+    and `use-openssl-random :library` signals `aion/random:random-source-failed`. Neither loads
+    a second library.
+  - `aion/random/openssl` now needs OpenSSL 3 or later: a libcrypto without `EVP_MD_fetch` is
+    refused. On Linux it no longer tries the unversioned `libcrypto.so`; it tries
+    `libcrypto.so.3` and `libcrypto.so.4`, as `aion/evp` does.
+  - `aion/random/openssl:load-libcrypto` and `openssl-fips-enabled-p` stay, as thin wrappers
+    over `aion/evp`. They return the same values as before: T, or NIL and a reason.
+  - `aion/evp` looks each C function up in the loaded file's own handle, not with
+    `cffi:foreign-symbol-pointer`, which on SBCL searches every library in the process. Before
+    this, a function could be found in another library, such as libssl, or another OpenSSL
+    loaded by cl+ssl.
+  - The addresses are dropped when a saved image starts, as `aion/random/openssl`'s already
+    were.
+
 - **`praxeon`: while `PRAXEON_OFFLINE` is on, a provider sends only to a loopback host or a host
   named in the new setting `PRAXEON_OFFLINE_HOSTS`** (#1459). Any other host signals the new
   condition `praxeon/conditions:offline-host-refused`, when the provider is made and again for
