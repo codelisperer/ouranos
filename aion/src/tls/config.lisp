@@ -56,9 +56,9 @@ that silently vanished from the list would change what we offer without saying s
    ;; Kept reachable, because the mbedtls_ssl_config holds pointers into them.
    (holds :initarg :holds :reader %holds)
    ;; The caller's verifier, or NIL. For a client config from MAKE-VERIFYING-CLIENT-CONFIG it
-   ;; decides about the server's chain in place of trusted CAs (#536). For a server config made
-   ;; with :VERIFY-CLIENT it decides about the client's chain after mbedTLS has verified it
-   ;; against :CLIENT-CA (#1452).
+   ;; decides about the server's chain in place of trusted CAs, during the handshake (#536,
+   ;; #1530). For a server config made with :VERIFY-CLIENT it decides about the client's chain
+   ;; after mbedTLS has verified it against :CLIENT-CA (#1452).
    (verifier :initarg :verifier :initform nil :reader config-verifier)
    ;; For a server config made with :SERVER-NAME, the function that chooses the certificate for
    ;; the name a client asks for (SNI), or NIL (#125).
@@ -246,33 +246,37 @@ ALPN, a list of protocol names, is offered to the server in that order (#125)."
       (%set-alpn config alpn))
     config))
 
-(defun make-verifying-client-config (verify)
+(defun make-verifying-client-config (verify &key own-chain own-key)
   "A client config whose decision about the server's certificate is made by VERIFY, a function
 the caller supplies, instead of by CA certificates given here. For a platform whose own trust
 store and policy should decide, such as Windows through crypt32 (#536).
 
 VERIFY IS REQUIRED. There is no default and no value that accepts everything: anything but a
 function is refused here, before a connection can be made with the config. VERIFY is called once
-per connection, after the handshake and before ENGINE-HANDSHAKE reports :DONE, with two
-arguments: the server's certificate chain as a list of DER octet vectors, the leaf first and the
-intermediates the server sent after it, and the HOSTNAME the engine was made with. It accepts
+per connection, during the handshake, when the server's Certificate message is processed, with
+two arguments: the server's certificate chain as a list of DER octet vectors, the leaf first and
+the intermediates the server sent after it, and the HOSTNAME the engine was made with. It accepts
 the chain by returning true. It refuses it by signalling a condition, which ENGINE-HANDSHAKE
-then signals, or by returning NIL, which ENGINE-HANDSHAKE reports as TLS-VERIFY-ERROR. Until it
-has accepted, the engine reads and writes nothing.
+then signals, or by returning NIL, which ENGINE-HANDSHAKE reports as TLS-VERIFY-ERROR. Either
+refusal ends the handshake, and the server is sent a fatal access_denied alert. Until VERIFY has
+accepted, the engine reads and writes nothing.
 
 mbedTLS checks nothing about the chain itself here: it is set to verify optionally, with no CA
-certificates, so the handshake completes and VERIFY sees the chain whatever mbedTLS would have
-said. The name the server is asked for (SNI) is still the engine's HOSTNAME.
+certificates, so VERIFY sees the chain whatever mbedTLS would have said. The name the server is
+asked for (SNI) is still the engine's HOSTNAME.
 
-This config cannot present a client certificate. VERIFY runs after mbedTLS has finished the
-handshake, and by then a client certificate would already have been sent, so a server that
-VERIFY refuses would still have learnt the client's identity. MAKE-CLIENT-CONFIG can present
-one, because mbedTLS checks the server against its CA certificates before sending it (#1452)."
+OWN-CHAIN, a CERTIFICATE-CHAIN whose first certificate is OWN-KEY's, is the client certificate
+presented to a server that asks for one (mutual TLS). The two go together, and a key that is not
+the certificate's is refused here, as in MAKE-CLIENT-CONFIG. A server that VERIFY refuses never
+receives OWN-CHAIN: in TLS 1.2 and TLS 1.3 the server's Certificate message arrives before the
+client writes its own, and VERIFY runs when the server's arrives (#1530)."
   (unless (functionp verify)
     (error "aion/tls: a verifying client config needs a function that decides about the server's certificate, not ~S" verify))
-  (let ((config (%make-config :client '())))
+  (%check-client-pair own-chain own-key)
+  (let ((config (%make-config :client (list own-chain own-key))))
     (setf (slot-value config 'verifier) verify)
     (%ssl-conf-authmode (%pointer config) +verify-optional+)
+    (%client-own-certificate config own-chain own-key)
     config))
 
 (defun free-config (config)

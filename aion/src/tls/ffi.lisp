@@ -34,6 +34,9 @@
 
 ;;; include/mbedtls/x509.h and x509_crt.h
 (defconstant +err-x509-cert-verify-failed+ (- #x2700))
+;; What the verify callback returns to refuse a chain. mbedTLS treats any non-zero return from
+;; that callback as fatal, even with optional verification, and ends the handshake (#1530).
+(defconstant +err-x509-fatal-error+ (- #x3000))
 ;; MBEDTLS_ERR_X509_BUFFER_TOO_SMALL, which mbedTLS 4 defines as PSA_ERROR_BUFFER_TOO_SMALL.
 (defconstant +err-x509-buffer-too-small+ -138)
 (defconstant +x509-crt-version-3+ 2)
@@ -102,6 +105,8 @@
 
 (cffi:defcfun ("mbedtls_ssl_setup" %ssl-setup) :int (ssl :pointer) (conf :pointer))
 (cffi:defcfun ("mbedtls_ssl_set_hostname" %ssl-set-hostname) :int (ssl :pointer) (name :string))
+(cffi:defcfun ("mbedtls_ssl_set_verify" %ssl-set-verify) :void
+  (ssl :pointer) (f-vrfy :pointer) (p-vrfy :pointer))
 (cffi:defcfun ("mbedtls_ssl_set_bio" %ssl-set-bio) :void
   (ssl :pointer) (ctx :pointer) (send :pointer) (recv :pointer) (recv-timeout :pointer))
 (cffi:defcfun ("mbedtls_ssl_handshake" %ssl-handshake) :int (ssl :pointer))

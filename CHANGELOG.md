@@ -12,6 +12,80 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
+  `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to
+  download a file outside the build context now fails instead of downloading it (#1469).
+
+- **aion/pdfium: render a PDF page to a PNG, through the native pdfium** (#997). It is a new
+  optional system, and core aion never loads it.
+  - **The API.** `open-pdf` takes octets or a pathname, with `:password`; `with-pdf` and
+    `close-pdf` close it; `page-count` counts its pages; `render-page` renders a page at a whole
+    number of DPI, in grey by default, with `:color t` for colour. `render-page` returns the PNG's
+    octets, then the width and the height. A PDF's JavaScript and XFA forms never run.
+  - **Limits.** Each is checked before pdfium is asked: `*max-pdf-bytes*` (64 MiB),
+    `*max-pdf-pages*` (1000) and `*max-render-pixels*` (25 million). A refusal is `pdf-refused`,
+    with a reason keyword, such as `:too-large` or `:format`, and a sentence naming the limit.
+  - **The PNG** is uncompressed, which keeps it free of a new dependency. A grey index card at
+    200 DPI is about 600 KB.
+  - **The library.** The binaries are built by bblanchon/pdfium-binaries, not by this
+    repository, and hosted by this repository: its release `pdfium-chromium-8100` holds
+    byte-identical copies of that project's `chromium/8100` archives. `scripts/fetch-pdfium.lisp`
+    downloads from there, checks the archive against its sha256 in the root `pdfium.pin`, and
+    unpacks it into `vendor/pdfium/`. It is loaded from `AION_PDFIUM_LIBRARY`, from beside the
+    image, or from there. A desktop bundle carries it, with the licences in its `licenses/`
+    directory. If no copy is found, `pdfium-not-found` says to run the fetch script. With
+    `OURANOS_SOURCES_DIR` set (#1469), the fetch script takes the archive from that directory,
+    still checked against the pin, and downloads nothing.
+  - **The gate.** The verify-tree axis is `OURANOS_WITH_PDFIUM=1`.
+
+- **`aion/tls:make-verifying-client-config` takes `:own-chain` and `:own-key`, so a client whose
+  server check is made by a function, such as crypt32 on Windows, can present a client
+  certificate** (#1530).
+  - The two are given together, and a key that is not the certificate's is refused, as with
+    `make-client-config`.
+  - The function now runs during the handshake, when the server's Certificate message is
+    processed, rather than after the handshake has finished. In TLS 1.2 and TLS 1.3 that is
+    before the client sends its own certificate, so a server the function refuses never
+    receives it. The function's arguments and what it returns are unchanged, and
+    `engine-handshake` still signals the condition it signals, or `tls-verify-error` when it
+    returns NIL.
+  - When the function refuses, the alert the server receives is now access_denied, which
+    mbedTLS sends, instead of bad_certificate.
+  - `aion/http-client` does not pass the new arguments, so the config it makes with
+    `make-verifying-client-config`, for pinned requests on Windows and for https on macOS,
+    still presents no client certificate.
+
+- **praxeon/llm: an image content part, so an agent can be shown a picture** (#995).
+  - **The part.** `llm:image-part` takes the image's bytes, or an https URL for a provider that
+    fetches it. The media type is read from the bytes (PNG, JPEG, GIF or WebP); a `:media-type`
+    given with them must agree. The limit is `llm:*max-image-part-bytes*`, 3932160 bytes before
+    encoding by default, so the base64 a provider is sent stays within Anthropic's 5 MB. The part
+    keeps its own copy of the bytes. A refused part signals
+    `praxeon/conditions:image-part-invalid`, which names the limit.
+  - **How it is sent.** Anthropic sends it as an image block with a base64 or url source. The
+    OpenAI-compatible provider sends it as an `image_url` part, in a content array that only
+    messages with an image use; messages without one are sent exactly as before.
+  - **Providers without vision input refuse it.** `llm:supports-image-input-p` says whether a
+    provider takes images. It is true for Anthropic. For the OpenAI-compatible provider it is the
+    new `:image-input` initarg, which defaults to true for openai and openrouter and false for
+    the other backends (ollama, llama-cpp and meta). `openai-responses`, the Responses API
+    provider (#1373), has no vision input here yet, so it refuses an image. A request with an image that the provider cannot take signals
+    `praxeon/conditions:image-input-unsupported` before anything is sent, from `complete`'s
+    `:around` method, so every provider is covered. So does an image in the system prompt, in an
+    assistant message, or, on the OpenAI-compatible path, beside tool results. An image is never
+    dropped.
+  - **History and observation.** An image part stays in the message, so an agent's history sends
+    it again each turn, as it does the conversation. Everything that turns parts into text sees
+    `llm:image-part-description`, which gives the media type and size only. That covers the
+    observer's distillation and its support check (`praxeon/observe:supported-proposals`), the
+    replay of observed messages and the studio, so no image reaches memory or the provider used
+    for distillation or for the check. Both send their window through the new export
+    `praxeon/distil:without-images`, which an app can use on a window of its own.
+  - **Tokens.** `prompt:part-tokens` estimates an image at `llm:*image-part-tokens*`, 1600. The
+    provider's own count comes back in the input tokens it reports, as before.
+
 ## v0.1.8 — 2026-12-19
 
 ### An app may have to act
