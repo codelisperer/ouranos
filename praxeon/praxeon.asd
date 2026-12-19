@@ -668,7 +668,8 @@
                 :components ((:file "web-tests")
                              (:file "web-stream-tests")
                              (:file "web-service-tests")
-                             (:file "web-prefix-tests"))))
+                             (:file "web-prefix-tests")
+                             (:file "chat-fragment-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run!
                                (uiop:find-symbol* :praxeon-web :praxeon/web/tests))))
