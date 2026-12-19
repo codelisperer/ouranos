@@ -120,12 +120,15 @@ app that knows where the host's turns begin calls it there."
                                (%object "type" "object" "properties" (%object))))))
 
 (defun %tools (server)
-  "The tool objects for SERVER's means that are still registered, in the order MAKE-SERVER was
-given them."
+  "The tool objects for SERVER's means that are still registered and that SERVER's permit still
+allows, in the order MAKE-SERVER was given them. Each is checked when tools/list is asked, so a
+means re-registered with a capability the permit does not grant, or a permit that stops granting
+one, takes the means out of the list, as it takes it out of a turn's tools."
   (let ((means (actor:agent-means (server-agent server))))
     (coerce (loop for name in (server-tool-names server)
                   for entry = (gethash name means)
-                  when entry collect (%tool-object entry))
+                  when (and entry (actor:means-permitted-p entry (server-permit server)))
+                    collect (%tool-object entry))
             'vector)))
 
 (defun %not-offered-text (server name)
@@ -135,15 +138,25 @@ the ones SERVER offers, never every means the agent has."
     (format nil "Not run: there is no tool named ~S. The tools available are: ~{~A~^, ~}."
             shown (server-tool-names server))))
 
+(defun %call-arguments (params)
+  "The arguments of the tools/call request PARAMS: its \"arguments\" object, or an empty object
+when the member is omitted or JSON null. Any other value that is not an object is returned as it
+is, and %CALL refuses it, so a malformed request never runs a means with default arguments."
+  (multiple-value-bind (given present) (gethash "arguments" params)
+    (if (or (not present) (eq given 'null)) (%object) given)))
+
 (defun %call (server id params)
   "Answer tools/call: run the named means through ACTOR:RUN-GUARDED-CALL, and return the
-tools/call result, or an error reply for a request that names no tool."
+tools/call result, or an error reply for a request that names no tool or whose arguments are not
+an object."
   (let ((name (%get params "name"))
-        (arguments (let ((a (%get params "arguments"))) (if (hash-table-p a) a (%object))))
+        (arguments (%call-arguments params))
         (agent (server-agent server))
         (started (get-internal-real-time)))
     (unless (stringp name)
       (return-from %call (%error-reply id -32602 "tools/call needs a tool name")))
+    (unless (hash-table-p arguments)
+      (return-from %call (%error-reply id -32602 "tools/call arguments must be an object")))
     (multiple-value-bind (text error-p outcome)
         (if (member name (server-tool-names server) :test #'string=)
             (handler-case
@@ -194,6 +207,14 @@ a response to a request the server never sends."
                                (%error-reply 'null -32700 "Parse error"))))))
     (unless (hash-table-p message)
       (return-from %handle-line (%error-reply 'null -32600 "Invalid Request")))
+    ;; JSON-RPC 2.0 requires the member; a message without it, or with another version, is not a
+    ;; request this server runs. A request gets Invalid Request; anything else gets nothing.
+    (unless (equal "2.0" (gethash "jsonrpc" message))
+      (return-from %handle-line
+        (multiple-value-bind (id has-id) (gethash "id" message)
+          (and has-id (stringp (gethash "method" message))
+               (%error-reply (if (or (stringp id) (integerp id)) id 'null)
+                             -32600 "Invalid Request")))))
     (multiple-value-bind (id has-id) (gethash "id" message)
       (let ((method (gethash "method" message))
             (params (gethash "params" message)))

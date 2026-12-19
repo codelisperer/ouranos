@@ -981,7 +981,9 @@ A call is not run, and the text says why, when NAME is not a means PERMIT may us
 means requires the user's intent and untrusted content has been read under CALL-GUARD, when
 its per-turn limit is used up, or when its :ALLOW predicate refuses the arguments. A means
 registered :UNTRUSTED, or one that calls MARK-UNTRUSTED while it runs, makes CALL-GUARD
-untrusted for every later call. Any other error from the means is signalled with ACT's
+untrusted for every later call. While the call is decided and run, TURN-URLS and
+TURN-UNTRUSTED-P answer for AGENT from CALL-GUARD, so a URL a search returned under it can be
+opened by a means whose :ALLOW is PRAXEON/WEB-PAGE:USER-OR-SEARCH-URLS. Any other error from the means is signalled with ACT's
 restarts in place, as in a turn."
   (let* ((guard (call-guard-guard call-guard))
          (after-untrusted (turn-guard-untrusted guard))
@@ -990,7 +992,10 @@ restarts in place, as in a turn."
          (confirm (if (eq confirm :after-untrusted) (and after-untrusted t) confirm))
          (description (and entry (list :id id :name name :source (means-entry-source entry)
                                        :arguments arguments)))
-         (*call-records* nil))
+         (*call-records* nil)
+         ;; TURN-URLS and TURN-UNTRUSTED-P, which an :ALLOW predicate or the means may call, read
+         ;; GUARD for AGENT rather than the agent's own turn guard.
+         (*guarded-call* (cons agent guard)))
     (%with-agent-privacy (agent)
       (labels ((not-run (text)
                  (%part-event agent id name arguments)

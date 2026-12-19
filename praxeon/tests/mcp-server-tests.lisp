@@ -306,6 +306,108 @@ asking in a clean turn and asks afterwards, telling the ON-HOLD function what wa
     (is (eq t (%get (second replies) "result" "isError")))
     (is (equal "after" (%get (aref (%get (third replies) "result" "content") 0) "text")))))
 
+;;; --- #1538's review -------------------------------------------------------------------------
+
+(defun %allow-agent ()
+  "An agent with a search that records the URL it returns, a fetch whose :ALLOW predicate accepts
+only URLs a search in this turn returned and signals for \"boom\", a page reader, and a means that
+reports whether the turn has read untrusted content."
+  (let ((agent (actor:make-agent :name "allow")))
+    (flet ((means (name function &rest keys)
+             (apply #'actor:register-means agent name (format nil "The ~A tool." name)
+                    (lambda (args) (push name *ran*) (funcall function args))
+                    keys)))
+      (means "search" (lambda (args) (declare (ignore args))
+                        (actor:note-turn-urls (list "https://found.example/a"))
+                        "https://found.example/a"))
+      (means "fetch" (lambda (args) (gethash "url" args))
+             :allow (lambda (args agent)
+                      (let ((url (gethash "url" args)))
+                        (when (equal url "boom") (error "the predicate broke"))
+                        (member url (actor:turn-urls agent) :test #'equal))))
+      (means "read-page" (lambda (args) (declare (ignore args)) "page text") :untrusted t)
+      (means "untrusted-yet" (lambda (args) (declare (ignore args))
+                               (if (actor:turn-untrusted-p agent) "yes" "no"))))
+    agent))
+
+(test an-allow-predicate-accepts-refuses-and-a-signal-refuses-and-search-urls-count
+  (let* ((*ran* '())
+         (agent (%allow-agent))
+         (server (srv:make-server agent :only :all :principal "user-1")))
+    (flet ((fetch (url) (%call server "fetch" (%object "url" url))))
+      ;; Before any search, the URL is not one a search returned.
+      (multiple-value-bind (text error-p) (fetch "https://found.example/a")
+        (is (eq t error-p))
+        (is (search "does not allow this call" text)))
+      (is (not (member "fetch" *ran* :test #'equal)))
+      (is (equal "https://found.example/a" (%call server "search")))
+      ;; The URL that search returned, under the same call guard, is now allowed.
+      (multiple-value-bind (text error-p) (fetch "https://found.example/a")
+        (is (equal "https://found.example/a" text))
+        (is (not (eq t error-p))))
+      (is (= 1 (count "fetch" *ran* :test #'equal)))
+      (multiple-value-bind (text error-p) (fetch "https://other.example/")
+        (is (eq t error-p))
+        (is (search "does not allow this call" text)))
+      (multiple-value-bind (text error-p) (fetch "boom")
+        (is (eq t error-p))
+        (is (search "does not allow this call" text)))
+      (is (= 1 (count "fetch" *ran* :test #'equal)) "a refused call ran"))
+    ;; The agent's own turn guard was neither read nor rebuilt.
+    (is (null (actor::agent-guard agent)))))
+
+(test a-running-means-sees-the-call-guards-untrusted-state
+  (let ((server (srv:make-server (%allow-agent) :only :all)))
+    (is (equal "no" (%call server "untrusted-yet")))
+    (%call server "read-page")
+    (is (equal "yes" (%call server "untrusted-yet")))))
+
+(test tools-list-leaves-out-a-means-the-permit-no-longer-allows
+  (let* ((granted t)
+         (agent (%agent))
+         (server (srv:make-server agent :only '("echo" "admin")
+                                        :permit (lambda (c) (and granted (equal c "admin"))))))
+    (flet ((names ()
+             (map 'list (lambda (tool) (%get tool "name"))
+                  (%get (first (%exchange server (%request "tools/list"))) "result" "tools"))))
+      (is (equal '("echo" "admin") (names)))
+      (setf granted nil)
+      (is (equal '("echo") (names)))
+      (setf granted t)
+      ;; A means re-registered with a capability the permit does not grant is left out too.
+      (actor:register-means agent "echo" "The echo tool." (lambda (args) (declare (ignore args)) "x")
+                            :capability "other")
+      (is (equal '("admin") (names))))))
+
+(test arguments-that-are-not-an-object-are-refused-and-nothing-runs
+  (let ((*ran* '())
+        (server (%server)))
+    (dolist (arguments '("[]" "\"text\"" "3"))
+      (let ((reply (first (%exchange server (format nil "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":~A}}" arguments)))))
+        (is (eql -32602 (%get reply "error" "code")) "arguments ~A" arguments)))
+    (is (null *ran*))
+    ;; Omitted, or null, the arguments are an empty object and the call runs.
+    (dolist (line '("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}"
+                    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":null}}"))
+      (let ((reply (first (%exchange server line))))
+        (is (equal "" (%get (aref (%get reply "result" "content") 0) "text")))))
+    (is (= 2 (count "echo" *ran* :test #'equal)))))
+
+(test a-message-without-json-rpc-2-0-is-refused-and-nothing-runs
+  (let ((*ran* '())
+        (server (%server)))
+    (let ((replies (%exchange server
+                              "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}"
+                              "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}"
+                              "{\"method\":\"notifications/initialized\"}"
+                              (%request "ping"))))
+      (is (= 3 (length replies)))
+      (is (eql -32600 (%get (first replies) "error" "code")))
+      (is (eql 1 (%get (first replies) "id")))
+      (is (eql -32600 (%get (second replies) "error" "code")))
+      (is (hash-table-p (%get (third replies) "result"))))
+    (is (null *ran*))))
+
 (test a-call-leaves-the-agents-history-and-taint-alone
   (let* ((server (%server))
          (agent (srv:server-agent server)))

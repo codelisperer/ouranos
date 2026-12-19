@@ -2480,6 +2480,13 @@ its tag.
     `:allow` and `:max-per-turn` are checked. All calls a server answers count as one turn
     until the app calls `new-turn`; `server-untrusted-p` reports the state. A refused call
     reaches the host as a tool result with `isError` set.
+  - While such a call is decided and run, `praxeon/actor:turn-urls` and `turn-untrusted-p`
+    answer from the server's calls, not from the agent's history. So a URL a search returned
+    earlier in the same turn passes `praxeon/web-page:user-or-search-urls`.
+  - `tools/list` checks each means against `:permit` when it is asked, so a means the permit no
+    longer allows is not listed. A message without `"jsonrpc": "2.0"` gets Invalid Request. A
+    `tools/call` whose `arguments` is present and is neither an object nor null gets Invalid
+    params (-32602), and nothing runs.
   - The log records the tool name, outcome and duration of each call, never its arguments or
     result.
   - New in `praxeon/actor`: `make-call-guard`, `call-guard-untrusted-p` and `run-guarded-call`,
