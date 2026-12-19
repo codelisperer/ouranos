@@ -53,6 +53,19 @@
   ;; Control: the smallest message ws-send can send is accepted.
   (is (null (hws:sent-values (hws:parse-sent "{}")))))
 
+(test parse-sent-reads-the-headers-htmx-really-sends
+  ;; htmx 2.0.11's getHeaders sets HX-Trigger-Name from the element's name attribute and
+  ;; HX-Target from the target's id, and each is null when the attribute is absent. A form with
+  ;; no name sends both as null, so a parser that required a string refused every such form
+  ;; (the browser test on #1552's first run). This is that message, as the extension builds it.
+  (let ((sent (hws:parse-sent
+               "{\"text\":\"from-the-page\",\"HEADERS\":{\"HX-Request\":\"true\",\"HX-Trigger\":\"f\",\"HX-Trigger-Name\":null,\"HX-Target\":null,\"HX-Current-URL\":\"http://127.0.0.1/ws\"}}")))
+    (is (equal "from-the-page" (hws:sent-value sent "text")))
+    (is (equal "f" (hws:sent-header sent "HX-Trigger")))
+    (is (null (hws:sent-header sent "HX-Trigger-Name")) "a null header is absent")
+    (is (null (assoc "HX-Target" (hws:sent-headers sent) :test #'string=))
+        "a null header is not kept")))
+
 (test parse-sent-does-not-use-the-lisp-reader
   (let ((sent (hws:parse-sent "{\"a\":\"#.(error \\\"read-eval\\\")\",\"b\":\"#+sbcl x\"}")))
     (is (equal "#.(error \"read-eval\")" (hws:sent-value sent "a")))

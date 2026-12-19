@@ -128,7 +128,9 @@ true and false as their names and null as \"null\". Anything else is refused."
 (defun parse-sent (message &key session websocket)
   "MESSAGE, the text ws-send sent, as a SENT. Signals MALFORMED-MESSAGE when MESSAGE is not a
 string holding a JSON object, when a field's value is an object or a nested list, or when
-HEADERS is present and is not an object of strings.
+HEADERS is present and is not an object of strings. A header whose value is null is left out,
+because htmx sends HX-Trigger-Name and HX-Target as null when the element has no name or the
+target has no id.
 
 The JSON is read with jzon, so nothing in it is evaluated or interned. Its nesting is limited
 to what ws-send produces: an object, holding values, lists of values and the HEADERS object."
@@ -144,9 +146,11 @@ to what ws-send produces: an object, holding values, lists of values and the HEA
          (if (string= key "HEADERS")
              (if (hash-table-p value)
                  (maphash (lambda (h v)
-                            (unless (stringp v)
-                              (%malformed "header ~S is not a string" h))
-                            (push (cons h v) headers))
+                            ;; htmx sends HX-Trigger-Name and HX-Target as null when the
+                            ;; element has no name or the target no id: the header is absent.
+                            (cond ((eq v 'null))
+                                  ((stringp v) (push (cons h v) headers))
+                                  (t (%malformed "header ~S is not a string" h))))
                           value)
                  (%malformed "HEADERS is not an object"))
              (push (cons key (%field-values value key)) values)))
