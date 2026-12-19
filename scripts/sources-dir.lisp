@@ -1,7 +1,8 @@
 ;;;; sources-dir.lisp --- an offline build takes each downloaded file from one directory (#1469)
 ;;;;
 ;;;; Loaded by every script in this directory that downloads a pinned file: the native builds
-;;;; (build-libuv.lisp, build-mbedtls.lisp, build-libgit2.lisp, build-sqlite.lisp).
+;;;; (build-libuv.lisp, build-mbedtls.lisp, build-libgit2.lisp, build-sqlite.lisp), and
+;;;; fetch-pdfium.lisp, which fetches a prebuilt archive rather than a source tarball.
 ;;;;
 ;;;; When OURANOS_SOURCES_DIR names a directory, a script takes each file it would have
 ;;;; downloaded from that directory, by the file's own name, and downloads nothing. A file that

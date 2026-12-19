@@ -2655,6 +2655,28 @@ its tag.
     `:rate-limit`, `:usage`, and `:backend-session` when the CLI starts. The log records a
     turn's duration and step count, never its text.
 
+
+- **aion/pdfium: render a PDF page to a PNG, through the native pdfium** (#997). It is a new
+  optional system, and core aion never loads it.
+  - **The API.** `open-pdf` takes octets or a pathname, with `:password`; `with-pdf` and
+    `close-pdf` close it; `page-count` counts its pages; `render-page` renders a page at a whole
+    number of DPI, in grey by default, with `:color t` for colour. `render-page` returns the PNG's
+    octets, then the width and the height. A PDF's JavaScript and XFA forms never run.
+  - **Limits.** Each is checked before pdfium is asked: `*max-pdf-bytes*` (64 MiB),
+    `*max-pdf-pages*` (1000) and `*max-render-pixels*` (25 million). A refusal is `pdf-refused`,
+    with a reason keyword, such as `:too-large` or `:format`, and a sentence naming the limit.
+  - **The PNG** is uncompressed, which keeps it free of a new dependency. A grey index card at
+    200 DPI is about 600 KB.
+  - **The library.** The binaries are built by bblanchon/pdfium-binaries, not by this
+    repository, and hosted by this repository: its release `pdfium-chromium-8100` holds
+    byte-identical copies of that project's `chromium/8100` archives. `scripts/fetch-pdfium.lisp`
+    downloads from there, checks the archive against its sha256 in the root `pdfium.pin`, and
+    unpacks it into `vendor/pdfium/`. It is loaded from `AION_PDFIUM_LIBRARY`, from beside the
+    image, or from there. A desktop bundle carries it, with the licences in its `licenses/`
+    directory. If no copy is found, `pdfium-not-found` says to run the fetch script. With
+    `OURANOS_SOURCES_DIR` set (#1469), the fetch script takes the archive from that directory,
+    still checked against the pin, and downloads nothing.
+  - **The gate.** The verify-tree axis is `OURANOS_WITH_PDFIUM=1`.
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
   scripts and Quicklisp take every file from one directory and download nothing** (#1469).
   `scripts/offline-sources.lisp DIR`, run once on a machine with network, fills the directory:

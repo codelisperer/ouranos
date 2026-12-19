@@ -128,6 +128,13 @@
  :where ((:field "libgit2.pin" "version"))
  :upstream (:github-release "libgit2/libgit2"))
 
+;;; pdfium is fetched prebuilt (#997); the release's tag is the version, such as chromium/8100.
+;;; New versions come from bblanchon/pdfium-binaries, which builds them; the archives the tree
+;;; downloads are copies in this repository's release pdfium-<version> (see pdfium.pin).
+(:name "pdfium" :category :native
+ :where ((:field "pdfium.pin" "version"))
+ :upstream (:github-release "bblanchon/pdfium-binaries"))
+
 ;;; sqlite.pin is the source desktop bundles carry (#899); versions.env is sqlite.org's
 ;;; prebuilt DLL that setup.ps1 installs for the Windows toolchain. One entry, so the two
 ;;; cannot drift apart.
