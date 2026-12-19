@@ -372,6 +372,34 @@ the surface from the command line unless it is given one: `--service` selects `:
 `--server` `:ui`, and both together `:both`; with neither, it is `:ui`. An app whose own command
 line already uses `--service` or `--server` for something else passes `:surface` explicitly.
 
+### Several chats on one origin, each under its own path (`:prefix`)
+
+`make-app` takes `:prefix`, a path such as `"/assistant/helper"`, and the app then answers only
+under it: the page at the prefix, `POST /assistant/helper/api/message`, the vendored assets at the
+prefix followed by their usual path, and so on. A request outside the prefix gets 404, and every
+URL the page, its polls and streams, and the embed loader write starts with the prefix (#1544).
+The default, `""`, is the app as before. The host app sends each prefix's requests to the app made
+for it, so several chats, one per persona for example, can share the host's origin.
+
+Each app keeps its own conversations, sessions and stream tickets, so a session or ticket from one
+is refused by the others, and Stop in one stops only its own turn. A prefix starts with `/`, does
+not end with one, and its segments are letters, digits, `-`, `_` and `.`. `:dev` is refused with a
+prefix, because the hot-reload poller reads `/api/reload-epoch` and `/api/dev-error`, outside it.
+`start` and `serve-forever` do not take `:prefix`: they serve one app on its own server. With a
+`:dictionary`, the `lang` cookie a `?lang=` link sets has the prefix as its `Path`, so a language
+chosen in one app does not change the host's or another app's.
+
+An app under a prefix is usually shown in an iframe on the host's pages, and `hyperion/server`
+forbids framing by default. So its responses tell the browser that pages of the same origin may
+frame it and no other site's (`X-Frame-Options: SAMEORIGIN`, `frame-ancestors 'self'`), unless a
+response sets either header itself. A host that sets its own `Content-Security-Policy` or
+`X-Frame-Options` on every response must allow `frame-ancestors 'self'` under the prefix.
+
+With a prefix or without, a request that writes (not GET, HEAD or OPTIONS) from a page of another
+origin is refused with 403, unless it carries an `Authorization: Grant` or `Authorization: Session`
+credential, as the embed surface sends. The browser sends the app's cookies with a form any site
+posts, so without this another site could start or stop a turn in the user's conversation.
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —
