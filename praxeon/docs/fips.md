@@ -51,16 +51,24 @@ service to count, all of these must hold:
   default, so that no operation falls back to the default provider;
 - the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
 
-**PLANNED (#1540): the service does not yet check the second condition at start.** The check
-exists as a function, `aion/evp:fips-enabled-p`, which reports
-`EVP_default_properties_is_fips_enabled`, and `aion/random/openssl:use-openssl-random
-:require-fips t` (#1484) refuses unless it is true. Both use the same libcrypto (#1535). But
-nothing in the service calls either, so a process whose OpenSSL configuration does not select the
-FIPS provider starts without an error. #1484 added the function and not the call; #1540 is the
-call. Until it lands, a deployment checks it explicitly: run
-`(aion/evp:fips-enabled-p)` in the service's image, under the same OpenSSL configuration and
-environment as the service, and do not start the service unless it returns true. The first and
-third conditions are properties of the image (#1462) and the host, and are checked there.
+**The service checks the second condition at start when `PRAXEON_FIPS` is on (#1540).** The
+service image's program (`deploy/praxeon-service/service.lisp`) calls
+`(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
+makes any secret. That call refuses unless `EVP_default_properties_is_fips_enabled`, which
+`aion/evp:fips-enabled-p` reports, is true, and the program then refuses to start (exit 6). Both
+use the same libcrypto (#1535). At start the program also prints the libcrypto it loaded, its
+version, and the FIPS answer. Whether FIPS applies is the deployment's setting, not the host's:
+with `PRAXEON_FIPS` off the program does not require FIPS mode. A value of `PRAXEON_FIPS` that is
+neither on nor off also refuses, so a misspelt value does not turn the check off.
+
+The image job in CI checks both directions: with `PRAXEON_FIPS=1` the program refuses under the
+image's own OpenSSL configuration, and starts under one that activates the RHEL 9 FIPS provider
+and makes `fips=yes` the default property. That shows the service accepts a process where
+OpenSSL's FIPS provider is active and `fips=yes` is the default. It does not show a
+FIPS-validated host (kernel `fips=1`, the RHEL crypto policy), which a CI runner is not.
+
+The first and third conditions are properties of the image (#1462) and the host, and are checked
+there.
 
 ### Database authentication
 
@@ -100,6 +108,7 @@ predict, would let a party do something it is not allowed to do.
 | `aion/random`: a held turn's id (`praxeon/src/hold.lisp`), trace and span ids (`praxeon/src/trace/tracer.lisp`), the image file name (`praxeon/src/image.lisp`), the start probe's nonce (`hyperion/src/server.lisp`), the page epoch (`praxeon/src/web.lisp`) | random octets, as above | no: each is an identifier that must be unique, and none grants access by itself. A held turn is continued only by its own principal (`wrong-principal`) | none |
 | `praxeon/src/results.lisp` | a result handle, 8 random octets from Ironclad's default generator | no: a handle finds a result only in its own conversation (`find-result`) | none |
 | `praxeon/src/retrieval/corpus.lisp` | SHA-256 of a section's text, as its fingerprint, and of a table and corpus name, as an advisory lock key (Ironclad) | no: a collision would make one section look unchanged or two corpora share a lock. Nobody outside the service chooses these inputs to gain anything | none |
+| `praxeon/src/persona/persona.lisp` (`praxeon/persona`) | SHA-256 of a persona definition's canonical text, as its version (Ironclad); a random id for an authored persona from `aion/random` | no: the version only tells two definitions apart, and anyone can compute it for any text. The id finds a persona in its app's own store and grants nothing | none |
 | `aion/websocket` | SHA-1 in the WebSocket opening handshake, written in Lisp | no: RFC 6455 section 10.3 says the value only shows the server read the key | none |
 
 Ironclad is used by systems that are not part of the offline service. They are listed here

@@ -2162,7 +2162,110 @@ is a three-case dataset that uses every grader except `exact-match`:
 `praxeon/eval/tests` runs the same dataset with stub providers for the agent and the judge,
 and no network.
 
-## 17. Run the tests
+## 17. Personas (`praxeon/persona`, #1547)
+
+A persona is a definition that an agent is built from: a name, a title and a summary for the
+picker, an accent colour or an icon, a role, the instructions it must follow, and the means and
+corpora it may use. `praxeon/persona` reads these definitions from files that an app ships, keeps
+the ones its users edit or write in a store, and gives each one a version. It is opt-in: load
+`praxeon/persona`, which core `praxeon` does not.
+
+```lisp
+(asdf:load-system "praxeon/persona")
+```
+
+### The file
+
+A definition file has a header of `key: value` lines, a blank line, then sections. Each section
+starts with a line `--- name`, or `--- name [locale]` for a translation. A translated title or
+summary is written `title[ru]:`.
+
+```
+format: 1
+id: editor
+locale: en
+name: Vera Lind
+title: Editor
+title[ru]: Редактор
+summary: Reads a draft and says what to cut.
+accent: #3366cc
+visibility: user
+owner: system
+means: search, read-document
+
+--- role
+You edit drafts for clarity.
+
+--- must-not
+Rewrite the user's sentences.
+Invent quotations.
+```
+
+The header fields are `format` (1), `id`, `locale` (the default locale), `name`, `title`,
+`summary`, `accent` (`#rrggbb`), `icon`, `visibility` (`user` or `operator`), `owner` (`system`
+or `user`), `model`, and the comma-separated allowlists `means` and `corpora`. The sections are
+`role`, `expertise`, `tone`, `must-not` (one rule per line), `brief` and `samples` (one prompt per
+line).
+
+The file is split into lines and never given to the Lisp reader, so `#.` and `#+` in it are
+text. `parse-persona` signals `persona-file-invalid`, with the line and the field, for an unknown
+or repeated field or section. `load-persona-file` also validates: `persona-invalid` carries the
+findings, each with a code such as `:bad-id`, the field and a sentence.
+`load-persona-directory` reads an app's `personas/*.persona` files.
+
+### The version
+
+`persona-version` is the SHA-256 of the definition's canonical text (`persona-text`), as 64 hex
+digits. The canonical text has a fixed field and section order, LF line endings, no trailing
+spaces, sorted allowlists and one final newline. Two editors that save the same persona get the
+same version, whatever order or line endings their files had. The version tells definitions
+apart; it is not a signature.
+
+### Shipped, edited and authored personas
+
+```lisp
+(defparameter *personas*
+  (praxeon/persona:make-library
+   :shipped (praxeon/persona:load-persona-directory #p"/srv/app/")
+   :store (praxeon/persona:make-memory-persona-store)))
+
+(praxeon/persona:resolve-persona *personas* "editor")      ; the edit if there is one, else shipped
+(praxeon/persona:edit-persona *personas* changed-editor)    ; a local copy of a shipped persona
+(praxeon/persona:persona-diff *personas* "editor")          ; => differences, :unchanged or :changed
+(praxeon/persona:persona-revert *personas* "editor")        ; drop the edit
+(praxeon/persona:author-persona *personas* new-persona)     ; a new one, under a generated id
+```
+
+An edit records the version of the shipped definition it was copied from, so `persona-diff` can
+say whether a later release changed that definition (`:changed`). When a release stops shipping
+a persona, its edit keeps working and `persona-diff` says `:not-shipped`. An authored persona
+gets an id of the form `p-` and 32 hex digits, which no shipped definition can have; it is
+removed with `delete-persona`. The store is a protocol, `persona-get`, `persona-put`,
+`persona-list` and `persona-delete`, so an app can keep definitions in its own storage.
+
+To keep them in a database, load `praxeon/persona-db` and pass its store, over a mnemosyne
+connection or pool, on Postgres or SQLite:
+
+```lisp
+(asdf:load-system "praxeon/persona-db")
+(praxeon/persona-db:make-db-persona-store pool :ensure t)   ; table praxeon_personas
+```
+
+Each row holds the definition's canonical text and is read back with `parse-persona`, so a
+stored persona keeps its version. `personas-ddl` returns the `CREATE TABLE` statement for an app
+that puts it in its own migrations instead of passing `:ensure t`.
+
+### Choosing one
+
+`select-persona` takes the ids an app would try in order, for example the call's own choice, the
+project's, the user's default and a built-in one, and returns the first that exists.
+`persona-choices` gives a picker one plist per persona: `:id`, `:version`, `:name`, `:title` and
+`:summary` in the locale asked for, `:accent`, and either `:icon` or `:initials`.
+
+Both take `:caller`, which is `:user` (the default) or `:operator`. A persona whose visibility is
+`operator` is never returned to a user, even when it is named first.
+
+## 18. Run the tests
 
 Network-free (uses a scripted provider, no API key needed):
 

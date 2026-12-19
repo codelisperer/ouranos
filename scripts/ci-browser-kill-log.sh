@@ -19,9 +19,25 @@
 #     kernel and launchd use);
 #   * the machine's swap use and memory pressure as the step runs.
 # aion/cdp's BROWSER-EXITED message names the process id as "(process N)". With no such message
-# in the log, this prints one line and exits 0. It always exits 0: it reports, and the gate step
+# in the log, it prints one line about that. It always exits 0: it reports, and the gate step
 # has already decided whether the job failed.
+#
+# Whether or not a browser ended early, it first says whether the installed Chrome changed
+# during the job, against CHROME_VERSION_AT_START from scripts/ci-browser-copy.sh, and prints
+# the system log's lines from Google's updater since the job started (#1353). Twice, a browser
+# was killed with "load code signature error 4"; an update replacing the installed bundle
+# during the job is the likely cause, and these lines are what can confirm or rule it out.
 set -u
+
+start_epoch=${JOB_START:-$(( $(date +%s) - 7200 ))}
+start=$(date -r "$start_epoch" '+%Y-%m-%d %H:%M:%S')
+plist="/Applications/Google Chrome.app/Contents/Info.plist"
+now_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || echo "none")
+echo "Installed Google Chrome: ${CHROME_VERSION_AT_START:-unknown} at the start of the job, $now_version now."
+echo "--- the system log's lines from Google's updater since $start (the last 40)"
+/usr/bin/log show --start "$start" --style compact \
+  --predicate 'process CONTAINS[c] "GoogleUpdater" OR process CONTAINS[c] "Keystone" OR process CONTAINS[c] "ksfetch" OR process CONTAINS[c] "ksinstall"' \
+  2>&1 | tail -n 40
 
 log_file=${1:-verify.log}
 if [ ! -f "$log_file" ] || ! grep -q 'before it was ready' "$log_file"; then
@@ -30,8 +46,6 @@ if [ ! -f "$log_file" ] || ! grep -q 'before it was ready' "$log_file"; then
 fi
 
 pids=$(grep -oE 'The browser \(process [0-9]+\)' "$log_file" | grep -oE '[0-9]+' | sort -u)
-start_epoch=${JOB_START:-$(( $(date +%s) - 7200 ))}
-start=$(date -r "$start_epoch" '+%Y-%m-%d %H:%M:%S')
 echo "A browser ended before it was ready. Process ids named: ${pids:-none}. Log from $start."
 
 kernel=$(mktemp)

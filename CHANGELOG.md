@@ -12,6 +12,26 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
+  not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
+  nothing else changes for one that does not.
+  - With it on, `deploy/praxeon-service/service.lisp` calls
+    `(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
+    makes any secret. It exits 6 when that signals. From then on `aion/random` draws from OpenSSL's
+    `RAND_bytes`.
+  - A value of `PRAXEON_FIPS` that is neither on (1, true, yes, on) nor off (0, false, no, off, or
+    unset) also exits 6.
+  - At start it prints the libcrypto it loaded (`aion/evp:load-libcrypto`), its version
+    (`aion/evp:libcrypto-version`) and whether OpenSSL is in FIPS mode (`aion/evp:fips-enabled-p`).
+  - The image's CI job checks that it refuses under the image's own OpenSSL configuration and
+    starts under one that activates the RHEL 9 FIPS provider with `fips=yes` as the default. That
+    shows the service accepts a process where OpenSSL's FIPS provider is active and `fips=yes` is
+    the default; it does not show a FIPS-validated host (kernel `fips=1`, the RHEL crypto policy).
+  - `praxeon/docs/fips.md` no longer tells a deployment to run `(aion/evp:fips-enabled-p)` itself
+    before starting the service.
+
 ### Added
 
 - **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
@@ -85,6 +105,69 @@ its tag.
     `praxeon/distil:without-images`, which an app can use on a window of its own.
   - **Tokens.** `prompt:part-tokens` estimates an image at `llm:*image-part-tokens*`, 1600. The
     provider's own count comes back in the input tokens it reports, as before.
+
+- **htmx's WebSocket extension is vendored as `:htmx-ws`, and `hyperion/htmx-ws` serves a page
+  that uses it (#1551).** `(hyperion/assets:url :htmx-ws)` gives `htmx-ext-ws` 2.0.4, pinned in
+  `ASSETS.pin` and checked by `scripts/check-assets.lisp`. `hyperion/htmx-ws:ws-response`, in the
+  new opt-in system `hyperion/htmx-ws`, answers `ws-connect` on `:uv`:
+  - it sends each item of a `hyperion/feed` subscription or `hyperion/channel` cursor (`:source`)
+    as HTML from `:render`, which the extension swaps into the page by id;
+  - it calls `:on-send` with a `sent` for each message a `ws-send` form sends, read with
+    `sent-value`, `sent-all`, `sent-header`, `sent-session` and `sent-websocket`, and answered
+    with `send-fragment`.
+
+  The handshake is refused with 403 from another origin, by
+  `hyperion/server-uv/websocket:same-origin-p`. A message is handled under the session
+  `wrap-session` put on the handshake. With `:store`, a message after its session has ended
+  closes the socket with 1008, and a message that is not a JSON object of form values closes it
+  with 1007. One thread shared by every socket does the sending, so an idle socket holds no
+  worker. The hyperion user guide has a section on when to choose this over SSE.
+
+- **`deploy/llama-server-cuda/` builds llama-server with llama.cpp's CUDA backend, as a second
+  image next to the CPU one, for hosts with an NVIDIA GPU** (part of #1542). The CPU image in
+  `deploy/llama-server/` stays the default and does not change.
+  - It uses the same llama.cpp release and build options as the CPU image, plus `GGML_CUDA=ON`.
+    It runs as user 1001 with a read-only root filesystem and starts llama-server with
+    `--offline --no-ui --no-slots`. Give it the GPU and `--n-gpu-layers`.
+  - Both stages build on NVIDIA's CUDA 13.4.2 base image for UBI 9: Iron Bank's
+    `opensource/nvidia/cuda:13.4.2`, or outside Iron Bank `nvidia/cuda:13.4.2-base-ubi9` pinned by
+    digest. NVIDIA's compiler and cuBLAS come from eleven RPMs that the new
+    `deploy/llama-server-cuda/cuda.pin` lists with their SHA-256, and that are resources in its
+    `hardening_manifest.yaml`.
+  - NVIDIA's image and RPMs are under NVIDIA's licence, not an open-source one. The host needs a
+    Turing or newer GPU and a driver that supports CUDA 13.4 (the README lists the driver
+    branches).
+  - `.github/workflows/praxeon-image.yml` gains a `llama-server-cuda` job. Its runners have no GPU,
+    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU has
+    not been tested.
+
+- **`praxeon/persona` reads persona definitions from files, versions them, and keeps local edits
+  and new personas in a store** (part of #1547). A definition file has a `key: value` header and
+  `--- section` bodies, and is never given to the Lisp reader. `persona-version` is the SHA-256 of
+  `persona-text`, the definition's canonical text. A `library` (`make-library`) resolves an id to
+  the local edit, the shipped definition, or an authored persona, with `edit-persona`,
+  `author-persona`, `persona-diff`, `persona-revert` and `delete-persona`. `persona-choices`
+  returns one plist per persona for a picker, and `select-persona` picks the first of several ids
+  that exists. A persona with `visibility: operator` is never returned to `:caller :user`. Local
+  definitions go through the `persona-store` protocol; `make-memory-persona-store` is the one in
+  this release.
+
+- **`praxeon/persona-db` keeps local persona definitions in a database, on Postgres or SQLite**
+  (part of #1547). `make-db-persona-store` takes a mnemosyne connection or pool; `:ensure t`
+  creates the table `praxeon_personas`, and `personas-ddl` returns its `CREATE TABLE` statement
+  for an app's own migrations. A row holds the definition's canonical text, so a stored persona
+  reads back with the same `persona-version`.
+
+### Fixed
+
+- **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
+  (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
+  checking its signature. Twice, the kernel killed a test's browser with `load code signature
+  error 4` for the installed Chrome, and dokimasia's single retry was killed the same way. The
+  likely cause is Chrome's updater replacing the installed bundle during the job, which cannot
+  reach the copy. `scripts/ci-browser-kill-log.sh` now also says whether the installed Chrome's
+  version changed during the job and prints the updater's log lines. An app's own CI on macOS
+  can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
 
 ## v0.1.8 — 2026-12-19
 

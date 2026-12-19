@@ -59,12 +59,13 @@
            do (format s "~2,'0x" b)))))
 
 (test every-declared-asset-is-present
-  "The four vendored assets (htmx's SSE extension since #1479), the calendar stylesheet (#489)
-and the kit stylesheet (#981) exist, are keyed as expected, and carry bytes."
-  (is (= 6 (length (assets:assets))))
+  "The five vendored assets (htmx's SSE extension since #1479, its WebSocket extension since
+#1551), the calendar stylesheet (#489) and the kit stylesheet (#981) exist, are keyed as
+expected, and carry bytes."
+  (is (= 7 (length (assets:assets))))
   (is (equal '(:calendar :kit) (mapcar #'assets:asset-key
                                        (remove-if-not #'assets:first-party-p (assets:assets)))))
-  (dolist (key '(:htmx :alpine :bulma :htmx-sse :calendar :kit))
+  (dolist (key '(:htmx :alpine :bulma :htmx-sse :htmx-ws :calendar :kit))
     (let ((a (assets:asset key)))
       (is (not (null a)) "no asset ~S" key)
       (is (plusp (length (assets:asset-bytes a))) "~S is empty" key))))
@@ -74,12 +75,13 @@ and the kit stylesheet (#981) exist, are keyed as expected, and carry bytes."
 This is what makes the pin meaningful: it fails on a stale fasl or a swapped file,
 where a mere non-emptiness check would pass."
   (let ((pinned (%pin-hashes)))
-    (is (= 4 (hash-table-count pinned)) "ASSETS.pin should record four hashes")
+    (is (= 5 (hash-table-count pinned)) "ASSETS.pin should record five hashes")
     (dolist (a (remove-if #'assets:first-party-p (assets:assets)))
       (let* ((name (string-downcase (symbol-name (assets:asset-key a))))
-             ;; :alpine and :htmx-sse are recorded under their npm names.
+             ;; :alpine and htmx's extensions are recorded under their npm names.
              (name (cond ((string= name "alpine") "alpinejs")
                          ((string= name "htmx-sse") "htmx-ext-sse")
+                         ((string= name "htmx-ws") "htmx-ext-ws")
                          (t name)))
              (want (gethash name pinned)))
         (is (not (null want)) "ASSETS.pin has no entry for ~a" name)
@@ -116,6 +118,7 @@ byte changed gives another fingerprint."
   (is (search "javascript" (assets:asset-content-type (assets:asset :htmx))))
   (is (search "javascript" (assets:asset-content-type (assets:asset :alpine))))
   (is (search "javascript" (assets:asset-content-type (assets:asset :htmx-sse))))
+  (is (search "javascript" (assets:asset-content-type (assets:asset :htmx-ws))))
   (is (search "text/css" (assets:asset-content-type (assets:asset :bulma))))
   (is (search "text/css" (assets:asset-content-type (assets:asset :calendar)))))
 

@@ -686,6 +686,16 @@ jobs:
       # OURANOS_WITH_UV folds in aion/uv, aion/uv/net and aion/uv/process now that libuv is
       # built above -- real checks over a real event loop that, until this workflow, were
       # verified by nothing that ran automatically.
+      # #1353: on this runner a browser a test started was killed with "load code signature error
+      # 4" for the installed Chrome, twice, with later starts in the same job working. The likely
+      # cause is Chrome's updater replacing the installed bundle during the job. The tests use a
+      # copy instead, made here with its signature checked, which nothing else writes to.
+      - name: Give the tests their own copy of Chrome (macOS)
+        id: give-the-tests-their-own-copy-of-chrome-macos
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/ci-browser-copy.sh
+
       - name: Verify the tree
         id: verify-the-tree
         shell: bash
@@ -720,6 +730,8 @@ jobs:
       # sent the signal. When the gate's log reports a browser that ended that way, this prints
       # the kernel's lines about killing processes since the job started, and the lines naming
       # that browser's process id. It always succeeds; the gate step decides the job.
+      # It also says whether the installed Chrome changed during the job, and prints the
+      # updater's log lines, every time (#1353).
       - name: What the system logged about a browser that ended early (macOS)
         id: what-the-system-logged-about-a-browser-that-ended-early-macos
         if: always() && runner.os == 'macOS'
