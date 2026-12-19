@@ -65,8 +65,12 @@ build context under its file name. The builder stage copies them to `/sources` a
 3. `bootstrap.lisp` builds the tree, `bin/cons sbom` writes the bill of materials, and
    `build.lisp` builds the program.
 
-The builder installs a compiler, `git` and a few tools with `dnf`. It has not been confirmed
-whether Iron Bank's build lets `dnf` reach its Red Hat repository mirror (#1462).
+Steps 1 to 3 run with `RUN --network=none`, so the build of the tree reads only the files in the
+build context: a step that tried to download something fails instead.
+
+The builder installs a compiler, `git` and a few tools with `dnf`, which is the one step that uses
+the network. It has not been confirmed whether Iron Bank's build lets `dnf` reach its Red Hat
+repository mirror (#1462).
 
 The Ouranos source comes in as `ouranos-src.tar.gz`, a tarball of the tree with one top-level
 directory. In Iron Bank that will be a release's source tarball (#1468). It is not in the
