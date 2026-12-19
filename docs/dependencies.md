@@ -27,17 +27,19 @@ sentences, such as which frameworks carry which dependencies, is written by hand
 checked. The number of ASDF systems is not given here, because it changes with every new
 test suite; `scripts/check-deps.lisp` prints it.
 
-- **28** distinct third-party systems named in a `:depends-on` (Quicklisp; the SBCL contribs
+- **29** distinct third-party systems named in a `:depends-on` (Quicklisp; the SBCL contribs
   are counted on the next line). The tables below also document `woo`, `hunchentoot`,
   `clack-handler-woo` and `clack-handler-hunchentoot`, which no `.asd` in this tree names in a
   `:depends-on` since #373, so they are not in this count: an app that wants one of those
   servers declares it itself. `clack-socket` and the test-only `websocket-driver-server` are in
-  it since #376, and `chipz` since `aion/pdfium/tests` names it (#997; dexador already loaded it). Of the 28 — 3 are foundation/test
+  it since #376. Of the 29 — 3 are foundation/test
   (`coalton`, `alexandria`, `fiveam`), **~13 are hyperion's web stack**, **3 are the
   mnemosyne data layer** (CL-DBI + two drivers), and **2 arrived with hermes** (`cl-base64`,
   `ironclad` — see the hermes section below; `ironclad` and `dexador` are reused by `hermes/blob`, which adds NO new external dep (pre-publication issue 164)). One (`lass`) is example-only. Two (`usocket`, `cl+ssl`) were already loaded as dexador's
   own dependencies and are named directly by `aion/http-client` since #295. One more (`cl-ppcre`)
-  was already loaded as dexador's own dependency and is named directly by `praxeon/eval` since #1224.
+  was already loaded as dexador's own dependency and is named directly by `praxeon/eval` since #1224. One more (`chipz`)
+  was already loaded as dexador's own dependency and is named directly by `aion/pdfium/tests`
+  since #997.
 - **3** SBCL contribs named in a `:depends-on` (`sb-concurrency`, `sb-bsd-sockets`, `sb-posix` — ship with SBCL, zero install cost).
 - Every framework **except hyperion and mnemosyne** (the two that inherently carry a
   surface — web, DB) runs on just **2–4** external libs (hermes, the integrations leaf, is

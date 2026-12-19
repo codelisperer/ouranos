@@ -24,6 +24,7 @@
 (require :asdf)
 (require :uiop)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
+(load (merge-pathnames "sources-dir.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; an offline build (#1469)
 (load (merge-pathnames "fs.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; aion/fs:delete-tree (#347)
 
 (defparameter *root* (uiop:pathname-parent-directory-pathname
@@ -139,7 +140,8 @@ EXPECTED-SHA every time."
   (let ((archive (merge-pathnames (format nil "archive/~A" (subseq url (1+ (position #\/ url :from-end t))))
                                   *vendor*)))
     (ensure-directories-exist archive)
-    (unless (probe-file archive)
+    (unless (or (probe-file archive)
+                (sources-dir:take-from-sources-dir (file-namestring archive) archive))
       (format t "~&Fetching ~A~%" url)
       (let ((fetcher (which "curl" "wget")))
         (unless fetcher (error "Need curl or wget to fetch pdfium."))

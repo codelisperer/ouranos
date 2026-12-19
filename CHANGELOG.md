@@ -2477,7 +2477,9 @@ its tag.
   - **The library.** `scripts/fetch-pdfium.lisp` fetches it, pinned and sha256-checked by the root
     `pdfium.pin`, into `vendor/pdfium/`. It is loaded from `AION_PDFIUM_LIBRARY`, from beside the
     image, or from there. A desktop bundle carries it, with the licences in its `licenses/`
-    directory. If no copy is found, `pdfium-not-found` says to run the fetch script.
+    directory. If no copy is found, `pdfium-not-found` says to run the fetch script. With
+    `OURANOS_SOURCES_DIR` set (#1469), the fetch script takes the archive from that directory,
+    still checked against the pin, and downloads nothing.
   - **The gate.** The verify-tree axis is `OURANOS_WITH_PDFIUM=1`.
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
   scripts and Quicklisp take every file from one directory and download nothing** (#1469).
