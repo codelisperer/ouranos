@@ -1,0 +1,345 @@
+;;;; assistant-tests.lisp --- praxeon/assistant's JSON API, driven directly (#1544)
+;;;;
+;;;; Each test calls the assistant's Clack app with a request env, as an app's own chat panel
+;;;; would over HTTP, and reads the JSON back. No agent here calls a model: each turn runs the
+;;;; test's responder. The user is the X-User header (%KEY).
+
+(cl:defpackage #:praxeon/assistant/tests
+  (:use #:cl #:fiveam)
+  (:local-nicknames (#:as #:praxeon/assistant)
+                    (#:actor #:praxeon/actor)
+                    (#:ab #:praxeon/agent-backend)
+                    (#:http #:hyperion/http)
+                    (#:jzon #:com.inuoe.jzon))
+  (:export #:run-tests))
+
+(cl:in-package #:praxeon/assistant/tests)
+
+(def-suite assistant :description "praxeon/assistant: personas, status and per-persona turns.")
+(in-suite assistant)
+
+(defun run-tests ()
+  (let ((results (run 'assistant)))
+    (explain! results)
+    (unless (results-status results)
+      (error "praxeon/assistant tests failed: ~{~A~^; ~}"
+             (mapcar (lambda (r)
+                       (let ((reason (substitute #\Space #\Newline
+                                                 (princ-to-string (fiveam::reason r)))))
+                         (format nil "~A: ~A" (fiveam::name (fiveam::test-case r))
+                                 (subseq reason 0 (min 200 (length reason))))))
+                     (remove-if-not (lambda (r) (typep r 'fiveam::test-failure)) results))))
+    t))
+
+;;; --- helpers ---------------------------------------------------------------------------
+
+(defun await (predicate &key (timeout 10) (interval 0.02))
+  "Poll PREDICATE until true or TIMEOUT seconds elapse. Returns what it last saw."
+  (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
+    (loop for v = (funcall predicate)
+          when v return v
+          when (> (get-internal-real-time) deadline) return nil
+          do (sleep interval))))
+
+(defun %call (app method path &key query json user)
+  "Call APP with a request for METHOD and PATH from USER, the X-User header, accepting JSON as an
+app's own panel does. Returns (values STATUS HEADERS BODY), BODY a string."
+  (let* ((headers (let ((h (make-hash-table :test 'equal)))
+                    (when user (setf (gethash "x-user" h) user))
+                    (setf (gethash "accept" h) "application/json")
+                    h))
+         (env (list :request-method method :path-info path :query-string query
+                    :headers headers :content-type (and json "application/json"))))
+    (when json (setf env (http:cache-body-string env json)))
+    (destructuring-bind (status hdrs body) (funcall app env)
+      (values status hdrs (if (functionp body) body (format nil "~{~A~}" body))))))
+
+(defun %json-call (app method path &rest keys)
+  "As %CALL, with BODY parsed as JSON. Returns (values STATUS OBJECT)."
+  (multiple-value-bind (status headers body) (apply #'%call app method path keys)
+    (declare (ignore headers))
+    (values status (ignore-errors (jzon:parse body)))))
+
+(defun %key (env)
+  (gethash "x-user" (getf env :headers)))
+
+(defparameter +personas+
+  '((:id "lead" :name "Lead Writer" :title "Leads" :summary "Plans the piece" :accent "#112233"
+     :initials "LW" :version 3)
+    (:id "editor" :name "Editor" :accent "#445566" :icon "pen")))
+
+(defparameter +operator-persona+
+  '(:id "ops" :name "Operator Tool" :accent "#778899" :initials "OT"))
+
+(defun %personas-for (env)
+  "The list a persona-choices call with :CALLER from the request gives: an operator also sees the
+operator's persona, and a user does not."
+  (if (equal (%key env) "operator")
+      (append +personas+ (list +operator-persona+))
+      +personas+))
+
+(defun %echo (agent message locale)
+  "A turn that answers \"echo: MESSAGE\", or signals the agent-backend condition MESSAGE names."
+  (declare (ignore agent locale))
+  (cond ((string= message "signed-out")
+         (error 'ab:backend-not-logged-in :detail "signed out"))
+        ((string= message "limit")
+         (error 'ab:backend-usage-limit :detail "limit" :resets-at 4000))
+        ((string= message "limit-without-reset")
+         (error 'ab:backend-usage-limit :detail "limit"))
+        ((string= message "wait")
+         ;; Runs until the turn is cancelled, as a turn blocked on a model call would.
+         (loop until (actor:turn-cancelled-p actor:*turn-cancel*) do (sleep 0.01))
+         nil)
+        (t (format nil "echo: ~A" message))))
+
+(defun %assistant (&rest keys &key (personas +personas+) made &allow-other-keys)
+  "An assistant over PERSONAS whose turns run %ECHO. MADE, a cons, has its car incremented each
+time an agent is made, and the persona's id pushed on its cdr."
+  (let ((keys (loop for (k v) on keys by #'cddr
+                    unless (member k '(:personas :made)) append (list k v))))
+    (apply #'as:make-assistant
+           :personas personas
+           :agent-for (lambda (id)
+                        (when made (incf (car made)) (push id (cdr made)))
+                        (actor:make-agent :name id))
+           :conversation-key #'%key
+           :responder #'%echo
+           keys)))
+
+(defun %say (app persona user text)
+  "Create USER's conversation with PERSONA, send TEXT, and return the update once the turn ended,
+as a parsed object, with the conversation's id as a second value."
+  (let* ((root (format nil "/assistant/p/~A/api/conversations" persona))
+         (id (gethash "id" (nth-value 1 (%json-call app :post root :user user))))
+         (events (format nil "~A/~A/events" root id))
+         (cursor (multiple-value-bind (s o)
+                     (%json-call app :post (format nil "~A/~A/messages" root id) :user user
+                                 :json (jzon:stringify (let ((h (make-hash-table :test 'equal)))
+                                                         (setf (gethash "message" h) text) h)))
+                   (assert (eql 202 s) () "the message was answered ~S" s)
+                   (gethash "cursor" o))))
+    ;; Wait for this turn's end, from just past its message, so an earlier turn's end is not
+    ;; taken for it; then read the whole conversation.
+    (await (lambda ()
+             (let ((u (nth-value 1 (%json-call app :get events :query (format nil "after=~A" cursor)
+                                                         :user user))))
+               (and u (find "turn-ended" (gethash "items" u)
+                            :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
+    (values (nth-value 1 (%json-call app :get events :query "after=0" :user user)) id)))
+
+(defun %texts (update)
+  (map 'list (lambda (i) (gethash "text" i))
+       (remove "turn-ended" (gethash "items" update) :key (lambda (i) (gethash "kind" i))
+                                                     :test #'equal)))
+
+(defun %status (app user &optional check)
+  (nth-value 1 (%json-call app :get "/assistant/status" :user user :query (and check "check=1"))))
+
+;;; A backend that runs no process: its status is STATE, and CALLS counts the checks.
+(defclass %fake-backend (ab:agent-backend)
+  ((state :initarg :state :accessor %fake-state)
+   (calls :initform 0 :accessor %fake-calls)))
+
+(defmethod ab:backend-status ((b %fake-backend))
+  (incf (%fake-calls b))
+  (ab:make-status (%fake-state b) :version "9.9.9" :note "Signed in as someone@example.com."))
+
+;;; --- the personas route -----------------------------------------------------------------
+
+(test the-personas-route-lists-the-personas-in-order-with-the-default
+  (let ((app (as:assistant-app (%assistant :default-persona "editor"))))
+    (multiple-value-bind (status o) (%json-call app :get "/assistant/personas" :user "u1")
+      (is (eql 200 status))
+      (is (equal "editor" (gethash "default" o)))
+      (let ((ps (gethash "personas" o)))
+        (is (equal '("lead" "editor") (map 'list (lambda (p) (gethash "id" p)) ps)))
+        (let ((lead (aref ps 0)) (editor (aref ps 1)))
+          (is (equal "Lead Writer" (gethash "name" lead)))
+          (is (equal "Leads" (gethash "title" lead)))
+          (is (equal "Plans the piece" (gethash "summary" lead)))
+          (is (equal "#112233" (gethash "accent" lead)))
+          (is (eql 3 (gethash "version" lead)))
+          (is (equal "LW" (gethash "initials" lead)))
+          (is (null (nth-value 1 (gethash "icon" lead))) "a persona has an icon or initials, not both")
+          (is (equal "pen" (gethash "icon" editor)))
+          (is (null (nth-value 1 (gethash "initials" editor))))
+          (is (eq 'null (gethash "title" editor)) "a missing title is null: ~S" (gethash "title" editor)))))
+    (is (eql 405 (%call app :post "/assistant/personas" :user "u1")))))
+
+(test the-default-is-the-first-persona-when-the-named-one-is-not-offered
+  (let ((app (as:assistant-app (%assistant :default-persona "ops" :personas #'%personas-for))))
+    (is (equal "lead" (gethash "default" (nth-value 1 (%json-call app :get "/assistant/personas" :user "u1")))))
+    (is (equal "ops" (gethash "default" (nth-value 1 (%json-call app :get "/assistant/personas" :user "operator")))))))
+
+(test an-operator-persona-is-listed-and-reached-only-by-an-operator
+  (let* ((made (cons 0 nil))
+         (app (as:assistant-app (%assistant :personas #'%personas-for :made made))))
+    (flet ((ids (user)
+             (map 'list (lambda (p) (gethash "id" p))
+                  (gethash "personas" (nth-value 1 (%json-call app :get "/assistant/personas" :user user))))))
+      (is (equal '("lead" "editor") (ids "u1")))
+      (is (equal '("lead" "editor" "ops") (ids "operator"))))
+    (is (eql 404 (%call app :post "/assistant/p/ops/api/conversations" :user "u1")))
+    (is (eql 0 (car made)) "a user's request for an operator's persona made an agent")
+    (is (equal '("hi" "echo: hi") (%texts (%say app "ops" "operator" "hi"))))
+    (is (equal '("ops") (cdr made)))))
+
+;;; --- the personas' conversations --------------------------------------------------------
+
+(test each-persona-and-user-has-a-conversation-of-their-own
+  (let* ((made (cons 0 nil))
+         (app (as:assistant-app (%assistant :made made))))
+    (is (equal '("hi" "echo: hi") (%texts (%say app "lead" "u1" "hi"))))
+    (is (equal '("there" "echo: there") (%texts (%say app "editor" "u1" "there")))
+        "the editor's conversation does not show the lead's")
+    (is (equal '("third" "echo: third") (%texts (%say app "lead" "u2" "third")))
+        "another user's conversation with the lead does not show the first user's")
+    (is (equal '("hi" "echo: hi" "again" "echo: again") (%texts (%say app "lead" "u1" "again")))
+        "the first user's conversation with the lead goes on")
+    (is (eql 3 (car made)) "one agent per persona and user: ~S" made)))
+
+(test a-path-that-is-not-an-offered-persona-is-404-and-makes-nothing
+  (let* ((made (cons 0 nil))
+         (app (as:assistant-app (%assistant :made made))))
+    (dolist (path '("/assistant/p/nobody/api/conversations" "/assistant/p/bad%20id/api/conversations"
+                    "/assistant/p/../api/conversations" "/assistant/p//api/conversations"
+                    "/assistant/other" "/assistant"))
+      (is (eql 404 (%call app :post path :user "u1")) "~A" path))
+    (is (eql 0 (car made)))))
+
+(test stop-ends-the-running-turn-as-cancelled
+  (let ((app (as:assistant-app (%assistant))))
+    (let* ((root "/assistant/p/lead/api/conversations")
+           (id (gethash "id" (nth-value 1 (%json-call app :post root :user "u1")))))
+      (is (eql 202 (%call app :post (format nil "~A/~A/messages" root id) :user "u1"
+                          :json "{\"message\": \"wait\"}")))
+      (is-true (await (lambda ()
+                        (gethash "running" (or (nth-value 1 (%json-call app :get (format nil "~A/~A/events" root id)
+                                                                    :query "after=0" :user "u1"))
+                                               (make-hash-table)))))
+               "the turn never started")
+      (multiple-value-bind (status o)
+          (%json-call app :post "/assistant/p/lead/api/cancel" :user "u1")
+        (is (eql 200 status))
+        (is (eq t (gethash "cancelled" o))))
+      (let ((ended (await (lambda ()
+                            (find "turn-ended"
+                                  (gethash "items" (nth-value 1 (%json-call app :get (format nil "~A/~A/events" root id)
+                                                                            :query "after=0" :user "u1")))
+                                  :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
+        (is (equal "cancelled" (and ended (gethash "outcome" ended))))))))
+
+;;; --- the status route -------------------------------------------------------------------
+
+(test status-is-ready-with-nothing-recorded-and-no-backend
+  (let ((app (as:assistant-app (%assistant))))
+    (let ((o (%status app "u1" t)))
+      (is (equal "ready" (gethash "state" o)))
+      (is (eq 'null (gethash "resets_at" o))))))
+
+(test a-signed-out-turn-is-recorded-for-that-user-only
+  (let* ((a (%assistant))
+         (app (as:assistant-app a)))
+    (%say app "lead" "u1" "signed-out")
+    (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+    (is (equal "ready" (gethash "state" (%status app "u2"))))
+    (as:clear-backend-state a "u1")
+    (is (equal "ready" (gethash "state" (%status app "u1"))))))
+
+(test a-usage-limit-is-reported-with-its-reset-time-and-ends-at-it
+  (let* ((now 1000)
+         (app (as:assistant-app (%assistant :clock (lambda () now)))))
+    (%say app "editor" "u1" "limit")
+    (let ((o (%status app "u1")))
+      (is (equal "usage-limit" (gethash "state" o)))
+      (is (eql (- 4000 2208988800) (gethash "resets_at" o)) "resets_at is Unix time: ~S" (gethash "resets_at" o)))
+    (setf now 4000)
+    (is (equal "ready" (gethash "state" (%status app "u1"))))
+    (%say app "editor" "u2" "limit-without-reset")
+    (is (equal "ready" (gethash "state" (%status app "u2")))
+        "a limit with no reset time is not recorded, because nothing could end it")))
+
+(test the-status-body-has-the-state-and-reset-time-and-nothing-else
+  (let* ((backend (make-instance '%fake-backend :state :logged-out))
+         (app (as:assistant-app (%assistant :backend backend))))
+    (multiple-value-bind (status headers body) (%call app :get "/assistant/status" :user "u1" :query "check=1")
+      (declare (ignore headers))
+      (is (eql 200 status))
+      (let ((o (jzon:parse body)))
+        (is (equal "logged-out" (gethash "state" o)))
+        (is (equal '("resets_at" "state")
+                   (sort (loop for k being the hash-keys of o collect k) #'string<))))
+      (is (null (search "example.com" body)) "the status's note reached the body: ~A" body)
+      (is (null (search "9.9.9" body)) "the backend's version reached the body: ~A" body))))
+
+(test a-check-calls-the-backend-at-most-once-in-thirty-seconds
+  (let* ((now 1000)
+         (backend (make-instance '%fake-backend :state :not-installed))
+         (app (as:assistant-app (%assistant :backend backend :clock (lambda () now)))))
+    (is (equal "ready" (gethash "state" (%status app "u1"))) "without ?check=1 the backend is not asked")
+    (is (eql 0 (%fake-calls backend)))
+    (is (equal "not-installed" (gethash "state" (%status app "u1" t))))
+    (is (eql 1 (%fake-calls backend)))
+    (setf (%fake-state backend) :ready)
+    (setf now 1029)
+    (is (equal "not-installed" (gethash "state" (%status app "u2" t)))
+        "inside thirty seconds a check gets the last check's state")
+    (is (eql 1 (%fake-calls backend)))
+    (setf now 1030)
+    (is (equal "ready" (gethash "state" (%status app "u1" t))))
+    (is (eql 2 (%fake-calls backend)))))
+
+(test a-check-that-finds-the-backend-ready-forgets-a-recorded-sign-out
+  (let* ((backend (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend backend))))
+    (%say app "lead" "u1" "signed-out")
+    (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+    (is (equal "ready" (gethash "state" (%status app "u1" t))))
+    (is (equal "ready" (gethash "state" (%status app "u1"))))))
+
+(test with-several-backends-any-ready-one-makes-the-assistant-ready
+  (let* ((first (make-instance '%fake-backend :state :logged-out))
+         (second (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend (list first second)))))
+    (is (equal "ready" (gethash "state" (%status app "u1" t))))
+    (setf (%fake-state second) :unknown)
+    (let ((app (as:assistant-app (%assistant :backend (list first second)))))
+      (is (equal "logged-out" (gethash "state" (%status app "u1" t)))
+          "with none ready, the first backend's state"))))
+
+(defclass %failing-backend (ab:agent-backend) ())
+
+(defmethod ab:backend-status ((b %failing-backend))
+  (error "the backend could not be asked"))
+
+(test a-backend-whose-status-signals-is-unknown
+  (let* ((backend (make-instance '%failing-backend))
+         (app (as:assistant-app (%assistant :backend backend))))
+    (is (equal "unknown" (gethash "state" (%status app "u1" t))))))
+
+;;; --- the app and its arguments ----------------------------------------------------------
+
+(test wrap-assistant-sends-its-prefix-to-the-assistant-and-the-rest-to-the-host
+  (let ((app (as:wrap-assistant (%assistant)
+                                (lambda (env)
+                                  (declare (ignore env))
+                                  (list 200 '(:content-type "text/plain") (list "host"))))))
+    (is (equal "host" (nth-value 2 (%call app :get "/"))))
+    (is (equal "host" (nth-value 2 (%call app :get "/assistantx/personas"))))
+    (is (eql 200 (%call app :get "/assistant/personas" :user "u1")))))
+
+(test make-assistant-refuses-what-it-cannot-serve
+  (flet ((refused (&rest keys)
+           (handler-case (progn (apply #'%assistant keys) nil)
+             (error () t))))
+    (is-true (refused :prefix "assistant"))
+    (is-true (refused :prefix "/assistant/"))
+    (is-true (refused :personas '((:id "bad id" :name "X" :accent "#000000" :initials "X"))))
+    (is-true (refused :personas '((:id "a" :name "X" :accent "red" :initials "X"))))
+    (is-true (refused :personas '((:id "a" :name "X" :accent "#000000" :initials "X" :icon "pen"))))
+    (is-true (refused :personas '((:id "a" :name "X" :accent "#000000" :initials "X")
+                                  (:id "a" :name "Y" :accent "#000000" :initials "Y"))))
+    (is-true (refused :backend "claude"))
+    (is-true (refused :web-options '(:surface :ui)))
+    (is-false (refused :web-options '(:conversation-idle-seconds 60)))))

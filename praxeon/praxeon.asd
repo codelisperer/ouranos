@@ -683,6 +683,25 @@
                "spinneret" "parenscript")
   :components ((:file "src/chat-ui")))
 
+;;; An assistant with personas, each its own praxeon/web conversation, served as a JSON API under
+;;; one prefix for an app's own chat panel (#1544). Opt-in.
+(defsystem "praxeon/assistant"
+  :description "An assistant with personas, served as a JSON API under one prefix for an app's own chat panel."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon" "praxeon/web"       ; one praxeon/web service app per persona, under a prefix
+               "praxeon/agent-backend"       ; the backend's state and the conditions that set it
+               "com.inuoe.jzon")             ; the personas and status routes' JSON
+  :components ((:file "src/assistant"))
+  :in-order-to ((test-op (test-op "praxeon/assistant/tests"))))
+
+(defsystem "praxeon/assistant/tests"
+  :description "Test suite for praxeon/assistant, driving its HTTP API directly."
+  :depends-on ("praxeon/assistant" "praxeon" "praxeon/web" "praxeon/agent-backend"
+               "hyperion" "com.inuoe.jzon" "fiveam")
+  :components ((:module "tests" :components ((:file "assistant-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/assistant/tests :run-tests)))
+
 ;;; A web + REST surface for Praxeon agents (HTMX UI). The server backend is
 ;;; the APPLICATION's choice and is declared by the application -- this system deliberately
 ;;; declares none (pre-publication issue 139/ADR-0011, applied here by pre-publication issue 218). See the :depends-on comment below.
