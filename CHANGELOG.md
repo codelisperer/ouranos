@@ -158,19 +158,6 @@ its tag.
   for an app's own migrations. A row holds the definition's canonical text, so a stored persona
   reads back with the same `persona-version`.
 
-### Fixed
-
-- **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
-  (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
-  checking its signature. Twice, the kernel killed a test's browser with `load code signature
-  error 4` for the installed Chrome, and dokimasia's single retry was killed the same way. The
-  likely cause is Chrome's updater replacing the installed bundle during the job, which cannot
-  reach the copy. `scripts/ci-browser-kill-log.sh` now also says whether the installed Chrome's
-  version changed during the job and prints the updater's log lines. An app's own CI on macOS
-  can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
-
-### Added
-
 - **`praxeon/web:make-app` takes `:prefix`, and the app then answers only under that path**
   (#1544). With `:prefix "/assistant/helper"`, the chat page is at `/assistant/helper`, its routes
   are `/assistant/helper/api/message` and the rest, and its vendored assets are under the prefix
@@ -212,6 +199,17 @@ its tag.
   browser sends the app's cookies with it. A program that sends neither header is answered as
   before. An app that posts to its chat from a page on another origin without a credential has to
   use the embed surface's grant and session instead.
+
+### Fixed
+
+- **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
+  (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
+  checking its signature. Twice, the kernel killed a test's browser with `load code signature
+  error 4` for the installed Chrome, and dokimasia's single retry was killed the same way. The
+  likely cause is Chrome's updater replacing the installed bundle during the job, which cannot
+  reach the copy. `scripts/ci-browser-kill-log.sh` now also says whether the installed Chrome's
+  version changed during the job and prints the updater's log lines. An app's own CI on macOS
+  can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
 
 ## v0.1.8 — 2026-12-19
 
