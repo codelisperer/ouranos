@@ -15,12 +15,46 @@
 directory.")
 
 (defstruct (run-state (:constructor %make-run-state))
-  mode reason context base-url (reports '()))
+  mode reason context base-url (reports '()) browser-retry)
 
 (defvar *run-state* nil "The state of the RUN in progress, read by the tests it made.")
 
 (defun %require-browser-p ()
   (equal (uiop:getenv "OURANOS_REQUIRE_BROWSER") "1"))
+
+;;; --- starting the browser ------------------------------------------------------------------
+
+(defvar *%launch-browser* #'cdp:launch-browser
+  "The function RUN starts its browser with, called with LAUNCH-BROWSER's keyword arguments. The
+tests replace it to kill the first start.")
+
+(defun %retry-note (c)
+  "The report's line about a first start that was killed: the signal and the process id."
+  (format nil "the browser's first start was killed by signal ~A~@[ (process ~A)~] before it was ready, so it was started again"
+          (cdp:browser-exited-signal c) (cdp:browser-exited-pid c)))
+
+(defun %start-browser (executable arguments timeout)
+  "Start the browser for a run. Returns the browser, and as a second value a note for the report
+when the first start was retried, or NIL.
+
+A browser killed by a signal before it is ready is started once more (#1353): on a macOS runner,
+two browsers starting at the same moment were both killed by SIGKILL, and the run failed with
+none of its rows run. Any other failure to start, and a second failure of any kind, signals as
+before; a second failure's message carries both reasons."
+  (flet ((launch ()
+           (funcall *%launch-browser* :executable executable :arguments arguments
+                                      :timeout timeout)))
+    (handler-case (values (launch) nil)
+      (cdp:browser-exited (first)
+        (unless (cdp:browser-exited-signal first)
+          (error first))
+        (let ((note (%retry-note first)))
+          (log:warn "dokimasia: the browser was killed while starting; starting it again"
+                    :signal (cdp:browser-exited-signal first) :pid (cdp:browser-exited-pid first))
+          (handler-case (values (launch) note)
+            (error (second)
+              (error "The browser was started twice. First: ~A Second: ~A"
+                     (%clip first 350) (%clip second 350)))))))))
 
 ;;; --- one row ---------------------------------------------------------------------------------
 
@@ -240,16 +274,20 @@ Without a browser every test is skipped, or fails when OURANOS_REQUIRE_BROWSER=1
                        (progn
                          (setf (run-state-base-url state) (target-start target)
                                started t)
-                         (cdp:with-browser (browser :executable executable
-                                                    :arguments browser-arguments :timeout 60)
-                           (setf (run-context-browser context) browser
-                                 browser-version (cdp:browser-version browser)
-                                 (run-state-mode state) :running)
-                           (run-tests)))
+                         (multiple-value-bind (browser retry)
+                             (%start-browser executable browser-arguments 60)
+                           (setf (run-state-browser-retry state) retry)
+                           (unwind-protect
+                                (progn
+                                  (setf (run-context-browser context) browser
+                                        browser-version (cdp:browser-version browser)
+                                        (run-state-mode state) :running)
+                                  (run-tests))
+                             (cdp:close-browser browser))))
                      (error (c)
                        (when (null results)
                          (setf (run-state-mode state) :not-started
-                               (run-state-reason state) (%clip (princ-to-string c) 400))
+                               (run-state-reason state) (%clip (princ-to-string c) 800))
                          (run-tests))))
                 (when started (target-stop target))))))
       (when explain (fiveam:explain! results))
@@ -258,6 +296,7 @@ Without a browser every test is skipped, or fails when OURANOS_REQUIRE_BROWSER=1
                                  (list :suite (suite-name suite)
                                        :base-url (run-state-base-url state)
                                        :browser browser-version
+                                       :browser-retry (run-state-browser-retry state)
                                        :viewports viewports :schemes schemes)
                                  out)))
         (destructuring-bind (passed failed not-run) (%counts reports)

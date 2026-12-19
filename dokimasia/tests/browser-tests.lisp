@@ -369,6 +369,90 @@ OURANOS_REQUIRE_BROWSER=1."
                  (is (search "dokimasia-test-browser" text) "~A" text)))))
       (stop-app app))))
 
+;;; #1353: a browser killed by a signal before it is ready is started once more. The stand-in
+;;; browser is a script that kills itself with SIGKILL, so the deaths here are real ones that
+;;; LAUNCH-BROWSER reports, not conditions made up by the test.
+
+#-win32
+(defun write-killed-browser (dir)
+  "Write a program into DIR that kills itself with SIGKILL, and return its native name."
+  (let ((script (uiop:native-namestring (merge-pathnames "killed-browser" dir))))
+    (with-open-file (out script :direction :output :if-exists :supersede)
+      (format out "#!/bin/sh~%kill -KILL $$~%"))
+    (uiop:run-program (list "chmod" "700" script))
+    script))
+
+#-win32
+(defun launches-counted (count-cell &optional first-executable)
+  "A replacement for DOKIMASIA::*%LAUNCH-BROWSER* that adds one to (CAR COUNT-CELL) per start.
+With FIRST-EXECUTABLE, the first start runs that program instead of the browser."
+  (lambda (&rest args &key executable &allow-other-keys)
+    (let ((n (incf (car count-cell))))
+      (apply #'cdp:launch-browser
+             :executable (if (and first-executable (= n 1)) first-executable executable)
+             args))))
+
+#-win32
+(test a-browser-killed-on-both-starts-fails-with-both-reasons
+  ;; Both starts die by SIGKILL: the run is started twice and fails, naming both deaths.
+  ;; Control: a browser that exits with code 1 is not started again.
+  (let ((app (start-app)))
+    (unwind-protect
+         (with-temporary-directory (dir "dokimasia-killed")
+           (let ((killed (write-killed-browser dir))
+                 (false (uiop:native-namestring (or (probe-file "/usr/bin/false")
+                                                    (probe-file "/bin/false")))))
+             (dolist (case (list (list killed 2) (list false 1)))
+               (destructuring-bind (exe expected-starts) case
+                 (let ((starts (list 0))
+                       (out (merge-pathnames (make-pathname :directory
+                                                            (list :relative (format nil "out-~D" expected-starts)))
+                                             dir)))
+                   (with-env ("OURANOS_BROWSER" exe)
+                     (let ((dokimasia::*%launch-browser* (launches-counted starts)))
+                       (multiple-value-bind (passed-p report)
+                           (d:run :bt-not-run :target (d:url-target (app-base-url app)) :out out
+                                              :explain nil)
+                         (let ((text (read-text report)))
+                           (is-false passed-p)
+                           (is (= expected-starts (car starts)) "~A: started ~D times" exe (car starts))
+                           (is (null (search "so it was started again" text)) "~A: ~A" exe text)
+                           (if (= expected-starts 2)
+                               (progn
+                                 (is (search "The browser was started twice. First: The browser (process" text)
+                                     "~A" text)
+                                 ;; The row's summary line, which report.txt prints once.
+                                 (let ((line (find-if (lambda (l) (search "FAILED   bt-n-local-probe" l))
+                                                      (uiop:split-string text :separator '(#\Newline)))))
+                                   (is (= 2 (loop for i = (search "killed by signal 9" line)
+                                                    then (search "killed by signal 9" line :start2 (1+ i))
+                                                  while i count t))
+                                       "both deaths in the summary line: ~A" text)))
+                               (progn
+                                 (is (search "exited with code 1" text) "control: ~A" text)
+                                 (is (null (search "started twice" text)) "control: ~A" text))))))))))))
+      (stop-app app))))
+
+#-win32
+(test a-browser-killed-on-its-first-start-is-started-again
+  ;; The first start dies by SIGKILL and the second is the real browser: the run passes, and its
+  ;; report says that the start was retried, with the signal and the first process's id.
+  (when (browser-available-p)
+    (with-temporary-directory (dir "dokimasia-retried")
+      (let ((starts (list 0))
+            (out (merge-pathnames (make-pathname :directory '(:relative "out")) dir)))
+        (let ((dokimasia::*%launch-browser* (launches-counted starts (write-killed-browser dir))))
+          (multiple-value-bind (passed-p report) (d:run :bt-icon-none :out out :explain nil)
+            (let ((text (read-text report))
+                  (json (jzon:parse (read-text (merge-pathnames "report.json" out)))))
+              (is-true passed-p "~A" text)
+              (is (= 2 (car starts)) "started ~D times" (car starts))
+              (is (search "dokimasia: the browser's first start was killed by signal 9 (process " text)
+                  "~A" text)
+              (is (search "before it was ready, so it was started again." text) "~A" text)
+              (is (search "killed by signal 9" (princ-to-string (gethash "browser-retry" json)))
+                  "report.json: ~S" (gethash "browser-retry" json)))))))))
+
 (defun run-one (suite)
   "Run SUITE into a temporary directory. Returns whether it passed and its one row's report."
   (with-temporary-directory (out "dokimasia-icon")
