@@ -25,6 +25,24 @@ names the setting to fix, when:
 | 3 | `PRAXEON_MODEL_MANIFEST` is not set, or a model file's size or SHA-256 differs from the manifest (#1458). |
 | 4 | A provider's URL names a host that is not loopback and not in `PRAXEON_OFFLINE_HOSTS` (#1459). |
 | 5 | A provider cannot be made for another reason, such as a missing model setting. |
+| 6 | `PRAXEON_FIPS` is on and OpenSSL is not in FIPS mode, or `PRAXEON_FIPS` is neither on (1, true, yes, on) nor off (0, false, no, off, or unset) (#1540). |
+
+At start the program prints the libcrypto it loaded, that library's version, and whether OpenSSL
+is in FIPS mode, so the log records which library the process ran on.
+
+### FIPS 140-3
+
+Set `PRAXEON_FIPS=1` when the deployment needs FIPS 140-3. The program then checks, before it
+hashes the model files or makes any secret, that OpenSSL's default properties ask for the FIPS
+provider. That is the second of the three conditions in
+[`praxeon/docs/fips.md`](../../praxeon/docs/fips.md) for the system OpenSSL to count as the
+validated module. If they do not, it refuses to start (exit 6). If they do, `aion/random` draws
+every random octet from OpenSSL's `RAND_bytes` from then on.
+
+The other two conditions, a validated OpenSSL build and a host kernel in FIPS mode, are
+properties of the image and the host, and the program does not check them. On a RHEL 9 host in
+FIPS mode the container's OpenSSL selects the FIPS provider by itself; no setting other than
+`PRAXEON_FIPS=1` is needed.
 
 The chat provider and the embedding provider are always made. The reranker is made when
 `PRAXEON_RERANK_IMPL` is set. They are configured with the usual `PRAXEON_*` settings; see
@@ -96,4 +114,9 @@ files. After a pin changes, rewrite the manifest's `resources:` with `--write` a
 - its user is not root;
 - its bill of materials is present;
 - with a read-only root filesystem and no network, it exits 0 with a valid model manifest and
-  exits 3 without one or with a changed model file.
+  exits 3 without one or with a changed model file;
+- with `PRAXEON_FIPS=1` it exits 6 under the image's own OpenSSL configuration, and exits 0 under
+  a configuration that activates the RHEL 9 FIPS provider and makes `fips=yes` the default
+  property. This shows that the program accepts a process where OpenSSL's FIPS provider is active
+  and `fips=yes` is the default. It does not show a FIPS-validated host (kernel `fips=1`, the RHEL
+  crypto policy), which a CI runner is not. `PRAXEON_FIPS=required` exits 6.
