@@ -483,7 +483,8 @@
 (:name "llama.cpp" :category :native
  :where ((:field "llama-cpp.pin" "version")
          (:field "llama-cpp.pin" "tag")
-         (:text "deploy/llama-server/hardening_manifest.yaml" "org.opencontainers.image.version: \"" "\""))
+         (:text "deploy/llama-server/hardening_manifest.yaml" "org.opencontainers.image.version: \"" "\"")
+         (:text "deploy/llama-server-cuda/hardening_manifest.yaml" "org.opencontainers.image.version: \"" "\""))
  :upstream (:github-release "ggml-org/llama.cpp"))
 
 ;;; --- containers --------------------------------------------------------------------------
@@ -506,6 +507,22 @@
          (:text "deploy/llama-server/hardening_manifest.yaml" "BASE_TAG: \"" "\""))
  :upstream (:manual "https://catalog.redhat.com/en/software/base-images")
  :reviewed "2026-12-17")
+
+;; NVIDIA's CUDA base image for UBI 9, which both stages of the CUDA llama-server image build on
+;; (#1542). In Iron Bank it is opensource/nvidia/cuda at this tag; outside it, NVIDIA's own image,
+;; pinned by the digest in cuda.pin, the one Iron Bank's manifest for that image names. Iron Bank
+;; publishes a CUDA release after NVIDIA does, so the upstream to read is Iron Bank's manifest; the
+;; NVIDIA RPMs in cuda.pin move with it (deploy/llama-server-cuda/README.md).
+(:name "NVIDIA CUDA base image (CUDA llama-server)" :category :container
+ :where ((:field "deploy/llama-server-cuda/cuda.pin" "version")
+         (:text "deploy/llama-server-cuda/cuda.pin" "image    docker.io/nvidia/cuda:" "-base-ubi9")
+         (:text "deploy/llama-server-cuda/cuda.pin" "ironbank opensource/nvidia/cuda:" nil)
+         (:text "deploy/llama-server-cuda/Dockerfile" "ARG BUILDER_TAG=" nil)
+         (:text "deploy/llama-server-cuda/Dockerfile" "ARG BASE_TAG=" nil)
+         (:text "deploy/llama-server-cuda/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
+         (:text "deploy/llama-server-cuda/hardening_manifest.yaml" "BASE_TAG: \"" "\""))
+ :upstream (:manual "https://repo1.dso.mil/dsop/opensource/nvidia/cuda/-/blob/development/hardening_manifest.yaml")
+ :reviewed "2026-12-19")
 
 (:name "clean-machine base image" :category :container
  :where ((:text "scripts/verify-clean-machine.sh" "image=ubuntu:" nil))

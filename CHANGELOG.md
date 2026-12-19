@@ -12,6 +12,26 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`deploy/llama-server-cuda/` builds llama-server with llama.cpp's CUDA backend, as a second
+  image next to the CPU one, for hosts with an NVIDIA GPU** (part of #1542). The CPU image in
+  `deploy/llama-server/` stays the default and does not change.
+  - It uses the same llama.cpp release and build options as the CPU image, plus `GGML_CUDA=ON`.
+    It runs as user 1001 with a read-only root filesystem and starts llama-server with
+    `--offline --no-ui --no-slots`. Give it the GPU and `--n-gpu-layers`.
+  - Both stages build on NVIDIA's CUDA 13.4.2 base image for UBI 9: Iron Bank's
+    `opensource/nvidia/cuda:13.4.2`, or outside Iron Bank `nvidia/cuda:13.4.2-base-ubi9` pinned by
+    digest. NVIDIA's compiler and cuBLAS come from eleven RPMs that the new
+    `deploy/llama-server-cuda/cuda.pin` lists with their SHA-256, and that are resources in its
+    `hardening_manifest.yaml`.
+  - NVIDIA's image and RPMs are under NVIDIA's licence, not an open-source one. The host needs a
+    Turing or newer GPU and a driver that supports CUDA 13.4 (the README lists the driver
+    branches).
+  - `.github/workflows/praxeon-image.yml` gains a `llama-server-cuda` job. Its runners have no GPU,
+    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU has
+    not been tested.
+
 ## v0.1.8 — 2026-12-19
 
 ### An app may have to act
