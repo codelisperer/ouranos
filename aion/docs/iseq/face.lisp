@@ -19,7 +19,8 @@
   (:export #:pvec #:pmap #:make-pvec #:make-pmap #:pvec-value #:pmap-value
            #:count-g #:nth-g #:conj-g #:count-t #:nth-t #:conj-t
            #:define-protocol #:count-p #:nth-p #:conj-p #:satisfies-p
-           #:pseq #:make-pseq))
+           #:pseq #:make-pseq
+           #:seq-view #:first-g #:rest-g))
 
 (in-package #:aion-iseq-proto)
 
@@ -126,6 +127,34 @@ argument."
   (core:vec-nth-or (pvec-value c) index default))
 (defmethod conj-p ((c list) item) (cons item c))
 (defmethod conj-p ((c pvec) item) (%pvec (core:vec-conj (pvec-value c) item)))
+;; PMAP has two of the three methods and not NTH-P, so the control in measure.lisp tells EVERY
+;; from SOME: a SATISFIES-P that asked for any one method would accept it.
+(defmethod count-p ((c pmap)) (core:map-count (pmap-value c)))
+(defmethod conj-p ((c pmap) item) (%pmap (core:map-assoc (pmap-value c) (car item) (cdr item))))
+
+;;; FIRST and REST over a persistent vector, two ways, so measure.lisp can compare walking with
+;;; each. Both dispatch through generic functions, as the protocol would.
+;;;   PVIEW  what the design proposes: REST returns a new view, the same Seq and the next offset.
+;;;   PVEC   REST returns a new PVEC holding the Seq without its first item (seq:drop).
+;;; Each returns NIL for REST of the last item.
+
+(defstruct (pview (:constructor %pview (value offset)))
+  (value nil :read-only t) (offset 0 :type fixnum :read-only t))
+
+(defun seq-view (v)
+  "A view of the PVEC V from its first item, or NIL when V is empty."
+  (and (plusp (core:vec-count (pvec-value v))) (%pview (pvec-value v) 0)))
+
+(defgeneric first-g (s))
+(defgeneric rest-g (s))
+(defmethod first-g ((s pview)) (core:vec-nth-or (pview-value s) (pview-offset s) nil))
+(defmethod rest-g ((s pview))
+  (let ((next (1+ (pview-offset s))))
+    (and (< next (core:vec-count (pview-value s))) (%pview (pview-value s) next))))
+(defmethod first-g ((s pvec)) (core:vec-nth-or (pvec-value s) 0 nil))
+(defmethod rest-g ((s pvec))
+  (let ((v (core:vec-drop (pvec-value s) 1)))
+    (and (plusp (core:vec-count v)) (%pvec v))))
 
 ;;; PSEQ: SBCL's extensible sequences. The class must inherit SEQUENCE and STANDARD-OBJECT,
 ;;; so it is a DEFCLASS rather than a DEFSTRUCT, and it is a second wrapper, not PVEC.

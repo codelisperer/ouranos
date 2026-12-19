@@ -185,26 +185,22 @@ consed per evaluation."
 ;;; --- 4. walking a Seq with FIRST and REST ---------------------------------------------------
 
 (format t "~%4. Walking a 1000-item Seq from the front, per walk, median of 3 runs~%")
-(let* ((cv (coalton-vec 1000))
+(let* ((pv (apply (face "MAKE-PVEC") (loop for i below 1000 collect i)))
        (walks (max 1 (floor *iterations* 1000)))
-       (vec-count (core "VEC-COUNT")) (vec-nth-or (core "VEC-NTH-OR")) (vec-drop (core "VEC-DROP")))
-  (flet ((walk-by-drop ()
-           ;; REST makes a new Seq without its first item.
-           (loop with v = cv with sum = 0
-                 until (zerop (funcall vec-count v))
-                 do (incf sum (funcall vec-nth-or v 0 0))
-                    (setf v (funcall vec-drop v 1))
-                 finally (return sum)))
-         (walk-by-view ()
-           ;; REST is the same Seq with the offset one further on, as Clojure's vector seq is.
-           (loop with n = (funcall vec-count cv) with sum = 0
-                 for offset from 0 below n
-                 do (incf sum (funcall vec-nth-or cv offset 0))
-                 finally (return sum))))
-    (check "both walks give the same sum" (walk-by-drop) (walk-by-view))
+       (first-g (face "FIRST-G")) (rest-g (face "REST-G")) (seq-view (face "SEQ-VIEW")))
+  ;; Both walks call the generic functions FIRST-G and REST-G on each step, as code using the
+  ;; protocol would; they differ only in what REST returns.
+  (flet ((walk (start)
+           (loop for s = start then (funcall rest-g s)
+                 while s
+                 sum (funcall first-g s))))
+    (check "both walks give the same sum" (walk pv) (walk (funcall seq-view pv)))
+    (check "the view walk's REST returns views" (type-of (funcall rest-g (funcall seq-view pv)))
+           (find-symbol "PVIEW" "AION-ISEQ-PROTO"))
     (let ((*iterations* walks))
-      (multiple-value-call #'report-line "REST as a new Seq (seq:drop 1)" (timing (walk-by-drop)))
-      (multiple-value-call #'report-line "REST as an offset into the same Seq" (timing (walk-by-view))))))
+      (multiple-value-call #'report-line "REST returns a new PVEC (seq:drop 1)" (timing (walk pv)))
+      (multiple-value-call #'report-line "REST returns a view (Seq, next offset)"
+        (timing (walk (funcall seq-view pv)))))))
 
 (uiop:delete-directory-tree *out* :validate t)
 (format t "~%measure: ~D check~:P failed~%" *failures*)

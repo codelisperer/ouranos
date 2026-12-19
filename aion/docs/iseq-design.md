@@ -39,23 +39,25 @@ one call was:
 
 | `count` on a 32-item Seq | release | development |
 |---|---|---|
-| calling the Coalton function directly | 4.8 ns | 21.6 ns |
-| generic function on Aion's wrapper | 7.2 ns | 24.8 ns |
-| the protocol macro (the same generic function) | 7.2 ns | 24.0 ns |
-| `etypecase` on Aion's wrapper | 5.6 ns | 22.4 ns |
+| calling the Coalton function directly | 4.8 ns | 20.0 ns |
+| generic function on Aion's wrapper | 8.0 ns | 24.0 ns |
+| the protocol macro (the same generic function) | 7.2 ns | 23.2 ns |
+| `etypecase` on Aion's wrapper | 5.6 ns | 20.8 ns |
 
 | `count`, cycling through a list, a vector and a wrapper | release | development |
 |---|---|---|
 | generic function | 14.4 ns | 26.4 ns |
-| `etypecase` | 12.0 ns | 26.4 ns |
+| `etypecase` | 11.2 ns | 17.6 ns |
 
 | `nth 17` on a 32-item Seq | release | development |
 |---|---|---|
-| calling the Coalton function directly | 8.0 ns | 17.6 ns |
-| generic function on Aion's wrapper | 12.0 ns | 20.0 ns |
+| calling the Coalton function directly | 8.0 ns | 16.8 ns |
+| generic function on Aion's wrapper | 11.2 ns | 20.0 ns |
 | `etypecase` on Aion's wrapper | 8.8 ns | 19.2 ns |
 
-In release mode, a generic function cost 1.6 to 3.2 ns per call more than `etypecase`. In exchange, a user can add
+In release mode, a generic function cost 2.4 to 3.2 ns per call more than `etypecase`. The
+protocol macro's 7.2 ns against the generic function's 8.0 ns for `count` is the same code
+measured twice, so differences of a nanosecond are within this measurement's noise. In exchange, a user can add
 methods for a collection type of their own, which is the reason to have a protocol at all.
 `etypecase` would make the set of collection types fixed when Aion is compiled. The macro adds
 machinery and no dispatch difference. `satisfies-p` can be a plain function over the generic
@@ -83,15 +85,14 @@ would break at once.
 So each collection is one of Aion's own structures, holding the Coalton value in a read-only
 slot. The prototype calls them `pvec` and `pmap`. The wrapper itself costs under 1 ns per call:
 in release mode, `etypecase` on the wrapper took 0.8 ns more than calling Coalton directly, for
-both `count` and `nth`. A generic function on the wrapper took the same 7.2 ns for `count` as a
-generic function specialised on Coalton's own class. Each new collection also allocates 16 more
-bytes:
+both `count` and `nth`. A generic function specialised on Coalton's own class took 6.4 ns for
+`count`, against 8.0 ns on the wrapper. Each new collection also allocates 16 more bytes:
 
 | `conj` onto a 32-item Seq | release | development |
 |---|---|---|
-| calling the Coalton function directly | 47.2 ns, 352 bytes | 100.8 ns, 400 bytes |
-| generic function on Aion's wrapper | 52.0 ns, 368 bytes | 107.2 ns, 416 bytes |
-| `etypecase` on Aion's wrapper | 52.0 ns, 368 bytes | 106.4 ns, 416 bytes |
+| calling the Coalton function directly | 52.8 ns, 352 bytes | 100.8 ns, 400 bytes |
+| generic function on Aion's wrapper | 56.8 ns, 368 bytes | 107.2 ns, 416 bytes |
+| `etypecase` on Aion's wrapper | 56.0 ns, 368 bytes | 104.0 ns, 416 bytes |
 
 ### 3. Aion's collections are not CL sequences
 
@@ -100,7 +101,7 @@ functions accept a persistent vector. The prototype measured a class built that 
 and does not recommend it, for three reasons:
 - **The class has to be a `defclass` that inherits `standard-object`.** That makes it a second
   wrapper, beside the `defstruct` one, and slower: `cl:length` took 9.6 ns where the generic
-  function took 7.2, and `cl:elt` 13.6 ns where the generic function took 12.0 (release).
+  function took 8.0, and `cl:elt` 13.6 ns where the generic function took 11.2 (release).
 - **CL's sequence functions need more than reading.** With only `length` and `elt` defined,
   `cl:reverse` signals `sb-sequence:protocol-unimplemented` for `make-sequence-like`. Making
   them all work means defining the construction protocol.
@@ -113,15 +114,19 @@ A CL user who needs a CL sequence converts with `into`, for example `(into '() v
 ### 4. `rest` of a persistent vector is a view, not a new vector
 
 Coalton's `Seq` has no cheap way to drop its first item: `seq:drop` and `pop-front` rebuild part
-of the tree. Walking a 1000-item Seq with `first` and `rest`:
+of the tree. The prototype walked a 1000-item vector through generic `first` and `rest`
+functions, as code using the protocol would. The two walks differ only in what `rest` returns:
+a new wrapped vector without the first item, or a view, which is a small structure holding the
+same Seq and the next offset.
 
 | per walk of 1000 items | release | development |
 |---|---|---|
-| `rest` makes a new Seq (`seq:drop 1`) | 1.67 ms, 3.7 MB | 3.33 ms, 3.9 MB |
-| `rest` is an offset into the same Seq | 26 µs, 64 KB | 96 µs, 48 KB |
+| `rest` returns a new vector (`seq:drop 1`) | 1.73 ms, 3.7 MB | 3.21 ms, 3.9 MB |
+| `rest` returns a view | 39 µs, 96 KB | 110 µs, 80 KB |
 
-So `rest` of a persistent vector returns a view: the vector and an offset. Clojure does the same
-for a vector's `seq`. The view is a third structure, with methods for the same operations.
+The view's figures include allocating one view per step and dispatching both generic functions.
+So `rest` of a persistent vector returns a view. Clojure does the same for a vector's `seq`. The
+view is a third structure, with methods for the same operations.
 
 ### 5. Elements and keys are any CL object, compared with `equal`
 
