@@ -115,6 +115,17 @@ its tag.
     so it checks that the image builds and starts and answers on the CPU. Inference on a GPU has
     not been tested.
 
+- **`praxeon/persona` reads persona definitions from files, versions them, and keeps local edits
+  and new personas in a store** (part of #1547). A definition file has a `key: value` header and
+  `--- section` bodies, and is never given to the Lisp reader. `persona-version` is the SHA-256 of
+  `persona-text`, the definition's canonical text. A `library` (`make-library`) resolves an id to
+  the local edit, the shipped definition, or an authored persona, with `edit-persona`,
+  `author-persona`, `persona-diff`, `persona-revert` and `delete-persona`. `persona-choices`
+  returns one plist per persona for a picker, and `select-persona` picks the first of several ids
+  that exists. A persona with `visibility: operator` is never returned to `:caller :user`. Local
+  definitions go through the `persona-store` protocol; `make-memory-persona-store` is the one in
+  this release.
+
 ## v0.1.8 — 2026-12-19
 
 ### An app may have to act

@@ -203,6 +203,8 @@
     :praxeon/trace
     ;; Agent evaluations and their example dataset (#1224).
     :praxeon/eval :praxeon/examples/eval
+    ;; Personas: the record, its file, its version and local stores (#1547).
+    :praxeon/persona
     ;; The job scheduler and its database store (#689).
     :aion/schedule :mnemosyne/jobs
     ;; Test support: one migrated SQLite template per run, a copy per test (#1047). Its
@@ -288,6 +290,7 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; Agent evaluations (#1224), registered in the commit that adds them. The agent and the
     ;; rubric grader's judge are stub providers, so it runs on every leg with no network.
     :praxeon/eval/tests
+    :praxeon/persona/tests
     ;; Dev sidecars (#700): in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; The OAuth client and its routes (#527 part 2), registered in the commit that adds them.
     ;; Their authorization server runs on 127.0.0.1 in the test image.
