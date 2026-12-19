@@ -86,6 +86,17 @@ its tag.
   - **Tokens.** `prompt:part-tokens` estimates an image at `llm:*image-part-tokens*`, 1600. The
     provider's own count comes back in the input tokens it reports, as before.
 
+### Fixed
+
+- **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
+  (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
+  checking its signature. Twice, the kernel killed a test's browser with `load code signature
+  error 4` for the installed Chrome, and dokimasia's single retry was killed the same way. The
+  likely cause is Chrome's updater replacing the installed bundle during the job, which cannot
+  reach the copy. `scripts/ci-browser-kill-log.sh` now also says whether the installed Chrome's
+  version changed during the job and prints the updater's log lines. An app's own CI on macOS
+  can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
+
 ## v0.1.8 — 2026-12-19
 
 ### An app may have to act
