@@ -125,6 +125,11 @@ its tag.
   that exists. A persona with `visibility: operator` is never returned to `:caller :user`. Local
   definitions go through the `persona-store` protocol; `make-memory-persona-store` is the one in
   this release.
+- **`praxeon/persona-db` keeps local persona definitions in a database, on Postgres or SQLite**
+  (part of #1547). `make-db-persona-store` takes a mnemosyne connection or pool; `:ensure t`
+  creates the table `praxeon_personas`, and `personas-ddl` returns its `CREATE TABLE` statement
+  for an app's own migrations. A row holds the definition's canonical text, so a stored persona
+  reads back with the same `persona-version`.
 
 ## v0.1.8 — 2026-12-19
 
