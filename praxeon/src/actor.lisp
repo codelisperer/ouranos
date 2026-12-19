@@ -360,7 +360,14 @@ written by the coordinating model, not the user, so USER-TEXTS never counts it."
 (defvar *outer-user-texts* '()
   "While a delegated turn runs, the coordinating agent's USER-TEXTS, which USER-TEXTS of the
 sub-agent includes, so the sub-agent may open what the user asked the coordinator for.")
+(defvar *guarded-call* nil
+  "While RUN-GUARDED-CALL decides or runs a call that arrived outside a model turn (#1536):
+a cons of the agent and the turn guard its CALL-GUARD holds. TURN-URLS and TURN-UNTRUSTED-P read
+that guard for that agent, in place of the guard RUN-TURN keeps on the agent, so an :ALLOW
+predicate and a running means see what earlier calls under the same CALL-GUARD recorded, and the
+agent's own guard is neither read nor rebuilt. NIL otherwise.")
 (aion/dynamic:register-inheritable '*current-guard*)
+(aion/dynamic:register-inheritable '*guarded-call*)
 (aion/dynamic:register-inheritable '*decided-after-untrusted*)
 (aion/dynamic:register-inheritable '*delegated*)
 (aion/dynamic:register-inheritable '*outer-user-texts*)
@@ -538,16 +545,25 @@ to another turn."
         guard
         (setf (agent-guard agent) (%rebuild-guard agent key messages)))))
 
+(defun %active-guard (agent)
+  "The guard AGENT's current calls are decided under: the CALL-GUARD's, while RUN-GUARDED-CALL
+handles a call for AGENT (*GUARDED-CALL*), and otherwise the guard of AGENT's current turn."
+  (if (and *guarded-call* (eq (car *guarded-call*) agent))
+      (cdr *guarded-call*)
+      (%turn-guard agent)))
+
 (defun turn-untrusted-p (agent)
-  "True when untrusted content has entered AGENT's current turn. When the turn's guard has to be
-rebuilt from the history under :CONVERSATION, this can record AGENT-CONVERSATION-TAINT and, when
-nothing was recorded, warn CONVERSATION-TAINT-UNRECORDED (#948)."
-  (turn-guard-untrusted (%turn-guard agent)))
+  "True when untrusted content has entered AGENT's current turn, or, for a call RUN-GUARDED-CALL
+handles, has been read under its CALL-GUARD. When the turn's guard has to be rebuilt from the
+history under :CONVERSATION, this can record AGENT-CONVERSATION-TAINT and, when nothing was
+recorded, warn CONVERSATION-TAINT-UNRECORDED (#948)."
+  (turn-guard-untrusted (%active-guard agent)))
 
 (defun turn-urls (agent)
   "The URLs this turn's searches returned before any untrusted content entered the turn,
-oldest first. See NOTE-TURN-URLS."
-  (reverse (turn-guard-urls (%turn-guard agent))))
+oldest first, or, for a call RUN-GUARDED-CALL handles, those recorded under its CALL-GUARD. See
+NOTE-TURN-URLS."
+  (reverse (turn-guard-urls (%active-guard agent))))
 
 (defun note-turn-urls (urls)
   "Record URLS, strings, as returned by a search in the current turn. Called by a search

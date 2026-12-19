@@ -51,11 +51,13 @@ service to count, all of these must hold:
   default, so that no operation falls back to the default provider;
 - the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
 
-**PLANNED (#1484): the service does not yet check the second condition at start.** The check
+**PLANNED (#1540): the service does not yet check the second condition at start.** The check
 exists as a function, `aion/evp:fips-enabled-p`, which reports
-`EVP_default_properties_is_fips_enabled`, but nothing in the service calls it, so a process whose
-OpenSSL configuration does not select the FIPS provider starts without an error. Until #1484 makes
-the service call it at startup, a deployment checks it explicitly: run
+`EVP_default_properties_is_fips_enabled`, and `aion/random/openssl:use-openssl-random
+:require-fips t` (#1484) refuses unless it is true. Both use the same libcrypto (#1535). But
+nothing in the service calls either, so a process whose OpenSSL configuration does not select the
+FIPS provider starts without an error. #1484 added the function and not the call; #1540 is the
+call. Until it lands, a deployment checks it explicitly: run
 `(aion/evp:fips-enabled-p)` in the service's image, under the same OpenSSL configuration and
 environment as the service, and do not start the service unless it returns true. The first and
 third conditions are properties of the image (#1462) and the host, and are checked there.

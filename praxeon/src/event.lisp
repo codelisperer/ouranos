@@ -131,6 +131,16 @@
 ;;;;   (:type :answer       :text ..)                      -- the model's final reply
 ;;;;   (:type :answer       :text .. :truncated t)         -- cut-off text a handler accepted
 ;;;;                                                          as the answer (ACCEPT-TRUNCATED)
+;;;; The agent backends in praxeon/agent-backend, whose agent loop runs in another process (#1534),
+;;;; emit :TOOL-CALL, :TOOL-RESULT, :TEXT-DELTA and :USAGE for that process's turn, with SOURCE
+;;;; (:BACKEND backend), and two of their own:
+;;;;   (:type :backend-session :backend .. :session-id .. :model ..)
+;;;;                        -- the backend's process started a session, with the model it
+;;;;                           reported
+;;;;   (:type :rate-limit   :backend .. :status .. :window .. :resets-at ..)
+;;;;                        -- the backend reported its usage limit: STATUS and WINDOW are
+;;;;                           the backend's own strings, and RESETS-AT is a universal time or
+;;;;                           NIL. Enough for an app to tell the user when the limit resets
 ;;;; Additional event types may appear over time; a renderer should ignore any it
 ;;;; does not recognize.
 

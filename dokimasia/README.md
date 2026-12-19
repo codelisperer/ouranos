@@ -324,8 +324,8 @@ FAILED   example-control wrong-first: step 3 (:expect-text "#results tr:first-ch
 
 Failures come first, then rows not run, then passes. Below them are each row's steps with their
 durations, the console and network findings, and the files written. `report.json` holds the
-same: at the top `suite`, `base-url`, `browser`, `viewports`, `schemes`, the `passed`, `failed`
-and `not-run` counts, and `rows`. Each row has `case`, `row`, `requirement`, `user`, `verdict`,
+same: at the top `suite`, `base-url`, `browser`, `browser-retry`, `viewports`, `schemes`, the
+`passed`, `failed` and `not-run` counts, and `rows`. Each row has `case`, `row`, `requirement`, `user`, `verdict`,
 `decided-at-step`, `decided-by`, `reason`, `duration-ms`, `steps` (each with `label`, `outcome`,
 `reason` and `ms`), `console`, `network` and `artifacts`, the screenshot paths.
 
@@ -339,6 +339,12 @@ With no browser a test is skipped with the reason. Set `OURANOS_REQUIRE_BROWSER=
 runner without a browser fails instead of passing on skips. GitHub's hosted runners for Linux,
 macOS and Windows have Chrome. The browser always runs headless, with a new profile that is
 deleted afterwards.
+
+A browser killed by a signal before it is ready is started once more, because on a macOS runner
+the system has killed two browsers starting at the same moment (#1353). `report.txt` then says
+so, with the signal and the first process's id, and `report.json`'s `browser-retry` has the same
+text; otherwise `browser-retry` is `null`. A browser that exits by itself, or a second failure
+of any kind, fails the run, and when both starts fail the reason names both.
 
 To keep the report and screenshots, write them to a directory the job then uploads, and upload
 when the job fails too, since that is when the screenshots help most. The worked example's
