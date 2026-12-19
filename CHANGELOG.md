@@ -2531,6 +2531,10 @@ its tag.
 
 ### Added
 
+- **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
+  `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to
+  download a file outside the build context now fails instead of downloading it (#1469).
+
 - **`deploy/llama-server/` builds llama.cpp's `llama-server` for CPU from the release in the new
   `llama-cpp.pin`, as an image for Praxeon's offline deployment, with an Iron Bank
   `hardening_manifest.yaml`** (#1462). Its README says how to build and run it.

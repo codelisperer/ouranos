@@ -6,7 +6,8 @@
 # file name; deploy/praxeon-service/make-context.sh lays out the same context for a build outside
 # Iron Bank. The builder copies them into /sources and runs scripts/setup.sh and bootstrap.lisp
 # with OURANOS_SOURCES_DIR=/sources, which take each file from there and check it against its
-# pin (#1469).
+# pin (#1469). Every step after the dnf install runs with --network=none, so a step that tried to
+# download something would fail rather than download.
 #
 # The builder installs a compiler and git with dnf. Whether Iron Bank's build allows that from
 # its Red Hat repository mirror is not confirmed yet (#1462).
@@ -37,7 +38,7 @@ ENV HOME=/build \
     OURANOS_SOURCES_DIR=/sources \
     PATH=/build/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
-RUN mkdir -p /build/src /out \
+RUN --network=none mkdir -p /build/src /out \
  && tar -xzf "/sources/${OURANOS_SOURCE}" -C /build/src --strip-components=1
 
 WORKDIR /build/src
@@ -47,7 +48,7 @@ WORKDIR /build/src
 # 2.34 and compiles the first build; the first build compiles the second, which is installed.
 # Both files are read from sbcl.pin, so this stage names no version of its own. SBCL's own test
 # suite is skipped: .github/workflows/sbcl-build.yml runs it on every build of this pin.
-RUN set -eu \
+RUN --network=none set -eu \
  && pin() { awk -v k="$1" '$1 == k {print $2; exit}' sbcl.pin; } \
  && xc_url=$(pin xc-host-url) && xc=/sources/${xc_url##*/} \
  && [ "$(sha256sum "$xc" | cut -d' ' -f1)" = "$(pin xc-host-sha256)" ] \
@@ -62,7 +63,7 @@ RUN set -eu \
  && (cd /build/sbcl-unpack && INSTALL_ROOT=/build/.local sh install.sh >/dev/null) \
  && rm -rf /build/xc-unpack /build/xc-host /build/sbcl-work /build/sbcl-unpack
 
-RUN ./scripts/setup.sh --use-installed-sbcl \
+RUN --network=none ./scripts/setup.sh --use-installed-sbcl \
  && sbcl --dynamic-space-size 4096 --script bootstrap.lisp \
  && bin/cons sbom praxeon/models --output /out/sbom.cdx.json \
  && sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp /out/praxeon-service
