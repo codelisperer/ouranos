@@ -179,6 +179,11 @@
          (:text "hyperion/src/assets.lisp" "(%asset :key :htmx-sse :version \"" "\""))
  :upstream (:npm "htmx-ext-sse"))
 
+(:name "htmx WebSocket extension" :category :asset
+ :where ((:field "hyperion/assets/vendor/ASSETS.pin" "htmx-ext-ws")
+         (:text "hyperion/src/assets.lisp" "(%asset :key :htmx-ws :version \"" "\""))
+ :upstream (:npm "htmx-ext-ws"))
+
 (:name "axe-core" :category :asset
  :where ((:field "dokimasia/vendor/ASSETS.pin" "axe-core"))
  :upstream (:npm "axe-core")

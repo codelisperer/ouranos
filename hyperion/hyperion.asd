@@ -222,6 +222,31 @@
                 :components ((:file "server-uv-websocket-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/server-uv/websocket/tests :run-tests)))
 
+;;; htmx's WebSocket extension on server-uv (#1551): a feed or channel sent to the page as HTML,
+;;; and what the page sends with ws-send read as form values under its session. Opt-in, so an
+;;; application that does not use WebSockets does not load it.
+(defsystem "hyperion/htmx-ws"
+  :description "Serve a feed or channel to htmx's WebSocket extension, and read what ws-send sends (#1551)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion" "hyperion/server-uv/websocket" "aion/websocket" "com.inuoe.jzon" "aion/log"
+               "aion/dynamic" "bordeaux-threads")
+  :serial t
+  :components ((:file "src/htmx-ws"))
+  :in-order-to ((test-op (test-op "hyperion/htmx-ws/tests"))))
+
+(defsystem "hyperion/htmx-ws/tests"
+  :description "hyperion/htmx-ws over real sockets, with the WebSocket suite's client (#1551)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion/htmx-ws" "hyperion" "hyperion/server-uv" "hyperion/server-uv/websocket"
+               "hyperion/server-uv/websocket/tests" "aion/websocket" "fiveam"
+               (:require "sb-bsd-sockets"))
+  :serial t
+  :components ((:module "tests/websocket"
+                :components ((:file "htmx-ws-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :hyperion/htmx-ws/tests :run-tests)))
+
 (defsystem "hyperion/server-uv/tls"
   :description "HTTPS for hyperion/server-uv: certificate sets and a TLS transport over the mbedTLS aion/tls binds (#125)."
   :author "Bob <eternal.recursion@proton.me>"
@@ -310,7 +335,7 @@
   :perform (test-op (o c) (uiop:symbol-call :hyperion/server-uv/tests :run-tests)))
 
 (defsystem "hyperion/assets"
-  :description "Vendored htmx, its SSE extension, Alpine.js and Bulma, embedded in the image, plus Bulma theming."
+  :description "Vendored htmx, its SSE and WebSocket extensions, Alpine.js and Bulma, embedded in the image, plus Bulma theming."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("hyperion")
@@ -320,7 +345,8 @@
                              (:static-file "htmx.min.js")
                              (:static-file "alpine.min.js")
                              (:static-file "bulma.min.css")
-                             (:static-file "htmx-sse.min.js")))
+                             (:static-file "htmx-sse.min.js")
+                             (:static-file "htmx-ws.min.js")))
                ;; The tree's own component stylesheets (#489), embedded the same way.
                (:module "assets/components"
                 :components ((:static-file "calendar.css")
@@ -532,6 +558,8 @@
                "hyperion/kit" "hyperion/list" "spinneret"
                ;; The browser the smoke pages run in is found by aion/cdp's FIND-BROWSER (#1028).
                "aion/cdp"
+               ;; ws-browser-tests serves htmx's WebSocket extension with it (#1551).
+               "hyperion/htmx-ws"
                (:require "sb-bsd-sockets"))
   :serial t
   :components ((:file "tests/assets-tests")
@@ -542,7 +570,10 @@
                (:file "tests/unsaved-browser-tests")
                (:file "tests/kit-browser-tests")    ; uses the smoke page's browser helpers
                ;; htmx's SSE extension against sse-response, driven through aion/cdp (#1479)
-               (:file "tests/sse-browser-tests"))
+               (:file "tests/sse-browser-tests")
+               ;; htmx's WebSocket extension against hyperion/htmx-ws; after the SSE file,
+               ;; whose %SSE-SHOWS it uses (#1551)
+               (:file "tests/ws-browser-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/assets/tests :run-tests)))
 
 ;;; Durable session store, backed by mnemosyne. A separate system so hyperion core keeps

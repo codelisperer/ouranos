@@ -381,6 +381,8 @@ decision someone made, not an accident -- which is the difference that matters."
     :hyperion/clack-handler-uv
     ;; WebSockets on server-uv (#376).
     :hyperion/server-uv/websocket
+    ;; htmx's WebSocket extension on it (#1551).
+    :hyperion/htmx-ws
     ;; The scheduler's libuv driver (#689).
     :aion/schedule/uv
     ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
@@ -397,6 +399,7 @@ not evidence of anything.")
   '(:aion/uv/tests :aion/uv/net/tests :aion/uv/process/tests
     :hyperion/server-uv/tests :hyperion/clack-handler-uv/tests
     :hyperion/server-uv/websocket/tests
+    :hyperion/htmx-ws/tests
     :aion/schedule/uv/tests
     :aion/folder-watch/tests
     ;; Suites that serve real requests (#373). They declared clack-handler-hunchentoot and ran
@@ -649,7 +652,8 @@ the section reports and why."
   "The uv axis is off. One cause only: the caller did not ask for it."
   (format t "  off     ~a axis~34tthis host CAN answer these; the caller declined~%" name)
   (dolist (s '(:aion/uv :aion/uv/net :aion/uv/process :hyperion/server-uv
-               :hyperion/clack-handler-uv :hyperion/server-uv/websocket))
+               :hyperion/clack-handler-uv :hyperion/server-uv/websocket
+               :hyperion/htmx-ws))
     (format t "          ~(~a~)~%" s))
   (format t "          OURANOS_WITH_UV is unset. Set it to 1 to include them (needs scripts/build-libuv.lisp to have run).~%")
   (format t "          With it, and OURANOS_WITH_TLS, these also run:~%")

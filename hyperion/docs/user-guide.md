@@ -223,6 +223,93 @@ Things an app has to get right:
 htmx 4 has SSE built in (`docs/research/htmx-v4.md`). After a move to htmx 4 the extension is
 removed, and this section will describe htmx 4's attributes instead.
 
+### A page that sends as well as receives: `hyperion/htmx-ws` with htmx's WebSocket extension
+
+`hyperion/assets` vendors htmx's WebSocket extension, `htmx-ext-ws` 2.0.4, as `:htmx-ws` (#1551).
+`hyperion/htmx-ws`, a system of its own that an app loads only if it uses WebSockets, is the
+server side. Load the extension after htmx:
+
+```lisp
+(:script :src (hyperion/assets:url :htmx))
+(:script :src (hyperion/assets:url :htmx-ws))
+```
+
+The page connects with `hx-ext="ws"` and `ws-connect`. Each message the server sends is HTML,
+and the extension puts each top-level element of it into the page in place of the element with
+the same id. A form with `ws-send` sends its fields over the socket instead of making a request:
+
+```lisp
+(:div :hx-ext "ws" :ws-connect "/live"
+  (:div :id "latest" "No runs yet.")
+  (:form :ws-send t
+    (:input :name "note")
+    (:button "Add")))
+```
+
+One route answers the socket with `hyperion/htmx-ws:ws-response`. `:source` is a feed
+subscription or a channel cursor, and each of its items is sent through `:render`. `:on-send`
+is called with each message the page sends:
+
+```lisp
+(router:route :get "/live"
+  (lambda (env)
+    (hyperion/htmx-ws:ws-response env
+      :source (hyperion/feed:subscribe *runs* :hz 4 :from :end)
+      :render (lambda (pair) (render-latest-run (cdr pair)))   ; an element with id="latest"
+      :store *sessions*
+      :on-send (lambda (sent)
+                 (add-note (hyperion/htmx-ws:sent-session sent)
+                           (hyperion/htmx-ws:sent-value sent "note"))))))
+```
+
+`ws-response` answers the handshake on `:uv` only; the Clack backends do not serve it.
+
+**When to choose a WebSocket over SSE:**
+- The browser sends as well as receives, as with a chat box or a shared editor. With SSE, the
+  page has to make a separate request for each thing it sends.
+- Many pages stay open at once. An open SSE stream holds a worker (the section above), and an
+  open WebSocket does not: every socket's source is read by one shared thread, every
+  `hyperion/htmx-ws:*poll-ms*` milliseconds (25 by default).
+
+SSE is still the simpler choice for a page that only receives, because the browser reconnects
+an SSE stream by itself and a plain HTTP response passes through every proxy.
+
+**The origin and the session:**
+- **The handshake is refused from another site.** `ws-response` answers 403 unless
+  `:check-origin` accepts the request's Origin header, and the default,
+  `hyperion/server-uv/websocket:same-origin-p`, accepts only the page's own host and port.
+  Without this check, a page on another site could open the socket with this site's cookies,
+  and anything the socket does would be done as the signed-in user. Replace the check only to
+  name more origins that may connect; do not pass `(constantly t)` for a socket that uses the
+  session.
+- **A message is handled under the page's session.** `sent-session` is the session
+  `hyperion/session:wrap-session` put on the handshake request, so the app must be wrapped in
+  `wrap-session`, and the page must have been served by the same app so that it has the cookie.
+- **Pass `:store` whenever `:on-send` acts for the user.** With it, each message first checks
+  that its session is still in the store and has not expired, and closes the socket with 1008
+  when it is gone. Without it, a socket opened before sign-out keeps acting for the session it
+  started with until the page closes it.
+
+**What `:on-send` receives.** `ws-send` sends a JSON object of the form's fields, plus a
+`HEADERS` object of htmx's request headers. `hyperion/htmx-ws:parse-sent` turns it into a
+`sent`:
+- `sent-value` gives a field's first value, and `sent-all` every value of a field that repeats;
+- `sent-header` gives one of htmx's headers;
+- `sent-websocket` gives the socket, for answering with `send-fragment`.
+
+Every value is a string, as in a form post: a number from `hx-vals` arrives as its text, and
+`true` and `false` as those words. Check and convert the fields as you would a form's, because
+anyone can send anything to a WebSocket. A message that is not such an object closes the socket
+with 1007, and `:on-send` never sees it. A message over
+`hyperion/server-uv/websocket:*max-message-octets*` (1 MiB by default) closes it with 1009.
+
+**What `:render` returns** is inserted as HTML. It must be one or more elements, each with the
+id of the element it replaces. Render it with Spinneret, which escapes text, not by joining
+strings.
+
+htmx 4 changes how extensions are written (`docs/research/htmx-v4.md`), so a move to htmx 4
+revisits this extension and this section.
+
 ## Project tooling — `cons`, not Hyperion
 
 Hyperion is a **library**. Creating, building, and running Hyperion apps is the job

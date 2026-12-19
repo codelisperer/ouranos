@@ -106,6 +106,10 @@ so the loaded image carries them and never consults the source tree again."
         (%asset :key :htmx-sse :version "2.2.4" :filename "htmx-sse.min.js"
                 :fingerprint "98a46496"
                 :bytes (%embed "assets/vendor/htmx-sse.min.js"))
+        ;; htmx's WebSocket extension (#1551), after the SSE extension for the same reason.
+        (%asset :key :htmx-ws :version "2.0.4" :filename "htmx-ws.min.js"
+                :fingerprint "896afc29"
+                :bytes (%embed "assets/vendor/htmx-ws.min.js"))
         ;; First-party component stylesheets (#489). Not pinned: see %FIRST-PARTY.
         (%first-party :calendar "calendar.css" "assets/components/calendar.css")
         (%first-party :kit "kit.css" "assets/components/kit.css"))
@@ -122,7 +126,7 @@ the vendored ones have a line in ASSETS.pin; FIRST-PARTY-P tells them apart."
   (copy-list *assets*))
 
 (defun asset (key)
-  "The asset named KEY (:htmx :htmx-sse :alpine :bulma, or a component stylesheet such as :calendar),
+  "The asset named KEY (:htmx :htmx-sse :htmx-ws :alpine :bulma, or a component stylesheet such as :calendar),
 or NIL."
   (find key *assets* :key #'asset-key))
 
