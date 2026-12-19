@@ -51,16 +51,24 @@ service to count, all of these must hold:
   default, so that no operation falls back to the default provider;
 - the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
 
-**PLANNED (#1540): the service does not yet check the second condition at start.** The check
-exists as a function, `aion/evp:fips-enabled-p`, which reports
-`EVP_default_properties_is_fips_enabled`, and `aion/random/openssl:use-openssl-random
-:require-fips t` (#1484) refuses unless it is true. Both use the same libcrypto (#1535). But
-nothing in the service calls either, so a process whose OpenSSL configuration does not select the
-FIPS provider starts without an error. #1484 added the function and not the call; #1540 is the
-call. Until it lands, a deployment checks it explicitly: run
-`(aion/evp:fips-enabled-p)` in the service's image, under the same OpenSSL configuration and
-environment as the service, and do not start the service unless it returns true. The first and
-third conditions are properties of the image (#1462) and the host, and are checked there.
+**The service checks the second condition at start when `PRAXEON_FIPS` is on (#1540).** The
+service image's program (`deploy/praxeon-service/service.lisp`) calls
+`(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
+makes any secret. That call refuses unless `EVP_default_properties_is_fips_enabled`, which
+`aion/evp:fips-enabled-p` reports, is true, and the program then refuses to start (exit 6). Both
+use the same libcrypto (#1535). At start the program also prints the libcrypto it loaded, its
+version, and the FIPS answer. Whether FIPS applies is the deployment's setting, not the host's:
+with `PRAXEON_FIPS` off the program does not require FIPS mode. A value of `PRAXEON_FIPS` that is
+neither on nor off also refuses, so a misspelt value does not turn the check off.
+
+The image job in CI checks both directions: with `PRAXEON_FIPS=1` the program refuses under the
+image's own OpenSSL configuration, and starts under one that activates the RHEL 9 FIPS provider
+and makes `fips=yes` the default property. That shows the service accepts a process where
+OpenSSL's FIPS provider is active and `fips=yes` is the default. It does not show a
+FIPS-validated host (kernel `fips=1`, the RHEL crypto policy), which a CI runner is not.
+
+The first and third conditions are properties of the image (#1462) and the host, and are checked
+there.
 
 ### Database authentication
 

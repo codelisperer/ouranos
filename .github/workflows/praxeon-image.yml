@@ -132,6 +132,30 @@ jobs:
           expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
             -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1 \
             -e PRAXEON_OFFLINE_HOSTS=llm.example.invalid
+          # FIPS (#1540). With PRAXEON_FIPS=1 the service refuses to start (exit 6) unless OpenSSL's
+          # default properties ask for the FIPS provider. The image's own OpenSSL configuration
+          # does not, so it refuses. A configuration that activates the RHEL 9 FIPS provider and
+          # makes fips=yes the default property is accepted. That shows the service accepts a
+          # process where OpenSSL's FIPS provider is active and fips=yes is the default. It does
+          # not show a FIPS-validated host (kernel fips=1, the RHEL crypto policy), which a CI
+          # runner is not.
+          fips="$RUNNER_TEMP/fips"
+          mkdir -p "$fips"
+          printf '%s\n' 'openssl_conf = openssl_init' '[openssl_init]' 'providers = provider_sect' \
+            'alg_section = evp_properties' '[evp_properties]' 'default_properties = fips=yes' \
+            '[provider_sect]' 'fips = fips_sect' 'base = base_sect' '[fips_sect]' 'activate = 1' \
+            '[base_sect]' 'activate = 1' > "$fips/openssl.cnf"
+          expect 6 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=1
+          expect 6 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=required
+          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=1 \
+            -v "$fips:/fips:ro" -e OPENSSL_CONF=/fips/openssl.cnf
+          said=$(run -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=1 \
+                   -v "$fips:/fips:ro" -e OPENSSL_CONF=/fips/openssl.cnf)
+          echo "$said" | grep -F 'FIPS mode on' \
+            || { echo "::error::the service did not report FIPS mode on"; exit 1; }
+          echo "$said" | grep -F 'random numbers come from its RAND_bytes' \
+            || { echo "::error::the service did not switch aion/random to RAND_bytes"; exit 1; }
+
           printf 'x' >> "$models/embed.gguf"
           expect 3 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
 

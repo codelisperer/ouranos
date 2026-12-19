@@ -90,6 +90,24 @@ its tag.
 
 ### An app may have to act
 
+- **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
+  not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
+  nothing else changes for one that does not.
+  - With it on, `deploy/praxeon-service/service.lisp` calls
+    `(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
+    makes any secret. It exits 6 when that signals. From then on `aion/random` draws from OpenSSL's
+    `RAND_bytes`.
+  - A value of `PRAXEON_FIPS` that is neither on (1, true, yes, on) nor off (0, false, no, off, or
+    unset) also exits 6.
+  - At start it prints the libcrypto it loaded (`aion/evp:load-libcrypto`), its version
+    (`aion/evp:libcrypto-version`) and whether OpenSSL is in FIPS mode (`aion/evp:fips-enabled-p`).
+  - The image's CI job checks that it refuses under the image's own OpenSSL configuration and
+    starts under one that activates the RHEL 9 FIPS provider with `fips=yes` as the default. That
+    shows the service accepts a process where OpenSSL's FIPS provider is active and `fips=yes` is
+    the default; it does not show a FIPS-validated host (kernel `fips=1`, the RHEL crypto policy).
+  - `praxeon/docs/fips.md` no longer tells a deployment to run `(aion/evp:fips-enabled-p)` itself
+    before starting the service.
+
 - **`aion/random/openssl` loads libcrypto through `aion/evp`, so a process uses one libcrypto
   and gets one answer to whether FIPS is on** (part of #1535). Before this, each system loaded
   its own copy, and `openssl-fips-enabled-p` could describe a different library from the one
