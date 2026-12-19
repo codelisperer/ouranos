@@ -29,8 +29,8 @@ its tag.
     Turing or newer GPU and a driver that supports CUDA 13.4 (the README lists the driver
     branches).
   - `.github/workflows/praxeon-image.yml` gains a `llama-server-cuda` job. Its runners have no GPU,
-    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU has
-    not been tested.
+    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU was
+    tested once by hand, on an RTX 4080 Laptop GPU with driver 621.47; #1542 has the log.
 
 ## v0.1.8 — 2026-12-19
 
