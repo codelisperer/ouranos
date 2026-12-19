@@ -650,7 +650,7 @@
 
 (defsystem "praxeon/assistant-pane/tests"
   :description "Test suite for praxeon/assistant-pane."
-  :depends-on ("praxeon/assistant-pane" "praxeon" "hyperion" "fiveam" "plump"
+  :depends-on ("praxeon/assistant-pane" "praxeon" "hyperion" "hyperion/assets" "fiveam" "plump"
                ;; The host page in a headless browser, as praxeon/web's embed test runs it.
                "hyperion/assets/tests" "hyperion/test-ports" "aion/cdp" "hyperion/server-uv"
                "praxeon/examples/assistant-pane")  ; the example's page renders
