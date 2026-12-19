@@ -1,0 +1,115 @@
+;;;; fake-claude.lisp --- a stand-in for the Claude Code CLI, for praxeon/agent-backend's tests (#1534)
+;;;;
+;;;;   sbcl --script fake-claude.lisp QUICKLISP-SETUP MODE RECORD-FILE CLI-ARGUMENT...
+;;;;
+;;;; It is never loaded into the test image. It answers --version, and otherwise reads stream-json
+;;;; user messages on stdin, one per line, and answers each with the messages the real CLI writes
+;;;; for a turn, in the shapes measured on Claude Code 2.1.349 (#1534): system/init, an assistant
+;;;; tool call, its tool result, the answer, and the result. It appends to RECORD-FILE "args"
+;;;; with each argument on its own line prefixed "arg ", "env" lines for the variables that
+;;;; matter to the tests, "turn N" for each message read, and "eof".
+;;;;
+;;;; MODE is one of:
+;;;;   ok            every turn succeeds
+;;;;   subscription  system/init says apiKeySource "none", as on a subscription login
+;;;;   auth          the result is an error with api_error_status 401
+;;;;   limit         a rate_limit_event with status "rejected", then a result with status 429
+;;;;   max-turns     the result has subtype error_max_turns
+;;;;   exit          exits with status 1 after reading the first message
+;;;;   schema        the result carries structured_output {"answer": 42}
+;;;;   hang          reads the first message and then writes nothing for 60 seconds
+;;;;   no-version    --version exits with status 1
+
+(defvar *mode* (third sb-ext:*posix-argv*))
+(defvar *record* (fourth sb-ext:*posix-argv*))
+(defvar *cli-arguments* (nthcdr 4 sb-ext:*posix-argv*))
+
+(defun record (control &rest arguments)
+  (with-open-file (s *record* :direction :output :if-exists :append :if-does-not-exist :create
+                              :external-format :utf-8)
+    (format s "~?~%" control arguments)))
+
+(when (equal *cli-arguments* '("--version"))
+  (if (equal *mode* "no-version")
+      (sb-ext:exit :code 1 :abort t)
+      (progn (write-line "2.1.349 (Claude Code)") (finish-output) (sb-ext:exit :code 0))))
+
+(let ((*standard-output* *error-output*))
+  (load (second sb-ext:*posix-argv*))
+  (funcall (intern "QUICKLOAD" "QL") :com.inuoe.jzon :silent t))
+
+(defun obj (&rest keys-and-values)
+  (let ((h (make-hash-table :test 'equal)))
+    (loop for (k v) on keys-and-values by #'cddr do (setf (gethash k h) v))
+    h))
+
+(defun send (object)
+  (write-line (funcall (intern "STRINGIFY" "COM.INUOE.JZON") object))
+  (finish-output))
+
+(defun parse (line) (funcall (intern "PARSE" "COM.INUOE.JZON") line))
+
+(record "args")
+(dolist (argument *cli-arguments*) (record "arg ~A" argument))
+(record "env ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
+(record "env ANTHROPIC_BASE_URL=~A" (or (sb-ext:posix-getenv "ANTHROPIC_BASE_URL") "none"))
+(record "env PRAXEON_AB_TEST=~A" (or (sb-ext:posix-getenv "PRAXEON_AB_TEST") "none"))
+
+(defun usage ()
+  (obj "claude-haiku-5-5" (obj "inputTokens" 4 "outputTokens" 63 "cacheReadInputTokens" 8659
+                               "cacheCreationInputTokens" 145 "costUSD" 0.00014749d0)))
+
+(defun result (n &rest more)
+  (send (apply #'obj "type" "result" "subtype" "success" "is_error" nil "num_turns" 2
+               "result_index" (1- n) "session_id" "sess-1"
+               "model_usage_since_last_result" (usage) "total_cost_usd" (* n 0.00014749d0)
+               more)))
+
+(loop for line = (read-line *standard-input* nil)
+      for n from 1
+      while line
+      do (let* ((message (parse line))
+                (text (gethash "content" (gethash "message" message))))
+           (record "turn ~D" n)
+           (when (= n 1)
+             (send (obj "type" "system" "subtype" "init" "session_id" "sess-1"
+                        "apiKeySource" (if (equal *mode* "subscription") "none" "ANTHROPIC_API_KEY")
+                        "model" "claude-haiku-5-5" "tools" (vector))))
+           (cond
+             ((equal *mode* "subscription")
+              ;; The real CLI would now call the API on the user's subscription.
+              (record "would-call-api")
+              (result n "result" "on the subscription"))
+             ((equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
+             ((equal *mode* "hang") (sleep 60))
+             ((equal *mode* "auth")
+              (result n "is_error" t "api_error_status" 401 "api_error_type" "authentication_error"
+                      "result" "Invalid API key"))
+             ((equal *mode* "limit")
+              (send (obj "type" "rate_limit_event"
+                         "rate_limit_info" (obj "status" "rejected" "resetsAt" 1800000000
+                                                "rateLimitType" "five_hour")))
+              (result n "is_error" t "api_error_status" 429 "api_error_type" "rate_limit_error"
+                      "result" "limit reached"))
+             ((equal *mode* "max-turns")
+              (result n "subtype" "error_max_turns" "is_error" t))
+             (t
+              (send (obj "type" "stream_event"
+                         "event" (obj "type" "content_block_delta"
+                                      "delta" (obj "type" "text_delta" "text" "ans"))))
+              (send (obj "type" "assistant"
+                         "message" (obj "content" (vector (obj "type" "tool_use" "id" "toolu_1"
+                                                               "name" "mcp__app__lookup"
+                                                               "input" (obj "q" "x"))))))
+              (send (obj "type" "user"
+                         "message" (obj "content" (vector (obj "type" "tool_result"
+                                                               "tool_use_id" "toolu_1"
+                                                               "content" (vector (obj "type" "text" "text" "found")))))))
+              (send (obj "type" "assistant"
+                         "message" (obj "content" (vector (obj "type" "text"
+                                                               "text" (format nil "answer ~D: ~A" n text))))))
+              (if (equal *mode* "schema")
+                  (result n "result" "" "structured_output" (obj "answer" 42))
+                  (result n "result" (format nil "answer ~D: ~A" n text)))))))
+(record "eof")
+(sb-ext:exit :code 0)

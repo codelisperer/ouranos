@@ -1,0 +1,264 @@
+;;;; agent-backend-tests.lisp --- praxeon/agent-backend and the Claude Code backend (#1534)
+;;;;
+;;;; The Claude backend's tests start tests/fake-claude.lisp in place of the CLI, with this
+;;;; image's SBCL, so nothing here calls a model or needs the CLI. The fake writes the messages
+;;;; the real CLI writes, in the shapes measured on Claude Code 2.1.349, and records the
+;;;; arguments and environment it was started with, which the tests read back.
+
+(cl:defpackage #:praxeon/agent-backend/tests
+  (:use #:cl #:fiveam)
+  (:local-nicknames (#:ab #:praxeon/agent-backend)
+                    (#:evt #:praxeon/event)
+                    (#:jzon #:com.inuoe.jzon))
+  (:export #:run-tests))
+
+(cl:in-package #:praxeon/agent-backend/tests)
+
+(def-suite agent-backend :description "praxeon/agent-backend: the protocol and the Claude Code backend.")
+(in-suite agent-backend)
+
+(defun run-tests ()
+  (let ((results (run 'agent-backend)))
+    (explain! results)
+    (unless (results-status results)
+      (error "praxeon/agent-backend tests failed: ~{~A~^; ~}"
+             (mapcar (lambda (r)
+                       (let ((reason (substitute #\Space #\Newline
+                                                 (princ-to-string (fiveam::reason r)))))
+                         (format nil "~A: ~A" (fiveam::name (fiveam::test-case r))
+                                 (subseq reason 0 (min 200 (length reason))))))
+                     (remove-if-not #'fiveam::test-failure-p results))))))
+
+;;; --- the fake CLI ---------------------------------------------------------------------------
+
+(defparameter *fake*
+  (asdf:system-relative-pathname :praxeon "tests/fake-claude.lisp"))
+
+(defun %quicklisp-setup ()
+  (namestring (merge-pathnames "setup.lisp"
+                               (symbol-value (find-symbol "*QUICKLISP-HOME*" "QL")))))
+
+(defun %fresh-record ()
+  (merge-pathnames (format nil "praxeon-fake-claude-~36R.log"
+                           (random (expt 36 10) (make-random-state t)))
+                   (uiop:temporary-directory)))
+
+(defun %backend (mode record &key (api-key "sk-test-key"))
+  (ab:make-claude-backend :command (list (namestring sb-ext:*runtime-pathname*)
+                                         "--core" (namestring sb-ext:*core-pathname*)
+                                         "--script" (namestring *fake*)
+                                         (%quicklisp-setup) mode (namestring record))
+                          :api-key api-key))
+
+(defun %record-lines (record)
+  (and (probe-file record) (uiop:read-file-lines record)))
+
+(defun %arguments (record)
+  "The CLI arguments the fake recorded, in order."
+  (loop for line in (%record-lines record)
+        when (uiop:string-prefix-p "arg " line) collect (subseq line 4)))
+
+(defmacro with-session ((session mode record &rest open-keys) &body body)
+  "Run BODY with SESSION open on a fake CLI in MODE, recording to RECORD, and close it after."
+  `(let* ((,record (%fresh-record))
+          (,session (ab:open-session (%backend ,mode ,record) ,@open-keys)))
+     (unwind-protect (progn ,@body)
+       (ab:close-session ,session)
+       (ignore-errors (delete-file ,record)))))
+
+;;; --- making a backend and asking its status ------------------------------------------------
+
+(test the-claude-backend-runs-only-on-an-api-key-for-now
+  (signals error (ab:make-claude-backend :auth :subscription))
+  (is (typep (ab:make-claude-backend :auth :api-key) 'ab:claude-backend)))
+
+(test backend-status-reports-each-state
+  (let ((record (%fresh-record)))
+    (is (eq :not-installed
+            (ab:status-state (ab:backend-status
+                              (ab:make-claude-backend :command '("/no/such/claude-program")
+                                                      :api-key "k")))))
+    (is (eq :unknown (ab:status-state (ab:backend-status (%backend "no-version" record)))))
+    (let ((logged-out (ab:backend-status (%backend "ok" record :api-key nil))))
+      (is (eq :logged-out (ab:status-state logged-out)))
+      (is (equal "2.1.349" (ab:status-version logged-out))))
+    ;; A key given as a function that returns an empty string is no key.
+    (is (eq :logged-out (ab:status-state (ab:backend-status (%backend "ok" record :api-key (lambda () ""))))))
+    (let ((ready (ab:backend-status (%backend "ok" record :api-key (lambda () "sk-test")))))
+      (is (eq :ready (ab:status-state ready)))
+      (is (equal "2.1.349" (ab:status-version ready))))
+    ;; --version starts no session.
+    (is (null (%record-lines record)))))
+
+(test first-ready-backend-keeps-the-apps-order-and-signals-when-none-is-ready
+  (let* ((record (%fresh-record))
+         (missing (ab:make-claude-backend :command '("/no/such/claude-program") :api-key "k"
+                                          :name "missing"))
+         (keyless (%backend "ok" record :api-key nil))
+         (first (%backend "ok" record))
+         (second (%backend "ok" record)))
+    (is (eq first (ab:first-ready-backend (list missing keyless first second))))
+    (let ((failure (handler-case (progn (ab:first-ready-backend (list missing keyless)) nil)
+                     (ab:no-backend-ready (e) e))))
+      (is (typep failure 'ab:no-backend-ready))
+      (is (equal '(:not-installed :logged-out)
+                 (mapcar (lambda (pair) (ab:status-state (cdr pair)))
+                         (and failure (ab:no-backend-ready-statuses failure))))))))
+
+(test open-session-refuses-without-a-key-and-with-both-system-prompts
+  (let ((record (%fresh-record)))
+    (signals ab:backend-not-logged-in (ab:open-session (%backend "ok" record :api-key nil)))
+    (signals ab:backend-option-unsupported
+      (ab:open-session (%backend "ok" record) :system-prompt "a" :append-system-prompt "b"))
+    ;; Neither started the CLI.
+    (is (null (%record-lines record)))))
+
+;;; --- turns ----------------------------------------------------------------------------------
+
+(test a-session-runs-turns-on-one-process-and-reports-each-turns-usage
+  (let ((events '()))
+    (with-session (session "ok" record)
+      (evt:with-observer ((lambda (event) (push event events)))
+        (let ((one (ab:send-turn session "first"))
+              (two (ab:send-turn session "second")))
+          (is (equal "answer 1: first" (ab:turn-result-text one)))
+          (is (equal "answer 2: second" (ab:turn-result-text two)))
+          (is (equal "sess-1" (ab:turn-result-session-id one)))
+          (is (equal "sess-1" (ab:session-id session)))
+          ;; The turn's own counts, not the session's running total.
+          (is (eql 63 (ab:turn-result-output two)))
+          (is (eql 4 (ab:turn-result-input two)))
+          (is (eql 8659 (ab:turn-result-cache-read two)))
+          (is (eql 145 (ab:turn-result-cache-write two)))
+          (is (< (abs (- 0.00014749d0 (ab:turn-result-cost two))) 1d-12))
+          (is (eql 2 (ab:turn-result-steps two)))))
+      (let ((lines (%record-lines record)))
+        (is (= 1 (count "args" lines :test #'equal)))
+        (is (member "turn 2" lines :test #'equal))))
+    (let ((types (mapcar #'evt:event-type (reverse events))))
+      (is (= 1 (count :backend-session types)))
+      (is (= 2 (count :tool-call types)))
+      (is (= 2 (count :tool-result types)))
+      (is (= 2 (count :usage types)))
+      (is (= 2 (count :text-delta types))))
+    (let ((call (find :tool-call events :key #'evt:event-type)))
+      (is (equal "mcp__app__lookup" (evt:event-get call :name)))
+      (is (equal "x" (gethash "q" (evt:event-get call :arguments)))))
+    (is (equal "found" (evt:event-get (find :tool-result events :key #'evt:event-type) :content)))))
+
+(test the-cli-gets-no-tools-settings-or-servers-but-the-apps
+  (with-session (session "ok" record
+                 :mcp-servers (list (list :name "app" :command '("serve" "--stdio")
+                                          :environment '(("A" . "1"))))
+                 :allowed-tools '("mcp__app__lookup" "mcp__app__send")
+                 :model "haiku" :append-system-prompt "Be brief." :max-turns 4)
+    (ab:send-turn session "hello")
+    (let ((arguments (%arguments record)))
+      (flet ((after (flag) (second (member flag arguments :test #'equal))))
+        (is (equal "" (after "--tools")))
+        (is (equal "" (after "--setting-sources")))
+        (is (equal "{\"disableAllHooks\": true}" (after "--settings")))
+        (is (member "--strict-mcp-config" arguments :test #'equal))
+        (is (member "--no-session-persistence" arguments :test #'equal))
+        (is (equal "haiku" (after "--model")))
+        (is (equal "Be brief." (after "--append-system-prompt")))
+        (is (equal "4" (after "--max-turns")))
+        (is (equal '("--allowedTools" "mcp__app__lookup" "mcp__app__send")
+                   (last arguments 3)))
+        (let ((config (jzon:parse (after "--mcp-config"))))
+          (is (equal "serve" (gethash "command" (gethash "app" (gethash "mcpServers" config)))))
+          (is (equalp #("--stdio") (gethash "args" (gethash "app" (gethash "mcpServers" config)))))
+          (is (equal "1" (gethash "A" (gethash "env" (gethash "app" (gethash "mcpServers" config)))))))))))
+
+(test resume-replaces-no-session-persistence
+  (with-session (session "ok" record :resume "sess-0")
+    (ab:send-turn session "again")
+    (let ((arguments (%arguments record)))
+      (is (equal "sess-0" (second (member "--resume" arguments :test #'equal))))
+      (is (not (member "--no-session-persistence" arguments :test #'equal))))))
+
+(test the-cli-gets-the-api-key-and-none-of-this-processs-anthropic-settings
+  (with-session (session "ok" record)
+    (ab:send-turn session "hello")
+    (is (member "env ANTHROPIC_API_KEY=sk-test-key" (%record-lines record) :test #'equal))))
+
+#-win32
+(test anthropic-and-claude-code-variables-are-left-out-of-the-clis-environment
+  (sb-posix:setenv "ANTHROPIC_BASE_URL" "http://127.0.0.1:9/elsewhere" 1)
+  (sb-posix:setenv "PRAXEON_AB_TEST" "kept" 1)
+  (unwind-protect
+       (with-session (session "ok" record)
+         (ab:send-turn session "hello")
+         (let ((lines (%record-lines record)))
+           (is (member "env ANTHROPIC_BASE_URL=none" lines :test #'equal))
+           ;; Control: a variable with another name is passed.
+           (is (member "env PRAXEON_AB_TEST=kept" lines :test #'equal))))
+    (sb-posix:unsetenv "ANTHROPIC_BASE_URL")
+    (sb-posix:unsetenv "PRAXEON_AB_TEST")))
+
+(test a-cli-about-to-use-other-credentials-ends-the-session
+  (with-session (session "subscription" record)
+    (signals ab:backend-auth-mismatch (ab:send-turn session "hello"))
+    ;; The session is over: a second turn is refused without writing to the CLI.
+    (signals ab:backend-turn-failed (ab:send-turn session "again"))
+    (is (= 1 (count "turn 1" (%record-lines record) :test #'equal)))
+    (is (not (member "turn 2" (%record-lines record) :test #'equal)))))
+
+(test failures-become-conditions-that-say-which
+  (with-session (session "auth" record)
+    (signals ab:backend-not-logged-in (ab:send-turn session "x")))
+  (with-session (session "limit" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "x") nil)
+                     (ab:backend-usage-limit (e) e))))
+      (is (typep failure 'ab:backend-usage-limit))
+      (is (eql (+ 1800000000 2208988800) (and failure (ab:backend-usage-limit-resets-at failure))))
+      (is (equal "five_hour" (and failure (ab:backend-usage-limit-window failure))))))
+  (with-session (session "max-turns" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "x") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :max-turns (and failure (ab:backend-turn-failed-reason failure))))))
+  (with-session (session "exit" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "x") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :exited (and failure (ab:backend-turn-failed-reason failure)))))))
+
+(test a-json-schema-returns-the-record
+  (with-session (session "schema" record
+                 :json-schema (let ((h (make-hash-table :test #'equal)))
+                                (setf (gethash "type" h) "object")
+                                h))
+    (let ((result (ab:send-turn session "x")))
+      (is (eql 42 (gethash "answer" (ab:turn-result-structured result))))
+      (is (equal "{\"type\":\"object\"}"
+                 (second (member "--json-schema" (%arguments record) :test #'equal)))))))
+
+(test cancelling-from-another-thread-ends-the-turn
+  (with-session (session "hang" record)
+    (let* ((started (get-internal-real-time))
+           (canceller (sb-thread:make-thread
+                       (lambda () (sleep 2) (ab:cancel-session-turn session))
+                       :name "cancel the fake CLI's turn"))
+           (failure (handler-case (progn (ab:send-turn session "x") nil)
+                      (ab:backend-turn-failed (e) e))))
+      (sb-thread:join-thread canceller)
+      (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
+      ;; Well before the fake's 60 seconds.
+      (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30)))))
+
+(test the-log-never-holds-the-turns-text
+  (let ((log (make-string-output-stream))
+        (appenders (copy-list (log4cl:logger-appenders log4cl:*root-logger*)))
+        (level (log4cl:logger-log-level log4cl:*root-logger*))
+        (layout aion/log:*layout*))
+    (unwind-protect
+         (progn (aion/log:setup :env :dev :level :info :stream log)
+                (with-session (session "ok" record)
+                  (ab:send-turn session "text-5c1d")))
+      (log4cl:remove-all-appenders log4cl:*root-logger*)
+      (dolist (appender appenders) (log4cl:add-appender log4cl:*root-logger* appender))
+      (log4cl:set-log-level log4cl:*root-logger* level)
+      (setf aion/log:*layout* layout))
+    (let ((text (get-output-stream-string log)))
+      (is (search "praxeon/agent-backend: turn" text))
+      (is (not (search "text-5c1d" text)))
+      (is (not (search "sk-test-key" text))))))

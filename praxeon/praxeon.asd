@@ -291,6 +291,35 @@
                (:static-file "tests/mcp-stdio-server.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/mcp/tests :run-tests)))
 
+;;; Agents whose loop runs in another process, such as the Claude Code CLI (#1534). Opt-in,
+;;; outside core; it adds no library the tree lacks.
+(defsystem "praxeon/agent-backend"
+  :description "Agents whose loop runs in another process, and the Claude Code CLI as the first such backend (#1534)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon"
+               "aion/log"          ; a turn's duration and step count, never its text
+               "aion/secret"       ; an API key given as a secret
+               "com.inuoe.jzon")   ; stream-json messages
+  :serial t
+  :components ((:module "src/agent-backend"
+                :serial t
+                :components ((:file "packages")
+                             (:file "protocol")
+                             (:file "claude"))))
+  :in-order-to ((test-op (test-op "praxeon/agent-backend/tests"))))
+
+(defsystem "praxeon/agent-backend/tests"
+  :description "praxeon/agent-backend against a stand-in for the Claude Code CLI, run with this image's SBCL (#1534)."
+  ;; log4cl, which aion/log is built on, to put the log's setup back after the test that
+  ;; captures it. sb-posix, on Unix, to set the variables the environment test checks.
+  ;; tests/fake-claude.lisp is the program the tests start; it is never loaded here.
+  :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
+               (:feature (:not :win32) "sb-posix"))
+  :components ((:file "tests/agent-backend-tests")
+               (:static-file "tests/fake-claude.lisp"))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))
+
 ;;; OpenTelemetry spans for every turn, model call and tool call (#1225). Opt-in: an app loads
 ;;; it and wraps its turns in WITH-TRACING. It reads the event stream praxeon already emits, and
 ;;; sends to a collector through aion/http-client, so it adds no dependency to praxeon's core.
