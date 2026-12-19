@@ -12,6 +12,18 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`praxeon/web:make-app` takes `:prefix`, and the app then answers only under that path**
+  (#1544). With `:prefix "/assistant/helper"`, the chat page is at `/assistant/helper`, its routes
+  are `/assistant/helper/api/message` and the rest, and its vendored assets are under the prefix
+  too. A request outside the prefix gets 404, and every URL the page, its polls, its stream and
+  the embed loader (`praxeon/chat-ui:embed-loader-js`, which now takes `:prefix`) write starts with
+  it. Each app keeps its own conversations, sessions and stream tickets, so several apps under
+  several prefixes on one origin share none of them, and Stop in one stops only its own turn. The
+  default, `""`, serves the app at the root as before. `:dev` is refused with a prefix, and so is
+  a prefix that ends with `/` or has characters other than letters, digits, `-`, `_` and `.`.
+
 ## v0.1.8 — 2026-12-19
 
 ### An app may have to act
