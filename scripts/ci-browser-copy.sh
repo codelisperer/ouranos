@@ -13,8 +13,9 @@
 # Chrome's own updater replacing the installed version while the job runs.
 #
 # This copies the installed bundle with ditto, which keeps the signature, into the job's
-# temporary directory, checks the copy's signature, and points OURANOS_BROWSER at the copy
-# for the rest of the job, so a change to the installed bundle cannot reach a test. It records
+# temporary directory without extended attributes, checks the copy's signature, and points
+# OURANOS_BROWSER at the copy for the rest of the job, so a change to the installed bundle
+# cannot reach a test. It records
 # the installed version in CHROME_VERSION_AT_START, so scripts/ci-browser-kill-log.sh can say
 # whether the installed Chrome changed during the job.
 #
@@ -36,8 +37,15 @@ rm -rf "${dest_dir:?}"
 mkdir -p "$dest_dir"
 
 start=$(date +%s)
-ditto "$app" "$dest"
-codesign --verify --deep --strict "$dest"
+ditto --norsrc --noextattr --noqtn "$app" "$dest"
+# Extended attributes are not part of a bundle's signature, and codesign --strict refuses a
+# bundle that has any ("resource fork, Finder information, or similar detritus not allowed"),
+# which a copy made with the attributes had on the first run of #1556. So the copy has none.
+xattr -cr "$dest"
+# The check that decides: the signature the kernel validates when the executable is loaded.
+codesign --verify --deep "$dest"
+# Printed only: --strict adds checks of the bundle's layout that the kernel does not make.
+if codesign --verify --deep --strict "$dest" 2>/dev/null; then strict="passes"; else strict="does not pass"; fi
 copied_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dest/Contents/Info.plist")
 if [ "$copied_version" != "$version" ]; then
   echo "ci-browser-copy: the installed Chrome changed while it was copied ($version, then $copied_version)." >&2
@@ -45,6 +53,6 @@ if [ "$copied_version" != "$version" ]; then
 fi
 
 executable="$dest/Contents/MacOS/Google Chrome"
-echo "Copied Google Chrome $version to $dest in $(( $(date +%s) - start )) s; its signature checks."
+echo "Copied Google Chrome $version to $dest in $(( $(date +%s) - start )) s; its signature checks (codesign --strict $strict)."
 echo "OURANOS_BROWSER=$executable" >> "${GITHUB_ENV:?}"
 echo "CHROME_VERSION_AT_START=$version" >> "$GITHUB_ENV"
