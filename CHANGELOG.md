@@ -2574,6 +2574,36 @@ its tag.
   `commit` or `tree` is not the full id or the tree of the commit `sha` names. When adopting a new
   Coalton, update all three lines.
 
+- **`praxeon/mcp-server`: an MCP server over stdio that offers an agent's means as tools to an MCP
+  host, such as the Claude Code CLI** (#1536, part of #1534). New opt-in system; nothing changes
+  for an app that does not load it.
+  - `make-server` takes the agent and `:only`, a list of means names or `:all`, which is required.
+    A name that is not registered, or that `:permit` does not allow, signals an error.
+    `:principal` is bound as `praxeon/actor:*principal*` for each call. `:on-hold` decides calls
+    to means registered with `:confirm`; without it, or without a principal, those calls are not
+    run.
+  - `serve-stdio` answers on the process's stdin and stdout until stdin ends; `serve` takes any
+    pair of streams. Both protocol eras that `praxeon/mcp`'s client speaks are answered:
+    `server/discover` with 2026-07-28, and `initialize` with 2025-11-25, 2025-06-18 or
+    2025-03-26.
+  - Each `tools/call` gets the rules of a turn: a means with `:requires-user-intent` is refused
+    once a means registered `:untrusted`, or one that called `mark-untrusted`, has run;
+    `:allow` and `:max-per-turn` are checked. All calls a server answers count as one turn
+    until the app calls `new-turn`; `server-untrusted-p` reports the state. A refused call
+    reaches the host as a tool result with `isError` set.
+  - While such a call is decided and run, `praxeon/actor:turn-urls` and `turn-untrusted-p`
+    answer from the server's calls, not from the agent's history. So a URL a search returned
+    earlier in the same turn passes `praxeon/web-page:user-or-search-urls`.
+  - `tools/list` checks each means against `:permit` when it is asked, so a means the permit no
+    longer allows is not listed. A message without `"jsonrpc": "2.0"` gets Invalid Request. A
+    `tools/call` whose `arguments` is present and is neither an object nor null gets Invalid
+    params (-32602), and nothing runs.
+  - The log records the tool name, outcome and duration of each call, never its arguments or
+    result.
+  - New in `praxeon/actor`: `make-call-guard`, `call-guard-untrusted-p` and `run-guarded-call`,
+    which run one call that arrived outside a model turn under those rules, and the reader
+    `means-entry-schema`.
+
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
   scripts and Quicklisp take every file from one directory and download nothing** (#1469).
   `scripts/offline-sources.lisp DIR`, run once on a machine with network, fills the directory:

@@ -291,6 +291,33 @@
                (:static-file "tests/mcp-stdio-server.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/mcp/tests :run-tests)))
 
+;;; An agent's means served to an MCP host over stdio (#1536), such as the Claude Code CLI that
+;;; #1534's agent backend runs. Opt-in, outside core; it adds no library the tree lacks.
+(defsystem "praxeon/mcp-server"
+  :description "An MCP server over stdio that offers an agent's means as tools, under a turn's rules (#1536)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon"
+               "aion/log"          ; tool name, duration and outcome, never arguments or results
+               "com.inuoe.jzon")   ; JSON-RPC messages
+  :serial t
+  :components ((:module "src/mcp-server"
+                :serial t
+                :components ((:file "packages")
+                             (:file "server"))))
+  :in-order-to ((test-op (test-op "praxeon/mcp-server/tests"))))
+
+(defsystem "praxeon/mcp-server/tests"
+  :description "praxeon/mcp-server through string streams, and over a pipe to a child process with a test client and praxeon/mcp's client (#1536)."
+  ;; praxeon/mcp is the second, independent reader of what the server writes. log4cl, which
+  ;; aion/log is built on, to put the log's setup back after the test that captures it.
+  ;; tests/mcp-server-child.lisp is the program the pipe tests start; it is never loaded here.
+  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon" "aion/log" "log4cl"
+               "com.inuoe.jzon" "fiveam")
+  :components ((:file "tests/mcp-server-tests")
+               (:static-file "tests/mcp-server-child.lisp"))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/mcp-server/tests :run-tests)))
+
 ;;; OpenTelemetry spans for every turn, model call and tool call (#1225). Opt-in: an app loads
 ;;; it and wraps its turns in WITH-TRACING. It reads the event stream praxeon already emits, and
 ;;; sends to a collector through aion/http-client, so it adds no dependency to praxeon's core.
