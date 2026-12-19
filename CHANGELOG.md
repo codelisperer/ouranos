@@ -2756,6 +2756,23 @@ its tag.
   - The two options together are refused, with exit code 2. Without either, setup behaves as
     before.
 
+- **`aion/tls:make-verifying-client-config` takes `:own-chain` and `:own-key`, so a client whose
+  server check is made by a function, such as crypt32 on Windows, can present a client
+  certificate** (#1530).
+  - The two are given together, and a key that is not the certificate's is refused, as with
+    `make-client-config`.
+  - The function now runs during the handshake, when the server's Certificate message is
+    processed, rather than after the handshake has finished. In TLS 1.2 and TLS 1.3 that is
+    before the client sends its own certificate, so a server the function refuses never
+    receives it. The function's arguments and what it returns are unchanged, and
+    `engine-handshake` still signals the condition it signals, or `tls-verify-error` when it
+    returns NIL.
+  - When the function refuses, the alert the server receives is now access_denied, which
+    mbedTLS sends, instead of bad_certificate.
+  - `aion/http-client` does not pass the new arguments, so the config it makes with
+    `make-verifying-client-config`, for pinned requests on Windows and for https on macOS,
+    still presents no client certificate.
+
 - **`praxeon/docs/licence-policy.md` states which licences, models and programs the offline
   service may ship and load** (#1464). It lists the components of the `praxeon/tika` and
   `praxeon/web` dependency graphs that the planned CI check could not pass today: seven LLGPL
@@ -2902,9 +2919,7 @@ its tag.
     without `:client-ca`.
   - `make-client-config` takes `:own-chain` and `:own-key`, the certificate and key the client
     presents. They must be given together, and a key that is not the certificate's is refused.
-    `make-verifying-client-config` cannot present a client certificate: its verifier runs after
-    the handshake, when the certificate would already have gone to a server the verifier might
-    then refuse.
+    `make-verifying-client-config` takes the same two since #1530.
   - New functions: `certificate-subject` (the subject name as a string, such as
     `"CN=client one, O=aion tests"`, of any length; one longer than 1023 characters signalled
     before #125's review) and `certificate-serial` (the serial's octets), both on one
@@ -2916,10 +2931,10 @@ its tag.
     has the cRLSign key usage, because mbedTLS refuses a CRL signed by a CA without it. And
     `engine-handshake` now signals `tls-verify-error`, a subtype of `tls-error`, rather than plain
     `tls-error` when a server got no client certificate or a certificate's extended key usage does
-    not allow its use; a handler for `tls-error` still catches both. And when the function of a
-    `make-verifying-client-config` or the server's `:verify-client` refuses a chain, the engine's
-    output now holds a fatal bad_certificate alert, so the peer's next read fails instead of
-    waiting for data.
+    not allow its use; a handler for `tls-error` still catches both. And when the server's
+    `:verify-client` function refuses a chain, the engine's output now holds a fatal
+    bad_certificate alert, so the peer's next read fails instead of waiting for data. (A refusal
+    by the function of a `make-verifying-client-config` sends access_denied since #1530.)
   - The mbedTLS library must be rebuilt (`sbcl --script scripts/build-mbedtls.lisp --force`),
     because the C in `aion/src/tls/c/ouranos_tls.c` gained functions and `aion/tls:+shim-version+`
     is now 4. The loader refuses a library built from the old file.
