@@ -3,6 +3,7 @@
 (cl:defpackage #:aion/evp
   (:use #:cl)
   (:export #:sha256 #:file-sha256 #:fips-enabled-p #:libcrypto-version
+           #:load-libcrypto #:libcrypto-function
            #:evp-unavailable #:evp-unavailable-reason
            #:evp-failed #:evp-failed-call #:evp-failed-detail)
   (:documentation
@@ -19,8 +20,10 @@ The digest is fetched with EVP_MD_fetch(NULL, \"SHA256\", NULL), so libcrypto's 
 choose the implementation. On a host in FIPS mode those properties ask for the FIPS provider.
 FIPS-ENABLED-P reports whether they do.
 
-WHICH LIBRARY. libcrypto is loaded on the first call, not when this system loads, so a machine
-without it still loads the system:
+WHICH LIBRARY. libcrypto is loaded on the first call, or by LOAD-LIBCRYPTO, not when this system
+loads, so a machine without it still loads the system. aion/random/openssl loads it through this
+system too, so one process uses one libcrypto (#1535). The environment variable AION_LIBCRYPTO, or
+LOAD-LIBCRYPTO's argument, names the one file to load. Otherwise these are tried:
   - Linux: libcrypto.so.3, the distribution's OpenSSL 3, or else libcrypto.so.4.
   - macOS: only Homebrew's OpenSSL 3, by its absolute path. /usr/lib/libcrypto.dylib is LibreSSL,
     which has no EVP_MD_fetch, and macOS stops a process that loads it without a version.

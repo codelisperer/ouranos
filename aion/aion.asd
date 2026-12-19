@@ -1049,16 +1049,17 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
-  ;; cffi only. libcrypto is the system's shared library, loaded by USE-OPENSSL-RANDOM and never
-  ;; built or carried here, so a machine without it still loads this system. Nothing loads it by
-  ;; default; a service that needs FIPS asks for it.
-  :depends-on ("aion/random" "cffi")
+  ;; libcrypto is the system's shared library, loaded by USE-OPENSSL-RANDOM through aion/evp, so
+  ;; that a process has one libcrypto and one FIPS answer (#1535), and never built or carried here,
+  ;; so a machine without it still loads this system. Nothing loads it by default; a service that
+  ;; needs FIPS asks for it. cffi to call RAND_bytes at the address aion/evp looked up.
+  :depends-on ("aion/random" "aion/evp" "cffi")
   :components ((:file "src/random/openssl"))
   :in-order-to ((test-op (test-op "aion/random/openssl/tests"))))
 
 (defsystem "aion/random/openssl/tests"
   :description "Tests for aion/random/openssl: the octet count, a failing RAND_bytes, and which function produced the octets."
-  :depends-on ("aion/random" "aion/random/openssl" "cffi" "fiveam")
+  :depends-on ("aion/random" "aion/random/openssl" "aion/evp" "cffi" "fiveam")
   :components ((:file "tests/random/openssl-tests"))
   :perform (test-op (o c) (uiop:symbol-call :aion/random/openssl/tests :run-tests)))
 
@@ -1082,7 +1083,8 @@
 (defsystem "aion/evp/tests"
   :description "Tests for aion/evp: the published SHA-256 vectors, agreement with Ironclad, files read in blocks, and a missing library. libcrypto is required on Linux."
   ;; ironclad only as a second implementation to compare against; aion/evp never uses it.
-  :depends-on ("aion/evp" "ironclad" "fiveam")
+  ;; sb-posix, on Unix, to set AION_LIBCRYPTO for the test that reads it.
+  :depends-on ("aion/evp" "ironclad" "fiveam" (:feature (:not :win32) "sb-posix"))
   :serial t
   :components ((:module "tests/evp"
                 :serial t

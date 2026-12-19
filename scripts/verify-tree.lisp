@@ -276,6 +276,12 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; The MCP client (#527), registered in the commit that adds it. Its MCP servers run on
     ;; 127.0.0.1 in the test image, so it runs on every leg with no network.
     :praxeon/mcp/tests
+    ;; The MCP server (#1536), registered in the commit that adds it. Its pipe tests start a
+    ;; child SBCL that serves over stdin and stdout, so it runs on every leg with no network.
+    :praxeon/mcp-server/tests
+    ;; Agent backends (#1534), registered in the commit that adds them. The Claude Code CLI is
+    ;; a stand-in script run with this image's SBCL, so it runs on every leg with no network.
+    :praxeon/agent-backend/tests
     ;; OpenTelemetry spans (#1225), registered in the commit that adds them. Its collector runs
     ;; on 127.0.0.1 in the test image, so it runs on every leg with no network.
     :praxeon/trace/tests

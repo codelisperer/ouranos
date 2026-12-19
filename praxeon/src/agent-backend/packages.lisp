@@ -1,0 +1,60 @@
+;;;; packages.lisp --- praxeon/agent-backend: agents whose loop runs in another process (#1534)
+
+(cl:defpackage #:praxeon/agent-backend
+  (:use #:cl)
+  (:local-nicknames (#:jzon #:com.inuoe.jzon)
+                    (#:log #:aion/log)
+                    (#:secret #:aion/secret)
+                    (#:cnd #:praxeon/conditions)
+                    (#:evt #:praxeon/event))
+  (:documentation
+   "A protocol for agents whose loop runs in another process, such as a vendor's command-line
+    agent, beside PRAXEON/LLM's PROVIDER protocol (#1534).
+
+    A PROVIDER returns one completion, and praxeon runs the loop. An AGENT-BACKEND runs the
+    whole turn itself: the model, its tool calls and its context. Praxeon opens a session,
+    sends a turn's text, and reads back the turn's events and result. The app's own tools
+    reach the backend as MCP servers, such as one PRAXEON/MCP-SERVER serves.
+
+    The generic functions are BACKEND-STATUS, OPEN-SESSION, SEND-TURN, CANCEL-SESSION-TURN,
+    SESSION-ID and CLOSE-SESSION. A turn's progress is emitted as PRAXEON/EVENT events, and its
+    failures are conditions under BACKEND-ERROR.
+
+    Nothing in this package belongs to one vendor. Each backend lives in its own package and
+    reads its vendor's output format there: the first is PRAXEON/AGENT-BACKEND/CLAUDE, the
+    Claude Code CLI.")
+  (:export
+   ;; the protocol
+   #:agent-backend #:backend-name
+   #:backend-status #:status #:make-status #:status-state #:status-version #:status-note
+   #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+   #:first-ready-backend
+   #:turn-result #:make-turn-result #:turn-result-text #:turn-result-structured #:turn-result-session-id
+   #:turn-result-input #:turn-result-output #:turn-result-cache-read #:turn-result-cache-write
+   #:turn-result-cost #:turn-result-steps
+   ;; conditions
+   #:backend-error #:backend-error-backend
+   #:backend-not-installed #:backend-not-logged-in
+   #:backend-usage-limit #:backend-usage-limit-resets-at #:backend-usage-limit-window
+   #:backend-auth-mismatch #:backend-auth-mismatch-expected #:backend-auth-mismatch-actual
+   #:backend-option-unsupported #:backend-option-unsupported-option
+   #:backend-turn-failed #:backend-turn-failed-reason
+   #:no-backend-ready #:no-backend-ready-statuses))
+
+(cl:defpackage #:praxeon/agent-backend/claude
+  (:use #:cl)
+  (:import-from #:praxeon/agent-backend
+                #:agent-backend #:backend-name #:backend-status #:status #:make-status
+                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+                #:make-turn-result #:backend-not-installed #:backend-not-logged-in
+                #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
+                #:backend-turn-failed)
+  (:local-nicknames (#:jzon #:com.inuoe.jzon)
+                    (#:log #:aion/log)
+                    (#:secret #:aion/secret)
+                    (#:evt #:praxeon/event))
+  (:documentation
+   "The Claude Code CLI as a PRAXEON/AGENT-BACKEND backend, over stream-json (#1534). It runs on
+    the user's own Claude login (:AUTH :SUBSCRIPTION) or on an Anthropic API key the app supplies
+    (:AUTH :API-KEY). See claude.lisp's header for what the CLI is given and what is checked.")
+  (:export #:claude-backend #:make-claude-backend #:claude-backend-auth #:claude-session))

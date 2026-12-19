@@ -1,0 +1,121 @@
+;;;; protocol.lisp --- the agent-backend protocol, its results and its conditions (#1534)
+
+(cl:in-package #:praxeon/agent-backend)
+
+(defclass agent-backend ()
+  ((name :initarg :name :initform "backend" :reader backend-name))
+  (:documentation "An agent whose loop runs in another process. See the package documentation."))
+
+(defstruct (status (:constructor make-status (state &key version note)))
+  "What BACKEND-STATUS found. STATE is :NOT-INSTALLED, :LOGGED-OUT (installed, with no
+credentials for the way the backend is set to run), :READY or :UNKNOWN. VERSION is the
+backend's own version string, or NIL. NOTE is a sentence for the app's settings page, or NIL;
+it never holds an account's name, address or organisation."
+  (state :unknown :type (member :not-installed :logged-out :ready :unknown))
+  (version nil)
+  (note nil))
+
+(defstruct (turn-result (:constructor make-turn-result))
+  "What SEND-TURN returns for a turn that finished. TEXT is the final answer. STRUCTURED is the
+record a session opened with a JSON schema returns, as parsed JSON, or NIL. SESSION-ID is the
+backend's id for the conversation, for resuming it later. INPUT, OUTPUT, CACHE-READ and
+CACHE-WRITE are the turn's own token counts, as the backend reports them, or NIL. COST is what
+the backend reports the turn cost in US dollars at list price, or NIL; on a subscription the
+user is not billed this amount. STEPS is how many model calls the turn made."
+  (text "" :type string)
+  (structured nil)
+  (session-id nil)
+  (input nil) (output nil) (cache-read nil) (cache-write nil)
+  (cost nil)
+  (steps nil))
+
+(defgeneric backend-status (backend)
+  (:documentation "Whether BACKEND can run a turn now, as a STATUS. It runs no turn and spends
+nothing, opens no window and reads no credential file."))
+
+(defgeneric open-session (backend &key directory system-prompt append-system-prompt mcp-servers
+                                       allowed-tools model json-schema resume max-turns)
+  (:documentation "Start a session with BACKEND and return it.
+
+DIRECTORY is the working directory the agent runs in; the backend makes a fresh one when it is
+NIL. SYSTEM-PROMPT replaces the backend's own system prompt; APPEND-SYSTEM-PROMPT adds to it;
+give at most one. MCP-SERVERS is a list of plists, each (:NAME name :COMMAND (program arg ...)
+[:ENVIRONMENT ((name . value) ...)]), the MCP servers the agent may use. ALLOWED-TOOLS is the
+list of tool names the agent may call without asking, and the agent may call no other.
+MODEL is the backend's model name. JSON-SCHEMA is a JSON schema, as a hash table, for a
+record each turn returns in TURN-RESULT-STRUCTURED. RESUME is a SESSION-ID from an earlier
+session to continue. MAX-TURNS bounds the model calls in one turn.
+
+A backend that cannot honour an option it was given signals BACKEND-OPTION-UNSUPPORTED rather
+than dropping it."))
+
+(defgeneric send-turn (session text)
+  (:documentation "Send TEXT, the user's message, to SESSION, run the turn, and return a
+TURN-RESULT. The turn's progress is emitted as PRAXEON/EVENT events while it runs. A failure is
+signalled as a BACKEND-ERROR."))
+
+(defgeneric cancel-session-turn (session)
+  (:documentation "Stop SESSION's turn in progress, from another thread. The SEND-TURN that is
+waiting signals BACKEND-TURN-FAILED with reason :CANCELLED. For a backend that cannot stop a
+turn without ending its process, the session ends, and a new one can RESUME its SESSION-ID."))
+
+(defgeneric session-id (session)
+  (:documentation "SESSION's id for its conversation, or NIL before the backend has given one."))
+
+(defgeneric close-session (session)
+  (:documentation "End SESSION and release what it holds. Closing a closed session does
+nothing."))
+
+;;; --- conditions -------------------------------------------------------------------------
+
+(define-condition backend-error (cnd:praxeon-error)
+  ((backend :initarg :backend :initform nil :reader backend-error-backend))
+  (:documentation "Root of the agent-backend failures. BACKEND is the backend's name."))
+
+(define-condition backend-not-installed (backend-error) ()
+  (:documentation "The backend's program could not be started."))
+
+(define-condition backend-not-logged-in (backend-error) ()
+  (:documentation "The backend has no credentials for the way it is set to run, or they were
+refused, such as an API key the vendor answered 401 for."))
+
+(define-condition backend-usage-limit (backend-error)
+  ((resets-at :initarg :resets-at :initform nil :reader backend-usage-limit-resets-at)
+   (window :initarg :window :initform nil :reader backend-usage-limit-window))
+  (:documentation "The vendor refused the turn because a usage limit was reached. RESETS-AT is
+the universal time the limit resets, when the backend reported one, and WINDOW the limit's
+name as the vendor gives it, such as \"five_hour\", or NIL."))
+
+(define-condition backend-auth-mismatch (backend-error)
+  ((expected :initarg :expected :reader backend-auth-mismatch-expected)
+   (actual :initarg :actual :reader backend-auth-mismatch-actual))
+  (:documentation "The backend was about to use credentials other than the ones the app chose,
+such as the user's subscription when the app supplied an API key. The session is ended.
+EXPECTED is what the app chose, ACTUAL what the backend reported, as it reported it."))
+
+(define-condition backend-option-unsupported (backend-error)
+  ((option :initarg :option :reader backend-option-unsupported-option))
+  (:documentation "OPEN-SESSION was given an option this backend cannot honour."))
+
+(define-condition backend-turn-failed (backend-error)
+  ((reason :initarg :reason :reader backend-turn-failed-reason))
+  (:documentation "The turn ended without an answer. REASON is :MAX-TURNS, :API-ERROR,
+:CANCELLED, :EXITED (the backend's process ended) or :ERROR."))
+
+(define-condition no-backend-ready (backend-error)
+  ((statuses :initarg :statuses :reader no-backend-ready-statuses))
+  (:documentation "FIRST-READY-BACKEND found no backend ready. STATUSES pairs each backend's
+name with its STATUS, in the order the app gave."))
+
+(defun first-ready-backend (backends)
+  "The first of BACKENDS, in the app's order, whose status is :READY, and that status. Signals
+NO-BACKEND-READY when there is none. Praxeon does not reorder BACKENDS: moving from a
+subscription to an API key changes who pays, so the order is the app's and the user's."
+  (let ((statuses '()))
+    (dolist (backend backends)
+      (let ((status (backend-status backend)))
+        (when (eq (status-state status) :ready)
+          (return-from first-ready-backend (values backend status)))
+        (push (cons (backend-name backend) status) statuses)))
+    (error 'no-backend-ready :statuses (nreverse statuses)
+                             :detail "no agent backend is ready")))

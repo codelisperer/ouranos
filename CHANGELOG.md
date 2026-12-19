@@ -14,6 +14,42 @@ its tag.
 
 ### An app may have to act
 
+- **`aion/random/openssl` loads libcrypto through `aion/evp`, so a process uses one libcrypto
+  and gets one answer to whether FIPS is on** (part of #1535). Before this, each system loaded
+  its own copy, and `openssl-fips-enabled-p` could describe a different library from the one
+  `aion/evp:fips-enabled-p` described.
+  - `aion/evp` exports `load-libcrypto` and `libcrypto-function`. `load-libcrypto` takes an
+    optional file name and returns the path it loaded.
+  - `aion/evp` now reads `AION_LIBCRYPTO`. When that variable or `load-libcrypto`'s argument
+    names a file, only that file is tried. Before, `aion/evp` ignored the variable.
+  - Once a libcrypto is loaded, naming a different file signals `aion/evp:evp-unavailable`,
+    and `use-openssl-random :library` signals `aion/random:random-source-failed`. Neither loads
+    a second library. Files are compared as the system's loader has them loaded, so the full
+    path of the loaded file is accepted when it was found by a bare name such as
+    `libcrypto.so.3`, and so is a link to it.
+  - `aion/random/openssl` now needs OpenSSL 3 or later: a libcrypto without `EVP_MD_fetch` is
+    refused. On Linux it no longer tries the unversioned `libcrypto.so`; it tries
+    `libcrypto.so.3` and `libcrypto.so.4`, as `aion/evp` does.
+  - `aion/random/openssl:load-libcrypto` and `openssl-fips-enabled-p` stay, as thin wrappers
+    over `aion/evp`. They return the same values as before: T, or NIL and a reason.
+  - `aion/evp` looks each C function up in the loaded file's own handle, not with
+    `cffi:foreign-symbol-pointer`, which on SBCL searches every library in the process. Before
+    this, a function could be found in another library, such as libssl, or another OpenSSL
+    loaded by cl+ssl.
+  - An image saved with `save-lisp-and-die` forgets the loaded libcrypto and its addresses when
+    it starts. Its first call loads libcrypto again, from `AION_LIBCRYPTO` on the machine it
+    runs on when that is set, and signals if that file cannot be loaded. Before, the image kept
+    the library it was saved with, so a deployment's `AION_LIBCRYPTO` was ignored for hashing.
+  - When `aion/random/openssl` is the random source in a saved image, the first draw in the
+    new process loads libcrypto again, and checks FIPS mode again if `use-openssl-random` was
+    given `:require-fips t`. If either fails, the draw signals
+    `aion/random:random-source-failed`; it never falls back to another source.
+  - A file tried as libcrypto and refused, such as one without `EVP_MD_fetch`, is closed again
+    only if this load opened it. A library that something else in the process had already
+    loaded stays loaded.
+  - `openssl-fips-enabled-p`'s reason now says when libcrypto is loaded but does not define
+    `EVP_default_properties_is_fips_enabled`, instead of saying it is not loaded.
+
 - **`praxeon`: while `PRAXEON_OFFLINE` is on, a provider sends only to a loopback host or a host
   named in the new setting `PRAXEON_OFFLINE_HOSTS`** (#1459). Any other host signals the new
   condition `praxeon/conditions:offline-host-refused`, when the provider is made and again for
@@ -2143,6 +2179,17 @@ its tag.
   `ouranos-carry:open-carried-libraries`. `%native` now comes before the conditions that call it,
   and `carry-natives.lisp` declaims the other two. An app that filtered these warnings out of its
   build log can stop.
+
+- **`dokimasia:run` starts the browser once more when the browser is killed by a signal before it
+  is ready** (#1353). On a macOS runner, two browsers starting at the same moment were both killed
+  by SIGKILL, and the run failed with none of its rows run. Any other failure to start, and a
+  second failure of any kind, fails the run as before. When both starts fail, the reason in
+  `report.txt` names both: "The browser was started twice. First: ... Second: ...". When the
+  retry starts the browser, `report.txt` has the line "dokimasia: the browser's first start was
+  killed by signal N (process P) before it was ready, so it was started again." and
+  `report.json` has the same text in a new top-level field, `browser-retry`, which is `null`
+  otherwise.
+
 - **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
   longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
   wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from
@@ -2537,6 +2584,70 @@ its tag.
   before. With a git checkout, `check-coalton.lisp`, `coalton-pin.sh` and `coalton-pin.ps1` fail when
   `commit` or `tree` is not the full id or the tree of the commit `sha` names. When adopting a new
   Coalton, update all three lines.
+
+- **`praxeon/mcp-server`: an MCP server over stdio that offers an agent's means as tools to an MCP
+  host, such as the Claude Code CLI** (#1536, part of #1534). New opt-in system; nothing changes
+  for an app that does not load it.
+  - `make-server` takes the agent and `:only`, a list of means names or `:all`, which is required.
+    A name that is not registered, or that `:permit` does not allow, signals an error.
+    `:principal` is bound as `praxeon/actor:*principal*` for each call. `:on-hold` decides calls
+    to means registered with `:confirm`; without it, or without a principal, those calls are not
+    run.
+  - `serve-stdio` answers on the process's stdin and stdout until stdin ends; `serve` takes any
+    pair of streams. Both protocol eras that `praxeon/mcp`'s client speaks are answered:
+    `server/discover` with 2026-07-28, and `initialize` with 2025-11-25, 2025-06-18 or
+    2025-03-26.
+  - Each `tools/call` gets the rules of a turn: a means with `:requires-user-intent` is refused
+    once a means registered `:untrusted`, or one that called `mark-untrusted`, has run;
+    `:allow` and `:max-per-turn` are checked. All calls a server answers count as one turn
+    until the app calls `new-turn`; `server-untrusted-p` reports the state. A refused call
+    reaches the host as a tool result with `isError` set.
+  - While such a call is decided and run, `praxeon/actor:turn-urls` and `turn-untrusted-p`
+    answer from the server's calls, not from the agent's history. So a URL a search returned
+    earlier in the same turn passes `praxeon/web-page:user-or-search-urls`.
+  - `tools/list` checks each means against `:permit` when it is asked, so a means the permit no
+    longer allows is not listed. A message without `"jsonrpc": "2.0"` gets Invalid Request. A
+    `tools/call` whose `arguments` is present and is neither an object nor null gets Invalid
+    params (-32602), and nothing runs.
+  - The log records the tool name, outcome and duration of each call, never its arguments or
+    result.
+  - New in `praxeon/actor`: `make-call-guard`, `call-guard-untrusted-p` and `run-guarded-call`,
+    which run one call that arrived outside a model turn under those rules, and the reader
+    `means-entry-schema`.
+
+- **`praxeon/agent-backend`: a protocol for agents whose loop runs in another process, and the
+  Claude Code CLI as its first backend, on the user's own Claude login or on an API key**
+  (part of #1534). New opt-in system; nothing changes for an app that does not load it.
+  - The protocol names no vendor:
+    - `backend-status` returns a `status`, with `status-state` (`:not-installed`,
+      `:logged-out`, `:ready` or `:unknown`) and `status-version`.
+    - `open-session`, and `send-turn`, which returns a `turn-result`. The result holds the
+      answer, the structured record, the session id, the turn's own token counts and its cost
+      at list price.
+    - `cancel-session-turn`, `session-id` and `close-session`.
+    - `make-status` and `make-turn-result`, for a backend's own code.
+    - `first-ready-backend`, which takes backends in the app's order and signals
+      `no-backend-ready` when none is ready.
+  - Failures are conditions under `backend-error`: `backend-not-installed`,
+    `backend-not-logged-in`, `backend-usage-limit` (with `backend-usage-limit-resets-at`),
+    `backend-auth-mismatch`, `backend-option-unsupported` and `backend-turn-failed` (with
+    `backend-turn-failed-reason`).
+  - `praxeon/agent-backend/claude:make-claude-backend` runs `claude -p` with stream-json input
+    and output, one process per session. `:auth` chooses the credential:
+    - `:subscription` uses the login the user made in the CLI's own sign-in flow. The CLI gets
+      no `ANTHROPIC_API_KEY`, and praxeon never reads or stores the login.
+      `backend-status` asks `claude auth status --json` and reads only `loggedIn`.
+    - `:api-key` uses an Anthropic key the app supplies, passed in `ANTHROPIC_API_KEY`.
+  - Either way, none of this process's other `ANTHROPIC_*` or `CLAUDE_CODE_*` variables reach
+    the CLI. When the CLI reports that it is about to use a credential other than the one
+    `:auth` names, the session ends with `backend-auth-mismatch` before the model is called.
+  - The CLI gets no built-in tools, no user settings or hooks, and no MCP servers except the
+    session's `:mcp-servers`, and it may call only `:allowed-tools`.
+  - A CLI that is not signed in signals `backend-not-logged-in`.
+  - A turn's tool calls, tool results, text pieces, rate-limit reports and token counts are
+    emitted as `praxeon/event` events: `:tool-call`, `:tool-result`, `:text-delta`,
+    `:rate-limit`, `:usage`, and `:backend-session` when the CLI starts. The log records a
+    turn's duration and step count, never its text.
 
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
   scripts and Quicklisp take every file from one directory and download nothing** (#1469).
