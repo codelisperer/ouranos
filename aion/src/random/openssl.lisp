@@ -17,129 +17,79 @@
 ;;;;   * A service that needs FIPS should fail at start when it cannot have it, not mint secrets
 ;;;;     from another source. The call signals instead of falling back.
 ;;;;
-;;;; THE LIBRARY IS LOADED BY THE CALL, NOT WHEN THIS FILE LOADS, so this system loads on a
-;;;; machine without libcrypto. AION_LIBCRYPTO, or the :LIBRARY argument, names the file to load.
-;;;; Otherwise it is libcrypto.so.3 on Linux and libcrypto-3-x64.dll on Windows. On macOS only
-;;;; Homebrew's openssl@3 is tried, by absolute path: the unversioned libcrypto.dylib that macOS
-;;;; carries aborts the process when a program loads it.
+;;;; THE LIBRARY IS LOADED THROUGH AION/EVP (#1535), by the call and not when this file loads, so
+;;;; this system loads on a machine without libcrypto. AION/EVP:LOAD-LIBCRYPTO loads the file and
+;;;; looks each function up in that file's own handle, and AION/EVP:FIPS-ENABLED-P answers whether
+;;;; FIPS is on. So the SHA-256 that aion/evp computes, RAND_bytes, and the FIPS answer all come from
+;;;; one libcrypto. AION_LIBCRYPTO, or the :LIBRARY argument, names the file; otherwise aion/evp's
+;;;; list for the platform is tried. The library must be OpenSSL 3 or later.
 ;;;;
-;;;; EVERY C FUNCTION IS LOOKED UP IN THE LIBRARY THIS CODE LOADED (#1487's review). On SBCL,
-;;;; CFFI:FOREIGN-SYMBOL-POINTER searches every library loaded in the process, so with another
-;;;; OpenSSL already loaded, for example by cl+ssl, RAND_bytes could be found in that one and not
-;;;; in the file :LIBRARY or AION_LIBCRYPTO named, and with two versions the FIPS check and
-;;;; RAND_bytes could come from different libraries. LOAD-LIBCRYPTO asks the loaded file's own
-;;;; handle for each function (dlsym, or GetProcAddress on Windows), as aion/libgit's
-;;;; %ADDRESS-IN-LIBRARY does, and keeps the addresses.
-;;;;
-;;;; NO ADDRESS IS KEPT ACROSS A SAVED IMAGE (#1487's review). An image saved with
-;;;; SAVE-LISP-AND-DIE after LOAD-LIBCRYPTO reopens libcrypto when it starts, usually at another
-;;;; address, so an address kept from before the save would call into whatever is there now.
-;;;; %FORGET-ADDRESSES, in SB-EXT:*INIT-HOOKS*, drops them when an image starts, and the next call
-;;;; looks each one up again in the library at the path LOAD-LIBCRYPTO recorded. aion/evp keeps no
-;;;; address at all, and aion/retry resets its random state the same way.
+;;;; NO ADDRESS OR LIBRARY IS KEPT ACROSS A SAVED IMAGE (#1487's and #1541's reviews). aion/evp
+;;;; forgets the library and its addresses when an image starts. When openssl is the random source
+;;;; in a saved image, its first draw in the new process loads libcrypto again, as
+;;;; USE-OPENSSL-RANDOM did, and checks FIPS mode again when USE-OPENSSL-RANDOM was told to require
+;;;; it. If either fails, the draw signals; it never falls back to another source.
 
 (cl:defpackage #:aion/random/openssl
   (:use #:cl)
-  (:local-nicknames (#:rnd #:aion/random))
+  (:local-nicknames (#:rnd #:aion/random) (#:evp #:aion/evp))
   (:documentation "OpenSSL's RAND_bytes as the source of aion/random, for FIPS deployments (#1484).")
   (:export #:use-openssl-random #:load-libcrypto #:openssl-random-octets
            #:openssl-fips-enabled-p))
 
 (in-package #:aion/random/openssl)
 
-(cffi:define-foreign-library libcrypto
-  (:linux (:or "libcrypto.so.3" "libcrypto.so"))
-  (:darwin (:or "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"
-                "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib"))
-  (:windows (:or "libcrypto-3-x64.dll" "libcrypto-3.dll")))
-
-(defvar *libcrypto* nil
-  "The library LOAD-LIBCRYPTO loaded, or NIL before it has succeeded.")
-
-(defparameter *entry-points*
-  '("RAND_bytes" "ERR_get_error" "ERR_error_string_n" "EVP_default_properties_is_fips_enabled")
-  "The C functions this file calls. Only RAND_bytes is required; the others may be absent from an
-older OpenSSL, and the code that uses them says so.")
-
-(defvar *libcrypto-path* nil
-  "The file *LIBCRYPTO* was loaded from, as a string. Set by LOAD-LIBCRYPTO together with
-*LIBCRYPTO*, and used to look the addresses up again after an image starts.")
-
-(defvar *addresses* nil
-  "An alist from each name in *ENTRY-POINTS* to its address in *LIBCRYPTO*, as an integer, or NIL
-when that library does not define it. NIL as a whole until the addresses have been looked up in
-this process: LOAD-LIBCRYPTO sets it, and %FORGET-ADDRESSES clears it when an image starts.")
-
-(defun %forget-addresses ()
-  "Drop the addresses looked up before this image was saved, so the next call looks them up in the
-library as it is loaded now. Run when an image starts."
-  (setf *addresses* nil))
-
-(pushnew '%forget-addresses sb-ext:*init-hooks*)
-
-(defun %sb-alien (name)
-  "The SB-ALIEN internal NAME, looked up when called and never written as a symbol: a Windows
-SBCL has no SB-ALIEN::DLSYM, and reading the symbol would fail there (aion/libgit's %SB-ALIEN)."
-  (or (find-symbol name "SB-ALIEN")
-      (error "aion/random/openssl: this SBCL has no SB-ALIEN::~A, which the library lookup needs" name)))
-
-(defun %address-in-library (path name)
-  "The address of NAME in the shared library loaded from PATH itself, as an integer, or NIL. Asks
-that library's own handle, not the whole process (aion/libgit's %ADDRESS-IN-LIBRARY)."
-  (let* ((truename (ignore-errors (truename path)))
-         (namestring-of (%sb-alien "SHARED-OBJECT-NAMESTRING"))
-         (object (find-if (lambda (o)
-                            (let ((file (ignore-errors (truename (funcall namestring-of o)))))
-                              (if truename
-                                  (equal file truename)
-                                  (equal (funcall namestring-of o) path))))
-                          (symbol-value (%sb-alien "*SHARED-OBJECTS*"))))
-         (raw (and object (funcall (%sb-alien "SHARED-OBJECT-HANDLE") object)))
-         (handle (if (integerp raw) (sb-sys:int-sap raw) raw))
-         (address (and handle
-                       #+windows (cffi:foreign-funcall "GetProcAddress" :pointer handle
-                                                       :string name :pointer)
-                       #-windows (funcall (%sb-alien "DLSYM") handle name))))
-    (and address (not (zerop (sb-sys:sap-int address))) (sb-sys:sap-int address))))
-
-(defun %look-up-addresses (path)
-  "The alist *ADDRESSES* holds, for the library loaded from PATH."
-  (mapcar (lambda (name) (cons name (%address-in-library path name))) *entry-points*))
-
-(defun load-libcrypto (&optional (library (uiop:getenv "AION_LIBCRYPTO")))
-  "Load libcrypto if it is not loaded. LIBRARY, when it is a non-empty string, is the file to load;
-otherwise the names in this file's header are tried. Returns T, or NIL and a string saying why it
-could not be loaded. A failure is not remembered, so a library installed later is found by the
-next call."
-  (if *libcrypto*
-      t
-      (handler-case
-          (let* ((loaded (if (and library (plusp (length library)))
-                             (cffi:load-foreign-library library)
-                             (cffi:load-foreign-library 'libcrypto)))
-                 (path (cffi:foreign-library-pathname loaded))
-                 (path (if (pathnamep path) (namestring path) path))
-                 (addresses (%look-up-addresses path)))
-            (if (cdr (assoc "RAND_bytes" addresses :test #'string=))
-                (progn (setf *addresses* addresses
-                             *libcrypto-path* path
-                             *libcrypto* loaded)
-                       t)
-                (values nil (format nil "~A was loaded, but RAND_bytes could not be found in it" path))))
-        (cffi:load-foreign-library-error (e)
-          (values nil (princ-to-string e))))))
+(defun load-libcrypto (&optional library)
+  "Load libcrypto through AION/EVP:LOAD-LIBCRYPTO, if it is not loaded. LIBRARY, or else
+AION_LIBCRYPTO, names the file. Returns T, or NIL and a string saying why it could not be loaded or
+does not define RAND_bytes. A thin wrapper kept for callers of #1484's interface (#1535)."
+  (handler-case
+      (let ((path (evp:load-libcrypto library)))
+        (if (evp:libcrypto-function "RAND_bytes")
+            t
+            (values nil (format nil "~A was loaded, but RAND_bytes could not be found in it" path))))
+    (evp:evp-unavailable (e)
+      (values nil (evp:evp-unavailable-reason e)))))
 
 (defun %symbol (name)
-  "NAME's address in the libcrypto LOAD-LIBCRYPTO loaded, as a pointer, or NIL when that library is
-not loaded or does not define NAME."
-  (let ((address (and *libcrypto*
-                       (cdr (assoc name (or *addresses*
-                                            (setf *addresses* (%look-up-addresses *libcrypto-path*)))
-                                   :test #'string=)))))
-    (and address (cffi:make-pointer address))))
+  "NAME's address in the libcrypto aion/evp loaded, as a pointer, or NIL when no libcrypto is
+loaded or it does not define NAME."
+  (evp:libcrypto-function name))
+
+(defvar *fips-required* nil
+  "True when the last USE-OPENSSL-RANDOM that switched the source was told to require FIPS mode.")
+
+(defvar *checked* nil
+  "True once this process has loaded libcrypto and, when *FIPS-REQUIRED*, found it in FIPS mode.
+%FORGET-CHECK clears it when an image starts, so a saved image checks again before its first
+draw.")
+
+(defun %forget-check ()
+  "Run when an image starts: the check made before the save was about the saving process."
+  (setf *checked* nil))
+
+(pushnew '%forget-check sb-ext:*init-hooks*)
+
+(defun %check-library (library require-fips)
+  "Load libcrypto, naming LIBRARY or else AION_LIBCRYPTO, and when REQUIRE-FIPS is true require it to
+be in FIPS mode. Signals AION/RANDOM:RANDOM-SOURCE-FAILED when either fails."
+  (multiple-value-bind (loaded reason) (load-libcrypto library)
+    (unless loaded
+      (error 'rnd:random-source-failed :source :openssl
+                                       :reason (format nil "libcrypto could not be loaded: ~A" reason))))
+  (when require-fips
+    (multiple-value-bind (fips reason) (openssl-fips-enabled-p)
+      (unless fips
+        (error 'rnd:random-source-failed
+               :source :openssl
+               :reason (format nil "FIPS was required and OpenSSL is not in FIPS mode~@[: ~A~]" reason))))))
 
 (defun %call-rand-bytes (buffer n)
-  "Call RAND_bytes(BUFFER, N) and return its result: 1 on success, 0 or -1 on failure."
+  "Call RAND_bytes(BUFFER, N) and return its result: 1 on success, 0 or -1 on failure. The first
+call in a process started from a saved image runs %CHECK-LIBRARY again first."
+  (unless *checked*
+    (%check-library nil *fips-required*)
+    (setf *checked* t))
   (cffi:foreign-funcall-pointer (or (%symbol "RAND_bytes")
                                     (error 'rnd:random-source-failed
                                            :source :openssl
@@ -185,31 +135,29 @@ C buffer is zeroed before it is freed."
             (setf (cffi:mem-aref buffer :uint8 i) 0))))))
 
 (defun openssl-fips-enabled-p ()
-  "True when the loaded OpenSSL's default library context fetches from the FIPS provider, as
-EVP_default_properties_is_fips_enabled reports it. On a RHEL 9 host in FIPS mode this is true.
-Returns NIL and a reason when libcrypto is not loaded or has no such function (before 3.0)."
-  (let ((f (%symbol "EVP_default_properties_is_fips_enabled")))
-    (cond ((not *libcrypto*) (values nil "libcrypto is not loaded"))
-          ((null f) (values nil "this OpenSSL has no EVP_default_properties_is_fips_enabled; it is older than 3.0"))
-          (t (/= 0 (cffi:foreign-funcall-pointer f () :pointer (cffi:null-pointer) :int))))))
+  "AION/EVP:FIPS-ENABLED-P for the loaded libcrypto, as two values: true when its default library
+context fetches from the FIPS provider, as it does on a RHEL 9 host in FIPS mode; or NIL and a
+reason when libcrypto is not loaded or cannot answer. It does not load libcrypto. A thin wrapper
+kept for callers of #1484's interface (#1535)."
+  (cond ((null (evp:libcrypto-function "EVP_MD_fetch"))
+         (values nil "libcrypto is not loaded"))
+        ((null (evp:libcrypto-function "EVP_default_properties_is_fips_enabled"))
+         (values nil "the loaded libcrypto does not define EVP_default_properties_is_fips_enabled"))
+        (t
+         (handler-case (evp:fips-enabled-p)
+           (evp:evp-unavailable (e) (values nil (evp:evp-unavailable-reason e)))))))
 
-(defun use-openssl-random (&key (library (uiop:getenv "AION_LIBCRYPTO")) require-fips)
-  "Make aion/random draw every octet from OpenSSL's RAND_bytes. LIBRARY names the libcrypto file
-to load, as for LOAD-LIBCRYPTO. With REQUIRE-FIPS true, it also refuses unless
+(defun use-openssl-random (&key library require-fips)
+  "Make aion/random draw every octet from OpenSSL's RAND_bytes. LIBRARY, or else AION_LIBCRYPTO,
+names the libcrypto file to load, as for AION/EVP:LOAD-LIBCRYPTO. With REQUIRE-FIPS true, it also refuses unless
 OPENSSL-FIPS-ENABLED-P is true.
 
 It loads libcrypto and draws 16 octets before switching, so a library that cannot be loaded or a
 RAND_bytes that fails is found here, at start, and not at the first secret. On any of these it
 signals AION/RANDOM:RANDOM-SOURCE-FAILED and leaves the current source in place. Returns :OPENSSL."
-  (multiple-value-bind (loaded reason) (load-libcrypto library)
-    (unless loaded
-      (error 'rnd:random-source-failed :source :openssl
-                                       :reason (format nil "libcrypto could not be loaded: ~A" reason))))
-  (when require-fips
-    (multiple-value-bind (fips reason) (openssl-fips-enabled-p)
-      (unless fips
-        (error 'rnd:random-source-failed
-               :source :openssl
-               :reason (format nil "FIPS was required and OpenSSL is not in FIPS mode~@[: ~A~]" reason)))))
-  (openssl-random-octets 16)
+  (%check-library library require-fips)
+  (let ((*checked* t))
+    (openssl-random-octets 16))
+  (setf *fips-required* (and require-fips t)
+        *checked* t)
   (rnd:use-random-source :openssl #'openssl-random-octets))

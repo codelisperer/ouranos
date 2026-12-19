@@ -1,8 +1,12 @@
 ;;;; evp.lisp --- SHA-256 through libcrypto's EVP interface (#1458, #1463).
 ;;;;
-;;;; Every C function is looked up when it is called, through CFFI:FOREIGN-SYMBOL-POINTER, rather
+;;;; Every C function is looked up in the loaded libcrypto's own handle on its first call, rather
 ;;;; than linked by DEFCFUN when this file loads. That way this system loads on a machine without
-;;;; libcrypto, and no address is kept across a saved image. aion/libsecret does the same (#357).
+;;;; libcrypto. When an image starts, %FORGET-LIBRARY drops the addresses and which library was
+;;;; loaded, so a saved image loads libcrypto again on its first call, from AION_LIBCRYPTO or the
+;;;; platform's list, and keeps no address from the machine that saved it. aion/random/openssl loads libcrypto and looks its functions
+;;;; up through this file too, so a process has one libcrypto and one answer to FIPS-ENABLED-P
+;;;; (#1535).
 ;;;;
 ;;;; The calls, all present in OpenSSL 3.0 and later:
 ;;;;   EVP_MD *EVP_MD_fetch(OSSL_LIB_CTX *ctx, const char *algorithm, const char *properties);
@@ -40,7 +44,7 @@ no fallback to a hash outside OpenSSL."))
 DETAIL is OpenSSL's error string for it, when OpenSSL queued one. On a host in FIPS mode,
 EVP_MD_fetch fails this way when the FIPS provider is not available."))
 
-;;; --- loading ------------------------------------------------------------------------------
+;;; --- loading ---------------------------------------------------------------------------
 
 (defparameter *libcrypto-candidates*
   #+linux '("libcrypto.so.3" "libcrypto.so.4")
@@ -48,24 +52,106 @@ EVP_MD_fetch fails this way when the FIPS provider is not available."))
              "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
   #+(or win32 windows) '("libcrypto-3-x64.dll" "libcrypto-3.dll")
   #-(or linux darwin win32 windows) '()
-  "The libcrypto files tried, in order, on this platform. See the package documentation for why
-macOS lists only absolute paths.")
+  "The libcrypto files tried, in order, on this platform, when neither LOAD-LIBCRYPTO's argument nor
+AION_LIBCRYPTO names one. See the package documentation for why macOS lists only absolute paths.")
 
 (defvar *loaded* nil
   "The CFFI library object for the libcrypto this image loaded, or NIL before the first success.")
 
+(defvar *loaded-path* nil
+  "The file *LOADED* was loaded from, as a string. Set together with *LOADED*.")
+
 (defvar *load-lock* (sb-thread:make-mutex :name "aion/evp load"))
 
+(defvar *addresses* (make-hash-table :test 'equal :synchronized t)
+  "Each C function's address in *LOADED*, as an integer, or :ABSENT when that library does not
+define it, keyed by name. Filled as functions are first called, and emptied by %FORGET-LIBRARY
+when an image starts.")
+
+(defun %forget-library ()
+  "Forget the libcrypto loaded before this image was saved, and every address looked up in it. Run
+when an image starts. An address kept from before the save would call into whatever is at that
+address now. The library is forgotten too, so that the first call in the new process loads
+libcrypto as a fresh process does: from AION_LIBCRYPTO when it is set, which can name a different
+file on the machine the image runs on, or else from *LIBCRYPTO-CANDIDATES*. Keeping the saved
+library would hash with the build machine's file while AION_LIBCRYPTO named another (#1541's
+review)."
+  (setf *loaded* nil
+        *loaded-path* nil)
+  (clrhash *addresses*))
+
+(pushnew '%forget-library sb-ext:*init-hooks*)
+
+(defun %sb-alien (name)
+  "The SB-ALIEN internal NAME, looked up when called and never written as a symbol: a Windows
+SBCL has no SB-ALIEN::DLSYM, and reading the symbol would fail there (aion/libgit's %SB-ALIEN)."
+  (or (find-symbol name "SB-ALIEN")
+      (error "aion/evp: this SBCL has no SB-ALIEN::~A, which the library lookup needs" name)))
+
+(defun %address-in-library (path name)
+  "The address of NAME in the shared library loaded from PATH itself, as an integer, or NIL. It asks
+that library's own handle (dlsym, or GetProcAddress on Windows), as aion/libgit's
+%ADDRESS-IN-LIBRARY does. CFFI:FOREIGN-SYMBOL-POINTER is not used, because on SBCL it ignores its
+:LIBRARY argument and searches every library in the process: with libssl loaded, it finds SSL_new
+when asked for it in libcrypto, and with a second OpenSSL loaded, for example by cl+ssl, a function
+could come from that one (#1487's review, #1535)."
+  (let* ((truename (ignore-errors (truename path)))
+         (namestring-of (%sb-alien "SHARED-OBJECT-NAMESTRING"))
+         (object (find-if (lambda (o)
+                            (let ((file (ignore-errors (truename (funcall namestring-of o)))))
+                              (if truename
+                                  (equal file truename)
+                                  (equal (funcall namestring-of o) path))))
+                          (symbol-value (%sb-alien "*SHARED-OBJECTS*"))))
+         (raw (and object (funcall (%sb-alien "SHARED-OBJECT-HANDLE") object)))
+         (handle (if (integerp raw) (sb-sys:int-sap raw) raw))
+         (address (and handle
+                       #+windows (cffi:foreign-funcall "GetProcAddress" :pointer handle
+                                                       :string name :pointer)
+                       #-windows (funcall (%sb-alien "DLSYM") handle name))))
+    (and address (not (zerop (sb-sys:sap-int address))) (sb-sys:sap-int address))))
+
+(defun %library-path (library)
+  (let ((path (cffi:foreign-library-pathname library)))
+    (if (pathnamep path) (namestring path) path)))
+
+(defun %handle-if-loaded (name)
+  "The handle of the shared library NAME as the process has it loaded, as an integer, or NIL when
+that file is not loaded. It never loads the file. Two spellings of one file, such as a bare name
+and the path it was found at, or a link and its target, give the same handle, because the system's
+loader decides which file each names. It uses dlopen with RTLD_NOLOAD, or GetModuleHandleA on
+Windows. On another system it returns NIL."
+  #+windows
+  (let ((handle (cffi:foreign-funcall "GetModuleHandleA" :string name :pointer)))
+    (unless (cffi:null-pointer-p handle) (cffi:pointer-address handle)))
+  #+(and (not windows) (or linux darwin))
+  (let ((handle (cffi:foreign-funcall "dlopen" :string name
+                                      ;; RTLD_LAZY | RTLD_NOLOAD
+                                      :int #+linux #x5 #+darwin #x11
+                                      :pointer)))
+    (unless (cffi:null-pointer-p handle)
+      ;; RTLD_NOLOAD still counts a reference, so give it back. The library stays loaded, and the
+      ;; handle stays its identity.
+      (prog1 (cffi:pointer-address handle)
+        (cffi:foreign-funcall "dlclose" :pointer handle :int))))
+  #-(or windows linux darwin)
+  (progn name nil))
+
 (defun %open-libcrypto (candidates)
-  "Load the first of CANDIDATES that loads and defines EVP_MD_fetch. Return its library object, or
-signal EVP-UNAVAILABLE saying what was tried."
+  "Load the first of CANDIDATES that loads and defines EVP_MD_fetch. Return its library object and
+the path it was loaded from, or signal EVP-UNAVAILABLE saying what was tried. A candidate that does
+not qualify is closed again only when this call loaded it: one that was already loaded, for example
+by cl+ssl, is left as it was, because closing it would remove that library's entry too."
   (let ((reasons '()))
     (dolist (name candidates)
       (handler-case
-          (let ((library (cffi:load-foreign-library name)))
-            (if (cffi:foreign-symbol-pointer "EVP_MD_fetch" :library library)
-                (return-from %open-libcrypto library)
-                (progn (cffi:close-foreign-library library)
+          (let* ((already-loaded (%handle-if-loaded name))
+                 (library (cffi:load-foreign-library name))
+                 (path (%library-path library)))
+            (if (%address-in-library path "EVP_MD_fetch")
+                (return-from %open-libcrypto (values library path))
+                (progn (unless already-loaded
+                         (cffi:close-foreign-library library))
                        (push (format nil "~A does not define EVP_MD_fetch" name) reasons))))
         (cffi:load-foreign-library-error (e)
           (declare (ignore e))
@@ -75,16 +161,78 @@ signal EVP-UNAVAILABLE saying what was tried."
                        (format nil "~{~A~^; ~}" (nreverse reasons))
                        "no libcrypto is known for this platform"))))
 
+(defun %named (library)
+  "LIBRARY when it is a non-empty string, else AION_LIBCRYPTO when that is set and non-empty, else
+NIL."
+  (flet ((named (s) (and (stringp s) (plusp (length s)) s)))
+    (or (named library) (named (uiop:getenv "AION_LIBCRYPTO")))))
+
+(defun %same-file-p (a b)
+  (let ((ta (ignore-errors (truename a)))
+        (tb (ignore-errors (truename b))))
+    (if (and ta tb) (equal ta tb) (equal a b))))
+
+(defun %same-library-p (named)
+  "True when NAMED names the libcrypto file that is loaded, however either is spelled. The two are
+compared by the handle the system's loader gives each, so a bare name the loader searched for and
+the full path of the same file are the same library, and a copy of the file elsewhere is not. When
+the loaded library's handle cannot be found, the two are compared as files."
+  (let ((loaded (%handle-if-loaded *loaded-path*)))
+    (if loaded
+        (eql loaded (%handle-if-loaded named))
+        (%same-file-p named *loaded-path*))))
+
+(defun load-libcrypto (&optional library)
+  "Load the libcrypto this process uses for every call made through aion/evp and
+aion/random/openssl, if it is not loaded, and return the path it was loaded from.
+
+LIBRARY, or else the environment variable AION_LIBCRYPTO, names the one file to load; when it is
+set, no other file is tried. Otherwise the files in *LIBCRYPTO-CANDIDATES* are tried in order. The
+file must define EVP_MD_fetch, so it must be OpenSSL 3 or later.
+
+One process loads one libcrypto. When one is loaded and LIBRARY or AION_LIBCRYPTO names a different
+file, this signals EVP-UNAVAILABLE rather than load a second, so that the FIPS answer and every
+call come from the same library. The two are compared as loaded libraries, so another spelling of
+the loaded file, such as its full path when it was found by a bare name, is accepted. It also
+signals EVP-UNAVAILABLE when nothing could be loaded. A failure is not remembered, so a library
+installed later is found by the next call. An image saved after a load forgets it when it starts,
+and loads again on its first call."
+  (let ((named (%named library)))
+    (flet ((check-loaded ()
+             (when (and named (not (%same-library-p named)))
+               (error 'evp-unavailable
+                      :reason (format nil "libcrypto is already loaded from ~A, and this process does not load a second one from ~A" *loaded-path* named)))
+             *loaded-path*))
+      (if *loaded*
+          (check-loaded)
+          (sb-thread:with-mutex (*load-lock*)
+            (if *loaded*
+                (check-loaded)
+                (multiple-value-bind (loaded path)
+                    (%open-libcrypto (if named (list named) *libcrypto-candidates*))
+                  (clrhash *addresses*)
+                  (setf *loaded-path* path
+                        *loaded* loaded)
+                  path)))))))
+
 (defun %libcrypto ()
-  "The loaded libcrypto, loading it on the first call. A failure is not remembered, so a library
-installed later is found by the next call."
-  (or *loaded*
-      (sb-thread:with-mutex (*load-lock*)
-        (or *loaded* (setf *loaded* (%open-libcrypto *libcrypto-candidates*))))))
+  "The loaded libcrypto, loading it on the first call."
+  (or *loaded* (progn (load-libcrypto) *loaded*)))
+
+(defun libcrypto-function (name)
+  "The address of the C function NAME in the libcrypto LOAD-LIBCRYPTO loaded, as a CFFI pointer,
+or NIL when no libcrypto is loaded yet or the loaded one does not define NAME. It looks only in
+that file, never in another library loaded in the process, and does not load libcrypto."
+  (when *loaded*
+    (let ((address (or (gethash name *addresses*)
+                       (setf (gethash name *addresses*)
+                             (or (%address-in-library *loaded-path* name) :absent)))))
+      (and (integerp address) (cffi:make-pointer address)))))
 
 (defun %fn (name)
-  "The address of libcrypto's C function NAME."
-  (or (cffi:foreign-symbol-pointer name :library (%libcrypto))
+  "The address of libcrypto's C function NAME, loading libcrypto on the first call."
+  (%libcrypto)
+  (or (libcrypto-function name)
       (error 'evp-unavailable :reason (format nil "the loaded libcrypto does not define ~A" name))))
 
 (defmacro %call (name return-type &rest types-and-arguments)
