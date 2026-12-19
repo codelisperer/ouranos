@@ -1799,6 +1799,28 @@ grant URL at /grant that mints grants with PRIV and counts its calls in the car 
                    (list (format nil "<!doctype html><html><head><title>host</title></head><body><div id=box style=\"width:400px;height:500px\"></div><script src=\"http://127.0.0.1:~D/embed.js\" data-grant-url=\"/grant\" data-container=\"#box\"></script></body></html>" (car service-port)))))
             (t (list 404 '(:content-type "text/plain") (list "not found")))))))
 
+(defun %browser-or-skip (what)
+  "The browser to run WHAT in, or NIL after a skip, or a failure when OURANOS_REQUIRE_BROWSER is 1.
+CI sets it, because the runners for all three operating systems have Chrome, so a skip there
+would mean the browser test never ran. On Linux and macOS the default transport, the pipe, needs
+libuv, so a machine without it skips too. The same rule as aion/cdp's own browser tests."
+  (let ((required (equal (uiop:getenv "OURANOS_REQUIRE_BROWSER") "1"))
+        (exe (aion/cdp:find-browser))
+        (no-libuv #-win32 (handler-case (progn (aion/uv:ensure-available) nil)
+                            (error (c) (princ-to-string c)))
+                  #+win32 nil))
+    (cond ((null exe)
+           (if required
+               (fail "No Chrome or Edge was found for ~A, and OURANOS_REQUIRE_BROWSER=1" what)
+               (skip "No Chrome or Edge found; set OURANOS_BROWSER to run ~A" what))
+           nil)
+          (no-libuv
+           (if required
+               (fail "libuv is not available for the pipe transport, and OURANOS_REQUIRE_BROWSER=1: ~A" no-libuv)
+               (skip "libuv is not available for the pipe transport; run scripts/build-libuv.lisp"))
+           nil)
+          (t exe))))
+
 (defun %start-on-a-port (app)
   "Start APP on a free local port. Returns (values HANDLER PORT)."
   (let ((port nil))
@@ -1812,9 +1834,9 @@ grant URL at /grant that mints grants with PRIV and counts its calls in the car 
   "Allowed: the panel asks, the host's grant URL is called, the service opens a session, and a
 poll arrives with it. Not allowed: from a host origin missing from :EMBED-ORIGINS, the browser
 does not run the framed panel, so no grant is asked for and no session is opened."
-  (let ((browser (aion/cdp:find-browser)))
+  (let ((browser (%browser-or-skip "the embed hand-off")))
     (if (null browser)
-        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the embed hand-off")
+        nil
         (multiple-value-bind (priv pub) (aion/signature:generate-key-pair)
           (let* ((service-port (list nil))
                  (allowed-grants (list 0))

@@ -468,7 +468,9 @@ and the backend runs it to its end (#1562).
 (:script (:raw (praxeon/chat-ui:chat-fragment-js)))
 ```
 
-- **Requests.** The script sends its requests from the host's page, so they carry the host's cookies, and the service's `:conversation-key` picks the user's conversation. It creates or finds the conversation and shows it so far. It posts each message, and polls for the turn's items only while a turn runs or a message waits for one. While a turn runs it shows the reply as the model writes it, and a Stop button that posts `api/cancel`.
+- **Requests.** `:api` must be a path on the page's own site: it starts with `/`, not with `//`. The script sends its requests from the host's page, so they carry the host's cookies, and the service's `:conversation-key` picks the user's conversation. It creates or finds the conversation and shows it so far. It posts each message, and polls for the turn's items only while a turn runs or a message waits for one. While a turn runs it shows the reply as the model writes it, at the end of the transcript, and a Stop button that posts `api/cancel`.
+- **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
+- **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one.
 - **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
 - **Keys.** Enter sends, and Shift+Enter starts a new line.
 - **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.

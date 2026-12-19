@@ -46,14 +46,16 @@ its tag.
 
 - **`praxeon/chat-ui:chat-fragment`, a chat an app puts in its own page with no iframe, themed by
   the app** (#1544). `chat-fragment` (`:api`, the path of a `praxeon/web` app with `:surface
-  :service`, `:id`, `:labels`), `chat-fragment-css` and `chat-fragment-js` give the HTML, the
+  :service` on the page's own site, `:id`, `:labels`, `:csrf-token`), `chat-fragment-css` and `chat-fragment-js` give the HTML, the
   stylesheet and the script. The fragment uses no Bulma class, and its stylesheet has no rule for
   `html`, `body` or `:root` and no cascade layer. Its colours, font and corners are the custom
   properties `--px-chat-accent`, `--px-chat-accent-text`, `--px-chat-text`, `--px-chat-bg`,
   `--px-chat-reply-bg`, `--px-chat-border`, `--px-chat-font`, `--px-chat-font-size` and
   `--px-chat-radius`, each falling back to Bulma's variable. The script sends messages, shows the
-  reply as it is written, shows Stop while a turn runs, and shows every message as text.
-  `window.pxChatStart(element)` connects a fragment added after the page loaded.
+  reply as it is written, shows Stop while a turn runs, and shows every message as text. Every
+  POST carries `:csrf-token` as `X-CSRF-Token`; it defaults to `hyperion/csrf:current-token`, so a
+  page rendered inside `wrap-csrf` needs nothing more. `window.pxChatStart(element)` connects a
+  fragment added after the page loaded.
 
 ### Changed
 
