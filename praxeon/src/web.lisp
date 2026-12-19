@@ -80,6 +80,43 @@
 The transcript has no blocking wait, so the stream looks; this costs a lock and a comparison,
 and nothing is sent unless something changed.")
 
+(defvar *url-prefix* ""
+  "The path MAKE-APP's :PREFIX names, bound around each request and each stream. Every URL a
+page, a fragment, a stream or the embed loader writes goes through %URL, so an app served under
+a prefix writes no URL outside it (#1544).")
+
+(defun %url (path)
+  "PATH, an absolute path of this app's, under the app's prefix (*URL-PREFIX*)."
+  (concatenate 'string *url-prefix* path))
+
+(defun %prefix-p (prefix)
+  "True for the empty string, and for a path of one or more segments of letters, digits, `-',
+`_' and `.', each after a `/', with no `/' at the end and no segment that is only dots."
+  (and (stringp prefix)
+       (or (string= prefix "")
+           (and (char= (char prefix 0) #\/)
+                (let ((segments (rest (uiop:split-string prefix :separator "/"))))
+                  (every (lambda (seg)
+                           (and (plusp (length seg))
+                                (every (lambda (c) (or (alphanumericp c) (find c "-_.")))
+                                       seg)
+                                (notevery (lambda (c) (char= c #\.)) seg)
+                                (every (lambda (c) (< (char-code c) 128)) seg)))
+                         segments))))))
+
+(defun %strip-prefix (env prefix)
+  "ENV with PREFIX taken off its :PATH-INFO, or NIL when the path is not under PREFIX. The prefix
+alone is the app's root, as is the prefix followed by `/'."
+  (let* ((path (or (getf env :path-info) "/"))
+         (n (length prefix)))
+    (cond ((string= prefix "") env)
+          ((string= path prefix) (list* :path-info "/" env))
+          ((and (> (length path) n)
+                (string= prefix path :end2 n)
+                (char= (char path n) #\/))
+           (list* :path-info (subseq path n) env))
+          (t nil))))
+
 (defparameter *stream-check-seconds* 5
   "How often an open /api/events stream checks that its session is still open, and ends when it
 is not.")
@@ -327,7 +364,7 @@ is single-language (LOCALES is NIL or a singleton)."
             (if (eq loc locale)
                 (:span :class "has-text-weight-bold mr-2" label)
                 (:a :class "mr-2"
-                    :href (format nil "/?lang=~(~A~)" (symbol-name loc)) label))))))))
+                    :href (%url (format nil "/?lang=~(~A~)" (symbol-name loc))) label))))))))
 
 (defun %transport-html (events-url ticket-url)
   "The element that keeps the transcript up to date: with EVENTS-URL, #px-events, which
@@ -336,7 +373,7 @@ without it, the poller."
   (spinneret:with-html-string
     (if events-url
         (:div :id "px-events" :data-px-events events-url :data-px-ticket ticket-url)
-        (:div :hx-get "/api/progress"
+        (:div :hx-get (%url "/api/progress")
               :hx-trigger (format nil "~A, px-poll from:body"
                                   (hh:trigger-string (list :every-ms *poll-interval-ms*)))
               :hx-include "#px-cursor" :hx-sync "this:queue last"
@@ -367,8 +404,8 @@ the base stylesheet -- the app's hook to recolor .px-user/.px-assistant etc."
       ;; Vendored and embedded in the image (pre-publication issue 123). This is FRAMEWORK code, not an
       ;; example: every app built on praxeon/web inherited the CDN fetch, so the fix
       ;; matters more here than anywhere else it appeared.
-      (:link :rel "stylesheet" :href (assets:url :bulma))
-      (:script :src (assets:url :htmx))
+      (:link :rel "stylesheet" :href (%url (assets:url :bulma)))
+      (:script :src (%url (assets:url :htmx)))
       ;; (:raw ...) is REQUIRED: Spinneret escapes tag content, and entities inside
       ;; <style>/<script> are NOT decoded by the browser -- escaping would break them.
       (:style (:raw ui:*chat-css*))
@@ -399,7 +436,7 @@ the base stylesheet -- the app's hook to recolor .px-user/.px-assistant etc."
         ;; together: both would send the same cursor and append the same items twice.
         (:raw (%cursor-input cursor))
         (:raw (%transport-html events-url ticket-url))
-        (:raw (ui:composer :cancel-action "/api/cancel"))
+        (:raw (ui:composer :action (%url "/api/message") :cancel-action (%url "/api/cancel")))
         (when footer
           (:p :class "has-text-grey-dark is-size-7 mt-2" footer)))
       ;; the acknowledgment gate (modal, active by default) -- shown until accepted
@@ -422,14 +459,14 @@ a grant from. The cursor starts at 0, so the first update brings the whole trans
       (:meta :charset "utf-8")
       (:meta :name "viewport" :content "width=device-width, initial-scale=1")
       (:title title)
-      (:link :rel "stylesheet" :href (assets:url :bulma))
-      (:script :src (assets:url :htmx))
+      (:link :rel "stylesheet" :href (%url (assets:url :bulma)))
+      (:script :src (%url (assets:url :htmx)))
       (:style (:raw ui:*chat-css*))
       (when theme-css (:style (:raw theme-css))))
      (:body
       (:div :id "px-embed" :hidden t
             :data-px-origins (jzon:stringify (coerce origins 'vector))
-            :data-px-session "/embed/session")
+            :data-px-session (%url "/embed/session"))
       (:div :class "px-head"
         (:h1 :class "title is-5" title)
         (:p :class "is-size-7" (:span :id "tokens" :class "has-text-grey-light")))
@@ -439,7 +476,8 @@ a grant from. The cursor starts at 0, so the first update brings the whole trans
         (:div :id "status" :class "has-text-grey is-italic is-size-7")
         (:raw (%cursor-input "0"))
         (:template :id "px-live" (:raw (%transport-html events-url ticket-url)))
-        (:raw (ui:composer :disabled t :cancel-action "/api/cancel"))
+        (:raw (ui:composer :disabled t :action (%url "/api/message")
+                           :cancel-action (%url "/api/cancel")))
         (when footer
           (:p :class "has-text-grey-dark is-size-7 mt-2" footer)))
       (when gate (:raw (ui:gate-modal gate)))
@@ -857,7 +895,7 @@ Returns the HTML, and as a second value the index just past the items it holds."
            (write-string (%cursor-input (%cursor-value conv next) t) s)
            (write-string (%status-oob (%get-status conv)) s)
            (write-string (%tokens-oob (%get-turn-tokens conv) (%get-tokens conv)) s)
-           (write-string (ui:stop-button :action "/api/cancel" :shown running :oob t) s))
+           (write-string (ui:stop-button :action (%url "/api/cancel") :shown running :oob t) s))
          next)))))
 
 (defun %stream-state (conv)
@@ -898,30 +936,33 @@ running turn changes (%STREAM-STATE). A comment is sent when nothing has been fo
 
 The stream ends when LIVE-P, called every *STREAM-CHECK-SECONDS*, returns false, or when the
 writer signals because the client has gone. ON-CLOSE is then called. STYLE is the app's output
-style, bound here because the body runs after the handler has returned. While the stream is open,
+style, bound here because the body runs after the handler has returned, as is the app's URL
+prefix, taken from *URL-PREFIX* when the handler made the body. While the stream is open,
 CONV counts it, so it is not dropped as idle."
-  (lambda (writer)
-    (%add-stream conv 1)
-    (unwind-protect
-         (out:with-output-style (style)
-           (let ((last nil)
-                 (sent-at (get-universal-time))
-                 (checked-at (get-universal-time)))
-             (loop
-               (let ((state (%stream-state conv)))
-                 (cond ((not (equal state last))
-                        (funcall writer (funcall next-event))
-                        (setf last state
-                              sent-at (get-universal-time)))
-                       ((>= (- (get-universal-time) sent-at) sse:*keep-alive-seconds*)
-                        (funcall writer (sse:comment))
-                        (setf sent-at (get-universal-time)))))
-               (when (>= (- (get-universal-time) checked-at) *stream-check-seconds*)
-                 (unless (funcall live-p) (return))
-                 (setf checked-at (get-universal-time)))
-               (sleep (/ *stream-interval-ms* 1000)))))
-      (%add-stream conv -1)
-      (when on-close (funcall on-close)))))
+  (let ((prefix *url-prefix*))
+    (lambda (writer)
+      (%add-stream conv 1)
+      (unwind-protect
+           (let ((*url-prefix* prefix))
+             (out:with-output-style (style)
+               (let ((last nil)
+                     (sent-at (get-universal-time))
+                     (checked-at (get-universal-time)))
+                 (loop
+                   (let ((state (%stream-state conv)))
+                     (cond ((not (equal state last))
+                            (funcall writer (funcall next-event))
+                            (setf last state
+                                  sent-at (get-universal-time)))
+                           ((>= (- (get-universal-time) sent-at) sse:*keep-alive-seconds*)
+                            (funcall writer (sse:comment))
+                            (setf sent-at (get-universal-time)))))
+                   (when (>= (- (get-universal-time) checked-at) *stream-check-seconds*)
+                     (unless (funcall live-p) (return))
+                     (setf checked-at (get-universal-time)))
+                   (sleep (/ *stream-interval-ms* 1000))))))
+        (%add-stream conv -1)
+        (when on-close (funcall on-close))))))
 
 ;;; --------------------------------------------------------------------------
 ;;; The service surface (#1338): the same conversations, as JSON, for a front end built
@@ -1127,7 +1168,7 @@ not before, and max_seconds says how long it can last at most."
                       grant-verifier audience sessions
                       (conversation-idle-seconds 1800) (clock #'get-universal-time)
                       (transport :poll) embed-origins trusted-replies (stream-text :auto)
-                      render-item (surface :ui))
+                      render-item (surface :ui) (prefix ""))
   "A Clack app exposing an agent: GET / (chat page), POST /api/message (HTMX or JSON),
 GET /api/progress (live-progress poll). One agent holds one conversation, so turns
 are serialized; the HTMX turn runs on a background thread so no handler blocks.
@@ -1262,8 +1303,22 @@ takes the same session or key as POST /api/message, and calls `praxeon/actor:can
 running turn of the request's conversation: a model call in progress on a streaming provider has
 its connection closed, so the provider stops generating, and a tool call in progress finishes
 first. The turn ends with a :TURN-ENDED item whose outcome is :CANCELLED, shown as \"Stopped.\",
-and no reply. See %TURN for how a custom responder is stopped."
-  (cond ((and conversation-key (not make-agent))
+and no reply. See %TURN for how a custom responder is stopped.
+
+SERVED UNDER A PREFIX (#1544). PREFIX, \"\" by default, is a path such as \"/assistant/helper\" that
+the app answers under: every route above, and the vendored assets, are then at PREFIX followed by
+the route, a request outside PREFIX is answered 404, and every URL the page, its fragments, its
+stream and the embed loader write starts with PREFIX. So several apps can be served on one
+origin, each under its own prefix, with no request of one reaching another. Each app keeps its
+own conversations, sessions and stream tickets, so a session or ticket from one is refused by the
+others, and Stop in one cancels only its own turn. PREFIX starts with `/', does not end with one,
+and its segments are letters, digits, `-', `_' and `.'. :DEV cannot be used with a prefix,
+because the hot-reload poller reads fixed paths."
+  (cond ((not (%prefix-p prefix))
+         (error "praxeon/web: :PREFIX must be \"\" or a path such as \"/assistant/helper\": a `/' before each segment, none at the end, and segments of letters, digits, `-', `_' and `.'. Not ~S." prefix))
+        ((and dev (string/= prefix ""))
+         (error "praxeon/web: :DEV cannot be used with :PREFIX ~S. The hot-reload poller reads /api/reload-epoch and /api/dev-error, which are outside the prefix." prefix))
+        ((and conversation-key (not make-agent))
          (error "praxeon/web: :CONVERSATION-KEY needs :MAKE-AGENT, a function of a key that returns that conversation's agent."))
         ((and make-agent (not conversation-key) (not grant-verifier))
          (error "praxeon/web: :MAKE-AGENT is used only with :CONVERSATION-KEY or :GRANT-VERIFIER, which say which conversation a request belongs to."))
@@ -1436,15 +1491,15 @@ and no reply. See %TURN for how a custom responder is stopped."
                                                theme-css
                                                (and gate (if (functionp gate) (funcall gate locale) gate))
                                                embed-origins
-                                               (and (eq transport :sse) "/api/events")
-                                               (and (eq transport :sse) "/embed/stream-ticket"))))))
+                                               (and (eq transport :sse) (%url "/api/events"))
+                                               (and (eq transport :sse) (%url "/embed/stream-ticket")))))))
                               :name :embed-panel))
               (when embed-origins
                 (router:route :get "/embed.js"
                               (lambda (env)
                                 (declare (ignore env))
                                 (list 200 '(:content-type "text/javascript; charset=utf-8")
-                                      (list (ui:embed-loader-js))))
+                                      (list (ui:embed-loader-js :prefix *url-prefix*))))
                               :name :embed-loader))
               (when page-p
                 (router:route :get "/"
@@ -1474,9 +1529,9 @@ and no reply. See %TURN for how a custom responder is stopped."
                                                                            (funcall gate locale)
                                                                            gate))
                                                              (%cursor-value conv next)
-                                                             (and (eq transport :sse) "/api/events")
+                                                             (and (eq transport :sse) (%url "/api/events"))
                                                              (and (eq transport :sse) grant-verifier
-                                                                  "/embed/stream-ticket")))))))))
+                                                                  (%url "/embed/stream-ticket"))))))))))
                               :name :chat))
               (when page-p
                 (router:route :get "/api/progress"
@@ -1623,8 +1678,12 @@ and no reply. See %TURN for how a custom responder is stopped."
        ;; Render every response within the app's output style: dev = pretty HTML+JS
        ;; for readable "view source"; prod = compact/minified. Binds the Spinneret
        ;; and Parenscript formatting vars for the whole request (see hyperion/output).
-       (out:with-output-style (style)
-         (router:dispatch routes env)))
+       (let ((env (%strip-prefix env prefix))
+             (*url-prefix* prefix))
+         (if (null env)
+             (list 404 '(:content-type "text/plain; charset=utf-8") (list "Not Found"))
+             (out:with-output-style (style)
+               (router:dispatch routes env)))))
      conversation-count)))
 
 ;;; --------------------------------------------------------------------------

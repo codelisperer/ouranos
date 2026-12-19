@@ -372,6 +372,21 @@ the surface from the command line unless it is given one: `--service` selects `:
 `--server` `:ui`, and both together `:both`; with neither, it is `:ui`. An app whose own command
 line already uses `--service` or `--server` for something else passes `:surface` explicitly.
 
+### Several chats on one origin, each under its own path (`:prefix`)
+
+`make-app` takes `:prefix`, a path such as `"/assistant/helper"`, and the app then answers only
+under it: the page at the prefix, `POST /assistant/helper/api/message`, the vendored assets at the
+prefix followed by their usual path, and so on. A request outside the prefix gets 404, and every
+URL the page, its polls and streams, and the embed loader write starts with the prefix (#1544).
+The default, `""`, is the app as before. The host app sends each prefix's requests to the app made
+for it, so several chats can share the host's origin, as the personas in an assistant pane do.
+
+Each app keeps its own conversations, sessions and stream tickets, so a session or ticket from one
+is refused by the others, and Stop in one stops only its own turn. A prefix starts with `/`, does
+not end with one, and its segments are letters, digits, `-`, `_` and `.`. `:dev` is refused with a
+prefix, because the hot-reload poller reads `/api/reload-epoch` and `/api/dev-error`, outside it.
+`start` and `serve-forever` do not take `:prefix`: they serve one app on its own server.
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —

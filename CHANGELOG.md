@@ -2482,6 +2482,15 @@ its tag.
 
 ### Added
 
+- **`praxeon/web:make-app` takes `:prefix`, and the app then answers only under that path**
+  (#1544). With `:prefix "/assistant/helper"`, the chat page is at `/assistant/helper`, its routes
+  are `/assistant/helper/api/message` and the rest, and its vendored assets are under the prefix
+  too. A request outside the prefix gets 404, and every URL the page, its polls, its stream and
+  the embed loader (`praxeon/chat-ui:embed-loader-js`, which now takes `:prefix`) write starts with
+  it. Each app keeps its own conversations, sessions and stream tickets, so several apps under
+  several prefixes on one origin share none of them, and Stop in one stops only its own turn. The
+  default, `""`, serves the app at the root as before. `:dev` is refused with a prefix, and so is
+  a prefix that ends with `/` or has characters other than letters, digits, `-`, `_` and `.`.
 - **`hyperion/kit/pane`: a pane that floats over the page, docks on the right, or minimizes to a
   launcher button** (#1544). `floating-pane` writes the pane and its launcher; `pane-js`,
   included once per page, makes them work, and `window.hyPaneStart` starts a pane added later.
