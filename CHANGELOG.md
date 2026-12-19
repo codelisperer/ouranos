@@ -12,6 +12,8 @@ its tag.
 
 ## Unreleased
 
+## v0.1.8 — 2026-12-19
+
 ### An app may have to act
 
 - **`aion/random/openssl` loads libcrypto through `aion/evp`, so a process uses one libcrypto
