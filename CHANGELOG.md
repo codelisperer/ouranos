@@ -187,6 +187,20 @@ its tag.
   can show it in an iframe behind `hyperion/server`'s default headers, which forbid framing, and
   no other site's can. With no prefix, the headers are left as they were.
 
+- **`praxeon/assistant`, a new opt-in system: an assistant with personas, served as a JSON API for
+  an app's own chat panel** (#1544). `make-assistant` takes `:personas` (a list in the shape of
+  `praxeon/persona:persona-choices`, or a function of the request that returns one),
+  `:agent-for`, `:conversation-key` and optionally `:backend`; `assistant-app` serves it and
+  `wrap-assistant` puts it in front of the host app. Under its prefix, `GET personas` lists the
+  personas the request may see, `GET status` answers `{"state", "resets_at"}` from the
+  `praxeon/agent-backend` conditions that ended the user's turns (and with `?check=1` from
+  `backend-status`, at most once in 30 seconds per backend and one at a time, `*check-seconds*`,
+  with a request waiting at most `*check-deadline-seconds*` for it), a request with no user gets
+  403 from both, and `p/ID/` is
+  each persona's `praxeon/web` service surface, Stop (`api/cancel`) included.
+  `clear-backend-state` forgets a user's recorded state. Stop does not yet interrupt a turn run by
+  an agent-backend session (#1562).
+
 ### Changed
 
 - **`praxeon/web` refuses, with 403, a write from a page of another origin that carries only the

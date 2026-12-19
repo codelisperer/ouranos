@@ -400,6 +400,63 @@ origin is refused with 403, unless it carries an `Authorization: Grant` or `Auth
 credential, as the embed surface sends. The browser sends the app's cookies with a form any site
 posts, so without this another site could start or stop a turn in the user's conversation.
 
+### An assistant with personas, for an app's own chat panel (`praxeon/assistant`)
+
+The opt-in system `praxeon/assistant` serves several personas, each with its own conversation per
+user, as a small JSON API under one prefix of the host app's (#1544). There is no page and no
+iframe: the app's own chat panel calls these routes from its own page and draws the chat itself.
+
+```lisp
+(defvar *assistant*
+  (praxeon/assistant:make-assistant
+   :prefix "/assistant"
+   ;; The list a request may see, in the shape of praxeon/persona:persona-choices (#1547).
+   ;; An operator's persona is listed, and reachable, only for an operator.
+   :personas (lambda (env)
+               (praxeon/persona:persona-choices *library*
+                                                :caller (if (operator-p env) :operator :user)))
+   :agent-for (lambda (persona-id) (make-agent-for persona-id)) ; a NEW agent each call
+   :conversation-key (lambda (env) (user-id-from-session env))  ; NIL refuses the request
+   :backend *backend*))                                         ; optional
+
+(praxeon/assistant:wrap-assistant *assistant* #'my-app)  ; the prefix to the assistant, the rest to MY-APP
+```
+
+The routes, all under the prefix:
+
+- `GET /assistant/personas` answers `{"personas": [...], "default": ID}`: the personas this
+  request may see, in order, each with `id`, `name`, `title`, `summary`, `accent`, `version` and
+  exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
+  it, and otherwise the first persona.
+- `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
+  `"not-installed"`, `"logged-out"`, `"usage-limit"` or `"unknown"`, and `resets_at`, for a usage
+  limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
+  command output, version, account name or address. The state comes from the conditions that
+  ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
+  and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
+  is forgotten at its reset time, a sign-out after the conversations' idle time
+  (`:conversation-idle-seconds`, 1800 by default), and `clear-backend-state` forgets a user's
+  state at once. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
+  check can start a process, so it runs at most once in 30 seconds per backend
+  (`*check-seconds*`) and never while a check of that backend is still running; a request in
+  between gets the state the last check found. A request waits for a check at most 10 seconds
+  (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
+  sign-out was recorded and finds the backend ready forgets the sign-out.
+- A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
+  and starts no check.
+- Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with
+  `:surface :service` and that prefix, so its routes are the ones in "The chat as a JSON
+  service" above: `POST /assistant/p/ID/api/conversations`,
+  `POST /assistant/p/ID/api/conversations/CID/messages`,
+  `GET /assistant/p/ID/api/conversations/CID/events`, and `POST /assistant/p/ID/api/cancel`, which
+  stops the running turn and, with `Accept: application/json`, answers `{"cancelled": true}`. An
+  `ID` the request may not see answers 404, and nothing is made for it. The first request for a
+  persona makes its app; each user's first conversation with it calls `:agent-for`.
+
+Stop interrupts a turn that praxeon's own agent loop runs. It does not yet interrupt a turn run by
+a `praxeon/agent-backend` session, such as the Claude Code CLI's: the turn is shown as stopped,
+and the backend runs it to its end (#1562).
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —
