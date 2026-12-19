@@ -381,6 +381,34 @@
 ;;; Evals (#1224): run agents against fixed cases, grade the runs, compare with a baseline and
 ;;; decide whether a build passes. Opt-in, outside core. The grade type and the aggregation are
 ;;; Coalton (src/eval/core.lisp); running agents and calling the judge are the CL shell.
+(defsystem "praxeon/persona"
+  :description "Personas as versioned definitions an agent is built from: the record, its file, its version and local stores (#1547, ADR-0004)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon"
+               "coalton"           ; core.lisp is Coalton
+               "aion/boundary"     ; the lists core.lisp takes are checked before the call (#110)
+               "aion/random"       ; an authored persona's id
+               "ironclad"          ; the version is a SHA-256 of the canonical text
+               "bordeaux-threads") ; the memory store's lock
+  :serial t
+  :components ((:module "src/persona"
+                :serial t
+                :components ((:file "packages")
+                             (:file "core")
+                             (:file "persona"))))
+  :in-order-to ((test-op (test-op "praxeon/persona/tests"))))
+
+(defsystem "praxeon/persona/tests"
+  :description "Tests for praxeon/persona: the file, the canonical text and version, validation, the store and the library (#1547)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/persona" "fiveam")
+  :serial t
+  :components ((:file "tests/persona-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/persona/tests :run-tests)))
+
 (defsystem "praxeon/eval"
   :description "Run agents against fixed cases, grade them, and fail a build when results get worse (#1224)."
   :author "Bob <eternal.recursion@proton.me>"
