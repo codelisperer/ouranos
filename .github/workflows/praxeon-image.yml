@@ -1,5 +1,6 @@
 # praxeon-image.yml --- build the images of Praxeon's offline deployment and check them (#1462):
-# the Praxeon service image (job `image') and the llama-server image (job `llama-server').
+# the Praxeon service image (job `image'), the llama-server image (job `llama-server') and the CUDA
+# llama-server image (job `llama-server-cuda', #1542).
 #
 # The maintainer's ruling on #1462: the image build runs on pull requests that touch deploy/, and
 # on manual or scheduled runs, not on every pull request, because building SBCL's libraries and
@@ -255,3 +256,124 @@ jobs:
           content=$(printf '%s' "$answer" | python3 -c 'import json,sys; print(json.load(sys.stdin)["content"])')
           [ -n "$content" ] || { echo "::error::the completion was empty"; exit 1; }
           echo "llama-server answered with a read-only root filesystem and no network"
+
+  # The CUDA llama-server image (deploy/llama-server-cuda, #1542), built from the same llama.cpp
+  # archive plus NVIDIA's RPMs, on NVIDIA's CUDA base image pinned by digest. The runner has no
+  # GPU, so this shows that the image builds, that its CUDA backend's libraries are all present
+  # except the host driver's, and that it starts and answers on the CPU. It cannot show inference
+  # on a GPU; deploy/llama-server-cuda/README.md says so.
+  llama-server-cuda:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      # The NVIDIA RPMs are about 1.1 GB and the CUDA build's intermediate files several more.
+      # The runner's preinstalled SDKs for other languages are not used by any step here.
+      - name: Free disk space for the CUDA build
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Cache the Lisp toolchain (downloads)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/quicklisp
+            ~/common-lisp/coalton
+          key: toolchain-linux-x86-64-${{ hashFiles('scripts/versions.env', 'coalton.pin') }}
+          restore-keys: |
+            toolchain-linux-x86-64-
+
+      - name: Provision the Lisp toolchain
+        run: ./scripts/setup.sh --ci
+
+      - name: Fetch llama.cpp's archive and NVIDIA's RPMs, and check them
+        run: deploy/llama-server-cuda/fetch-sources.sh "$RUNNER_TEMP/llama-cuda-sources"
+
+      - name: Check the hardening manifest lists them
+        run: sbcl --script scripts/hardening-manifest.lisp "$RUNNER_TEMP/llama-cuda-sources" deploy/llama-server-cuda/hardening_manifest.yaml
+
+      - name: Lay out the build context
+        run: |
+          deploy/llama-server-cuda/make-context.sh "$RUNNER_TEMP/llama-cuda-sources" "$RUNNER_TEMP/llama-cuda-context"
+          rm -rf "$RUNNER_TEMP/llama-cuda-sources"
+
+      - name: Build the image from NVIDIA's CUDA base image, pinned by digest
+        run: |
+          args=$(deploy/llama-server-cuda/build-args.sh)
+          echo "build arguments: $args"
+          # shellcheck disable=SC2086
+          docker build -t llama-server-cuda:ci $args "$RUNNER_TEMP/llama-cuda-context"
+          df -h /
+
+      - name: Check the image
+        shell: bash
+        env:
+          # llama.cpp's tiny test model, as in the llama-server job.
+          MODEL_URL: https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
+          MODEL_SHA256: 66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739
+        run: |
+          set -euo pipefail
+          image=llama-server-cuda:ci
+          user=$(docker image inspect "$image" --format '{{.Config.User}}')
+          echo "user: $user"
+          case "$user" in ""|0|root|0:*|root:*) echo "::error::the image runs as root"; exit 1;; esac
+
+          # Built without the RPC backend, as the CPU image.
+          rpc=$(docker run --rm --network none "$image" --rpc 127.0.0.1:50052 2>&1 || true)
+          printf '%s\n' "$rpc" | grep -q 'RPC not supported in this build' \
+            || { echo "::error::llama-server did not refuse --rpc:"; printf '%s\n' "$rpc" | head -5; exit 1; }
+          if docker run --rm --entrypoint /usr/bin/ls "$image" /usr/local/lib/llama-server | grep -q rpc; then
+            echo "::error::the image has an RPC backend library"; exit 1
+          fi
+          echo "no RPC backend"
+
+          # The CUDA backend is in the image, and every library it needs resolves except the
+          # host driver's libcuda.so.1, which the NVIDIA container runtime provides.
+          docker run --rm --entrypoint /usr/bin/ls "$image" /usr/local/lib/llama-server/libggml-cuda.so \
+            || { echo "::error::the image has no CUDA backend library"; exit 1; }
+          missing=$(docker run --rm --entrypoint /usr/bin/ldd "$image" /usr/local/lib/llama-server/libggml-cuda.so \
+                      | awk '/not found/ {print $1}')
+          echo "libraries of libggml-cuda.so that are not in the image: ${missing:-none}"
+          [ "$missing" = "libcuda.so.1" ] \
+            || { echo "::error::expected only libcuda.so.1 to be missing, got: ${missing:-none}"; exit 1; }
+          docker run --rm --entrypoint /usr/bin/ldd "$image" /usr/local/lib/llama-server/libggml-cuda.so \
+            | grep -E 'libcublas|libcudart'
+
+          # It never downloads a model (--offline), as the CPU image.
+          srv=$(docker run -d --network none registry.access.redhat.com/ubi9/ubi:9.9 \
+                  python3 -u -m http.server 8000 --bind 127.0.0.1)
+          sleep 3
+          docker run --rm --read-only --tmpfs /tmp --network container:"$srv" "$image" \
+            -mu http://127.0.0.1:8000/model.gguf >/dev/null 2>&1 || true
+          requests=$(docker logs "$srv" 2>&1 | grep -cE '"(GET|HEAD) ' || true)
+          docker rm -f "$srv" >/dev/null
+          echo "requests to the local HTTP model source: $requests"
+          [ "$requests" -eq 0 ] || { echo "::error::llama-server tried to download a model"; exit 1; }
+
+          models="$RUNNER_TEMP/llama-models"
+          mkdir -p "$models"
+          curl -fsSL --retry 4 -o "$models/model.gguf" "$MODEL_URL"
+          echo "$MODEL_SHA256  $models/model.gguf" | sha256sum -c -
+
+          # Read-only root filesystem, no network, no GPU: llama-server cannot load the CUDA
+          # backend without the host driver, and serves the model on the CPU.
+          id=$(docker run -d --read-only --tmpfs /tmp --network none -v "$models:/models:ro" \
+                 "$image" -m /models/model.gguf -c 256)
+          trap 'docker logs "$id" 2>&1 | tail -30; docker rm -f "$id" >/dev/null' EXIT
+          for _ in $(seq 1 60); do
+            docker exec "$id" curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec "$id" curl -fsS http://127.0.0.1:8080/health
+          echo
+          answer=$(docker exec "$id" curl -fsS http://127.0.0.1:8080/completion \
+                     -H 'Content-Type: application/json' \
+                     -d '{"prompt": "Once upon a time", "n_predict": 8, "temperature": 0}')
+          echo "$answer"
+          content=$(printf '%s' "$answer" | python3 -c 'import json,sys; print(json.load(sys.stdin)["content"])')
+          [ -n "$content" ] || { echo "::error::the completion was empty"; exit 1; }
+          echo "llama-server-cuda answered on the CPU, with a read-only root filesystem and no network"

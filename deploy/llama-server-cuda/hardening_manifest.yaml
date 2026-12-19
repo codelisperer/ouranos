@@ -1,0 +1,113 @@
+# Iron Bank hardening manifest for the CUDA llama-server image of Praxeon's offline deployment
+# (#1542). It follows the CPU image's, deploy/llama-server/hardening_manifest.yaml.
+#
+# The format is Iron Bank's: https://docs-ironbank.dso.mil/hardening/manifest/ (source:
+# repo1.dso.mil/dsop/ironbank-docs, docs/hardening/manifest.md, read 2026-12-17).
+#
+# Both stages build on Iron Bank's approved NVIDIA CUDA image, opensource/nvidia/cuda, at the tag
+# deploy/llama-server-cuda/cuda.pin names. It is NVIDIA's CUDA base image for UBI 9 and is under
+# NVIDIA's licence, not an open-source one; so are the NVIDIA RPMs below. The image's licences
+# label says so.
+#
+# The `resources:' section is written by scripts/hardening-manifest.lisp from a directory that
+# deploy/llama-server-cuda/fetch-sources.sh filled, and CI fails when it no longer matches. Do not
+# edit that section by hand; run:
+#   deploy/llama-server-cuda/fetch-sources.sh DIR
+#   sbcl --script scripts/hardening-manifest.lisp DIR deploy/llama-server-cuda/hardening_manifest.yaml --write
+#
+# The build context also needs two files from this repository, as project files beside the
+# Dockerfile: llama-cpp.pin and scripts/tree-id.sh (deploy/llama-server-cuda/make-context.sh copies
+# them).
+#
+# Left out until it exists, instead of guessed:
+#   - `maintainers': as for the CPU image (#1462, recommendation 2).
+apiVersion: v1
+
+name: "opensource/codelisperer/llama-server-cuda"
+
+# The first tag is the authoritative one and `latest' is last, as Iron Bank's documentation says.
+# It is the llama.cpp release the image is built from (llama-cpp.pin).
+tags:
+  - "v1.2.0"
+  - "latest"
+
+args:
+  BASE_IMAGE: "opensource/nvidia/cuda"
+  BASE_TAG: "13.4.2"
+  BUILDER_IMAGE: "opensource/nvidia/cuda"
+  BUILDER_TAG: "13.4.2"
+
+labels:
+  org.opencontainers.image.title: "llama-server-cuda"
+  org.opencontainers.image.description: "llama.cpp's llama-server with its CUDA backend, built without its RPC backend, HTTPS, model downloads or chat UI, to serve local models to Praxeon's offline service on NVIDIA GPUs"
+  org.opencontainers.image.licenses: "MIT AND LicenseRef-NVIDIA-Proprietary"
+  org.opencontainers.image.url: "https://github.com/codelisperer/ouranos"
+  org.opencontainers.image.vendor: "codelisperer"
+  org.opencontainers.image.version: "v1.2.0"
+  mil.dso.ironbank.image.keywords: "llm,inference,llama.cpp,offline,cuda,gpu"
+  mil.dso.ironbank.image.type: "opensource"
+  mil.dso.ironbank.product.name: "llama-server-cuda"
+
+resources:
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cccl-13-4-13.3.4.3.1-1.x86_64.rpm"
+    filename: "cccl-13-4-13.3.4.3.1-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "deca9dbb6ff6f9487e89c31e199a12505c8a264bae3439fa5e7b5a86c6c2a2cd"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-crt-13-4-13.4.92-1.x86_64.rpm"
+    filename: "cuda-crt-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "3a3eea008acb21f689eb58700645a6dc4ea5c9d0b952c8393258de3bc3160207"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-cudart-devel-13-4-13.4.92-1.x86_64.rpm"
+    filename: "cuda-cudart-devel-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "2da4182e688b5d60b8b5afe200171f0fe1d437dd7579206cf39b049dd4ca73d0"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-culibos-devel-13-4-13.4.92-1.x86_64.rpm"
+    filename: "cuda-culibos-devel-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "16615d5611c33eb083e5381d876c85b18c1473adfcab1cffe3b65d27d1f90234"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-driver-devel-13-4-13.4.92-1.x86_64.rpm"
+    filename: "cuda-driver-devel-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "b7d56d951ccf7b6a0033dc4a6fe2ea0cc3b921d0af3fe2835dc593f21ee88ea4"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-nvcc-13-4-13.4.92-1.x86_64.rpm"
+    filename: "cuda-nvcc-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "ce6e0406095112b0fea0befab1cddfd93edbe00b675d0595b3f5858331093fc3"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-nvml-devel-13-4-13.4.92-1.x86_64.rpm"
+    filename: "cuda-nvml-devel-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "2a88646890565d7fbaf25ad4fe124f9b95f22370ccbc6be7f6bd62782df30017"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/libcublas-13-4-13.8.0.4-1.x86_64.rpm"
+    filename: "libcublas-13-4-13.8.0.4-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "7011c947e730739dc15024802eabbe5e9143427cfd3666d39537ac4c627adab9"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/libcublas-devel-13-4-13.8.0.4-1.x86_64.rpm"
+    filename: "libcublas-devel-13-4-13.8.0.4-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "7f7599636ff39acf3f3c11e7b1da83177bbaed77390f7912129822e6acd39e53"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/libnvptxcompiler-13-4-13.4.92-1.x86_64.rpm"
+    filename: "libnvptxcompiler-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "f7bca7eb3ade0dfaeb5e0eb8153ce5cae05a9f210414748352eba30528cd40c6"
+  - url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/libnvvm-13-4-13.4.92-1.x86_64.rpm"
+    filename: "libnvvm-13-4-13.4.92-1.x86_64.rpm"
+    validation:
+      type: "sha256"
+      value: "d1354b733912be25e74c8c63a12011884c4c90ab7b4fe56a15d930eaa48fd285"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/ggml-org/llama.cpp/archive/7b923e60af99239b876f33c192b736623ab573cf.tar.gz"
+    filename: "llama.cpp-7b923e60af99239b876f33c192b736623ab573cf.tar.gz"
+    validation:
+      type: "sha256"
+      value: "f9de435f3b356d0be32198a3db551c100dcf2f6a4c85afb9c0f69a986a422fc0"
+maintainers: []
