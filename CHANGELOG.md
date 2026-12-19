@@ -2124,6 +2124,25 @@ its tag.
 
 ### Fixed
 
+- **`aion/tls:issue-certificate` writes every serial in DER's shortest form, so OpenSSL loads
+  every certificate it issues** (#1519). About one certificate in 256 used to get a serial with a
+  needless leading zero octet. mbedTLS read it, but OpenSSL 3 refused to load the certificate, so
+  curl on Linux and macOS failed with "error adding trust anchors". A default serial is now 16
+  random octets with the first between `#x40` and `#x7F`. A `:serial` the caller gives is read as
+  an unsigned number: leading zero octets are dropped, a zero octet is added before a first octet
+  whose top bit is set, and a zero serial or one over 20 octets signals. Before, the top bit of a
+  given first octet was cleared, so `:serial #(#x80 1)` became `00 01`. It is now `00 80 01`,
+  which is what `certificate-serial` returns for it.
+
+
+- **Building an app with `scripts/build-desktop-app.lisp` no longer prints four undefined-function
+  STYLE-WARNINGs from Ouranos files** (#1453). `scripts/fs.lisp` loads
+  `aion/src/fs/delete-tree.lisp`, and `build-desktop-app.lisp` and `tree-natives.lisp` load
+  `scripts/carry-natives.lisp`, as source, one form at a time, so a call above its definition
+  warned: `aion/fs::%native` twice, and `ouranos-carry::%relink-files` and
+  `ouranos-carry:open-carried-libraries`. `%native` now comes before the conditions that call it,
+  and `carry-natives.lisp` declaims the other two. An app that filtered these warnings out of its
+  build log can stop.
 - **`praxeon/trace` span durations now come from the monotonic clock, so a clock adjustment no
   longer shortens a span or makes it end before it starts** (#1437). The tracer used to read the
   wall clock (`sb-ext:get-time-of-day`) at every event, so a span's start and end could come from
@@ -2463,13 +2482,70 @@ its tag.
 
 ### Added
 
+- **`deploy/llama-server/` builds llama.cpp's `llama-server` for CPU from the release in the new
+  `llama-cpp.pin`, as an image for Praxeon's offline deployment, with an Iron Bank
+  `hardening_manifest.yaml`** (#1462). Its README says how to build and run it.
+  - It is built without the RPC backend, HTTPS, the chat UI or `llama-connect`. It runs on UBI 9
+    minimal as user 1001, with a read-only root filesystem. It starts llama-server with
+    `--offline --no-ui --no-slots`.
+  - The build refuses llama.cpp's archive unless its files hash to the pin's `tree` line.
+  - `deploy/llama-server/fetch-sources.sh DIR` fetches and checks the archive for
+    `scripts/hardening-manifest.lisp`, which now also accepts a manifest whose section reads
+    `resources: []`.
+  - `.github/workflows/praxeon-image.yml` gains a `llama-server` job. With no network, the image
+    loads a small model and answers a completion request.
+
+- **The Praxeon service image's program prints the SBCL that built it as its first line**
+  (`praxeon-service: built with SBCL 2.6.11`), and the image job checks it against `sbcl.pin`. The
+  job also checks that the runtime image holds no SBCL and no `/build` (#1462).
+
+- **`deploy/praxeon-service/` builds the Praxeon offline service image from a `Dockerfile` with an
+  Iron Bank `hardening_manifest.yaml`** (#1462). Its README says how to build and check it.
+  - The image is built on UBI 9 and runs on UBI 9 minimal, as user 1001, with a read-only root
+    filesystem. Its bill of materials is `/usr/share/praxeon/sbom.cdx.json`.
+  - Until the service exists (#1517), the program the image runs makes its startup checks and
+    exits. It refuses to start when:
+    - `PRAXEON_OFFLINE` is off (exit 2);
+    - `PRAXEON_MODEL_MANIFEST` is unset, or the model files do not match it (exit 3);
+    - a provider's host is not allowed (exit 4);
+    - a provider cannot be made (exit 5).
+  - `scripts/offline-sources.lisp` now writes `URLS`, the URL each file came from, alongside
+    `SHA256SUMS`. Both list only the files that run checked. Quicklisp's `http://` URLs are
+    recorded and fetched as `https://`.
+  - `scripts/offline-sources.lisp --sbcl-from-source DIR` fetches what is needed to build SBCL in
+    place of the pinned binary, for a system whose glibc is older than 2.38.
+  - `scripts/hardening-manifest.lisp SOURCES-DIR MANIFEST` exits 1 when the manifest's `resources:`
+    differ from those files; `--write` rewrites them.
+  - `.github/workflows/praxeon-image.yml` builds and checks the image on pull requests that touch
+    `deploy/`, weekly, and when dispatched.
+
+- **SBCL can be built without network from GitHub's archive of the pinned commit:
+  `scripts/build-sbcl.sh --source-archive FILE`** (#1462). `sbcl.pin` gains:
+  - `tree`, the commit's tree id. The extracted files must hash to it.
+  - `xc-host-version`, `xc-host-url` and `xc-host-sha256`: SBCL 2.5.5's binary, which runs on
+    glibc 2.34 and compiles the first build. The pinned 2.6.11 binary needs glibc 2.38.
+
+- **`scripts/setup.sh` stops with the loader's message when the SBCL it installed cannot run** (#1462).
+  For example, a binary that needs a newer glibc. Before this, the first message came from the
+  Quicklisp step and blamed `client-info.sexp`.
+
+- **`coalton.pin` gains a `commit` line, the full id its `sha` abbreviates, and a `tree` line,
+  that commit's git tree id** (#1462). Coalton extracted from GitHub's archive of the commit, which
+  has no git history, is accepted when its files hash to `tree`, computed by the new
+  `scripts/tree-id.sh DIR`. `scripts/check-coalton.lisp`, `scripts/coalton-pin.sh` and
+  `setup.sh`'s doctor accept such a Coalton, where they reported a missing or non-git checkout
+  before. With a git checkout, `check-coalton.lisp`, `coalton-pin.sh` and `coalton-pin.ps1` fail when
+  `commit` or `tree` is not the full id or the tree of the commit `sha` names. When adopting a new
+  Coalton, update all three lines.
+
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
   scripts and Quicklisp take every file from one directory and download nothing** (#1469).
   `scripts/offline-sources.lisp DIR`, run once on a machine with network, fills the directory:
   - the SBCL tarball;
   - Quicklisp's client and the pinned dist's index files;
   - the Quicklisp release archives the tree needs;
-  - Coalton at the pinned commit, as a git bundle;
+  - Coalton at the pinned commit, as GitHub's archive of that commit, accepted only if its files
+    hash to `coalton.pin`'s new `tree` line (#1462);
   - the libuv, mbedTLS, libgit2 and SQLite source tarballs.
 
   It writes `SHA256SUMS`, which lists every file with its SHA-256. With the setting set, a missing

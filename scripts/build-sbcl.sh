@@ -2,7 +2,7 @@
 # build-sbcl.sh --- build SBCL from the source sbcl.pin names, test it, and package it (#1251).
 #
 #   scripts/build-sbcl.sh [--xc-host "COMMAND"] [--work DIR] [--out DIR] [--skip-tests]
-#                         [--static-zstd | --system-zstd]
+#                         [--static-zstd | --system-zstd] [--source-archive FILE]
 #
 #   --xc-host     the Lisp that compiles the first build. Default: "sbcl --disable-debugger
 #                 --no-sysinit --no-userinit", which is make.sh's own default. Any SBCL works;
@@ -18,6 +18,12 @@
 #                 Windows.
 #   --system-zstd link the build machine's libzstd dynamically. The default on Linux, where
 #                 every Debian and Ubuntu system has libzstd.so.1.
+#   --source-archive
+#                 build from FILE, GitHub's archive of sbcl.pin's commit
+#                 (https://github.com/codelisperer/sbcl/archive/<commit>.tar.gz), instead of
+#                 cloning, for a build machine with no network (#1462). The extracted files must
+#                 hash to sbcl.pin's `tree' line, or nothing is built; sbcl.pin says why that is
+#                 the check rather than a SHA-256 of the archive.
 #
 # .github/workflows/sbcl-build.yml runs this on each platform: Linux, macOS, and Windows in an
 # MSYS2 UCRT64 shell, the environment SBCL's own Windows CI builds in. It writes, into --out:
@@ -57,6 +63,7 @@ work=""
 out="$root/dist/sbcl"
 run_tests=1
 zstd_link=""
+source_archive=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --xc-host) xc_host=$2; shift 2;;
@@ -65,7 +72,8 @@ while [ $# -gt 0 ]; do
     --skip-tests) run_tests=0; shift;;
     --static-zstd) zstd_link=static; shift;;
     --system-zstd) zstd_link=system; shift;;
-    -h|--help) sed -n '2,52p' "$0"; exit 0;;
+    --source-archive) source_archive=$2; shift 2;;
+    -h|--help) sed -n '2,55p' "$0"; exit 0;;
     *) echo "build-sbcl.sh: unknown option $1" >&2; exit 2;;
   esac
 done
@@ -132,11 +140,32 @@ log="$work/build.log"
 info "building SBCL $version (ouranos.$release) for $arch-$os in $work"
 
 # --- the source, at the pinned commit --------------------------------------------------------
-info "cloning $repo at $tag"
-git clone --quiet --depth 1 --branch "$tag" "$repo" "$src"
-got=$(git -C "$src" rev-parse HEAD)
-[ "$got" = "$commit" ] || die "$repo's tag $tag is commit $got, but sbcl.pin pins $commit; refusing to build it"
-info "source is $commit, as pinned"
+if [ -n "$source_archive" ]; then
+  tree=$(pin_field tree)
+  [ -n "$tree" ] || die "sbcl.pin has no tree line, which --source-archive needs"
+  [ -f "$source_archive" ] || die "--source-archive: no file at $source_archive"
+  info "extracting $source_archive"
+  mkdir -p "$src"
+  tar -xzf "$source_archive" -C "$src" --strip-components 1
+  # The archive has .git-archive-version filled in by export-subst; the commit has the
+  # template. Put the template back, so the files are the commit's, then compare trees.
+  # The entry is removed first, so that a symbolic link in its place is replaced rather than
+  # followed: the archive is not checked yet, and writing through a link would change a file
+  # outside the source.
+  if [ -e "$src/.git-archive-version" ] || [ -L "$src/.git-archive-version" ]; then
+    rm -f "$src/.git-archive-version"
+    printf '$Format:%%(describe)$\n' > "$src/.git-archive-version"
+  fi
+  got=$(sh "$root/scripts/tree-id.sh" "$src")
+  [ "$got" = "$tree" ] || die "the files in $source_archive hash to tree $got, but sbcl.pin's tree line is $tree; refusing to build them"
+  info "source is the tree of $commit ($tree), as pinned"
+else
+  info "cloning $repo at $tag"
+  git clone --quiet --depth 1 --branch "$tag" "$repo" "$src"
+  got=$(git -C "$src" rev-parse HEAD)
+  [ "$got" = "$commit" ] || die "$repo's tag $tag is commit $got, but sbcl.pin pins $commit; refusing to build it"
+  info "source is $commit, as pinned"
+fi
 # Built from a tree with no .git, as SBCL's source releases are. Without .git,
 # generate-version.sh takes the version from version.lisp-expr, so `sbcl --version' prints
 # exactly the pinned version; from a git checkout it would add a commit count and hash.
@@ -291,7 +320,7 @@ bzip2 -9 -c "$work/$base-binary.tar" > "$out/$name-binary.tar.bz2"
 cc_version=$( (cc --version 2>/dev/null || echo unknown) | head -1)
 cat > "$out/$name-build.txt" <<EOF
 SBCL $version, Ouranos build $release, for $arch-$os
-source:        $repo, tag $tag, commit $commit
+source:        $repo, tag $tag, commit $commit${source_archive:+, from the archive $(basename "$source_archive"), checked by its tree}
 options:       $options (everything else is make.sh's default)
 host Lisp:     $xc_host, version $host_version (first build only)
 second build:  compiled by the first build

@@ -50,6 +50,11 @@
 
 (in-package #:ouranos-carry)
 
+;;; Defined further down than their first caller. build-desktop-app.lisp and tree-natives.lisp
+;;; LOAD this file as source, one form at a time, and a call to a function not yet defined then
+;;; prints an undefined-function STYLE-WARNING in every app's build log (#1453).
+(declaim (ftype function %relink-files open-carried-libraries))
+
 (define-condition carry-refused (error)
   ((path :initarg :path :reader carry-refused-path)
    (reason :initarg :reason :reader carry-refused-reason))

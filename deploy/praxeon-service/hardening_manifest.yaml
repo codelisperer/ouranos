@@ -1,0 +1,547 @@
+# Iron Bank hardening manifest for the Praxeon offline service image (#1462).
+#
+# The format is Iron Bank's: https://docs-ironbank.dso.mil/hardening/manifest/ (source:
+# repo1.dso.mil/dsop/ironbank-docs, docs/hardening/manifest.md, read 2026-12-17).
+#
+# The `resources:' section is written by scripts/hardening-manifest.lisp from a directory that
+# scripts/offline-sources.lisp filled, and CI fails when it no longer matches (#1462). Do not edit
+# that section by hand; run:
+#   sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp --sbcl-from-source DIR
+#   sbcl --script scripts/hardening-manifest.lisp DIR deploy/praxeon-service/hardening_manifest.yaml --write
+#
+# Left out until they exist, instead of guessed:
+#   - `maintainers': the project's maintainer will own the Iron Bank onboarding, under a
+#     repo1 account that does not exist yet (#1462, recommendation 2). The entry is added
+#     when that account exists.
+#   - The Ouranos source tarball of the release the image is built from (#1468). Until releases
+#     publish it, the CI build copies this checkout's files instead.
+apiVersion: v1
+
+name: "opensource/codelisperer/praxeon"
+
+# The first tag is the authoritative one and `latest' is last, as Iron Bank's documentation says.
+# It is the Ouranos release the image is built from.
+tags:
+  - "0.0.0-dev"
+  - "latest"
+
+args:
+  BASE_IMAGE: "redhat/ubi/ubi9-minimal"
+  BASE_TAG: "9.9"
+  BUILDER_IMAGE: "redhat/ubi/ubi9"
+  BUILDER_TAG: "9.9"
+
+labels:
+  org.opencontainers.image.title: "praxeon"
+  org.opencontainers.image.description: "Praxeon's offline retrieval-augmented question-answering service, built on SBCL and Coalton from the Ouranos frameworks"
+  # Ouranos itself. The image also carries SBCL, Coalton and Quicklisp libraries under their own
+  # licences, which the SBOM in the image lists (#1461, #1464).
+  org.opencontainers.image.licenses: "MIT"
+  org.opencontainers.image.url: "https://github.com/codelisperer/ouranos"
+  org.opencontainers.image.vendor: "codelisperer"
+  org.opencontainers.image.version: "0.0.0-dev"
+  mil.dso.ironbank.image.keywords: "rag,retrieval,llm,offline,lisp"
+  mil.dso.ironbank.image.type: "opensource"
+  mil.dso.ironbank.product.name: "praxeon"
+
+resources:
+  - url: "https://beta.quicklisp.org/archive/3bmd/2025-06-22/3bmd-20250622-git.tgz"
+    filename: "3bmd-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "4c051d1d4e1b91e055a143f930ee5ca566cf661934522c7ff52a5bc7f89dd428"
+  - url: "https://beta.quicklisp.org/archive/acclimation/2024-10-12/acclimation-20241012-git.tgz"
+    filename: "acclimation-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "d6a78badf0e7b0f5305cd12c04a9a8b48785f0a315973b44d7cf9e65fa9b4943"
+  - url: "https://beta.quicklisp.org/archive/alexandria/2024-10-12/alexandria-20241012-git.tgz"
+    filename: "alexandria-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "dcdfc5bac229a952358dfe661f0860e8a02480e406d0d95dee4300cdc3d45b31"
+  - url: "https://beta.quicklisp.org/archive/anaphora/2022-02-20/anaphora-20220220-git.tgz"
+    filename: "anaphora-20220220-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f7114f9ea2f323f3c968e87c02930a4dac4d43b23069c1a7c5672929aa214e4a"
+  - url: "https://beta.quicklisp.org/archive/array-utils/2026-01-01/array-utils-20260101-git.tgz"
+    filename: "array-utils-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "058698e7845ff06126d76e79f276b8f247f7241aa00bb975c0270a54d4c5681d"
+  - url: "https://beta.quicklisp.org/archive/asdf-flv/2023-10-21/asdf-flv-version-2.2.tgz"
+    filename: "asdf-flv-version-2.2.tgz"
+    validation:
+      type: "sha256"
+      value: "63f3aeaf7a93e9c590e674430dbd80dca387c8a18280bef74d58fcb83551a203"
+  - url: "https://beta.quicklisp.org/asdf/3.2.1/asdf.lisp"
+    filename: "asdf.lisp"
+    validation:
+      type: "sha256"
+      value: "51912f3f7c2c62c204f515d97346d56011528399bbf0a76a123318343ebd8bf0"
+  - url: "https://beta.quicklisp.org/archive/babel/2026-01-01/babel-20260101-git.tgz"
+    filename: "babel-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "e30d399fdcdf6f540ba28185fb6d9e3ebb4219c1df314d861ef3ed26be38d08d"
+  - url: "https://beta.quicklisp.org/archive/bobbin/2020-10-16/bobbin-20201016-hg.tgz"
+    filename: "bobbin-20201016-hg.tgz"
+    validation:
+      type: "sha256"
+      value: "128f3eb7afbf96b082e05d09037981b6142dec5b307d56ed7fba4ef86ea38151"
+  - url: "https://beta.quicklisp.org/archive/bordeaux-threads/2024-10-12/bordeaux-threads-v0.9.4.tgz"
+    filename: "bordeaux-threads-v0.9.4.tgz"
+    validation:
+      type: "sha256"
+      value: "7646fe243a5f12274e7d3296b03b178c12c21d03f8eab4805147d6f1ecac3024"
+  - url: "https://beta.quicklisp.org/archive/cffi/2026-01-01/cffi-20260101-git.tgz"
+    filename: "cffi-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "c4935fbb8ed96a062e9f2315f6566b53d3ec90a1d00c001cac908d242a8d84e6"
+  - url: "https://beta.quicklisp.org/archive/chipz/2023-06-18/chipz-20230618-git.tgz"
+    filename: "chipz-20230618-git.tgz"
+    validation:
+      type: "sha256"
+      value: "7aac674e6a528fe65b67ca5538459a15f696237a0770b4ef7bf9239bf54f3ab8"
+  - url: "https://beta.quicklisp.org/archive/chunga/2026-01-01/chunga-20260101-git.tgz"
+    filename: "chunga-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "5eb170dc8e25244788fefa54fda0b987d265301f3a76b6e5f9775d6967565c9b"
+  - url: "https://beta.quicklisp.org/archive/cl+ssl/2026-01-01/cl+ssl-20260101-git.tgz"
+    filename: "cl+ssl-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "a64ce3951b1046961b7005b941b2438f65fd0d250996bce0f3bc8f5e8c9b0e6f"
+  - url: "https://beta.quicklisp.org/archive/cl-base64/2020-10-16/cl-base64-20201016-git.tgz"
+    filename: "cl-base64-20201016-git.tgz"
+    validation:
+      type: "sha256"
+      value: "3ff50faf5ddccd409f8954eb70c2d4e76329cc916f070de95f79c7ecf6d3a2f1"
+  - url: "https://beta.quicklisp.org/archive/cl-cookie/2024-10-12/cl-cookie-20241012-git.tgz"
+    filename: "cl-cookie-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "086a0b0bf727a11ee8a6171224ca472fd9cc54d63281b44def68cca43832a3c5"
+  - url: "https://beta.quicklisp.org/archive/cl-dbi/2026-01-01/cl-dbi-20260101-git.tgz"
+    filename: "cl-dbi-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "653fd52ec096b79474084633c432576de605cf7a4f4f829c6d7f2dfa5e4aa555"
+  - url: "https://beta.quicklisp.org/archive/cl-ppcre/2025-06-22/cl-ppcre-20250622-git.tgz"
+    filename: "cl-ppcre-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "a9d6a9ca9eb862283f6079856629c8b19254f108fcde065d61f280e7c2c6ec39"
+  - url: "https://beta.quicklisp.org/archive/cl-reexport/2021-02-28/cl-reexport-20210228-git.tgz"
+    filename: "cl-reexport-20210228-git.tgz"
+    validation:
+      type: "sha256"
+      value: "2ae320719950e959b5831601313d519f88eed78140774e1e00022f6bcbb3c0ab"
+  - url: "https://beta.quicklisp.org/archive/cl-sqlite/2019-08-13/cl-sqlite-20190813-git.tgz"
+    filename: "cl-sqlite-20190813-git.tgz"
+    validation:
+      type: "sha256"
+      value: "b3e68114ead48de09b6042806ef05e8bed7eb7086e0ce9f5afef9d78a050f41f"
+  - url: "https://beta.quicklisp.org/archive/cl-utilities/2010-10-06/cl-utilities-1.2.4.tgz"
+    filename: "cl-utilities-1.2.4.tgz"
+    validation:
+      type: "sha256"
+      value: "07a9318732d73b5195b1a442391d10395c7de471f1fe12feedfe71b1edbd51fc"
+  - url: "https://beta.quicklisp.org/archive/clack/2025-06-22/clack-20250622-git.tgz"
+    filename: "clack-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f4a7fc2259de3ebc23f16d917e281863f8281e6823071425c870652686128f9c"
+  - url: "https://beta.quicklisp.org/client/2021-02-13/client-info.sexp"
+    filename: "client-info.sexp"
+    validation:
+      type: "sha256"
+      value: "b4f515c5ed204d9fa4ea8637e60c0b12575609f450f26919dbfb835ee29933e0"
+  - url: "https://beta.quicklisp.org/archive/clingon/2026-01-01/clingon-20260101-git.tgz"
+    filename: "clingon-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "10097ffe6dc47e8aca6fb5fd2543b57c0d89e1af7dbdde56650a9b659b41e0a4"
+  - url: "https://beta.quicklisp.org/archive/closer-mop/2026-01-01/closer-mop-20260101-git.tgz"
+    filename: "closer-mop-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "bea987c69b906d9a94b5e19e6d3f1665a1646d511f080076637195ed4bc7089f"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/coalton-lang/coalton/archive/a07305a54bb111e3c2356e9a9912c3989362a9d2.tar.gz"
+    filename: "coalton-a07305a54bb111e3c2356e9a9912c3989362a9d2.tar.gz"
+    validation:
+      type: "sha256"
+      value: "3dc5ce0cbab72b3154e276eaed337b4ec6404d1d323ba9eaa24d7d55cbab70f1"
+  - url: "https://beta.quicklisp.org/archive/colorize/2025-06-22/colorize-20250622-git.tgz"
+    filename: "colorize-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "b7695635cf57e070724a86700dd3a31c67deeb5e4fa9de2e26980f8bdd583520"
+  - url: "https://beta.quicklisp.org/archive/concrete-syntax-tree/2026-01-01/concrete-syntax-tree-20260101-git.tgz"
+    filename: "concrete-syntax-tree-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "cad937db9cf180103a3a16ab0868423b5f9d2c2a381bbd5fc7fc313f30a36c29"
+  - url: "https://beta.quicklisp.org/archive/dexador/2026-01-01/dexador-20260101-git.tgz"
+    filename: "dexador-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "175f83864a3e247334eab8bc8c077843c1b2a72d7577c623bb491a1880367e8f"
+  - url: "https://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt"
+    filename: "distinfo.txt"
+    validation:
+      type: "sha256"
+      value: "fc436eb7582c8b69f2ec87d77bdaa4087502328dec09f21c576d78fac8bf5e15"
+  - url: "https://beta.quicklisp.org/archive/documentation-utils/2026-01-01/documentation-utils-20260101-git.tgz"
+    filename: "documentation-utils-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "a2318cd2da66a7761f5ac389955563d127d70366491bd3e3f26413d1f8503ad8"
+  - url: "https://beta.quicklisp.org/archive/eclector/2026-01-01/eclector-20260101-git.tgz"
+    filename: "eclector-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "3b270c3beb10bd7f58d5923357f8a654ac3879ffc749ae82bdfcec05ac1a65c6"
+  - url: "https://beta.quicklisp.org/archive/esrap/2026-01-01/esrap-20260101-git.tgz"
+    filename: "esrap-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f58d5c62c315ea71d18b82c8e406eddf1359f97c035bddeb1a0ebf241ebac674"
+  - url: "https://beta.quicklisp.org/archive/event-emitter/2024-10-12/event-emitter-20241012-git.tgz"
+    filename: "event-emitter-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "bc5db4a6905ed806d10d54791ecec17bd1b6bc243774926cbf19f4526e29db66"
+  - url: "https://beta.quicklisp.org/archive/fast-http/2024-10-12/fast-http-20241012-git.tgz"
+    filename: "fast-http-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "2efef765d6994526bf0f7a1d01ff8bc8775749f47139af1abc35a35f4f5273e1"
+  - url: "https://beta.quicklisp.org/archive/fast-io/2022-11-06/fast-io-20221106-git.tgz"
+    filename: "fast-io-20221106-git.tgz"
+    validation:
+      type: "sha256"
+      value: "10199a096de7b443bae12a03cbc6c94e20963f1812219e860af4aa1a930eded5"
+  - url: "https://beta.quicklisp.org/archive/fast-websocket/2024-10-12/fast-websocket-20241012-git.tgz"
+    filename: "fast-websocket-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "b958d597d4eeb2e8be94f4be867751ea7a00042b3c70f0a612211fc7044eda87"
+  - url: "https://beta.quicklisp.org/archive/fiveam/2024-10-12/fiveam-20241012-git.tgz"
+    filename: "fiveam-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "860dd99e52fe83bd4a286f9b85b53981969bf641c1da96b64a895bea4137ab61"
+  - url: "https://beta.quicklisp.org/archive/flexi-streams/2024-10-12/flexi-streams-20241012-git.tgz"
+    filename: "flexi-streams-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f0437d3f4432e1ddab720da7de0df277baa7a05ec86fad297e00ec8045a3dd54"
+  - url: "https://beta.quicklisp.org/archive/float-features/2026-01-01/float-features-20260101-git.tgz"
+    filename: "float-features-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "6699d24553e78d7b60462ed0a336b47336b33639f674c7a352b4c4d98c211cc5"
+  - url: "https://beta.quicklisp.org/archive/global-vars/2014-11-06/global-vars-20141106-git.tgz"
+    filename: "global-vars-20141106-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f294843bb31144034e1370df1634dd74f24e617e3abb9c00c17927eda2ae4f2e"
+  - url: "https://beta.quicklisp.org/archive/html-encode/2010-10-06/html-encode-1.2.tgz"
+    filename: "html-encode-1.2.tgz"
+    validation:
+      type: "sha256"
+      value: "8e3da4ad3416b5b9969a76bad7c6a08e7a923bb89bcc5f21d7c5f9922c47ae1a"
+  - url: "https://beta.quicklisp.org/archive/idna/2012-01-07/idna-20120107-git.tgz"
+    filename: "idna-20120107-git.tgz"
+    validation:
+      type: "sha256"
+      value: "aca83a155272ba217fc9ae14316cf5b0000b19e4a2fe056e42ffe0b293923061"
+  - url: "https://beta.quicklisp.org/archive/in-nomine/2026-01-01/in-nomine-20260101-git.tgz"
+    filename: "in-nomine-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "2ab13a299ca60cab00e964a4ccaf826221da1df0312fcdd2bcb5d409cf0c6b53"
+  - url: "https://beta.quicklisp.org/archive/introspect-environment/2024-10-12/introspect-environment-20241012-git.tgz"
+    filename: "introspect-environment-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f6bee76d2fb6db2af111ca5466244ea4ba57f3725d33602c8c87bf8f220a58f9"
+  - url: "https://beta.quicklisp.org/archive/ironclad/2024-10-12/ironclad-v0.61.tgz"
+    filename: "ironclad-v0.61.tgz"
+    validation:
+      type: "sha256"
+      value: "f731a1d4d4377d1eba9f13cf4200743698ae2dea28053890e0f145a403ea988b"
+  - url: "https://beta.quicklisp.org/archive/iterate/2026-01-01/iterate-release-d27d7ff4-git.tgz"
+    filename: "iterate-release-d27d7ff4-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f3215e4bcfe6156bfe565b2a15ff432dd5257cb2fd90549cbe385fe425a0a669"
+  - url: "https://beta.quicklisp.org/archive/jzon/2024-10-12/jzon-v1.1.4.tgz"
+    filename: "jzon-v1.1.4.tgz"
+    validation:
+      type: "sha256"
+      value: "922ab1bc38740b8a469f9b910b1e18e60308a43362f5cd643a4d1697a420df68"
+  - url: "https://beta.quicklisp.org/archive/lack/2026-01-01/lack-20260101-git.tgz"
+    filename: "lack-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "cbb92acad0966d151eca8f874374ce5caaef3f0270ff51f3a947b469dbacb4fa"
+  - url: "https://beta.quicklisp.org/archive/lass/2026-01-01/lass-20260101-git.tgz"
+    filename: "lass-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "d48f568d7cb7f742fc507e920e1f85c9ab99b2cd269ab2f566566d50fd66686f"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/libgit2/libgit2/archive/refs/tags/v1.9.7.tar.gz"
+    filename: "libgit2-1.9.7.tar.gz"
+    validation:
+      type: "sha256"
+      value: "1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7"
+  - url: "https://dist.libuv.org/dist/v1.53.0/libuv-v1.53.0.tar.gz"
+    filename: "libuv-v1.53.0.tar.gz"
+    validation:
+      type: "sha256"
+      value: "cb0d6dd2128d5a95bd242c6cc982a24fe608fa93da57b6b4ec763b0018c53e64"
+  - url: "https://beta.quicklisp.org/archive/lisp-namespace/2022-11-06/lisp-namespace-20221106-git.tgz"
+    filename: "lisp-namespace-20221106-git.tgz"
+    validation:
+      type: "sha256"
+      value: "c5cf0a065b4834bb2d795132d95e05691e5b7b0f5665dec4c0ad233fe6c5d1db"
+  - url: "https://beta.quicklisp.org/archive/local-time/2026-01-01/local-time-20260101-git.tgz"
+    filename: "local-time-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "6f476b13e7aa9e7a0fd81b527cd3771bca73ce16b025256df935a8f2ef063351"
+  - url: "https://beta.quicklisp.org/archive/log4cl/2023-06-18/log4cl-20230618-git.tgz"
+    filename: "log4cl-20230618-git.tgz"
+    validation:
+      type: "sha256"
+      value: "c5061fecceeb57f5ab007175007e5714c8d654665a95362b992f64b4881e1118"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.1/mbedtls-4.1.1.tar.bz2"
+    filename: "mbedtls-4.1.1.tar.bz2"
+    validation:
+      type: "sha256"
+      value: "3359a349e23db3d5536fcee032ae7b2ecbfc08972fab643089b5cbf2a375c98c"
+  - url: "https://beta.quicklisp.org/archive/md5/2021-06-30/md5-20210630-git.tgz"
+    filename: "md5-20210630-git.tgz"
+    validation:
+      type: "sha256"
+      value: "9bfde89ed7e0464204b66b9b9f6699d4234aeabe1d00695d711d993bf8a2719a"
+  - url: "https://beta.quicklisp.org/archive/mgl-pax/2026-01-01/mgl-pax-20260101-git.tgz"
+    filename: "mgl-pax-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "2c7efd402c1814ae4bb4d809e704a6b1f547841725b80e8c4203ee3185a523ad"
+  - url: "https://beta.quicklisp.org/archive/named-readtables/2026-01-01/named-readtables-20260101-git.tgz"
+    filename: "named-readtables-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "d6ce94191b559d9b1cc521aca026161a6b67d9d51676ef9daee8c50bdfa04491"
+  - url: "https://beta.quicklisp.org/archive/parenscript/2025-06-22/parenscript-20250622-git.tgz"
+    filename: "parenscript-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "3e46b32247dcdad4e01a5baa8237eeb857025bd5eef045db183bec469412b146"
+  - url: "https://beta.quicklisp.org/archive/parse-declarations/2010-10-06/parse-declarations-20101006-darcs.tgz"
+    filename: "parse-declarations-20101006-darcs.tgz"
+    validation:
+      type: "sha256"
+      value: "2d73e5edc275182f3f327ed5db428b2692de466089cf62f244a231e524580565"
+  - url: "https://beta.quicklisp.org/archive/parse-number/2024-10-12/parse-number-v1.8.tgz"
+    filename: "parse-number-v1.8.tgz"
+    validation:
+      type: "sha256"
+      value: "447ce4e78ed1a368a7eabad0caa2e70f08e4d5606f2554b4edbd86934a873dfb"
+  - url: "https://beta.quicklisp.org/archive/plump/2026-01-01/plump-20260101-git.tgz"
+    filename: "plump-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "8b7b951eb4a1f98049064ec21f8e8729f4b9bb6b1da0ffcd8e2260a53000b776"
+  - url: "https://beta.quicklisp.org/archive/postmodern/2026-01-01/postmodern-20260101-git.tgz"
+    filename: "postmodern-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "524916cad4b83fa69f46a62cffb47e938d0f20a321265f3f58361fb6987940e8"
+  - url: "https://beta.quicklisp.org/archive/proc-parse/2019-08-13/proc-parse-20190813-git.tgz"
+    filename: "proc-parse-20190813-git.tgz"
+    validation:
+      type: "sha256"
+      value: "12bccfac48ae29b9004db42fd5159c1c36360c6ef9b5562315fc31d9713dd488"
+  - url: "https://beta.quicklisp.org/client/2021-02-13/quicklisp.tar"
+    filename: "quicklisp.tar"
+    validation:
+      type: "sha256"
+      value: "a8a3c8c91b51dd185175abad4d7c3999ebb4e2520be5a6cee2127035ac6c87be"
+  - url: "https://beta.quicklisp.org/archive/quri/2026-01-01/quri-20260101-git.tgz"
+    filename: "quri-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "89d769dd531848392c707bea3aa5d9ef0965f9983fda32140c68323d743edcaa"
+  - url: "https://beta.quicklisp.org/dist/quicklisp/2026-01-01/releases.txt"
+    filename: "releases.txt"
+    validation:
+      type: "sha256"
+      value: "9cad59398e760032de0053cafcfdcf16eb437caf1a20d65668a8e3b726485da4"
+  - url: "https://downloads.sourceforge.net/project/sbcl/sbcl/2.5.5/sbcl-2.5.5-x86-64-linux-binary.tar.bz2"
+    filename: "sbcl-2.5.5-x86-64-linux-binary.tar.bz2"
+    validation:
+      type: "sha256"
+      value: "3c77e7d674c6720d56e6dd16ab61890c52b123bde9babace71b2a6cbfce0a0cd"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/codelisperer/sbcl/archive/deb779f4c2a8997a4d7aae4882e95cb90a718215.tar.gz"
+    filename: "sbcl-deb779f4c2a8997a4d7aae4882e95cb90a718215.tar.gz"
+    validation:
+      type: "sha256"
+      value: "bbfdfd23498626fe2e86ed6f9051a6d5fd4d823c13b83e884ec7f76ec89546b9"
+  - url: "https://beta.quicklisp.org/archive/serapeum/2026-01-01/serapeum-20260101-git.tgz"
+    filename: "serapeum-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "5ea12cf20377233e88892d7423500ca1af5fa837d3de116431c073424da0ca41"
+  - url: "https://beta.quicklisp.org/client/2021-02-11/setup.lisp"
+    filename: "setup.lisp"
+    validation:
+      type: "sha256"
+      value: "549fe3e7e0f2669daede98437c99cd60e02c0b8536d3d135c9aa9d346ed951b6"
+  - url: "https://beta.quicklisp.org/archive/sha1/2021-10-20/sha1-20211020-git.tgz"
+    filename: "sha1-20211020-git.tgz"
+    validation:
+      type: "sha256"
+      value: "88e9ca4842da3ab929aab6467af6ce4ed115bf579b6a3c908ef43d5d2eb3ecdd"
+  - url: "https://beta.quicklisp.org/archive/slime/2026-01-01/slime-v2.32.tgz"
+    filename: "slime-v2.32.tgz"
+    validation:
+      type: "sha256"
+      value: "d55fc6dcc24e286daaad65cd9936a841ff69b0eabf662215752b80bb14b47ebe"
+  - url: "https://beta.quicklisp.org/archive/smart-buffer/2021-10-20/smart-buffer-20211020-git.tgz"
+    filename: "smart-buffer-20211020-git.tgz"
+    validation:
+      type: "sha256"
+      value: "dbb68fa723b98e0461ed953fcb5b17b90259559f633bce80dd2972ab2bd1456c"
+  - url: "https://beta.quicklisp.org/archive/spinneret/2026-01-01/spinneret-20260101-git.tgz"
+    filename: "spinneret-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "bd522ce4f7ba3653c5fab8d52e44c963ed79f605480e0a4a8f654f4c4bfa5ade"
+  - url: "https://beta.quicklisp.org/archive/split-sequence/2021-05-31/split-sequence-v2.0.1.tgz"
+    filename: "split-sequence-v2.0.1.tgz"
+    validation:
+      type: "sha256"
+      value: "ca47962ad1e2275e9c9092abedb392459c93b25b1f6f0565057e715bfa6dd274"
+  - url: "https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz"
+    filename: "sqlite-autoconf-3540100.tar.gz"
+    validation:
+      type: "sha256"
+      value: "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
+  - url: "https://beta.quicklisp.org/archive/static-vectors/2024-10-12/static-vectors-v1.9.3.tgz"
+    filename: "static-vectors-v1.9.3.tgz"
+    validation:
+      type: "sha256"
+      value: "a6854338f83af33ee9bcb0d79af82bcaca795bec4de4d4011f86404fc70b5e36"
+  - url: "https://beta.quicklisp.org/archive/string-case/2018-07-11/string-case-20180711-git.tgz"
+    filename: "string-case-20180711-git.tgz"
+    validation:
+      type: "sha256"
+      value: "1fa4add5c0ac553ca0bc5324ee93732a0e0ba2b15ef94f026f11ec45ec8b66d8"
+  - url: "https://beta.quicklisp.org/dist/quicklisp/2026-01-01/systems.txt"
+    filename: "systems.txt"
+    validation:
+      type: "sha256"
+      value: "cb8309321840887b542fa853dc4fe95f9a4ea2d7ca028c521d32b67d2bdf51c7"
+  - url: "https://beta.quicklisp.org/archive/trivia/2026-01-01/trivia-20260101-git.tgz"
+    filename: "trivia-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "81f5eacce946f0ffd713f3ecfc97c92dcf5cf1773cbad12cbf378905e24d4913"
+  - url: "https://beta.quicklisp.org/archive/trivial-arguments/2026-01-01/trivial-arguments-20260101-git.tgz"
+    filename: "trivial-arguments-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "98aab3e1cae67d067da0597498aef918187a2b8b9d13d939172ab4da10ee67f1"
+  - url: "https://beta.quicklisp.org/archive/trivial-backtrace/2023-02-14/trivial-backtrace-20230214-git.tgz"
+    filename: "trivial-backtrace-20230214-git.tgz"
+    validation:
+      type: "sha256"
+      value: "e34a3355ca15c2e0ed84160046c2b16680a7e8b164d67d5a049656786af6c84f"
+  - url: "https://beta.quicklisp.org/archive/trivial-cltl2/2021-12-30/trivial-cltl2-20211230-git.tgz"
+    filename: "trivial-cltl2-20211230-git.tgz"
+    validation:
+      type: "sha256"
+      value: "c467a4bd20f186a027dd676772e71d9293495f7fcbb98bfef9c8bb2d37d1ad47"
+  - url: "https://beta.quicklisp.org/archive/trivial-features/2025-06-22/trivial-features-20250622-git.tgz"
+    filename: "trivial-features-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "d8c9686e0425ea6f2cc8e18139a80bb082c44a23ac68fd455e5c74848b42257a"
+  - url: "https://beta.quicklisp.org/archive/trivial-file-size/2025-06-22/trivial-file-size-20250622-git.tgz"
+    filename: "trivial-file-size-20250622-git.tgz"
+    validation:
+      type: "sha256"
+      value: "e547388d7a0acf0af2ea3e48477d697f86a05f26faa5bda51449914fd876f804"
+  - url: "https://beta.quicklisp.org/archive/trivial-garbage/2023-10-21/trivial-garbage-20231021-git.tgz"
+    filename: "trivial-garbage-20231021-git.tgz"
+    validation:
+      type: "sha256"
+      value: "b29529bc3615ef373bcd8705b991709939dbcdf1071da494b1bf8e33c46d006a"
+  - url: "https://beta.quicklisp.org/archive/trivial-gray-streams/2024-10-12/trivial-gray-streams-20241012-git.tgz"
+    filename: "trivial-gray-streams-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "be7c33e82fdc8f4834b93b697df98a3b06486e6492928841dc26bb824d091cca"
+  - url: "https://beta.quicklisp.org/archive/trivial-indent/2026-01-01/trivial-indent-20260101-git.tgz"
+    filename: "trivial-indent-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "3f1e99a46fbb00dad37bb5f34ce5057901c1ceaf8f224dcfdfe9cebe136d3961"
+  - url: "https://beta.quicklisp.org/archive/trivial-macroexpand-all/2017-10-23/trivial-macroexpand-all-20171023-git.tgz"
+    filename: "trivial-macroexpand-all-20171023-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f59ff6755ebf74d8e6c9ebf130372c4e64cdc04300264a4f37c25e31ec4fb040"
+  - url: "https://beta.quicklisp.org/archive/trivial-mimes/2026-01-01/trivial-mimes-20260101-git.tgz"
+    filename: "trivial-mimes-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "ca89db66f13011bede08ff0a4c9b1db18f746a54ce210912eebb6e6bb9d5dfd5"
+  - url: "https://beta.quicklisp.org/archive/trivial-with-current-source-form/2026-01-01/trivial-with-current-source-form-20260101-git.tgz"
+    filename: "trivial-with-current-source-form-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "afe2d4b5f811de1e72f6096d76f3140079bd5384aec7e7b1a26b178d7a2f7d7a"
+  - url: "https://beta.quicklisp.org/archive/type-i/2023-02-14/type-i-20230214-git.tgz"
+    filename: "type-i-20230214-git.tgz"
+    validation:
+      type: "sha256"
+      value: "a9a8fc3578ed8bda773c7749500de0df511cd2d6201c7b35b38a52c73bc15a6a"
+  - url: "https://beta.quicklisp.org/archive/uax-15/2024-10-12/uax-15-20241012-git.tgz"
+    filename: "uax-15-20241012-git.tgz"
+    validation:
+      type: "sha256"
+      value: "2eda03d2d18515a764fa4db3751f9b2ba4f3c0dc8094dc696772a6b5ba79a0b6"
+  - url: "https://beta.quicklisp.org/archive/usocket/2026-01-01/usocket-0.8.9.tgz"
+    filename: "usocket-0.8.9.tgz"
+    validation:
+      type: "sha256"
+      value: "36759258e392359aa88fb026009949dadd2d46b108492dece1b90d937cf873e7"
+  - url: "https://beta.quicklisp.org/archive/websocket-driver/2026-01-01/websocket-driver-20260101-git.tgz"
+    filename: "websocket-driver-20260101-git.tgz"
+    validation:
+      type: "sha256"
+      value: "f4ac390ed40b7d0f588f22cb145e5725c512c07346e28f96f3eb628df1a95f07"
+  - url: "https://beta.quicklisp.org/archive/with-user-abort/2023-02-14/with-user-abort-20230214-git.tgz"
+    filename: "with-user-abort-20230214-git.tgz"
+    validation:
+      type: "sha256"
+      value: "a3dadb66fe7d603b5aad6708959d1e38584bf23dcfc77b2a4a953ab2facbf116"
+  - url: "https://beta.quicklisp.org/archive/xsubseq/2017-08-30/xsubseq-20170830-git.tgz"
+    filename: "xsubseq-20170830-git.tgz"
+    validation:
+      type: "sha256"
+      value: "b42a8ed44011d779b2fdc5f409195017d703f0e8cd1387e7f6f02405271fa6aa"
+maintainers: []

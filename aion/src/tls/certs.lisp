@@ -397,6 +397,42 @@ extended key usage extension. A certificate without that extension allows every 
   (multiple-value-bind (s mi h d mo y) (decode-universal-time universal-time 0)
     (format nil "~4,'0D~2,'0D~2,'0D~2,'0D~2,'0D~2,'0D" y mo d h mi s)))
 
+;; Serials. RFC 5280 section 4.1.2.2 makes the serial a positive INTEGER, and DER writes an
+;; INTEGER in the fewest octets: a leading zero octet is allowed only before an octet whose top
+;; bit is set, where it keeps the number positive. mbedtls_x509write_crt_set_serial_raw writes
+;; the octets it is given as they are, and mbedTLS reads a serial with a needless leading zero,
+;; but OpenSSL 3 refuses to load the certificate (#1519).
+
+(defvar *%serial-source* 'aion/random:random-octets
+  "For tests: a function of one argument, N, that returns the N octets a default serial is made
+from. It is AION/RANDOM:RANDOM-OCTETS. A test binds it to return fixed octets, so that the first
+octets that need changing are tried on every run, not once in 256.")
+
+(defun %random-serial ()
+  "Sixteen octets from *%SERIAL-SOURCE* with the first one set between #x40 and #x7F. The top bit
+clear keeps the serial positive, and the next bit set means the first octet is never zero, so the
+octets are already DER's shortest form for their number. 126 of the 128 bits stay random."
+  (let ((octets (coerce (funcall *%serial-source* 16) '(vector (unsigned-byte 8)))))
+    (setf (aref octets 0) (logior #x40 (logand (aref octets 0) #x3f)))
+    octets))
+
+(defun %der-serial (octets)
+  "OCTETS, read as an unsigned number with the most significant octet first, written the way DER
+writes that number as a positive INTEGER: without leading zero octets, and with one zero octet put
+back before a first octet whose top bit is set. Signals when the number is zero, which RFC 5280
+does not allow as a serial, and when the result is longer than the 20 octets RFC 5280 allows."
+  (let ((start (position-if #'plusp octets)))
+    (unless start
+      (error "aion/tls: a certificate serial must be a positive number, and ~S is zero" octets))
+    (let* ((body (coerce (subseq octets start) '(vector (unsigned-byte 8))))
+           (der (if (logbitp 7 (aref body 0))
+                    (concatenate '(vector (unsigned-byte 8)) #(0) body)
+                    body)))
+      (when (> (length der) 20)
+        (error "aion/tls: a certificate serial may be at most 20 octets once encoded, and ~S is ~D"
+               octets (length der)))
+      der)))
+
 (defun issue-certificate (&key subject subject-key issuer issuer-key
                                (not-before (- (get-universal-time) 3600))
                                (not-after (+ (get-universal-time) (* 30 86400)))
@@ -406,8 +442,14 @@ extended key usage extension. A certificate without that extension allows every 
 SUBJECT and ISSUER are distinguished names such as \"CN=Test CA\". Leave ISSUER and
 ISSUER-KEY out for a self-signed certificate. CA true makes it a CA certificate, which may
 sign others and CRLs; otherwise it is a leaf for DNS-NAME and IPV4 (a vector of four octets), its
-subject alternative names. SERIAL defaults to 16 random octets. NOT-BEFORE and NOT-AFTER are
-universal times; the defaults are an hour ago and thirty days from now.
+subject alternative names. NOT-BEFORE and NOT-AFTER are universal times; the defaults are an hour
+ago and thirty days from now.
+
+SERIAL is a vector of octets, read as an unsigned number with the most significant octet first.
+The certificate carries that number in DER's shortest form: leading zero octets are dropped, and a
+zero octet is added before a first octet whose top bit is set. A zero serial, or one longer than
+20 octets once written, signals. Left out, the serial is 16 random octets with the first between
+#x40 and #x7F.
 
 EXTENDED-KEY-USAGE is a list of :SERVER-AUTH and :CLIENT-AUTH. Given, the certificate carries an
 extended key usage extension naming those, and a peer that checks it accepts the certificate
@@ -422,19 +464,17 @@ basic constraints, key usage, subject alternative names and extended key usage."
   (dolist (usage extended-key-usage)
     (unless (member usage '(:server-auth :client-auth))
       (error "aion/tls: an extended key usage must be :SERVER-AUTH or :CLIENT-AUTH, not ~S" usage)))
-  (let ((ctx (%x509write-new))
-        (issuer (or issuer subject))
-        (issuer-key (or issuer-key subject-key))
-        ;; From the OS generator, not CL:RANDOM, whose state can be recovered from its output
-        ;; (aion/random's own header, pre-publication issue 95). A CA's serials are meant
-        ;; to be unpredictable.
-        (serial (copy-seq (or serial (aion/random:random-octets 16))))
-        (op "issue-certificate"))
+  (let* (;; From the OS generator, not CL:RANDOM, whose state can be recovered from its output
+         ;; (aion/random's own header, pre-publication issue 95). A CA's serials are meant to be
+         ;; unpredictable. Made before the writer, because %DER-SERIAL signals on a bad SERIAL.
+         (serial (if serial (%der-serial serial) (%random-serial)))
+         (ctx (%x509write-new))
+         (issuer (or issuer subject))
+         (issuer-key (or issuer-key subject-key))
+         (op "issue-certificate"))
     (when (cffi:null-pointer-p ctx) (error "aion/tls: out of memory allocating a certificate writer"))
     (unwind-protect
          (progn
-           ;; The first octet of a serial must not have its top bit set, or it reads as negative.
-           (setf (aref serial 0) (logand (aref serial 0) #x7f))
            (%x509write-set-version ctx +x509-crt-version-3+)
            (%x509write-set-md-alg ctx +md-sha256+)
            (%x509write-set-subject-key ctx (%pointer subject-key))

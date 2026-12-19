@@ -12,6 +12,12 @@
 ;;;; and even with (2) == (3), the running image can be built from STALE FASLS compiled
 ;;;; before the checkout moved. So this checks provenance AND probes behaviour that only
 ;;;; exists at/after the pinned commit.
+;;;;
+;;;; coalton.pin's `commit` and `tree` lines (#1462) are checked too. With a git checkout, they
+;;;; must be the full id and the tree of the commit `sha` names, so the three lines cannot drift
+;;;; apart. A Coalton extracted from GitHub's archive of the commit has no git history (an
+;;;; offline build); it passes when its files hash to the `tree` line, computed the way
+;;;; scripts/tree-id.sh computes it.
 
 (require :asdf)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
@@ -31,10 +37,55 @@
                    (let ((rest (string-trim " " (subseq trimmed 3))))
                      (return (subseq rest 0 (or (position #\Space rest) (length rest)))))))))))
 
-(defun git-head (dir)
+(defun pin-field (name)
+  "The value of the line NAME in coalton.pin, such as \"commit\" or \"tree\", or NIL."
+  (with-open-file (in (merge-pathnames "coalton.pin" *root*) :if-does-not-exist nil)
+    (when in
+      (loop for line = (read-line in nil)
+            while line
+            do (let* ((trimmed (string-trim '(#\Space #\Tab) line))
+                      (end (position-if (lambda (c) (member c '(#\Space #\Tab))) trimmed)))
+                 (when (and end (string= name trimmed :end2 end))
+                   (return (string-trim '(#\Space #\Tab) (subseq trimmed end)))))))))
+
+(defun git-output (&rest arguments)
+  "What git prints for ARGUMENTS, stripped, or NIL when it fails or prints nothing."
   (let ((out (ignore-errors
+              (uiop:run-program (cons "git" arguments)
+                                :output '(:string :stripped t) :ignore-error-status nil))))
+    (and out (plusp (length out)) out)))
+
+(defun git-succeeds-p (&rest arguments)
+  "Whether git exits 0 for ARGUMENTS. For a command that prints nothing when it works."
+  (multiple-value-bind (out err code)
+      (ignore-errors (uiop:run-program (cons "git" arguments) :ignore-error-status t
+                                                              :output nil :error-output nil))
+    (declare (ignore out err))
+    (eql code 0)))
+
+(defun files-tree (dir)
+  "The git tree id of the files under DIR, as scripts/tree-id.sh computes it: added to a
+temporary index with line endings unconverted, DIR's own .git excluded. NIL when git fails."
+  (let ((scratch (uiop:ensure-directory-pathname
+                  (format nil "~Acoalton-tree-~36R/" (uiop:native-namestring (uiop:temporary-directory))
+                          (random (expt 36 10) (make-random-state t))))))
+    (unwind-protect
+         (let ((git-dir (uiop:native-namestring (merge-pathnames "git/" scratch)))
+               (work (uiop:native-namestring dir)))
+           (and (git-succeeds-p "init" "--quiet" "--bare" git-dir)
+                (git-succeeds-p "-C" work (format nil "--git-dir=~A" git-dir) "--work-tree=."
+                                "-c" "core.autocrlf=false" "-c" "core.bare=false" "add" "--all" "--force" ".")
+                (git-output (format nil "--git-dir=~A" git-dir) "write-tree")))
+      (uiop:delete-directory-tree scratch :validate t :if-does-not-exist :ignore))))
+
+(defun git-head (dir)
+  "DIR's HEAD commit when DIR is itself a git checkout, or NIL. A Coalton extracted from its
+archive into a directory inside another checkout, such as vendor/coalton, has no .git, and git
+run there would report the enclosing checkout's HEAD; so DIR must have its own .git."
+  (let ((out (and (probe-file (merge-pathnames ".git" (uiop:ensure-directory-pathname dir)))
+                  (ignore-errors
               (uiop:run-program (list "git" "-C" (namestring dir) "rev-parse" "HEAD")
-                                :output '(:string :stripped t) :ignore-error-status t))))
+                                :output '(:string :stripped t) :ignore-error-status t)))))
     (and out (plusp (length out)) out)))
 
 (asdf:initialize-source-registry
@@ -55,6 +106,16 @@
   (format t "~&that checkout HEAD: ~A~%" (or head "NOT A GIT CHECKOUT (a Quicklisp release?)"))
   ;; A short pin must match a prefix of the full HEAD sha, not equal it.
   (cond ((null pin) (format t "~&VERDICT: no pin to compare against.~%") (setf ok nil))
+        ((and (null head) (pin-field "tree"))
+         ;; Extracted from the commit's archive (an offline build, #1462): no history, so the
+         ;; files themselves are compared with the pinned tree.
+         (let ((tree (files-tree dir)))
+           (format t "~&its files' tree    : ~A~%" (or tree "COULD NOT BE COMPUTED"))
+           (if (equal tree (pin-field "tree"))
+               (format t "~&VERDICT: the Coalton that LOADS is the pinned one, from its archive.~%")
+               (progn (format t "~&VERDICT: MISMATCH -- a non-git Coalton whose files are not the pinned tree ~A.~%"
+                              (pin-field "tree"))
+                      (setf ok nil)))))
         ((null head)
          (format t "~&VERDICT: MISMATCH -- ASDF is loading a non-git Coalton, so the pin cannot apply.~%")
          (setf ok nil))
@@ -62,6 +123,23 @@
          (format t "~&VERDICT: the Coalton that LOADS is the pinned one.~%"))
         (t (format t "~&VERDICT: MISMATCH -- loading ~A, pin says ~A.~%" head pin)
            (setf ok nil)))
+
+  ;; The pin's commit and tree lines, against the commit its sha names, wherever a checkout can
+  ;; answer for that commit.
+  (when head
+    (let* ((work (uiop:native-namestring dir))
+           (commit (git-output "-C" work "rev-parse" "--verify" "--quiet" (format nil "~A^{commit}" pin)))
+           (tree (git-output "-C" work "rev-parse" "--verify" "--quiet" (format nil "~A^{tree}" pin))))
+      (loop for (field . actual) in (list (cons "commit" commit) (cons "tree" tree))
+            for declared = (pin-field field)
+            do (cond ((null declared)
+                      (format t "~&~18A: MISSING; an offline build needs it~%" (format nil "pin ~A line" field))
+                      (setf ok nil))
+                     ((equal declared actual)
+                      (format t "~&~18A: ~A, the ~A of ~A~%" (format nil "pin ~A line" field) declared field pin))
+                     (t (format t "~&~18A: MISMATCH -- ~A, but the ~A of ~A is ~A~%"
+                                (format nil "pin ~A line" field) declared field pin (or actual "unknown"))
+                        (setf ok nil))))))
 
   ;; Behavioural probe: this commit ("Add Optional & Result instances for Foldable") is the
   ;; first where Foldable has an Optional instance. Compiling this fails on anything older,

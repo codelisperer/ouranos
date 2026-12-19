@@ -41,6 +41,19 @@ release 1
 # sbcl-2.6.11 tag that day, so upstream's tag object, a3781fc4b8b4804a970c21bde4f1f0ea04d16a1c,
 # was added to the fork unchanged, and both repositories then gave that tag object and this
 # commit. A git commit identifies its tree, so no separate checksum of the source is pinned.
+#
+# `tree' is that commit's tree id, `git rev-parse <commit>^{tree}' (also read with
+# `gh api repos/codelisperer/sbcl/git/commits/<commit> --jq .tree.sha'). It is for a build that
+# cannot clone: the Praxeon service image's builder (#1462), whose network Iron Bank does not
+# provide, gets GitHub's archive of the commit,
+#   https://github.com/codelisperer/sbcl/archive/<commit>.tar.gz
+# as a resource and runs scripts/build-sbcl.sh --source-archive on it. GitHub does not promise
+# that an archive's bytes stay the same, so no SHA-256 of it is pinned. The check is that the
+# extracted files hash to this tree (scripts/tree-id.sh), after .git-archive-version is put
+# back to what the commit holds: SBCL's .gitattributes marks that file export-subst, so the
+# archive has `sbcl-2.6.11' in it where the commit has `$Format:%(describe)$'. Measured on
+# 2026-12-17: GitHub's archive, so restored, hashes to this tree.
+tree    940689ac5a5e47cfc6d339e9db5050becfdad936
 
 # zstd, for --with-sb-core-compression. On macOS and Windows the runtime is linked with a
 # libzstd.a that scripts/build-sbcl.sh builds from this release, so a user's machine needs no
@@ -64,6 +77,18 @@ zstd-sha256  eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 ccl-version 1.14
 ccl-url     https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-windowsx86.zip
 ccl-sha256  c00e974d8ab8a91fc377ea3150b1e26f97fda94afb017bd8bf5dab79b65a0148
+
+# The SBCL that compiles the first build when SBCL is built from the archive above on a Linux
+# whose glibc is older than the pinned binary needs (#1462). The SBCL_VERSION binary in
+# scripts/versions.env needs glibc 2.38, read with `objdump -T' on its runtime, and the UBI 9
+# images Iron Bank builds on have glibc 2.34. 2.5.5 is the newest upstream x86-64 Linux binary
+# whose runtime needs no newer glibc than 2.34 (2.5.10, 2.6.0 and 2.6.11 need 2.38; measured on
+# 2026-12-17). It compiles only the first build, which then compiles the second, as for every
+# platform (see scripts/build-sbcl.sh, "Two builds"). The SHA-256 is of the file downloaded
+# from this URL on 2026-12-17.
+xc-host-version 2.5.5
+xc-host-url     https://downloads.sourceforge.net/project/sbcl/sbcl/2.5.5/sbcl-2.5.5-x86-64-linux-binary.tar.bz2
+xc-host-sha256  3c77e7d674c6720d56e6dd16ab61890c52b123bde9babace71b2a6cbfce0a0cd
 
 # --- staying current -------------------------------------------------------
 #
