@@ -133,33 +133,70 @@ function and a function that reads the count."
             (signals rnd:random-source-failed (ossl:use-openssl-random :require-fips t))
             (is (eq :os (rnd:random-source))))))))
 
-;;; --- #1487's review: no address survives a saved image ------------------------------------
+;;; --- #1487's and #1541's reviews: a saved image keeps no address and no library ------------
+
+(defparameter *image-main*
+  "(defun cl-user::image-main ()
+  (let ((evp (find-package \"AION/EVP\")))
+    (flet ((v (name) (symbol-value (find-symbol name evp)))
+           (f (name) (symbol-function (find-symbol name evp))))
+      (format t \"~&CACHED ~A~%\" (gethash \"RAND_bytes\" (v \"*ADDRESSES*\")))
+      (format t \"~&LOADED-AT-START ~A~%\" (v \"*LOADED-PATH*\"))
+      (unless CONTROL
+        (handler-case
+            (format t \"~&DRAWN ~A~%\" (length (aion/random:random-octets 16)))
+          (error (e) (format t \"~&FAILED ~A~%\" (remove #\\Newline (princ-to-string e)))))
+        (format t \"~&LOADED ~A~%\" (v \"*LOADED-PATH*\"))
+        (format t \"~&USED ~A~%\" (gethash \"RAND_bytes\" (v \"*ADDRESSES*\")))
+        (format t \"~&FRESH ~A~%\" (and (v \"*LOADED-PATH*\") (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LOADED-PATH*\") \"RAND_bytes\")))
+        (aion/random/openssl:openssl-fips-enabled-p)
+        (format t \"~&FIPS done~%\")))
+    (finish-output)
+    (sb-ext:exit :code 0)))
+"
+  "The toplevel of the image %SAVED-OPENSSL-IMAGE saves, with CONTROL to be replaced by T or NIL.")
 
 (defun %saved-openssl-image (core &key without-init-hook)
-  "Save, from a fresh image, an executable CORE that has called USE-OPENSSL-RANDOM. The saving
-image prints \"SAVED <address>\", the address of RAND_bytes it kept. Run, CORE prints \"CACHED
-<address or NIL>\", what it holds for RAND_bytes before any call, and \"FRESH <address>\", RAND_bytes
-looked up in the library as loaded now. Without WITHOUT-INIT-HOOK it then draws 16 octets and
-asks for the FIPS mode, and prints \"USED <address>\", \"DRAWN <count>\" and \"FIPS done\".
-WITHOUT-INIT-HOOK removes %FORGET-ADDRESSES from SB-EXT:*INIT-HOOKS* before the save, for the
+  "Save, from a fresh image, an executable CORE that has called USE-OPENSSL-RANDOM. The saving image
+prints \"SAVED <address>\", the address of RAND_bytes it kept. Run, CORE prints \"CACHED <address or
+NIL>\" and \"LOADED-AT-START <path or NIL>\", what it holds before any call. Without
+WITHOUT-INIT-HOOK it then draws 16 octets and prints \"DRAWN <count>\" or \"FAILED <condition>\",
+\"LOADED <path>\", \"USED <address>\", the address the draw used, \"FRESH <address>\", RAND_bytes
+looked up in the library as loaded now, and \"FIPS done\" after asking for the FIPS mode.
+WITHOUT-INIT-HOOK removes %FORGET-LIBRARY from SB-EXT:*INIT-HOOKS* before the save, for the
 control, and CORE then calls nothing, because the address it holds may point anywhere. Returns
 the saving image's output."
-  (uiop:run-program
-   (list (uiop:native-namestring sb-ext:*runtime-pathname*)
-         "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
-         "--eval" "(require :asdf)"
-         "--eval" (format nil "(load ~S)"
-                          (uiop:native-namestring
-                           (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
-         "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :aion/random/openssl))"
-         "--eval" "(aion/random/openssl:use-openssl-random)"
-         "--eval" "(format t \"~&SAVED ~A~%\" (gethash \"RAND_bytes\" aion/evp::*addresses*))"
-         "--eval" (if without-init-hook
-                      "(setf sb-ext:*init-hooks* (remove 'aion/evp::%forget-addresses sb-ext:*init-hooks*))"
-                      "t")
-         "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel (lambda () (let ((evp (find-package \"AION/EVP\"))) (flet ((v (name) (symbol-value (find-symbol name evp))) (f (name) (symbol-function (find-symbol name evp)))) (format t \"~~&CACHED ~~A~~%\" (gethash \"RAND_bytes\" (v \"*ADDRESSES*\"))) (format t \"~~&FRESH ~~A~~%\" (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LOADED-PATH*\") \"RAND_bytes\")) ~:[(format t \"~~&DRAWN ~~A~~%\" (length (aion/random:random-octets 16))) (format t \"~~&USED ~~A~~%\" (gethash \"RAND_bytes\" (v \"*ADDRESSES*\"))) (aion/random/openssl:openssl-fips-enabled-p) (format t \"~~&FIPS done~~%\")~;~]) (finish-output) (sb-ext:exit :code 0))))"
-                          (uiop:native-namestring core) without-init-hook))
-   :output :string :error-output :output :ignore-error-status t))
+  (let ((main (merge-pathnames "image-main.lisp" core)))
+    (with-open-file (out main :direction :output :if-exists :supersede)
+      (write-string (uiop:frob-substrings *image-main* '("CONTROL")
+                                          (if without-init-hook "T" "NIL"))
+                    out))
+    (uiop:run-program
+     (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+           "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+           "--eval" "(require :asdf)"
+           "--eval" (format nil "(load ~S)"
+                            (uiop:native-namestring
+                             (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+           "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :aion/random/openssl))"
+           "--eval" "(aion/random/openssl:use-openssl-random)"
+           "--eval" "(format t \"~&SAVED ~A~%\" (gethash \"RAND_bytes\" aion/evp::*addresses*))"
+           "--eval" (if without-init-hook
+                        "(setf sb-ext:*init-hooks* (remove 'aion/evp::%forget-library sb-ext:*init-hooks*))"
+                        "t")
+           "--load" (uiop:native-namestring main)
+           "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel 'cl-user::image-main)"
+                            (uiop:native-namestring core)))
+     :output :string :error-output :output :ignore-error-status t)))
+
+(defun %run-image (core &optional libcrypto)
+  "Run the executable CORE and return its output. LIBCRYPTO, when given, is set as AION_LIBCRYPTO in
+CORE's environment."
+  (uiop:run-program (if libcrypto
+                        (list "env" (format nil "AION_LIBCRYPTO=~A" libcrypto)
+                              (uiop:native-namestring core))
+                        (list (uiop:native-namestring core)))
+                    :output :string :error-output :output :ignore-error-status t))
 
 (defun %line-value (prefix output)
   "The text after PREFIX and a space on the first line of OUTPUT that starts with PREFIX, or NIL."
@@ -167,16 +204,35 @@ the saving image's output."
                        (uiop:split-string output :separator '(#\Newline #\Return)))))
     (and line (subseq line (1+ (length prefix))))))
 
-(test an-image-saved-after-use-openssl-random-looks-the-addresses-up-again
-  "An image saved after USE-OPENSSL-RANDOM starts with no address kept from before the save, and its
-first draw and FIPS check use RAND_bytes as the library is loaded in the new process. Control: the
-same image saved without %FORGET-ADDRESSES in SB-EXT:*INIT-HOOKS* still holds the address from
-before the save, which is the stale pointer the hook exists to drop."
+(defun %temporary-directory (prefix)
+  (uiop:ensure-directory-pathname
+   (merge-pathnames (format nil "~A-~D-~D/" prefix (get-universal-time)
+                            (random 1000000000 (make-random-state t)))
+                    (uiop:temporary-directory))))
+
+#-win32
+(defun %copy-of-libcrypto (directory)
+  "Copy the loaded libcrypto's file, found with dladdr from its RAND_bytes, into DIRECTORY and return
+the copy's path. The copy is a different file holding the same code, so loading it gives a second
+OpenSSL in the process."
+  (let ((file (cffi:with-foreign-object (info :pointer 4)
+                (cffi:foreign-funcall "dladdr" :pointer (evp:libcrypto-function "RAND_bytes")
+                                               :pointer info :int)
+                (cffi:foreign-string-to-lisp (cffi:mem-aref info :pointer 0)))))
+    (ensure-directories-exist directory)
+    (let ((copy (merge-pathnames (concatenate 'string "aion-copy-" (file-namestring file)) directory)))
+      (uiop:copy-file file copy)
+      (uiop:native-namestring copy))))
+
+(test an-image-saved-after-use-openssl-random-loads-libcrypto-again
+  "An image saved after USE-OPENSSL-RANDOM starts holding no library and no address from before the
+save. Its first draw loads libcrypto again and uses RAND_bytes as loaded in the new process. With
+AION_LIBCRYPTO naming another file, the draw uses that file; with AION_LIBCRYPTO naming a file that
+does not exist, the draw signals rather than use the library the image was saved with or another
+source. Control: the same image saved without %FORGET-LIBRARY in SB-EXT:*INIT-HOOKS* still holds
+the address from before the save, which is the stale pointer the hook exists to drop."
   (with-libcrypto
-    (let* ((directory (uiop:ensure-directory-pathname
-                       (merge-pathnames (format nil "aion-1487-~D-~D/" (get-universal-time)
-                                                (random 1000000000 (make-random-state t)))
-                                        (uiop:temporary-directory))))
+    (let* ((directory (%temporary-directory "aion-1487"))
            (core (merge-pathnames "openssl-random" directory))
            (control (merge-pathnames "openssl-random-control" directory)))
       (unwind-protect
@@ -186,33 +242,89 @@ before the save, which is the stale pointer the hook exists to drop."
                    (saved-control (%line-value "SAVED" (%saved-openssl-image control :without-init-hook t))))
                (is (and (probe-file core) (probe-file control)) "both images were saved")
                (is (and saved (string/= saved "NIL")) "the saving image kept an address: ~A" saved)
-               (let ((out (uiop:run-program (list (uiop:native-namestring core))
-                                            :output :string :error-output :output
-                                            :ignore-error-status t)))
-                 (is (equal "NIL" (%line-value "CACHED" out))
-                     "no address survives the save: ~A" out)
+               (let ((out (%run-image core)))
+                 (is (equal "NIL" (%line-value "CACHED" out)) "no address survives the save: ~A" out)
+                 (is (equal "NIL" (%line-value "LOADED-AT-START" out)) "no library survives the save: ~A" out)
                  (is (equal "16" (%line-value "DRAWN" out)) "the first draw works: ~A" out)
                  (is (equal (%line-value "FRESH" out) (%line-value "USED" out))
                      "the draw used RAND_bytes as loaded in this process: ~A" out)
                  (is (%line-value "FIPS" out) "the FIPS check returns: ~A" out))
-               (let ((out (uiop:run-program (list (uiop:native-namestring control))
-                                            :output :string :error-output :output
-                                            :ignore-error-status t)))
+               #-win32
+               (let* ((copy (%copy-of-libcrypto directory))
+                      (out (%run-image core copy)))
+                 (is (equal copy (%line-value "LOADED" out)) "AION_LIBCRYPTO's file was loaded: ~A" out)
+                 (is (equal "16" (%line-value "DRAWN" out)) "the draw works: ~A" out)
+                 (is (equal (%line-value "FRESH" out) (%line-value "USED" out))
+                     "the draw used RAND_bytes in AION_LIBCRYPTO's file: ~A" out))
+               #-win32
+               (let ((out (%run-image core "/nonexistent/aion-1541-libcrypto.so.3")))
+                 (is-true (search "could not be loaded" (or (%line-value "FAILED" out) ""))
+                          "the draw signals: ~A" out)
+                 (is (null (%line-value "DRAWN" out)) "nothing was drawn: ~A" out))
+               (let ((out (%run-image control)))
                  (is (equal saved-control (%line-value "CACHED" out))
                      "control: without the hook the address from before the save is still held: ~A"
                      out))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
 
+(test a-saved-image-that-required-fips-checks-again-before-its-first-draw
+  "When USE-OPENSSL-RANDOM was told to require FIPS, the first draw in a new process checks FIPS mode
+again, and signals there when it is off. Simulated in this process: the source is openssl, FIPS was
+required, and %FORGET-CHECK runs as it does when an image starts. On a host in FIPS mode the draw
+works instead."
+  (with-libcrypto
+    (with-source-restored
+      (let ((aion/random/openssl::*fips-required* t)
+            (aion/random/openssl::*checked* t))
+        (rnd:use-random-source :openssl #'ossl:openssl-random-octets)
+        (aion/random/openssl::%forget-check)
+        (if (ossl:openssl-fips-enabled-p)
+            (is (= 16 (length (rnd:random-octets 16))))
+            (handler-case (progn (rnd:random-octets 16) (fail "a draw without FIPS mode worked"))
+              (rnd:random-source-failed (c)
+                (is-true (search "FIPS was required" (rnd:random-source-failed-reason c))
+                         "~A" (rnd:random-source-failed-reason c)))))))))
+
 ;;; --- #1535: one libcrypto and one FIPS answer, shared with aion/evp ------------------------
 
-(test random-and-evp-use-one-libcrypto-and-give-one-fips-answer
-  "RAND_bytes is looked up in the libcrypto aion/evp loaded, and OPENSSL-FIPS-ENABLED-P gives the
-answer AION/EVP:FIPS-ENABLED-P gives."
+#-win32
+(test random-and-fips-come-from-the-loaded-libcrypto-with-a-second-openssl-loaded
+  "With a second OpenSSL loaded in the process (a copy of the same file, as cl+ssl might load another
+libcrypto), RAND_bytes and the FIPS function are the ones in the libcrypto aion/evp loaded, never the
+second one's. #1541's review: the test this replaces compared %SYMBOL with the function it calls."
   (with-libcrypto
-    (is (cffi:pointer-eq (evp:libcrypto-function "RAND_bytes")
-                         (aion/random/openssl::%symbol "RAND_bytes")))
-    (let ((fips (nth-value 0 (ossl:openssl-fips-enabled-p))))
-      (is (eq (evp:fips-enabled-p) fips)))))
+    (let ((directory (%temporary-directory "aion-1541-second")))
+      (unwind-protect
+           (let* ((path (evp:load-libcrypto))
+                  (copy (%copy-of-libcrypto directory))
+                  (second (cffi:load-foreign-library copy)))
+             (declare (ignore second))
+             (flet ((in (file name) (aion/evp::%address-in-library file name)))
+               (is-true (in copy "RAND_bytes") "the second OpenSSL is loaded")
+               (is (/= (in path "RAND_bytes") (in copy "RAND_bytes")) "the two are different libraries")
+               (is (= (in path "RAND_bytes")
+                      (cffi:pointer-address (aion/random/openssl::%symbol "RAND_bytes"))))
+               (ossl:openssl-fips-enabled-p)
+               (is (eql (in path "EVP_default_properties_is_fips_enabled")
+                        (gethash "EVP_default_properties_is_fips_enabled" aion/evp::*addresses*))
+                   "the FIPS answer came from the loaded libcrypto")))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+(test the-fips-check-says-which-function-is-missing
+  "OPENSSL-FIPS-ENABLED-P with no libcrypto loaded says so, and with a libcrypto loaded that lacks the
+FIPS function names that function instead."
+  (let ((aion/evp::*loaded* nil)
+        (aion/evp::*loaded-path* nil))
+    (is (equal "libcrypto is not loaded" (nth-value 1 (ossl:openssl-fips-enabled-p)))))
+  (with-libcrypto
+    (let ((before (gethash "EVP_default_properties_is_fips_enabled" aion/evp::*addresses*)))
+      (setf (gethash "EVP_default_properties_is_fips_enabled" aion/evp::*addresses*) :absent)
+      (unwind-protect
+           (is (equal "the loaded libcrypto does not define EVP_default_properties_is_fips_enabled"
+                      (nth-value 1 (ossl:openssl-fips-enabled-p))))
+        (if before
+            (setf (gethash "EVP_default_properties_is_fips_enabled" aion/evp::*addresses*) before)
+            (remhash "EVP_default_properties_is_fips_enabled" aion/evp::*addresses*))))))
 
 (test a-second-libcrypto-is-refused-and-the-source-is-unchanged
   "Once libcrypto is loaded, USE-OPENSSL-RANDOM naming another file signals and leaves the source as

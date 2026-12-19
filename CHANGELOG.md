@@ -24,7 +24,9 @@ its tag.
     names a file, only that file is tried. Before, `aion/evp` ignored the variable.
   - Once a libcrypto is loaded, naming a different file signals `aion/evp:evp-unavailable`,
     and `use-openssl-random :library` signals `aion/random:random-source-failed`. Neither loads
-    a second library.
+    a second library. Files are compared as the system's loader has them loaded, so the full
+    path of the loaded file is accepted when it was found by a bare name such as
+    `libcrypto.so.3`, and so is a link to it.
   - `aion/random/openssl` now needs OpenSSL 3 or later: a libcrypto without `EVP_MD_fetch` is
     refused. On Linux it no longer tries the unversioned `libcrypto.so`; it tries
     `libcrypto.so.3` and `libcrypto.so.4`, as `aion/evp` does.
@@ -34,8 +36,19 @@ its tag.
     `cffi:foreign-symbol-pointer`, which on SBCL searches every library in the process. Before
     this, a function could be found in another library, such as libssl, or another OpenSSL
     loaded by cl+ssl.
-  - The addresses are dropped when a saved image starts, as `aion/random/openssl`'s already
-    were.
+  - An image saved with `save-lisp-and-die` forgets the loaded libcrypto and its addresses when
+    it starts. Its first call loads libcrypto again, from `AION_LIBCRYPTO` on the machine it
+    runs on when that is set, and signals if that file cannot be loaded. Before, the image kept
+    the library it was saved with, so a deployment's `AION_LIBCRYPTO` was ignored for hashing.
+  - When `aion/random/openssl` is the random source in a saved image, the first draw in the
+    new process loads libcrypto again, and checks FIPS mode again if `use-openssl-random` was
+    given `:require-fips t`. If either fails, the draw signals
+    `aion/random:random-source-failed`; it never falls back to another source.
+  - A file tried as libcrypto and refused, such as one without `EVP_MD_fetch`, is closed again
+    only if this load opened it. A library that something else in the process had already
+    loaded stays loaded.
+  - `openssl-fips-enabled-p`'s reason now says when libcrypto is loaded but does not define
+    `EVP_default_properties_is_fips_enabled`, instead of saying it is not loaded.
 
 - **`praxeon`: while `PRAXEON_OFFLINE` is on, a provider sends only to a loopback host or a host
   named in the new setting `PRAXEON_OFFLINE_HOSTS`** (#1459). Any other host signals the new

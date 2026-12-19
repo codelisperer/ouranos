@@ -210,30 +210,146 @@ not."
           (sb-posix:setenv "AION_LIBCRYPTO" before 1)
           (sb-posix:unsetenv "AION_LIBCRYPTO")))))
 
+#-win32
+(defun %file-defining (pointer)
+  "The file of the shared library that holds POINTER, as the system's loader reports it (dladdr), or
+NIL."
+  (cffi:with-foreign-object (info :pointer 4)
+    (and (not (zerop (cffi:foreign-funcall "dladdr" :pointer pointer :pointer info :int)))
+         (not (cffi:null-pointer-p (cffi:mem-aref info :pointer 0)))
+         (cffi:foreign-string-to-lisp (cffi:mem-aref info :pointer 0)))))
+
+#-win32
+(defun %loaded-file ()
+  "The file the loaded libcrypto was read from, found from the address of its EVP_MD_fetch, so a bare
+name such as libcrypto.so.3 comes back as the full path the loader found."
+  (evp:load-libcrypto)
+  (%file-defining (evp:libcrypto-function "EVP_MD_fetch")))
+
+#-win32
+(defun %copy-of-libcrypto (directory)
+  "Copy the loaded libcrypto's file into DIRECTORY and return the copy's path. The copy holds the same
+code as the loaded file but is a different file, so loading it gives a second libcrypto."
+  (let* ((file (%loaded-file))
+         (copy (merge-pathnames (concatenate 'string "aion-copy-" (file-namestring file))
+                                directory)))
+    (ensure-directories-exist directory)
+    (uiop:copy-file file copy)
+    (uiop:native-namestring copy)))
+
+(defun %temporary-directory (prefix)
+  (uiop:ensure-directory-pathname
+   (merge-pathnames (format nil "~A-~D-~D/" prefix (get-universal-time)
+                            (random 1000000000 (make-random-state t)))
+                    (uiop:temporary-directory))))
+
+#-win32
+(test another-spelling-of-the-loaded-file-is-the-same-library
+  "LOAD-LIBCRYPTO naming the loaded file by another spelling returns it rather than refuse: by the
+full path the loader found, which on Linux differs from the bare name libcrypto.so.3 it was loaded
+by, and by a link to it. A copy of the same file is a different library, and is refused. #1541's
+review: comparing the spellings as text refused the full path when the bare name was loaded."
+  (with-libcrypto
+    (let* ((path (evp:load-libcrypto))
+           (file (%loaded-file))
+           (directory (%temporary-directory "aion-1541-spelling"))
+           (link (uiop:native-namestring (merge-pathnames "aion-link-to-libcrypto" directory))))
+      (unwind-protect
+           (progn
+             (ensure-directories-exist directory)
+             (sb-posix:symlink file link)
+             (is (equal path (evp:load-libcrypto file)) "~A loaded, ~A named" path file)
+             (is (equal path (evp:load-libcrypto link)) "~A loaded, a link to it named" path)
+             (let ((copy (%copy-of-libcrypto directory)))
+               (handler-case (progn (evp:load-libcrypto copy)
+                                    (fail "a copy of the file was taken for the loaded library"))
+                 (evp:evp-unavailable (e)
+                   (is-true (search "already loaded" (evp:evp-unavailable-reason e))
+                            "~A" (evp:evp-unavailable-reason e))))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+#-win32
+(test a-rejected-candidate-that-was-already-loaded-stays-loaded
+  "A file that does not qualify as libcrypto, and that something else in the process had loaded, is
+left loaded: here zlib, which does not define EVP_MD_fetch, loaded first as another library would
+load it. #1541's review: closing it would remove the other user's library. (libssl would not do
+here: a lookup in libssl's handle also searches libcrypto, which libssl depends on.)"
+  (let* ((name #+darwin "/usr/lib/libz.1.dylib" #-darwin "libz.so.1")
+         (zlib (handler-case (cffi:load-foreign-library name)
+                 (cffi:load-foreign-library-error () nil))))
+    (if (null zlib)
+        (skip "~A could not be loaded" name)
+        (let ((zlib-path (aion/evp::%library-path zlib)))
+          (is-true (aion/evp::%address-in-library zlib-path "zlibVersion") "zlib is loaded")
+          (let ((aion/evp::*loaded* nil)
+                (aion/evp::*loaded-path* nil))
+            (handler-case (progn (evp:load-libcrypto name) (fail "zlib was accepted"))
+              (evp:evp-unavailable (e)
+                (is-true (search "does not define EVP_MD_fetch" (evp:evp-unavailable-reason e))
+                         "~A" (evp:evp-unavailable-reason e)))))
+          (is-true (aion/evp::%address-in-library zlib-path "zlibVersion")
+                   "zlib is still loaded after it was rejected")))))
+
+(defparameter *image-main*
+  "(defun cl-user::image-main ()
+  (let ((evp (find-package \"AION/EVP\")))
+    (flet ((v (name) (symbol-value (find-symbol name evp)))
+           (f (name) (symbol-function (find-symbol name evp))))
+      (format t \"~&CACHED ~A~%\" (gethash \"EVP_MD_fetch\" (v \"*ADDRESSES*\")))
+      (format t \"~&LOADED-AT-START ~A~%\" (v \"*LOADED-PATH*\"))
+      (unless CONTROL
+        (handler-case
+            (format t \"~&DIGEST ~A~%\" (funcall (f \"SHA256\") (map '(vector (unsigned-byte 8)) #'char-code \"abc\")))
+          (error (e) (format t \"~&FAILED ~A~%\" (remove #\\Newline (princ-to-string e)))))
+        (format t \"~&LOADED ~A~%\" (v \"*LOADED-PATH*\"))
+        (format t \"~&USED ~A~%\" (gethash \"EVP_MD_fetch\" (v \"*ADDRESSES*\")))
+        (format t \"~&FRESH ~A~%\" (and (v \"*LOADED-PATH*\") (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LOADED-PATH*\") \"EVP_MD_fetch\")))))
+    (finish-output)
+    (sb-ext:exit :code 0)))
+"
+  "The toplevel of the image %SAVED-EVP-IMAGE saves, with CONTROL to be replaced by T or NIL.")
+
 (defun %saved-evp-image (core &key without-init-hook)
   "Save, from a fresh image, an executable CORE that has computed a SHA-256 through aion/evp. The
 saving image prints \"SAVED <address>\", the address of EVP_MD_fetch it kept. Run, CORE prints
-\"CACHED <address or NIL>\", what it holds for EVP_MD_fetch before any call, and \"FRESH <address>\",
-EVP_MD_fetch looked up in the library as loaded now. Without WITHOUT-INIT-HOOK it then prints
-\"DIGEST <SHA-256 of abc>\" and \"USED <address>\". WITHOUT-INIT-HOOK removes %FORGET-ADDRESSES from
-SB-EXT:*INIT-HOOKS* before the save, for the control, and CORE then calls nothing, because the
-address it holds may point anywhere. Returns the saving image's output."
-  (uiop:run-program
-   (list (uiop:native-namestring sb-ext:*runtime-pathname*)
-         "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
-         "--eval" "(require :asdf)"
-         "--eval" (format nil "(load ~S)"
-                          (uiop:native-namestring
-                           (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
-         "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :aion/evp))"
-         "--eval" "(aion/evp:sha256 #(1 2 3))"
-         "--eval" "(format t \"~&SAVED ~A~%\" (gethash \"EVP_MD_fetch\" aion/evp::*addresses*))"
-         "--eval" (if without-init-hook
-                      "(setf sb-ext:*init-hooks* (remove 'aion/evp::%forget-addresses sb-ext:*init-hooks*))"
-                      "t")
-         "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel (lambda () (let ((evp (find-package \"AION/EVP\"))) (flet ((v (name) (symbol-value (find-symbol name evp))) (f (name) (symbol-function (find-symbol name evp)))) (format t \"~~&CACHED ~~A~~%\" (gethash \"EVP_MD_fetch\" (v \"*ADDRESSES*\"))) (format t \"~~&FRESH ~~A~~%\" (funcall (f \"%ADDRESS-IN-LIBRARY\") (v \"*LOADED-PATH*\") \"EVP_MD_fetch\")) ~:[(format t \"~~&DIGEST ~~A~~%\" (funcall (f \"SHA256\") (map '(vector (unsigned-byte 8)) #'char-code \"abc\"))) (format t \"~~&USED ~~A~~%\" (gethash \"EVP_MD_fetch\" (v \"*ADDRESSES*\")))~;~]) (finish-output) (sb-ext:exit :code 0))))"
-                          (uiop:native-namestring core) without-init-hook))
-   :output :string :error-output :output :ignore-error-status t))
+\"CACHED <address or NIL>\", what it holds for EVP_MD_fetch before any call, and \"LOADED-AT-START
+<path or NIL>\", the library it holds. Without WITHOUT-INIT-HOOK it then computes a digest and prints
+\"DIGEST <SHA-256 of abc>\" or \"FAILED <condition>\", then \"LOADED <path>\", \"USED <address>\", the
+address the digest used, and \"FRESH <address>\", EVP_MD_fetch looked up in the library as loaded
+now. WITHOUT-INIT-HOOK removes %FORGET-LIBRARY from SB-EXT:*INIT-HOOKS* before the save, for the
+control, and CORE then calls nothing, because the address it holds may point anywhere. Returns the
+saving image's output."
+  (let ((main (merge-pathnames "image-main.lisp" core)))
+    (with-open-file (out main :direction :output :if-exists :supersede)
+      (write-string (uiop:frob-substrings *image-main* '("CONTROL")
+                                          (if without-init-hook "T" "NIL"))
+                    out))
+    (uiop:run-program
+     (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+           "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+           "--eval" "(require :asdf)"
+           "--eval" (format nil "(load ~S)"
+                            (uiop:native-namestring
+                             (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+           "--eval" "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :aion/evp))"
+           "--eval" "(aion/evp:sha256 #(1 2 3))"
+           "--eval" "(format t \"~&SAVED ~A~%\" (gethash \"EVP_MD_fetch\" aion/evp::*addresses*))"
+           "--eval" (if without-init-hook
+                        "(setf sb-ext:*init-hooks* (remove 'aion/evp::%forget-library sb-ext:*init-hooks*))"
+                        "t")
+           "--load" (uiop:native-namestring main)
+           "--eval" (format nil "(sb-ext:save-lisp-and-die ~S :executable t :toplevel 'cl-user::image-main)"
+                            (uiop:native-namestring core)))
+     :output :string :error-output :output :ignore-error-status t)))
+
+(defun %run-image (core &optional libcrypto)
+  "Run the executable CORE and return its output. LIBCRYPTO, when given, is set as AION_LIBCRYPTO in
+CORE's environment."
+  (uiop:run-program (if libcrypto
+                        (list "env" (format nil "AION_LIBCRYPTO=~A" libcrypto)
+                              (uiop:native-namestring core))
+                        (list (uiop:native-namestring core)))
+                    :output :string :error-output :output :ignore-error-status t))
 
 (defun %line-value (prefix output)
   "The text after PREFIX and a space on the first line of OUTPUT that starts with PREFIX, or NIL."
@@ -241,16 +357,15 @@ address it holds may point anywhere. Returns the saving image's output."
                        (uiop:split-string output :separator '(#\Newline #\Return)))))
     (and line (subseq line (1+ (length prefix))))))
 
-(test an-image-saved-after-a-digest-looks-the-addresses-up-again
-  "An image saved after aion/evp computed a digest starts with no address kept from before the save,
-and its first digest uses EVP_MD_fetch as the library is loaded in the new process. Control: the
-same image saved without %FORGET-ADDRESSES in SB-EXT:*INIT-HOOKS* still holds the address from
-before the save."
+(test an-image-saved-after-a-digest-loads-libcrypto-again
+  "An image saved after aion/evp computed a digest starts holding no library and no address from
+before the save. Its first digest loads libcrypto again and uses EVP_MD_fetch as loaded in the new
+process. With AION_LIBCRYPTO naming another file, that file is the one loaded and used; with
+AION_LIBCRYPTO naming a file that does not exist, the digest signals rather than use the library
+the image was saved with. Control: the same image saved without %FORGET-LIBRARY in
+SB-EXT:*INIT-HOOKS* still holds the address and the library from before the save."
   (with-libcrypto
-    (let* ((directory (uiop:ensure-directory-pathname
-                       (merge-pathnames (format nil "aion-1535-~D-~D/" (get-universal-time)
-                                                (random 1000000000 (make-random-state t)))
-                                        (uiop:temporary-directory))))
+    (let* ((directory (%temporary-directory "aion-1535"))
            (core (merge-pathnames "evp" directory))
            (control (merge-pathnames "evp-control" directory)))
       (unwind-protect
@@ -260,18 +375,31 @@ before the save."
                    (saved-control (%line-value "SAVED" (%saved-evp-image control :without-init-hook t))))
                (is (and (probe-file core) (probe-file control)) "both images were saved")
                (is (and saved (string/= saved "NIL")) "the saving image kept an address: ~A" saved)
-               (let ((out (uiop:run-program (list (uiop:native-namestring core))
-                                            :output :string :error-output :output
-                                            :ignore-error-status t)))
+               (let ((out (%run-image core)))
                  (is (equal "NIL" (%line-value "CACHED" out)) "no address survives the save: ~A" out)
+                 (is (equal "NIL" (%line-value "LOADED-AT-START" out)) "no library survives the save: ~A" out)
                  (is (equal (second (second *vectors*)) (%line-value "DIGEST" out))
                      "the first digest is right: ~A" out)
                  (is (equal (%line-value "FRESH" out) (%line-value "USED" out))
                      "the digest used EVP_MD_fetch as loaded in this process: ~A" out))
-               (let ((out (uiop:run-program (list (uiop:native-namestring control))
-                                            :output :string :error-output :output
-                                            :ignore-error-status t)))
+               #-win32
+               (let* ((copy (%copy-of-libcrypto directory))
+                      (out (%run-image core copy)))
+                 (is (equal copy (%line-value "LOADED" out)) "AION_LIBCRYPTO's file was loaded: ~A" out)
+                 (is (equal (second (second *vectors*)) (%line-value "DIGEST" out))
+                     "the digest is right: ~A" out)
+                 (is (equal (%line-value "FRESH" out) (%line-value "USED" out))
+                     "the digest used EVP_MD_fetch in AION_LIBCRYPTO's file: ~A" out))
+               #-win32
+               (let ((out (%run-image core "/nonexistent/aion-1541-libcrypto.so.3")))
+                 (is-true (search "was not found" (or (%line-value "FAILED" out) ""))
+                          "the digest signals: ~A" out)
+                 (is (null (%line-value "DIGEST" out)) "no digest was computed: ~A" out))
+               (let ((out (%run-image control)))
                  (is (equal saved-control (%line-value "CACHED" out))
                      "control: without the hook the address from before the save is still held: ~A"
+                     out)
+                 (is (not (equal "NIL" (%line-value "LOADED-AT-START" out)))
+                     "control: without the hook the library from before the save is still held: ~A"
                      out))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

@@ -24,8 +24,11 @@
 ;;;; one libcrypto. AION_LIBCRYPTO, or the :LIBRARY argument, names the file; otherwise aion/evp's
 ;;;; list for the platform is tried. The library must be OpenSSL 3 or later.
 ;;;;
-;;;; NO ADDRESS IS KEPT ACROSS A SAVED IMAGE (#1487's review). aion/evp drops the addresses it
-;;;; looked up when an image starts, and this file keeps none of its own.
+;;;; NO ADDRESS OR LIBRARY IS KEPT ACROSS A SAVED IMAGE (#1487's and #1541's reviews). aion/evp
+;;;; forgets the library and its addresses when an image starts. When openssl is the random source
+;;;; in a saved image, its first draw in the new process loads libcrypto again, as
+;;;; USE-OPENSSL-RANDOM did, and checks FIPS mode again when USE-OPENSSL-RANDOM was told to require
+;;;; it. If either fails, the draw signals; it never falls back to another source.
 
 (cl:defpackage #:aion/random/openssl
   (:use #:cl)
@@ -53,8 +56,40 @@ does not define RAND_bytes. A thin wrapper kept for callers of #1484's interface
 loaded or it does not define NAME."
   (evp:libcrypto-function name))
 
+(defvar *fips-required* nil
+  "True when the last USE-OPENSSL-RANDOM that switched the source was told to require FIPS mode.")
+
+(defvar *checked* nil
+  "True once this process has loaded libcrypto and, when *FIPS-REQUIRED*, found it in FIPS mode.
+%FORGET-CHECK clears it when an image starts, so a saved image checks again before its first
+draw.")
+
+(defun %forget-check ()
+  "Run when an image starts: the check made before the save was about the saving process."
+  (setf *checked* nil))
+
+(pushnew '%forget-check sb-ext:*init-hooks*)
+
+(defun %check-library (library require-fips)
+  "Load libcrypto, naming LIBRARY or else AION_LIBCRYPTO, and when REQUIRE-FIPS is true require it to
+be in FIPS mode. Signals AION/RANDOM:RANDOM-SOURCE-FAILED when either fails."
+  (multiple-value-bind (loaded reason) (load-libcrypto library)
+    (unless loaded
+      (error 'rnd:random-source-failed :source :openssl
+                                       :reason (format nil "libcrypto could not be loaded: ~A" reason))))
+  (when require-fips
+    (multiple-value-bind (fips reason) (openssl-fips-enabled-p)
+      (unless fips
+        (error 'rnd:random-source-failed
+               :source :openssl
+               :reason (format nil "FIPS was required and OpenSSL is not in FIPS mode~@[: ~A~]" reason))))))
+
 (defun %call-rand-bytes (buffer n)
-  "Call RAND_bytes(BUFFER, N) and return its result: 1 on success, 0 or -1 on failure."
+  "Call RAND_bytes(BUFFER, N) and return its result: 1 on success, 0 or -1 on failure. The first
+call in a process started from a saved image runs %CHECK-LIBRARY again first."
+  (unless *checked*
+    (%check-library nil *fips-required*)
+    (setf *checked* t))
   (cffi:foreign-funcall-pointer (or (%symbol "RAND_bytes")
                                     (error 'rnd:random-source-failed
                                            :source :openssl
@@ -104,10 +139,13 @@ C buffer is zeroed before it is freed."
 context fetches from the FIPS provider, as it does on a RHEL 9 host in FIPS mode; or NIL and a
 reason when libcrypto is not loaded or cannot answer. It does not load libcrypto. A thin wrapper
 kept for callers of #1484's interface (#1535)."
-  (if (null (evp:libcrypto-function "EVP_default_properties_is_fips_enabled"))
-      (values nil "libcrypto is not loaded")
-      (handler-case (evp:fips-enabled-p)
-        (evp:evp-unavailable (e) (values nil (evp:evp-unavailable-reason e))))))
+  (cond ((null (evp:libcrypto-function "EVP_MD_fetch"))
+         (values nil "libcrypto is not loaded"))
+        ((null (evp:libcrypto-function "EVP_default_properties_is_fips_enabled"))
+         (values nil "the loaded libcrypto does not define EVP_default_properties_is_fips_enabled"))
+        (t
+         (handler-case (evp:fips-enabled-p)
+           (evp:evp-unavailable (e) (values nil (evp:evp-unavailable-reason e)))))))
 
 (defun use-openssl-random (&key library require-fips)
   "Make aion/random draw every octet from OpenSSL's RAND_bytes. LIBRARY, or else AION_LIBCRYPTO,
@@ -117,15 +155,9 @@ OPENSSL-FIPS-ENABLED-P is true.
 It loads libcrypto and draws 16 octets before switching, so a library that cannot be loaded or a
 RAND_bytes that fails is found here, at start, and not at the first secret. On any of these it
 signals AION/RANDOM:RANDOM-SOURCE-FAILED and leaves the current source in place. Returns :OPENSSL."
-  (multiple-value-bind (loaded reason) (load-libcrypto library)
-    (unless loaded
-      (error 'rnd:random-source-failed :source :openssl
-                                       :reason (format nil "libcrypto could not be loaded: ~A" reason))))
-  (when require-fips
-    (multiple-value-bind (fips reason) (openssl-fips-enabled-p)
-      (unless fips
-        (error 'rnd:random-source-failed
-               :source :openssl
-               :reason (format nil "FIPS was required and OpenSSL is not in FIPS mode~@[: ~A~]" reason)))))
-  (openssl-random-octets 16)
+  (%check-library library require-fips)
+  (let ((*checked* t))
+    (openssl-random-octets 16))
+  (setf *fips-required* (and require-fips t)
+        *checked* t)
   (rnd:use-random-source :openssl #'openssl-random-octets))
