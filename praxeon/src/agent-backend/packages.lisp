@@ -42,7 +42,13 @@
    #:no-backend-ready #:no-backend-ready-statuses))
 
 (cl:defpackage #:praxeon/agent-backend/claude
-  (:use #:cl #:praxeon/agent-backend)
+  (:use #:cl)
+  (:import-from #:praxeon/agent-backend
+                #:agent-backend #:backend-name #:backend-status #:status #:make-status
+                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+                #:make-turn-result #:backend-not-installed #:backend-not-logged-in
+                #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
+                #:backend-turn-failed)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
                     (#:secret #:aion/secret)
