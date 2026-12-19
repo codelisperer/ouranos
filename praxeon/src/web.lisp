@@ -335,7 +335,8 @@ intro, and footer without this layer knowing its dictionary. NIL stays NIL."
 to persist an explicit choice. Returns (values LOCALE SET-COOKIE-or-NIL). Without a
 DICTIONARY the app isn't localized: (values NIL NIL) and content strings pass
 through unchanged. Mirrors a consuming app's web layer -- ?lang= > cookie >
-Accept-Language > default; an explicit ?lang= is written back to the lang cookie."
+Accept-Language > default; an explicit ?lang= is written back to the lang cookie, whose
+Path is the app's prefix, or / for an app with none."
   (if dictionary
       (let* ((param (http:query-param env "lang"))
              ;; Call the low-level NEGOTIATE-LOCALE directly (?lang= > cookie >
@@ -349,7 +350,11 @@ Accept-Language > default; an explicit ?lang= is written back to the lang cookie
                           :cookie (http:cookie env "lang")
                           :accept-language (http:request-header env "accept-language"))
                          (i18n:default-locale dictionary))))
-        (values locale (and param (i18n:lang-cookie locale))))
+        ;; An app under a prefix keeps its language to its own paths, so a choice made in it
+        ;; does not change the language of the host app or of an app under another prefix.
+        (values locale (and param (i18n:lang-cookie locale :path (if (string= *url-prefix* "")
+                                                                         "/"
+                                                                         *url-prefix*)))))
       (values nil nil)))
 
 (defun %lang-switcher (locale locales)
@@ -1311,7 +1316,9 @@ the route, a request outside PREFIX is answered 404, and every URL the page, its
 stream and the embed loader write starts with PREFIX. So several apps can be served on one
 origin, each under its own prefix, with no request of one reaching another. Each app keeps its
 own conversations, sessions and stream tickets, so a session or ticket from one is refused by the
-others, and Stop in one cancels only its own turn. PREFIX starts with `/', does not end with one,
+others, and Stop in one cancels only its own turn. With a :DICTIONARY, the lang cookie a ?lang=
+link sets has PREFIX as its Path, so a language chosen in one app does not change another's or
+the host app's. PREFIX starts with `/', does not end with one,
 and its segments are letters, digits, `-', `_' and `.'. :DEV cannot be used with a prefix,
 because the hot-reload poller reads fixed paths."
   (cond ((not (%prefix-p prefix))

@@ -18,13 +18,17 @@
 
 ;;; --- calling the pane -------------------------------------------------------------------
 
-(defun %call (app method path &key query json)
-  "Call APP with METHOD and PATH, and return (values STATUS HEADERS BODY). JSON, a string, is
-sent as the body."
+(defun %call (app method path &key query json form headers)
+  "Call APP with METHOD and PATH, and return (values STATUS HEADERS BODY). JSON or FORM, a string,
+is sent as the body, as JSON or as a urlencoded form. HEADERS is an alist of request headers by
+lowercase name."
   (let ((env (list :request-method method :path-info path :query-string query
-                   :headers (make-hash-table :test 'equal)
-                   :content-type (and json "application/json"))))
-    (when json (setf env (hyperion/http:cache-body-string env json)))
+                   :headers (let ((h (make-hash-table :test 'equal)))
+                              (loop for (name . value) in headers do (setf (gethash name h) value))
+                              h)
+                   :content-type (cond (json "application/json")
+                                       (form "application/x-www-form-urlencoded")))))
+    (when (or json form) (setf env (hyperion/http:cache-body-string env (or json form))))
     (destructuring-bind (status headers body) (funcall app env)
       (values status headers
               (cond ((functionp body) body)
@@ -101,6 +105,20 @@ the leftmost is used."
                             (setf found (plump:attribute node name)))))
     found))
 
+(defun %avatars (dom)
+  "The avatar elements in DOM, in order."
+  (remove-if-not (lambda (e) (equal "hy-assistant-avatar" (plump:attribute e "class")))
+                 (coerce (plump:get-elements-by-tag-name dom "span") 'list)))
+
+(defun %trimmed-text (element)
+  "ELEMENT's text without the white space around it that the :TREE style writes."
+  (string-trim '(#\Space #\Newline #\Return #\Tab) (plump:text element)))
+
+(defun %test-icon (name)
+  "An :ICON-FOR that writes a small SVG marked with the icon's NAME."
+  (spinneret:with-html
+    (:raw (format nil "<svg data-test-icon=\"~A\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"></circle></svg>" name))))
+
 (defun %render (a env)
   (let ((spinneret:*html-style* :tree))
     (spinneret:with-html-string (ap:assistant-pane a env))))
@@ -167,10 +185,17 @@ see is not in that caller's picker. With one persona there is no select, only it
         (is (equal '("beta") (mapcar (lambda (o) (plump:attribute o "value")) selected))))
       (let ((alpha (find "alpha" (coerce (plump:get-elements-by-tag-name user "option") 'list)
                          :key (lambda (o) (plump:attribute o "value")) :test #'equal)))
-        (is (equal "Plans the work." (plump:attribute alpha "title")))
-        (is (equal "#2942ff" (plump:attribute alpha "data-accent")))
-        (is (equal "#ffffff" (plump:attribute alpha "data-text")) "white reads on a dark accent")
-        (is (equal "AL" (plump:attribute alpha "data-initials"))))
+        (is (equal "Plans the work." (plump:attribute alpha "title"))))
+      ;; One avatar per persona in the picker, and only the selected one's is shown.
+      (let ((avatars (%avatars user)))
+        (is (equal '("alpha" "beta") (mapcar (lambda (e) (plump:attribute e "data-persona")) avatars)))
+        (is (equal '(t nil) (mapcar (lambda (e) (plump:has-attribute e "hidden")) avatars))
+            "only beta's avatar is shown")
+        (is (equal "#2942ff" (plump:attribute (first avatars) "data-accent")))
+        (is (equal "#ffffff" (plump:attribute (first avatars) "data-text")) "white reads on a dark accent")
+        (is (equal "AL" (%trimmed-text (first avatars))))
+        (is (equal "B" (%trimmed-text (second avatars)))
+            "a persona with an icon and no :ICON-FOR shows the initials of its name, not an empty disc"))
       (is (equal "#000000" (%attr-in (%render (%pane :personas (list (second *personas*)))
                                               (%env))
                                      "data-text"))
@@ -360,7 +385,8 @@ var r = [];
 function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
 function frames() { return Array.from(document.querySelectorAll('[data-hy-assistant-frames] iframe')); }
 function shown() { return frames().filter(function (f) { return !f.hidden; }).map(function (f) { return f.getAttribute('data-persona'); }).join(','); }
-function avatar() { return document.querySelector('.hy-assistant-avatar'); }
+function avatar() { return document.querySelector('.hy-assistant-avatar:not([hidden])'); }
+function visibleAvatars() { return Array.from(document.querySelectorAll('.hy-assistant-avatar')).filter(function (a) { return a.getBoundingClientRect().width > 0; }).length; }
 function pick(id) { var s = document.querySelector('[data-hy-assistant-picker]'); s.value = id; s.dispatchEvent(new Event('change', {bubbles: true})); }
 function saved() { try { return localStorage.getItem('hy-assistant:hy-assistant'); } catch (e) { return 'refused'; } }
 var steps = [
@@ -370,12 +396,16 @@ var steps = [
     log('inert', !!document.querySelector('[data-hy-assistant-frames]').inert);
     log('select', document.querySelector('[data-hy-assistant-picker]').value);
     log('state', document.querySelector('[data-hy-assistant-status]').getAttribute('data-state'));
+    log('loading', !!document.querySelector('.hy-pane-loading'));
+    log('visible-avatars', visibleAvatars());
   },
   function () {
     pick('beta');
     log('after-pick', frames().length + ',' + shown());
     log('beta-src', frames()[1] ? frames()[1].getAttribute('src') : 'none');
-    log('beta-avatar', avatar().getAttribute('data-icon') + ',' + avatar().style.getPropertyValue('--hy-assistant-accent'));
+    var icon = avatar().querySelector('svg');
+    log('beta-avatar', (icon ? icon.getAttribute('data-test-icon') + ',' + (icon.getBoundingClientRect().width > 0) : 'no-icon') + ',' + avatar().style.getPropertyValue('--hy-assistant-accent'));
+    log('visible-after-pick', visibleAvatars());
     log('saved', saved());
   },
   function () {
@@ -398,7 +428,7 @@ document.addEventListener('DOMContentLoaded', function () { setTimeout(next, 150
   "try { localStorage.setItem('hy-assistant:hy-assistant', 'beta'); } catch (e) {}"
   "Run before the pane's script: the browser was left on beta last time.")
 
-(defun %host-page (pane env &key seed (scenario *browser-scenario*))
+(defun %host-page (pane env &key seed scenario)
   (spinneret:with-html-string
     (:doctype)
     (:html
@@ -410,14 +440,17 @@ document.addEventListener('DOMContentLoaded', function () { setTimeout(next, 150
         (:main "The host app's page.")
         (ap:assistant-pane pane env)
         (:pre :id "results")
-        (:script (:raw scenario))))))
+        (:script (:raw (or scenario *browser-scenario*)))))))
 
-(defun %browser-results (pane path &key seed)
+(defun %browser-results (pane path &key seed scenario count)
   "Serve a host page with PANE at PATH, run the browser on it, and return what it logged, or
-:NO-BROWSER."
-  (let ((browser (aion/cdp:find-browser)))
+:NO-BROWSER. SCENARIO replaces *BROWSER-SCENARIO*. With COUNT, a path, the second value is the
+number of requests the server had for it."
+  (let ((browser (aion/cdp:find-browser))
+        (counted 0)
+        (lock (sb-thread:make-mutex :name "assistant-pane-test-count")))
     (if (null browser)
-        :no-browser
+        (values :no-browser 0)
         (let* ((host (hyperion/router:to-app
                       (hyperion/router:router
                        (hyperion/assets:mount)
@@ -425,21 +458,27 @@ document.addEventListener('DOMContentLoaded', function () { setTimeout(next, 150
                         :get path
                         (lambda (env)
                           (list 200 '(:content-type "text/html; charset=utf-8")
-                                (list (%host-page pane env :seed seed))))))))
+                                (list (%host-page pane env :seed seed :scenario scenario))))))))
+               (app (ap:wrap-assistant-pane pane host))
+               (counting (lambda (env)
+                           (when (and count (equal count (getf env :path-info)))
+                             (sb-thread:with-mutex (lock) (incf counted)))
+                           (funcall app env)))
                (port nil)
                (handler (hyperion/test-ports:call-with-port
                          (lambda (p)
-                           (prog1 (hyperion/server:start (ap:wrap-assistant-pane pane host)
-                                                         :port p :host "127.0.0.1" :log nil)
+                           (prog1 (hyperion/server:start counting :port p :host "127.0.0.1" :log nil)
                              (setf port p))))))
           (unwind-protect
-               (hyperion/assets/tests::%kit-results
-                (hyperion/assets/tests::%run-browser browser
-                                                     (format nil "http://127.0.0.1:~D~A" port path)))
+               (values (hyperion/assets/tests::%kit-results
+                        (hyperion/assets/tests::%run-browser
+                         browser (format nil "http://127.0.0.1:~D~A" port path)))
+                       (sb-thread:with-mutex (lock) counted))
             (ignore-errors (hyperion/server:stop handler)))))))
 
 (defun %browser-pane (&rest keys)
-  (apply #'%pane :conversation-key (constantly "u") :pane-options '(:load :at-once) keys))
+  (apply #'%pane (append keys (list :conversation-key (constantly "u") :icon-for #'%test-icon
+                                    :pane-options '(:load :at-once)))))
 
 (test the-host-page-switches-personas-in-a-real-browser
   "The pane's body loads with the default persona's iframe and avatar; picking another persona
@@ -455,12 +494,15 @@ iframe that was kept, without making another."
           (is (equal "1" (saw "frames")))
           (is (equal "alpha" (saw "shown")))
           (is (equal "AL,#2942ff" (saw "avatar")))
+          (is (equal "1" (saw "visible-avatars")) "one avatar is shown, the active persona's")
           (is (equal "false" (saw "inert")))
           (is (equal "alpha" (saw "select")))
           (is (equal "ready" (saw "state")))
           (is (equal "2,beta" (saw "after-pick")))
           (is (equal "/assistant/p/beta/" (saw "beta-src")))
-          (is (equal "pencil,#ffd84d" (saw "beta-avatar")))
+          (is (equal "pencil,true,#ffd84d" (saw "beta-avatar"))
+              "beta's icon is drawn, with a width, on beta's accent")
+          (is (equal "1" (saw "visible-after-pick")))
           (is (equal "beta" (saw "saved")))
           (is (equal "2,alpha" (saw "back")) "picking alpha again made another iframe")
           (is (equal "true" (saw "htmx")))))))
@@ -493,3 +535,214 @@ status line follows the example's *BACKEND*."
       (is (equal "logged-out" (%attr-in (nth-value 2 (%call app :get "/assistant/body"))
                                         "data-state"))))
     (is (eql 200 (%status-of app "/assistant/p/planner/")))))
+
+;;; --- the review of #1550 ---------------------------------------------------------------------
+
+(test the-pane-with-its-default-options-loads-its-body-from-the-deferred-script
+  "With the defaults, the pane starts floating and loads its body when first open, from the
+script ASSISTANT-PANE-HEAD loads with defer. That script runs before htmx processes the page, so
+the body is asked for again once htmx listens; it is loaded once, and the persona's iframe is
+there."
+  (multiple-value-bind (results bodies)
+      (%browser-results (%pane :conversation-key (constantly "u")) "/host" :count "/assistant/body")
+    (if (eq results :no-browser)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the host page")
+        (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+          (is (equal "1" (saw "frames")) "the body never loaded: ~S" results)
+          (is (equal "false" (saw "loading")) "the pane still says it is loading")
+          (is (equal "alpha" (saw "shown")))
+          (is (= 1 bodies) "the body was asked for ~D times" bodies)))))
+
+(defparameter *escape-scenario* "
+var r = [];
+function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
+document.addEventListener('DOMContentLoaded', function () { setTimeout(function () {
+  try {
+    var pane = document.getElementById('hy-assistant');
+    var launcher = document.getElementById('hy-assistant-launcher');
+    var f = document.querySelector('[data-hy-assistant-frames] iframe');
+    var w = f.contentWindow, d = f.contentDocument;
+    log('frame', d.readyState + ',' + !!d.querySelector('form'));
+    function escape(el) { el.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true})); }
+    var dialog = d.createElement('dialog'); var input = d.createElement('input');
+    dialog.appendChild(input); d.body.appendChild(dialog); dialog.setAttribute('open', '');
+    escape(input);
+    log('in-dialog', pane.getAttribute('data-state'));
+    dialog.remove();
+    escape(d.querySelector('textarea') || d.body);
+    log('in-chat', pane.getAttribute('data-state'));
+    log('launcher', !launcher.hidden + ',' + (document.activeElement === launcher));
+  } catch (e) { log('error', String(e.message).replace(/ /g, '_')); }
+  log('done', 'yes');
+}, 2500); });
+")
+
+(test escape-in-a-persona-s-chat-minimizes-the-pane
+  "A key pressed in a persona's chat stays in its iframe, so the host listens in the chat's
+document: Escape there minimizes the pane and moves focus to the launcher. Control: Escape in an
+open dialog in the chat leaves the pane as it was."
+  (let ((results (%browser-results (%pane :conversation-key (constantly "u")) "/host"
+                                   :scenario *escape-scenario*)))
+    (if (eq results :no-browser)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the host page")
+        (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+          (is (equal "yes" (saw "done")) "~S" results)
+          (is (null (saw "error")) "the page threw: ~S" results)
+          (is (equal "complete,true" (saw "frame")) "the chat had not loaded: ~S" results)
+          (is (equal "floating" (saw "in-dialog")) "Escape in the chat's dialog minimized the pane")
+          (is (equal "minimized" (saw "in-chat")) "Escape in the chat left the pane open")
+          (is (equal "true,true" (saw "launcher")))))))
+
+(defparameter *timer-seed* "
+window.__longTimers = {}; window.__longest = 0;
+(function () {
+  var set = window.setTimeout, clear = window.clearTimeout;
+  window.setTimeout = function (f, d) {
+    if (!(d > 5000)) return set.apply(window, arguments);
+    var id = set(function () { delete window.__longTimers[id]; f(); }, d);
+    window.__longTimers[id] = true; if (d > window.__longest) window.__longest = d;
+    return id;
+  };
+  window.clearTimeout = function (id) { delete window.__longTimers[id]; return clear(id); };
+})();
+"
+  "Run before the pane's script: counts the timers longer than five seconds that are waiting, and
+the longest delay asked for.")
+
+(defparameter *timer-scenario* "
+var r = [];
+function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
+document.addEventListener('DOMContentLoaded', function () { setTimeout(function () {
+  log('state', document.querySelector('[data-hy-assistant-status]').getAttribute('data-state'));
+  log('waiting', Object.keys(window.__longTimers).length);
+  log('longest', window.__longest);
+  log('done', 'yes');
+}, 4000); });
+")
+
+(defun %limited-pane (seconds)
+  "A pane whose user \"u\" is at a usage limit that resets SECONDS from now."
+  (let ((a (%pane :conversation-key (constantly "u"))))
+    (setf (gethash "u" (ap::%a-states a)) (list :usage-limit (+ (get-universal-time) seconds)))
+    a))
+
+(test a-usage-limit-keeps-one-timer-however-often-the-status-line-is-polled
+  "Each poll replaces the status line, and the page keeps one timer for the limit's reset, not one
+per poll. A reset further off than setTimeout can wait, 2^31-1 ms, is waited for in steps of at
+most that, rather than run at once and asked again in a loop."
+  (let ((old ap::*status-poll-seconds*))
+    (unwind-protect
+         (progn
+           (setf ap::*status-poll-seconds* 1)
+           (multiple-value-bind (results polls)
+               (%browser-results (%limited-pane 3600) "/host" :seed *timer-seed*
+                                 :scenario *timer-scenario* :count "/assistant/status")
+             (if (eq results :no-browser)
+                 (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the host page")
+                 (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+                   (is (equal "yes" (saw "done")) "~S" results)
+                   (is (equal "usage-limit" (saw "state")))
+                   (is (>= polls 2) "the status line was polled ~D times, too few to test" polls)
+                   (is (equal "1" (saw "waiting")) "timers waiting after ~D polls: ~A" polls (saw "waiting")))))
+           (multiple-value-bind (results polls)
+               (%browser-results (%limited-pane (* 60 86400)) "/host" :seed *timer-seed*
+                                 :scenario *timer-scenario* :count "/assistant/status")
+             (unless (eq results :no-browser)
+               (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+                 (is (equal "1" (saw "waiting")))
+                 (is (<= (parse-integer (saw "longest")) 2147483647)
+                     "a delay of ~A ms was asked for" (saw "longest"))
+                 (is (<= polls 8) "the status line was asked for ~D times in four seconds" polls)))))
+      (setf ap::*status-poll-seconds* old))))
+
+(test a-request-that-writes-to-a-persona-from-another-site-is-refused
+  "A POST to a persona's app from a page of another origin, by Sec-Fetch-Site or by an Origin that
+is not this Host, is 403, and makes no app or agent. Control: the same POST from this origin, or
+from a program that sends neither header, runs the turn; a GET from another site is answered."
+  (let* ((made (list 0))
+         (a (%pane :made made))
+         (app (ap:assistant-pane-app a))
+         (host '("host" . "127.0.0.1:8080")))
+    (flet ((post (path headers)
+             (values (%call app :post path :query "who=u" :json "{\"message\":\"hi\"}"
+                            :headers headers))))
+      (dolist (headers (list '(("sec-fetch-site" . "cross-site"))
+                             '(("sec-fetch-site" . "same-site"))
+                             (list host '("origin" . "https://evil.example"))
+                             (list host '("origin" . "http://127.0.0.1:9999"))
+                             (list host '("origin" . "null"))
+                             '(("origin" . "http://127.0.0.1:8080"))))   ; no Host to match
+        (is (eql 403 (post "/assistant/p/alpha/api/message" headers)) "accepted with ~S" headers)
+        (is (eql 403 (post "/assistant/p/alpha/api/cancel" headers)) "Stop accepted with ~S" headers))
+      (is (zerop (hash-table-count (ap::%a-apps a))) "a refused request made an app")
+      (is (zerop (car made)) "a refused request made an agent")
+      (is (eql 200 (post "/assistant/p/alpha/api/message" '(("sec-fetch-site" . "same-origin")))))
+      (is (eql 200 (post "/assistant/p/alpha/api/message" (list host '("origin" . "http://127.0.0.1:8080")))))
+      (is (eql 200 (post "/assistant/p/alpha/api/message" '())) "a program's request was refused")
+      (is (eql 200 (nth-value 0 (%call app :get "/assistant/p/alpha/" :query "who=u"
+                                  :headers '(("sec-fetch-site" . "cross-site"))))))
+      (is (= 1 (car made))))))
+
+(test a-renamed-persona-s-chat-shows-its-new-name
+  "The persona's app is made once, with the name it had then; its page title is the name the
+request's list gives now."
+  (let* ((name (list "Alpha"))
+         (a (%pane :personas (lambda (env) (declare (ignore env))
+                               (list (list :id "alpha" :name (car name) :accent "#2942ff" :initials "AL")))))
+         (app (ap:assistant-pane-app a))
+         (title (lambda ()
+                  (let ((titles (plump:get-elements-by-tag-name (plump:parse (%page app "alpha")) "title")))
+                    (and (plusp (length titles)) (plump:text (elt titles 0)))))))
+    (is (equal "Alpha" (funcall title)))
+    (setf (car name) "Alfa")
+    (is (equal "Alfa" (funcall title)) "the chat kept the old name")
+    (is (= 1 (hash-table-count (ap::%a-apps a))) "the rename made another app")))
+
+(test stop-in-one-persona-leaves-another-persona-s-turn-running
+  "Two personas, each running a turn for the same user, through ASSISTANT-PANE-APP: Stop in one
+ends that turn and the other keeps running. Control: Stop in the second then ends it."
+  (let* ((states (make-hash-table :test 'equal :synchronized t))
+         (app (ap:assistant-pane-app
+               (%pane :responder
+                      (lambda (agent message locale)
+                        (declare (ignore message locale))
+                        (let ((id (actor:agent-name agent)))
+                          (flet ((cancelled-p ()
+                                   (and actor:*turn-cancel*
+                                        (actor:turn-cancelled-p actor:*turn-cancel*))))
+                            (setf (gethash id states) :running)
+                            (loop repeat 500 until (cancelled-p) do (sleep 0.02))
+                            (setf (gethash id states) (if (cancelled-p) :stopped :done))
+                            (if (cancelled-p) nil "done")))))))
+         (await (lambda (id state)
+                  (loop repeat 250 until (eq state (gethash id states)) do (sleep 0.02)
+                        finally (return (eq state (gethash id states)))))))
+    ;; A form post, as the chat page sends it, runs the turn in the background; a JSON post would
+    ;; wait for the reply.
+    (dolist (persona '("alpha" "beta"))
+      (is (eql 200 (nth-value 0 (%call app :post (format nil "/assistant/p/~A/api/message" persona)
+                                       :query "who=u" :form "message=wait")))))
+    (is-true (and (funcall await "alpha" :running) (funcall await "beta" :running))
+             "both turns should be running: ~S" (loop for k being the hash-keys of states using (hash-value v) collect (cons k v)))
+    (is (eql 200 (nth-value 0 (%call app :post "/assistant/p/alpha/api/cancel" :query "who=u"))))
+    (is-true (funcall await "alpha" :stopped) "control: Stop in alpha did not stop alpha's turn")
+    (sleep 0.3)
+    (is (eq :running (gethash "beta" states)) "Stop in alpha ended beta's turn")
+    (is (eql 200 (nth-value 0 (%call app :post "/assistant/p/beta/api/cancel" :query "who=u"))))
+    (is-true (funcall await "beta" :stopped) "control: Stop in beta did not stop beta's turn")))
+
+(test a-persona-s-chat-may-be-framed-by-this-origin-only
+  "Behind hyperion/server's default security headers, which forbid framing, a persona's pages say
+that this origin may frame them and no other, so the pane's iframe shows the chat. Control: the
+pane's other routes keep the default, DENY."
+  (let ((app (hyperion/security-headers:wrap-security-headers (ap:assistant-pane-app (%pane)))))
+    (multiple-value-bind (status headers) (%call app :get "/assistant/p/alpha/" :query "who=u")
+      (is (eql 200 status))
+      (is (equal "SAMEORIGIN" (getf headers :x-frame-options)))
+      (is (search "frame-ancestors 'self'" (getf headers :content-security-policy))
+          "~S" (getf headers :content-security-policy))
+      (is (= 1 (loop for (k nil) on headers by #'cddr count (eq k :x-frame-options)))
+          "two X-Frame-Options headers: ~S" headers))
+    (multiple-value-bind (status headers) (%call app :get "/assistant/body" :query "who=u")
+      (is (eql 200 status))
+      (is (equal "DENY" (getf headers :x-frame-options)) "control: ~S" headers))))

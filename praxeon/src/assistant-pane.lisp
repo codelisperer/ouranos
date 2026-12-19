@@ -20,6 +20,18 @@
 ;;;; (:CONVERSATION-KEY), so a user's conversation with one persona is not their conversation
 ;;;; with another.
 ;;;;
+;;;; REQUESTS FROM OTHER SITES. The user key usually comes from the host app's session cookie,
+;;;; which a browser can send with a form that another site posts here. So a request to a
+;;;; persona's app that writes (anything but GET, HEAD and OPTIONS) is refused with 403 when it
+;;;; comes from a page of another origin, by its Sec-Fetch-Site or Origin header (%CROSS-SITE-P).
+;;;;
+;;;; FRAMED BY THE HOST ONLY. hyperion/server forbids framing by default, so a persona's responses
+;;;; say that this origin's pages may frame them, and no other's.
+;;;;
+;;;; ESCAPE. The pane minimizes on Escape when focus is in its header, as hyperion/kit/pane does.
+;;;; A key pressed in a persona's chat stays in that iframe's document, so the host page's script
+;;;; listens there too, which it can because the chat is on the host's origin.
+;;;;
 ;;;; THE BACKEND'S STATE. The pane runs no command and holds no credential: the agents
 ;;;; :AGENT-FOR returns already run on whatever the app set up. It shows one status line, and
 ;;;; only when there is something to say, in fixed words (*STATUS-TEXTS*), never a command's
@@ -31,7 +43,8 @@
 ;;;;     The pane records the first two for the user, and the host page reads them from
 ;;;;     PREFIX/status, which it polls while the page is shown and the pane is open. While one
 ;;;;     holds, the chats are made inert, so nothing can be typed, and a usage limit shows its
-;;;;     reset time in the browser's own time zone and ends at that time.
+;;;;     reset time in the browser's own time zone and ends at that time. The page keeps one
+;;;;     timer for that time, whatever the number of polls.
 ;;;; The state reaches the host page from the server, not from the iframe, so no message crosses
 ;;;; between the frames.
 ;;;;
@@ -47,6 +60,7 @@
                     (#:assets #:hyperion/assets)
                     (#:router #:hyperion/router)
                     (#:spin #:spinneret)
+                    (#:http #:hyperion/http)
                     (#:out #:hyperion/output))
   (:import-from #:parenscript #:chain #:@ #:create #:new #:try)
   (:documentation
@@ -152,6 +166,7 @@ only dots."
 (defstruct (assistant (:constructor %make-assistant) (:conc-name %a-))
   id prefix title personas agent-for conversation-key default-persona status classify-error
   status-texts settings-href web-options pane-options header footer responder stream-text
+  icon-for
   (clock #'get-universal-time)
   (apps (make-hash-table :test 'equal))                  ; persona id -> praxeon/web app
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> its user key
@@ -165,7 +180,7 @@ only dots."
 (defun make-assistant-pane (&key (id "hy-assistant") (prefix "/assistant") (title "Assistant")
                                  personas agent-for conversation-key default-persona
                                  status classify-error status-texts settings-href
-                                 web-options pane-options header footer responder
+                                 web-options pane-options header footer responder icon-for
                                  (stream-text :auto) (clock #'get-universal-time))
   "An assistant pane: give it to ASSISTANT-PANE to write it into a page, and serve
 ASSISTANT-PANE-APP (or wrap the host app with WRAP-ASSISTANT-PANE) for its requests.
@@ -179,6 +194,12 @@ function of the request's Clack env that returns one, for a list that depends on
 :ID, ASCII letters, digits, `-' and `_', which does not change when the persona is renamed;
 :NAME; :ACCENT, \"#rrggbb\"; exactly one of :ICON, an icon's name, or :INITIALS, one or two
 characters; and optionally :TITLE, :SUMMARY and :VERSION. The picker shows exactly this list.
+ICON-FOR, if given, is a function of an icon's name that writes the icon into SPINNERET:*HTML*,
+for example an inline <svg>; this pane has no icons of its own. A persona with :ICON is shown
+with ICON-FOR's icon, or without ICON-FOR with the initials of its :NAME, so its disc is never
+empty. A persona's :NAME may change while its id stays: the page title of its chat follows the
+name each request is given, and a conversation already open keeps the name on its replies until
+it ends.
 DEFAULT-PERSONA is the id shown first, the first persona's by default; with a team, pass its
 lead. After the first time, the browser shows the persona it was left on.
 
@@ -220,6 +241,8 @@ it, and STREAM-TEXT is as `make-app' takes it."
            (loop for k in *status-texts* by #'cddr collect k) status-texts))
   (unless (or (null settings-href) (hyperion/kit/page:safe-href-p settings-href))
     (error "praxeon/assistant-pane: :SETTINGS-HREF must be an http, https or relative URL, not ~S." settings-href))
+  (unless (or (null icon-for) (functionp icon-for))
+    (error "praxeon/assistant-pane: :ICON-FOR must be a function of an icon's name that writes the icon, not ~S." icon-for))
   (%check-options ":WEB-OPTIONS" web-options +web-option-keys+)
   (%check-options ":PANE-OPTIONS" pane-options +pane-option-keys+)
   (%make-assistant :id id :prefix prefix :title title :personas personas :agent-for agent-for
@@ -227,7 +250,8 @@ it, and STREAM-TEXT is as `make-app' takes it."
                    :status status :classify-error classify-error :status-texts status-texts
                    :settings-href settings-href :web-options web-options
                    :pane-options pane-options :header header :footer footer
-                   :responder responder :stream-text stream-text :clock clock))
+                   :responder responder :stream-text stream-text :icon-for icon-for
+                   :clock clock))
 
 (defun %text (a key)
   (or (getf (%a-status-texts a) key) (getf *status-texts* key)))
@@ -288,6 +312,11 @@ signed-out state is forgotten."
 
 ;;; --- the personas' apps ----------------------------------------------------------------
 
+(defvar *persona* nil
+  "The persona plist the request being answered was routed to, as this request's list gives it.
+Its app reads the persona's :NAME from here for the page title, so a renamed persona's chat shows
+the new name.")
+
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
 condition that ends a turn offered to %RECORD first."
@@ -307,7 +336,14 @@ condition that ends a turn offered to %RECORD first."
                 (apply #'web:make-app
                        :prefix (%persona-prefix a id)
                        :agent-name (getf persona :name)
-                       :title (getf persona :name)
+                       ;; The name this request's list gives the persona, not the one it had
+                       ;; when the app was made, so a rename shows in the chat's title.
+                       :title (let ((first-name (getf persona :name)))
+                                (lambda (locale)
+                                  (declare (ignore locale))
+                                  (or (and *persona* (string= (getf *persona* :id) id)
+                                           (getf *persona* :name))
+                                      first-name)))
                        :conversation-key (%a-conversation-key a)
                        :make-agent (lambda (key)
                                      (let ((agent (funcall (%a-agent-for a) id)))
@@ -334,13 +370,29 @@ condition that ends a turn offered to %RECORD first."
         "#000000"
         "#ffffff")))
 
-(defun %avatar (persona)
-  (spin:with-html
-    (:span :class "hy-assistant-avatar" :aria-hidden "true"
-           :data-accent (getf persona :accent)
-           :data-text (%text-colour (getf persona :accent))
-           :data-icon (getf persona :icon)
-           (or (getf persona :initials) ""))))
+(defun %initials (persona)
+  "PERSONA's :INITIALS, or the first letters of the first two words of its :NAME."
+  (or (getf persona :initials)
+      (let ((words (remove "" (uiop:split-string (getf persona :name) :separator " ")
+                           :test #'string=)))
+        (string-upcase (format nil "~{~A~}" (mapcar (lambda (w) (char w 0))
+                                                    (subseq words 0 (min 2 (length words)))))))))
+
+(defun %avatar (a persona shown)
+  "PERSONA's avatar: its icon, written by :ICON-FOR, or its initials, on its accent. Every
+persona has one in the header, and only the active persona's is SHOWN; the script shows another
+when the user picks it."
+  (let ((icon (getf persona :icon)))
+    (spin:with-html
+      (:span :class "hy-assistant-avatar" :aria-hidden "true"
+             :hidden (not shown)
+             :data-persona (getf persona :id)
+             :data-accent (getf persona :accent)
+             :data-text (%text-colour (getf persona :accent))
+             :data-icon icon
+             (if (and icon (%a-icon-for a))
+                 (:span :class "hy-assistant-icon" (funcall (%a-icon-for a) icon))
+                 (%initials persona))))))
 
 (defun %picker (a personas active)
   "The persona picker for the pane's header: the active persona's avatar and a select listing
@@ -348,7 +400,8 @@ PERSONAS, or with one persona its avatar and name."
   (let ((select-id (format nil "~A-persona" (%a-id a))))
     (spin:with-html
       (:span :class "hy-assistant-persona"
-        (%avatar active)
+        (dolist (p (if (rest personas) personas (list active)))
+          (%avatar a p (eq p active)))
         (if (rest personas)
             (progn
               (:label :class "hy-assistant-picker-label" :for select-id (%text a :persona))
@@ -358,10 +411,6 @@ PERSONAS, or with one persona its avatar and name."
                          (:option :value (getf p :id)
                                   :selected (string= (getf p :id) (getf active :id))
                                   :title (or (getf p :summary) "")
-                                  :data-accent (getf p :accent)
-                                  :data-text (%text-colour (getf p :accent))
-                                  :data-icon (getf p :icon)
-                                  :data-initials (getf p :initials)
                                   (if (getf p :title)
                                       (format nil "~A, ~A" (getf p :name) (getf p :title))
                                       (getf p :name))))))
@@ -458,6 +507,54 @@ the page's <body>. ASSISTANT-PANE-HEAD goes in the page's <head>."
 
 ;;; --- the requests ----------------------------------------------------------------------
 
+(defun %authority (origin)
+  "The host and port of ORIGIN, an Origin header such as \"https://app.example.com:8443\", or NIL
+for one that is not http or https."
+  (let ((rest (cond ((eql 0 (search "https://" origin)) (subseq origin 8))
+                    ((eql 0 (search "http://" origin)) (subseq origin 7)))))
+    (and rest (subseq rest 0 (position #\/ rest)))))
+
+(defun %cross-site-p (env)
+  "True when ENV is a browser's request from a page of another origin. A persona's chat is keyed
+on the host app's own session, whose cookie a browser may send with a form another site posts
+here, so a request that writes is answered only from this origin. Sec-Fetch-Site, which a page
+cannot set, decides when the browser sends it; otherwise Origin must name this request's Host.
+A request with neither, which no current browser sends for a POST, is from a program, not a
+page, and is answered."
+  (let ((site (http:request-header env "sec-fetch-site"))
+        (origin (http:request-header env "origin")))
+    (cond (site (not (string-equal site "same-origin")))
+          (origin (let ((authority (%authority origin))
+                        (host (http:request-header env "host")))
+                    (not (and authority host (string-equal authority host)))))
+          (t nil))))
+
+(defparameter +frame-policy+ "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+  "The Content-Security-Policy of a persona's pages: hyperion/security-headers' default, with
+frame-ancestors allowing this origin instead of none.")
+
+(defun %frameable-by-this-origin (response)
+  "RESPONSE, a persona app's, with X-Frame-Options SAMEORIGIN and +FRAME-POLICY+ unless it set
+either itself. hyperion/server sends X-Frame-Options DENY and frame-ancestors 'none' on every
+response by default, which stops the browser showing a persona's chat in the pane's iframe; a
+header a response sets itself is not replaced, so these let the host's own pages frame the chat
+and no other site's."
+  (flet ((has (headers key) (loop for (k nil) on headers by #'cddr thereis (eq k key))))
+    (if (and (consp response) (= (length response) 3) (listp (second response)))
+        (destructuring-bind (status headers body) response
+          (list status
+                (append headers
+                        (unless (has headers :x-frame-options)
+                          (list :x-frame-options "SAMEORIGIN"))
+                        (unless (has headers :content-security-policy)
+                          (list :content-security-policy +frame-policy+)))
+                body))
+        response)))
+
+(defun %forbidden ()
+  (list 403 '(:content-type "text/plain; charset=utf-8")
+        (list "Forbidden: a request from another site.")))
+
 (defun %not-found ()
   (list 404 '(:content-type "text/plain; charset=utf-8") (list "Not Found")))
 
@@ -471,7 +568,10 @@ the page's <body>. ASSISTANT-PANE-HEAD goes in the page's <head>."
   GET PREFIX/assistant-pane.js     PANE-JS and ASSISTANT-PANE-JS;
   GET PREFIX/assistant-pane.css    the assistant's styles; and the kit's stylesheet under PREFIX;
   PREFIX/p/ID/...                  persona ID's praxeon/web chat, for a persona this request
-                                   may see."
+                                   may see. A request to it other than GET, HEAD or OPTIONS from
+                                   a page of another origin is 403 (%CROSS-SITE-P). Its responses
+                                   may be framed by this origin's pages and no other's
+                                   (%FRAMEABLE-BY-THIS-ORIGIN)."
   (let* ((a assistant)
          (prefix (%a-prefix a))
          (persona-root (format nil "~A/p/" prefix))
@@ -501,13 +601,20 @@ the page's <body>. ASSISTANT-PANE-HEAD goes in the page's <head>."
                   (id (subseq rest 0 (position #\/ rest))))
              ;; The id is checked before anything is looked up, so a path that is not an id
              ;; reaches no persona list and makes no app.
-             (if (not (persona-id-p id))
-                 (%not-found)
-                 (let ((persona (find id (%personas a env)
-                                      :key (lambda (p) (getf p :id)) :test #'string=)))
-                   (if (null persona)
-                       (%not-found)
-                       (funcall (%persona-app a persona) env))))))
+             (cond
+               ((not (persona-id-p id)) (%not-found))
+               ;; Refused before the persona is looked up, so a refused request makes nothing.
+               ((and (not (member (getf env :request-method) '(:get :head :options)))
+                     (%cross-site-p env))
+                (%forbidden))
+               (t
+                (let ((persona (find id (%personas a env)
+                                     :key (lambda (p) (getf p :id)) :test #'string=)))
+                  (if (null persona)
+                      (%not-found)
+                      (let ((*persona* persona))
+                        (%frameable-by-this-origin
+                         (funcall (%persona-app a persona) env)))))))))
           (t (%not-found)))))))
 
 (defun wrap-assistant-pane (assistant app)
@@ -527,11 +634,12 @@ to APP."
   "The host page's script for every assistant pane on it: the persona picker, the personas'
 iframes, and the status line. It is served with PANE-JS at PREFIX/assistant-pane.js.
 
-Picking a persona shows its iframe, made the first time it is picked and kept after, and the
-browser remembers the persona under \"hy-assistant:\" and the pane's id, inside a try, as the pane
-remembers its state. While the status line says signed out, not installed or usage limit, the
-iframes are inert; a usage limit's time is shown in the browser's own time zone, and at that
-time the status line asks again."
+Picking a persona shows its iframe, made the first time it is picked and kept after, and its
+avatar, and the browser remembers the persona under \"hy-assistant:\" and the pane's id, inside a
+try, as the pane remembers its state. Escape in a persona's chat minimizes the pane. While the
+status line says signed out, not installed or usage limit, the iframes are inert; a usage limit's
+time is shown in the browser's own time zone, and at that time the status line asks again, from
+one timer per pane."
   (out:js-string
    `(funcall
      (lambda ()
@@ -543,18 +651,58 @@ time the status line asks again."
                 (write-saved (lambda (id value)
                                (try (chain window local-storage (set-item (funcall key id) value))
                                     (:catch (e) nil))))
-                (paint (lambda (avatar opt)
-                         (when (and avatar opt)
-                           (chain avatar style (set-property "--hy-assistant-accent"
-                                                             (chain opt (get-attribute "data-accent"))))
-                           (chain avatar style (set-property "--hy-assistant-accent-text"
-                                                             (chain opt (get-attribute "data-text"))))
-                           (let ((icon (chain opt (get-attribute "data-icon"))))
-                             (if icon
-                                 (chain avatar (set-attribute "data-icon" icon))
-                                 (chain avatar (remove-attribute "data-icon"))))
-                           (setf (@ avatar text-content)
-                                 (or (chain opt (get-attribute "data-initials")) "")))))
+                ;; One timer per pane for a usage limit's reset, cleared whenever the status
+                ;; line is replaced, so the 5-second poll does not leave one behind each time.
+                (timers (create))
+                ;; setTimeout runs a delay over 2^31-1 ms at once, so a later reset waits that
+                ;; long, asks again, and is told the limit still holds.
+                (longest-wait 2147483647)
+                ;; Each avatar's colours, from its own data attributes.
+                (colour (lambda ()
+                          (chain document (query-selector-all ".hy-assistant-avatar[data-accent]")
+                                 (for-each (lambda (av)
+                                             (chain av style (set-property "--hy-assistant-accent"
+                                                                           (chain av (get-attribute "data-accent"))))
+                                             (chain av style (set-property "--hy-assistant-accent-text"
+                                                                           (chain av (get-attribute "data-text")))))))))
+                ;; Show PERSONA's avatar in PANE and hide the others.
+                (paint (lambda (pane persona)
+                         (when pane
+                           (chain pane (query-selector-all ".hy-assistant-avatar[data-persona]")
+                                  (for-each (lambda (av)
+                                              (setf (@ av hidden)
+                                                    (not (= (chain av (get-attribute "data-persona"))
+                                                            persona)))))))))
+                ;; Escape in a persona's chat minimizes the pane, as it does in the pane's
+                ;; header. A key pressed in an iframe does not reach the host page, so the host
+                ;; listens in the chat's document, which is on its own origin. No message is
+                ;; sent between the frames.
+                (watch-frame
+                  (lambda (f)
+                    (let ((hook (lambda ()
+                                  (try
+                                   (let ((doc (@ f content-document)))
+                                     (when (and doc (not (@ doc hy-assistant-escape)))
+                                       (setf (@ doc hy-assistant-escape) t)
+                                       (chain doc (add-event-listener
+                                                   "keydown"
+                                                   (lambda (e)
+                                                     (let* ((target (@ e target))
+                                                            (pane (chain f (closest ".hy-pane")))
+                                                            (button (and pane (chain pane (query-selector
+                                                                                           "[data-hy-pane-to=\"minimized\"]")))))
+                                                       (when (and (= (@ e key) "Escape")
+                                                                  (not (@ e default-prevented))
+                                                                  button
+                                                                  (not (and target (@ target closest)
+                                                                            (chain target (closest "dialog[open]")))))
+                                                         (chain e (prevent-default))
+                                                         (chain button (click)))))))))
+                                   (:catch (e) nil)))))
+                      (unless (@ f hy-assistant-watched)
+                        (setf (@ f hy-assistant-watched) t)
+                        (chain f (add-event-listener "load" hook))
+                        (funcall hook)))))
                 (frames-of (lambda (id)
                              (chain document (query-selector
                                               (+ "[data-hy-assistant-frames=\"" id "\"]")))))
@@ -575,14 +723,14 @@ time the status line asks again."
                                   (setf (@ f title) name)
                                   (setf (@ f src) (+ (chain frames (get-attribute "data-base"))
                                                      persona "/"))
+                                  (funcall watch-frame f)
                                   (chain frames (append-child f)))))))))
                 (pick (lambda (select save)
                         (let* ((id (chain select (get-attribute "data-hy-assistant-picker")))
                                (opt (@ select options (@ select selected-index)))
                                (pane (chain select (closest ".hy-pane"))))
                           (when opt
-                            (funcall paint (and pane (chain pane (query-selector ".hy-assistant-avatar")))
-                                     opt)
+                            (funcall paint pane (@ opt value))
                             (funcall show id (@ opt value) (@ opt text))
                             (when save (funcall write-saved id (@ opt value)))))))
                 (restore (lambda (select)
@@ -601,7 +749,11 @@ time the status line asks again."
                                         (= state "usage-limit")))
                            (frames (funcall frames-of id))
                            (reset (parse-int (or (chain el (get-attribute "data-reset")) "0") 10))
-                           (time (chain el (query-selector "time"))))
+                           (time (chain el (query-selector "time")))
+                           (old (aref timers id)))
+                      (when old
+                        (clear-timeout old)
+                        (delete (aref timers id)))
                       (when frames
                         (setf (@ frames inert) blocked)
                         (chain frames class-list (toggle "hy-assistant-blocked" blocked)))
@@ -611,10 +763,19 @@ time the status line asks again."
                                      (to-locale-string (array) (create date-style "medium"
                                                                        time-style "short")))))
                       (when (and (= state "usage-limit") (> reset 0))
-                        (set-timeout (lambda ()
-                                       (chain el (dispatch-event
-                                                  (new (*custom-event "hy-assistant-recheck")))))
-                                     (+ 1000 ((@ *math max) 0 (- reset (chain *date (now))))))))))
+                        (setf (aref timers id)
+                              (set-timeout
+                               (lambda ()
+                                 (delete (aref timers id))
+                                 ;; The status line now on the page, which a poll may have
+                                 ;; replaced since.
+                                 (let ((now-el (chain document (query-selector
+                                                                (+ "[data-hy-assistant-status=\"" id "\"]")))))
+                                   (when now-el
+                                     (chain now-el (dispatch-event
+                                                    (new (*custom-event "hy-assistant-recheck")))))))
+                               ((@ *math min) longest-wait
+                                (+ 1000 ((@ *math max) 0 (- reset (chain *date (now))))))))))))
                 (start (lambda (root)
                          (let ((within (lambda (sel)
                                          (let ((found (chain *array (from (chain root (query-selector-all sel))))))
@@ -625,6 +786,8 @@ time the status line asks again."
                                   (for-each apply-status))
                            (chain (funcall within "[data-hy-assistant-frames]")
                                   (for-each (lambda (frames)
+                                              (chain frames (query-selector-all "iframe")
+                                                     (for-each watch-frame))
                                               (let ((select (chain document
                                                                    (query-selector
                                                                     (+ "[data-hy-assistant-picker=\""
@@ -642,6 +805,7 @@ time the status line asks again."
            (chain document (add-event-listener "htmx:load"
                                                (lambda (e) (funcall start (@ e target)))))
            (let ((avatars (lambda ()
+                            (funcall colour)
                             (chain document (query-selector-all "[data-hy-assistant-picker]")
                                    (for-each (lambda (s) (funcall restore s)))))))
              (if (= (@ document ready-state) "loading")
@@ -659,6 +823,9 @@ time the status line asks again."
     border-radius: 50%; font-size: 0.75rem; font-weight: 600;
     background: var(--hy-assistant-accent, #485fc7); color: var(--hy-assistant-accent-text, #ffffff);
   }
+  .hy-assistant-avatar[hidden] { display: none; }
+  .hy-assistant-icon { display: inline-flex; width: 60%; height: 60%; }
+  .hy-assistant-icon > svg, .hy-assistant-icon > img { width: 100%; height: 100%; }
   .hy-assistant-picker-label {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
   }

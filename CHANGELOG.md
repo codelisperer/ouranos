@@ -2493,12 +2493,27 @@ its tag.
     the user switches persona from a picker in the pane's header, and the browser remembers the
     one it was left on. A path whose id is not `[A-Za-z0-9_-]+`, or names a persona the request
     was not offered, gets 404 and makes nothing.
+  - **Avatars.** Each persona's avatar shows its `:initials` on its `:accent`. A persona with
+    `:icon` shows the icon that `:icon-for`, a function of the icon's name, writes (for example
+    an inline `<svg>`), or without `:icon-for` the initials of its `:name`; the pane has no icons
+    of its own. A renamed persona's chat shows its new name as its page title.
+  - **Requests from other sites.** A request that writes to a persona's chat (anything but GET,
+    HEAD and OPTIONS), such as `/assistant/p/<id>/api/message` or `/api/cancel`, is refused with
+    403 when its `Sec-Fetch-Site` or `Origin` header says it came from a page of another origin,
+    because the chat is keyed on the host app's session cookie.
+  - **Framed by the host only.** `hyperion/server` forbids framing by default
+    (`X-Frame-Options: DENY`, `frame-ancestors 'none'`), so a persona's responses send
+    `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`, unless they set those headers
+    themselves, and the host's own pages can show the chat in the pane.
+  - **Escape** in a persona's chat minimizes the pane, as it does in the pane's header, except in
+    an open dialog in the chat.
   - **The backend's state.** `:status`, a function returning `:not-installed`, `:logged-out`,
     `:ready` or `:unknown`, is called when the pane's body loads, and `:classify-error` sorts the
     error that ended a turn into `:logged-out`, `(:usage-limit reset)` or nothing. The status line
     then shows fixed words from `*status-texts*`, never a command's output, an account name or
     an email, with a link to `:settings-href`, and the chats are inert until it clears; a usage
-    limit shows its reset time in the browser's time zone and clears at that time.
+    limit shows its reset time in the browser's time zone and clears at that time, from one timer
+    per pane however often the status line is polled.
     `clear-backend-state` forgets a user's recorded state.
   - **Styling.** `:pane-options` goes to `hyperion/kit/pane:floating-pane`, `:web-options` to
     each persona's `make-app` (`:theme-css` styles the chat), `:header` and `:footer` add the
@@ -2515,6 +2530,8 @@ its tag.
   several prefixes on one origin share none of them, and Stop in one stops only its own turn. The
   default, `""`, serves the app at the root as before. `:dev` is refused with a prefix, and so is
   a prefix that ends with `/` or has characters other than letters, digits, `-`, `_` and `.`.
+  With a `:dictionary`, the `lang` cookie a `?lang=` link sets has the prefix as its `Path`, so a
+  language chosen in one app does not change the host app's or another app's.
 - **`hyperion/kit/pane`: a pane that floats over the page, docks on the right, or minimizes to a
   launcher button** (#1544). `floating-pane` writes the pane and its launcher; `pane-js`,
   included once per page, makes them work, and `window.hyPaneStart` starts a pane added later.
@@ -2525,7 +2542,9 @@ its tag.
     `:state`, the states it offers (`:states`), `:width`, `:min-width`, `:max-width` and
     `:height`, the launcher's `:launcher-label` and `:launcher-icon`, a `:header` slot, and any
     of the pane's words (`:texts`, defaults in `*pane-texts*`). `:dock` is `:right`, the only
-    side for now. `:load :on-open` loads the contents the first time the pane is not minimized.
+    side for now. `:load :on-open` loads the contents the first time the pane is not minimized,
+    also when `pane-js` is a deferred script or in the `<head>`, which run before htmx processes
+    the page.
   - **Remembered per browser.** The state, the floating position and the docked width are kept
     in `localStorage` under `hy-pane:` and the pane's id, and read back only where valid: a
     state the app does not offer is ignored, and a position or width is brought back onto the

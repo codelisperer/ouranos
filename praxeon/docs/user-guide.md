@@ -385,7 +385,9 @@ Each app keeps its own conversations, sessions and stream tickets, so a session 
 is refused by the others, and Stop in one stops only its own turn. A prefix starts with `/`, does
 not end with one, and its segments are letters, digits, `-`, `_` and `.`. `:dev` is refused with a
 prefix, because the hot-reload poller reads `/api/reload-epoch` and `/api/dev-error`, outside it.
-`start` and `serve-forever` do not take `:prefix`: they serve one app on its own server.
+`start` and `serve-forever` do not take `:prefix`: they serve one app on its own server. With a
+`:dictionary`, the `lang` cookie a `?lang=` link sets has the prefix as its `Path`, so a language
+chosen in one app does not change the host's or another app's.
 
 ### An assistant pane in an app's own page (`praxeon/assistant-pane`)
 
@@ -412,6 +414,15 @@ The status line shows fixed words, which `:status-texts` replaces, and only when
 not installed, signed out or at a usage limit. `:classify-error` tells the pane which errors
 that end a turn mean signed out or a usage limit. The example `praxeon/examples/assistant-pane`
 runs a page with two personas on agents that call no model.
+
+A persona with `:icon` instead of `:initials` shows the icon `:icon-for` writes, a function of the
+icon's name such as one that writes an inline `<svg>`; without `:icon-for` it shows the initials
+of its name. Escape in a persona's chat minimizes the pane. Because each chat is keyed on the host
+app's own session, a request that writes to it from a page of another origin is refused with 403.
+`hyperion/server` forbids framing by default, so a persona's pages tell the browser that the
+host's own pages may frame them and no other site's; a host that sets its own
+`Content-Security-Policy` or `X-Frame-Options` on every response must allow `frame-ancestors 'self'`
+under the pane's prefix.
 
 ### Talk to Elise in your language
 

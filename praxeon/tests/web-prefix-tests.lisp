@@ -182,3 +182,22 @@ the session, the ticket and Stop each work in the app that issued them."
         (is (null (search "Stopped." other)) "b's turn shows as stopped"))
       (%call b :post "/pane/b/api/cancel" :query "who=u")
       (is-true (await (lambda () (search "Stopped." (poll b "/pane/b"))))))))
+
+(test the-lang-cookie-of-an-app-under-a-prefix-has-the-prefix-as-its-path
+  "A ?lang= choice in an app under a prefix sets the lang cookie with the prefix as its Path, so it
+does not change the language of the host app or of an app under another prefix. Control: an app
+with no prefix sets it on /, and a request without ?lang= sets none."
+  (let* ((dictionary (hyperion/i18n:make-dictionary
+                      (com.inuoe.jzon:parse "{\"en\":{},\"es\":{}}")))
+         (prefixed (web:make-app :agent (quiet-agent) :dictionary dictionary :prefix "/pane/a"))
+         (plain (web:make-app :agent (quiet-agent) :dictionary dictionary)))
+    (flet ((cookie (app path query)
+             (multiple-value-bind (status headers) (%call app :get path :query query)
+               (is (eql 200 status) "~A?~A was ~A" path query status)
+               (getf headers :set-cookie))))
+      (let ((set (cookie prefixed "/pane/a/" "lang=es")))
+        (is (search "lang=es;" set) "~S" set)
+        (is (search "Path=/pane/a;" set) "the cookie is not kept to the prefix: ~S" set))
+      (let ((set (cookie plain "/" "lang=es")))
+        (is (search "Path=/;" set) "control: ~S" set))
+      (is (null (cookie prefixed "/pane/a/" nil)) "a request without ?lang= set the cookie"))))

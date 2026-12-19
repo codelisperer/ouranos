@@ -115,6 +115,8 @@ user can drag; HEIGHT is the floating height. All are in pixels. Changing the do
 does not change the floating one.
 
 LOAD is :AT-ONCE, when the page loads, or :ON-OPEN, the first time the pane is not minimized.
+With :ON-OPEN, a pane that starts open loads its contents whether PANE-JS is inline at the end
+of the body, in the <head>, or a deferred script, which runs before htmx processes the page.
 
 LAUNCHER-LABEL is the launcher button's text, TITLE by default. LAUNCHER-ICON, if given, is a
 function that writes the icon in front of it. HEADER, if given, is a function that writes
@@ -247,6 +249,25 @@ the state in event.detail.state."
                                                                            (@ header offset-height)))))
                                    (setf (@ el style left) (+ (@ st x) "px"))
                                    (setf (@ el style top) (+ (@ st y) "px")))))
+                             ;; Load the body: the body's hx-trigger is "hy-pane-open once". htmx
+                             ;; adds its listener when it processes the page, which it does on
+                             ;; DOMContentLoaded unless the document is already complete. A
+                             ;; deferred script, or one in the <head>, runs before that, so the
+                             ;; first event can come before anything listens for it. It is sent
+                             ;; again after DOMContentLoaded; `once' makes htmx load the body
+                             ;; once whichever event it hears.
+                             (open-body
+                               (lambda ()
+                                 (when body
+                                   (let ((fire (lambda ()
+                                                 (chain body (dispatch-event
+                                                              (new (*custom-event "hy-pane-open")))))))
+                                     (funcall fire)
+                                     (unless (= (@ document ready-state) "complete")
+                                       (chain document (add-event-listener
+                                                        "DOMContentLoaded"
+                                                        (lambda () (set-timeout fire 0))
+                                                        (create once t))))))))
                              (dock-width
                                (lambda ()
                                  (setf (@ st width) (funcall clamp (@ st width) min-w (funcall max-width)))
@@ -283,8 +304,7 @@ the state in event.detail.state."
                                    (when (= s "floating") (funcall place))
                                    (when (and (not (= s "minimized")) (not opened))
                                      (setf opened t)
-                                     (when body
-                                       (chain body (dispatch-event (new (*custom-event "hy-pane-open"))))))
+                                     (funcall open-body))
                                    (chain el (dispatch-event
                                               (new (*custom-event "hy-pane-change"
                                                                   (create detail (create state s)))))))))
