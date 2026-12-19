@@ -5,7 +5,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
-  :depends-on ("mnemosyne")
+  :depends-on ("mnemosyne" "mnemosyne/sqlite")
   :serial t
   :components ((:module "src"
                 :serial t

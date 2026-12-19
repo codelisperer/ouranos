@@ -228,7 +228,10 @@ stays within TARGET characters. A span longer than TARGET is a run on its own."
    (db-lock :initform (bt:make-recursive-lock "praxeon-retrieval-db") :reader store-db-lock)
    (corpus-locks :initform (make-hash-table :test #'equal) :reader %corpus-locks)
    (corpus-locks-guard :initform (bt:make-lock "praxeon-retrieval-corpora")
-                       :reader %corpus-locks-guard))
+                       :reader %corpus-locks-guard)
+   ;; One lock per corpus for its background runs, EMBED-PENDING and CONTEXTUALIZE-PENDING,
+   ;; which syncs do not take (#1194). Guarded by CORPUS-LOCKS-GUARD.
+   (run-locks :initform (make-hash-table :test #'equal) :reader %run-locks))
   (:documentation "One chunk table on one connection. Every corpus that shares an embedding
 width can live in it.
 
@@ -569,12 +572,14 @@ every result is complete; an index would let the database drop rows after the co
 
 ;;; --- serialising ingest ----------------------------------------------------------
 
-(defun %advisory-key (store corpus)
-  "A signed 64-bit lock key for (table, corpus)."
+(defun %advisory-key (store corpus &optional purpose)
+  "A signed 64-bit lock key for (table, corpus), or for (table, corpus, PURPOSE) when PURPOSE is
+given: the background-run lock uses \"run\", so it never shares a key with the ingest lock."
   (let* ((digest (ironclad:digest-sequence
                   :sha256 (sb-ext:string-to-octets
-                           (der:frame-inputs (list "praxeon/retrieval" (store-table store)
-                                                   (corpus-name corpus)))
+                           (der:frame-inputs (append (list "praxeon/retrieval" (store-table store)
+                                                           (corpus-name corpus))
+                                                     (when purpose (list purpose))))
                            :external-format :utf-8)))
          (n (loop for i below 8 for b = (aref digest i) sum (ash b (* 8 i)))))
     (if (>= n (expt 2 63)) (- n (expt 2 64)) n)))
@@ -610,6 +615,49 @@ process does that."
 
 (defmacro with-corpus-lock ((corpus) &body body)
   `(call-with-corpus-lock ,corpus (lambda () ,@body)))
+
+(defun %run-lock (store corpus)
+  (bt:with-lock-held ((%corpus-locks-guard store))
+    (or (gethash (corpus-name corpus) (%run-locks store))
+        (setf (gethash (corpus-name corpus) (%run-locks store))
+              (bt:make-recursive-lock (format nil "corpus run ~A" (corpus-name corpus)))))))
+
+(defun call-with-corpus-run-lock (corpus thunk)
+  "Call THUNK holding CORPUS's background-run lock (#1194), in this process and, on Postgres,
+across every process that uses the same database: the same two locks as CALL-WITH-CORPUS-LOCK,
+under a different key.
+
+EMBED-PENDING and CONTEXTUALIZE-PENDING take it for their whole run, and the corpus lock only
+around each read and each write, so the provider is called with no corpus lock held and a sync
+does not wait for a rebuild. This lock keeps one run per corpus at a time: a second run waits for
+the first, and then finds the first's chunks done, so nothing is paid for twice. Syncs never take
+it. When both are taken, this one is taken first.
+
+THAT ORDER IS ENFORCED (#1200). A thread that already holds CORPUS's ingest lock, such as app code
+calling EMBED-PENDING inside its own WITH-CORPUS-LOCK, would take the two locks the other way
+round, and could wait forever on a concurrent run that holds this lock and waits for the ingest
+lock to write a batch. Whether that happens depends on timing, so it is refused every time
+instead: this signals an error, before taking anything, naming the two locks and the order. The
+check is on the in-process lock, which is what two threads of one process share; on Postgres, two
+processes that took the advisory locks in opposite orders are stopped by Postgres's own deadlock
+detection."
+  (let ((store (corpus-store corpus)))
+    (when (sb-thread:holding-mutex-p (%corpus-lock store corpus))
+      (error "praxeon/retrieval: a background run of corpus ~S (EMBED-PENDING or CONTEXTUALIZE-PENDING) was started while this thread holds the corpus's ingest lock (WITH-CORPUS-LOCK). A run takes its run lock first and the ingest lock second, so starting it inside the ingest lock takes them the other way round and can deadlock with a concurrent run. Call it outside WITH-CORPUS-LOCK."
+             (corpus-name corpus))))
+  (let* ((store (corpus-store corpus))
+         (key (%advisory-key store corpus "run")))
+    (bt:with-recursive-lock-held ((%run-lock store corpus))
+      (if (%sqlite-p store)
+          (funcall thunk)
+          (progn
+            (with-db (store) (conn:query (store-connection store) "SELECT pg_advisory_lock(?)" key))
+            (unwind-protect (funcall thunk)
+              (with-db (store)
+                (conn:query (store-connection store) "SELECT pg_advisory_unlock(?)" key))))))))
+
+(defmacro with-corpus-run-lock ((corpus) &body body)
+  `(call-with-corpus-run-lock ,corpus (lambda () ,@body)))
 
 ;;; --- sync --------------------------------------------------------------------------
 
@@ -1003,8 +1051,11 @@ reranker's score when a reranker ordered the result. They are on different scale
 scores only within one result. CONTEXT is the context the
 corpus's contextualizer wrote for the chunk, or NIL (#316). TEXT is always the chunk's own text,
 without the context. UNTRUSTED is the corpus's CORPUS-UNTRUSTED when the passage was retrieved
-(#907)."
-  text provenance distance score context untrusted)
+(#907). STAGE is the step that produced DISTANCE or SCORE and the passage's place in the result:
+:VECTOR from RETRIEVE-SIMILAR, :KEYWORD from RETRIEVE-KEYWORD, :FUSED from RETRIEVE-HYBRID,
+:RERANKED when a reranker ordered the result, and NIL from RETRIEVE-EXACT and RETRIEVE-WHOLE,
+which do not rank (#1460)."
+  text provenance distance score context untrusted stage)
 
 (defstruct (complete (:constructor make-complete))
   "Every chunk of the corpus was a candidate, and nothing was cut off.")
@@ -1072,15 +1123,16 @@ the originals that ROWS' translations name."
             ((equal recorded current) :current)
             (t :older-original)))))
 
-(defun %rows->passages (corpus rows &key with-distance scores)
+(defun %rows->passages (corpus rows &key with-distance scores stage)
   "Passages for ROWS. WITH-DISTANCE reads each row's DISTANCE column. SCORES, when given, is a
-list of scores parallel to ROWS."
+list of scores parallel to ROWS. STAGE is each passage's PASSAGE-STAGE."
   (let ((sources (%source-fingerprints corpus rows)))
     (mapcar (lambda (row score)
               (%make-passage
                :text (param:row-value row :text)
                :context (param:row-value row :context)
                :untrusted (corpus-untrusted corpus)
+               :stage stage
                :score (and score (coerce score 'double-float))
                :distance (and with-distance
                               (let ((d (param:row-value row :distance :if-missing nil)))
@@ -1358,7 +1410,8 @@ tokenizer; INDEX-PENDING writes them. A query whose words are all stop words mat
         (setf rows (%keyword-rows corpus query limit locale)
               pending (%unindexed-count corpus))))
     (%make-retrieval-result
-     (%rows->passages corpus rows :scores (mapcar (lambda (r) (param:row-value r :score)) rows))
+     (%rows->passages corpus rows :scores (mapcar (lambda (r) (param:row-value r :score)) rows)
+                                  :stage :keyword)
      (if (plusp pending)
          (make-truncated :reason :not-indexed :pending pending)
          (make-complete)))))

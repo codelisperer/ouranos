@@ -46,6 +46,13 @@ bulma       1.0.4    sha256 67fa26df1ca9e95d8f2adc7c04fa1b15fa3d24257470ebc10cc6
             advisories https://github.com/jgthms/bulma/security/advisories
             reviewed   2026-10-17
 
+htmx-ext-sse 2.2.4   sha256 98a46496de0c3605fbffdce9167ba427bdd9553184f83f149c261891a92c0136
+            file     htmx-sse.min.js
+            url      https://unpkg.com/htmx-ext-sse@2.2.4/dist/sse.min.js
+            licence  Zero-Clause BSD (htmx-sse.LICENSE)
+            advisories https://github.com/bigskysoftware/htmx-extensions/security/advisories
+            reviewed   2026-12-16
+
 # BULMA WAS UPGRADED 0.9.4 → 1.0.4, and the reason is theming, not currency.
 #
 # The requirement is to recolour a generated project easily. On 0.9.4 that is not
@@ -69,3 +76,11 @@ bulma       1.0.4    sha256 67fa26df1ca9e95d8f2adc7c04fa1b15fa3d24257470ebc10cc6
 # unpkg URL above serves the same bytes. htmx 2 is a breaking change: it sends a DELETE's
 # parameters in the query string, so hyperion/csrf now sends an hx-delete form's token in a
 # header. The full list of what an app may notice is in CHANGELOG.md under #717.
+#
+# HTMX'S SSE EXTENSION, htmx-ext-sse 2.2.4, WAS ADDED ON 2026-12-16 (#1479), so a page can
+# connect to hyperion/sse:sse-response with the attributes hx-ext="sse", sse-connect and
+# sse-swap, and no JavaScript of its own. The file is dist/sse.min.js from the npm package
+# tarball, whose sha512 matched the integrity value the npm registry publishes for 2.2.4; the
+# unpkg URL above serves the same bytes. The package requires htmx.org ^2.0.2, which 2.0.11
+# satisfies. htmx 4 has SSE built in (docs/research/htmx-v4.md); a move to htmx 4 removes this
+# file.

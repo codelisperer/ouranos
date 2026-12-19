@@ -1,6 +1,6 @@
 ;;;; build-{{name}}.lisp --- dump a standalone bin/{{name}} executable.
 ;;;;
-;;;; Run OUT-OF-IMAGE (save-lisp-and-die exits the process); `cons bin` does this
+;;;; Run OUT-OF-IMAGE (the dump exits the process); `cons bin` does this
 ;;;; via a :sh subprocess sbcl -- see cons.lisp. The resulting binary runs
 ;;;; {{name}}:main and needs no SBCL/Quicklisp installed to run. It serves on libuv, which this
 ;;;; script copies beside it with its licence under bin/LICENSES/ (#513): copy bin/ as a whole.
@@ -27,15 +27,18 @@
                        (uiop:pathname-parent-directory-pathname
                         (asdf:system-source-directory "cons/env"))))
 (ouranos-tree-natives:carry-tree-natives "bin/" :label "build-{{name}}")
-;; UIOP's dump hook runs before the dump, and its restore hook runs first when the binary
-;; starts. Without them the binary keeps this machine's temporary directory and fasl cache:
-;; built on a CI runner, it looks for the runner's temp directory on a user's machine and
-;; fails where it needs one (measured on the framework's issue #107).
-(uiop:call-image-dump-hook)
+;; The dump goes through the Ouranos tree's scripts/dump-image.lisp, the same code bin/cons and
+;; every desktop app are dumped with (#1429). DUMP-EXECUTABLE dumps with :save-runtime-options,
+;; so every argument, --help and --version included, reaches {{name}}:main rather than SBCL's
+;; runtime, and the heap size this build runs with is kept. It runs UIOP's dump hook before the
+;; dump and its restore hook when the binary starts, so the binary takes its temporary directory
+;; and fasl cache from the machine it runs on (#107). And it turns SBCL's debugger off, so an
+;; unhandled error prints a backtrace and exits with code 1 (#495).
+(load (merge-pathnames "scripts/dump-image.lisp"
+                       (uiop:pathname-parent-directory-pathname
+                        (asdf:system-source-directory "cons/env"))))
+;; A library the SBCL runtime links from outside the operating system, such as Homebrew's
+;; libzstd, is needed wherever the binary runs. The build names each one it finds.
+(ouranos-dump:warn-about-runtime-libraries :label "build-{{name}}")
 ;; Add :compression t if this SBCL was built with core compression (smaller binary).
-(sb-ext:save-lisp-and-die
- "bin/{{name}}"
- :executable t
- :toplevel (lambda ()
-             (uiop:call-image-restore-hook)
-             ({{name}}:main)))
+(ouranos-dump:dump-executable "bin/{{name}}" '{{name}}:main)

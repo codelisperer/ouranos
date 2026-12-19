@@ -13,7 +13,8 @@
 ;;;; It uses only the store's API, so the same file measures a build from before #425's step 1.
 ;;;; Not part of any suite: its numbers depend on the host.
 
-(ql:quickload '(:praxeon/memory-db) :silent t)
+;; praxeon/memory-db loads no database backend; this measures it on SQLite (#1427).
+(ql:quickload '(:praxeon/memory-db :mnemosyne/sqlite) :silent t)
 
 (defpackage #:praxeon/bench/recall-scan
   (:use #:cl)

@@ -40,8 +40,8 @@ obvious use is pasting the output somewhere.
 
 ## Prerequisites
 
-- **SBCL** + **Quicklisp**. (cons is pure-CL and dependency-light — no Coalton or
-  libev needed.)
+- **SBCL** + **Quicklisp**. (cons is pure-CL and dependency-light — no Coalton
+  needed.)
 
 ## Setup
 
@@ -78,6 +78,8 @@ rlwrap sbcl
 cons init my-app --template web    # scaffold a project (lib | cli | web | agent)
 cons init my-app --template web --db sqlite   # ... with a database (sqlite | postgres)
 cons conform                       # install the AI-conformance pack into a project
+cons outdated [--online] [--strict]   # is this app current with its framework? (below)
+cons sbom SYSTEM [--output FILE]   # a CycloneDX bill of materials for an ASDF system (below)
 cons setup                         # write this project's ASDF (:tree) drop-in, per-OS
 cons env                           # which config keys does this project need?
 cons db-repl / cons db-url         # a database session per environment
@@ -99,8 +101,10 @@ cons --strict test         # recompile the project's own systems first; use this
 ```
 
 A full compile `WARNING` in the project's own code fails `cons build` and `cons test`, and
-is printed; a `STYLE-WARNING` is printed and does not fail. The project's own systems are
-the ones whose `.asd` is under the directory holding `cons.lisp`. Libraries, and the
+is printed; a `STYLE-WARNING` is printed and does not fail. The one exception is a call to a
+function that does not exist: SBCL reports it as a `STYLE-WARNING`, and it fails the build
+too (#1083). The project's own systems are the ones whose `.asd` is under the directory
+holding `cons.lisp`. Libraries, and the
 framework when you are building an app, are loaded with their warnings muffled, because a
 warning inside a library is not yours to fix (#303).
 
@@ -128,10 +132,92 @@ refused for the same reason, so under `--strict` every `:load` entry must be one
 project's systems: load an outside library, such as `swank`, through the project's own system's
 `:depends-on`.
 
+`--strict` also fails the load when a `defun`, `defmacro`, `defgeneric`, or a `defmethod` with
+the same qualifiers and specializers, replaces one that another file of the project already
+defined (#1121). SBCL reports that only as a `STYLE-WARNING`, and the program then runs with
+whichever file loaded last. The error names the kind of definition, its name and both files.
+A definition replaced from the same file, such as a file loaded twice, is not counted, nor is
+one in a library outside the project. A method on other specializers adds to its generic
+function and is not counted either. `defparameter`, `defvar`, `defstruct` and `defclass` are not
+checked, because SBCL signals nothing when they are repeated in another file. Without
+`--strict`, `cons build` and `cons test` do not count these.
+
+Only a definition that the same build made is counted as replaced. An image that has built
+the project before, such as `bin/cons` or a REPL, still holds the earlier build's definitions,
+so after you move a function from one file to another, the next build in that image is not
+failed for replacing the old copy. The check also applies when an app has set
+`uiop:*uninteresting-conditions*` to `uiop:*usual-uninteresting-conditions*`, which lists these
+warnings: the strict load leaves them out of that list while it runs.
+
 **Still ahead:** dependency management — `cons add`, Quicklisp/ocicl backends, a native
 resolver + lockfiles (see
 [`docs/wiki/Framework-Cons.md`](../../docs/wiki/Framework-Cons.md), the dependency-source
 protocol).
+
+## `cons outdated` — is this app current?
+
+Run from an app's directory (#716). It prints three sections, one line per item, each with a
+status: `current`, `behind`, `unknown`, `differs`, `problem`, or `note`.
+
+- **framework**: the release recorded in the app's `ouranos.pin` against the newest Ouranos
+  release, with the CHANGELOG's "An app may have to act" entries in between, and whether the
+  framework checkout is at the pinned commit.
+- **toolchain**: the running SBCL, the Coalton that loads and the Quicklisp dist, against the
+  framework's `scripts/versions.env` and `coalton.pin`.
+- **app pins**: the app's own `upstream.sexp` (a new app gets one that lists nothing), checked
+  the way Ouranos checks its own.
+
+`ouranos.pin` names the release and the commit the app was made from:
+
+```
+release v0.1.7
+commit  9e2915f1…
+```
+
+`cons init` writes it, and `cons conform` writes it into an app that has none; neither ever
+overwrites it. Edit it when the app moves to a newer release. An app without it still works;
+`cons outdated` reports its release as unknown.
+
+It is offline unless given `--online`, which asks the framework's remote for its newest release
+and each `upstream.sexp` entry's upstream for its latest version. It exits 0 whatever it finds.
+`--strict` exits 1 when any line is `behind`, `unknown`, `differs`, a `problem`, or past its
+shutdown date, so an app's CI can fail on it. A `note` never counts.
+
+## `cons sbom` — a bill of materials for an ASDF system
+
+Tools that make a software bill of materials from a container image, such as Syft, do not read
+ASDF systems or Quicklisp, so the Lisp dependencies of an image built from Lisp sources are
+missing from what they produce (#1461). `cons sbom` writes them:
+
+```sh
+cons sbom praxeon/retrieval --output praxeon.cdx.json
+```
+
+The document is CycloneDX 1.5 JSON. `cons sbom` reads the system's dependency graph from ASDF
+and compiles nothing, though ASDF loads what a definition names in `:defsystem-depends-on` in
+order to read it.
+- The named system's own primary system, the name of its `.asd`, is the document's subject.
+- Every other primary system it depends on, directly or not, is a component.
+- A `(:feature …)` dependency counts only when it holds on the machine that runs the command.
+
+Each component's source and checksum depend on the directory ASDF found the system in.
+Its properties say which case applies:
+
+| `cons:source` | Version | Source | Hashes |
+|---|---|---|---|
+| `quicklisp` | the release's date and suffix, such as `20241012-git` | the dist's archive URL | the dist's published archive MD5, and a SHA-256 of the archive when it is still in the local dist; the dist's content SHA-1 is a property |
+| `git` | the system's `:version` | the checkout's `origin` URL, without any credentials, and its commit; `git:modified` says whether the system's directory had uncommitted changes | a SHA-256 over the `.asd` and every component file |
+| `directory` | the system's `:version` | none | as for `git` |
+
+The SBCL contribs a system uses, such as `sb-posix`, are components of group `sbcl-contrib`,
+with the version of the SBCL that ran the command. Each component's licence is its system's
+`:license` string as written. `dependencies` records which component depends on which. The
+document has no timestamp and no serial number, and its entries are sorted, so the same graph
+gives the same bytes.
+
+From Lisp, `(cons/sbom:sbom "SYSTEM" :models …)` returns the document as a hash table. `:models`
+is a list of plists (`:name`, `:version`, `:sha256`, `:url`, `:license`), each of which becomes a
+`machine-learning-model` component.
 
 ## `cons.lisp` — the build spec (replaces the Makefile)
 
@@ -187,22 +273,78 @@ Ordinary ways to get here: an SBCL upgrade that removed the tree a wrapper still
 a runtime copied out of its install tree, or a checkout whose environment was set up for a
 different install.
 
-### The quieter version: a stale `bin/cons`
+### After an SBCL upgrade: a stale `bin/cons`
 
-`bin/cons` is a **dumped image** — it carries its own runtime and its own contribs — so an
-SBCL upgrade leaves it working rather than broken, which is precisely why it goes unnoticed:
+`bin/cons` is a **dumped image**. It carries its own runtime, and the contribs `bootstrap.lisp`
+bakes in (`sb-cltl2`, `sb-bsd-sockets`, `sb-posix`, `sb-rotate-byte`, `sb-md5`,
+`sb-introspect`, `sb-concurrency`). Any other contrib, `sb-sprof` for example, it loads from
+a contrib directory when something first requires it.
+
+**Which contrib directory, if any, depends on `SBCL_HOME`.** SBCL takes as its home the first
+of these that has a `contrib/` directory, in this order (`sb-impl::%sbcl-homedir-pathname`,
+SBCL 2.6.9):
+
+1. `SBCL_HOME`;
+2. the executable's own directory;
+3. `<executable's directory>/../lib/sbcl/`;
+4. the current directory;
+5. when the executable was started through a symbolic link, the directory of the file the link
+   points to, and then that directory's `../lib/sbcl/`.
+
+With none, it has no home. So an `SBCL_HOME` without `contrib/` is ignored, not reported. For
+`bin/cons`, places 2, 3 and 5 are in the tree, not where SBCL was installed, so its home is
+normally `SBCL_HOME` or nothing. The exception is place 4: run from a directory that holds a
+`contrib/` directory, `bin/cons` takes that directory as its home. The Windows installer sets
+`SBCL_HOME` for every process. On macOS and Linux it is usually not exported:
+Homebrew's `sbcl` command sets it for its own process only. So:
+
+- **With no `SBCL_HOME`**, the usual case on macOS and Linux, `bin/cons` can load only the
+  contribs it baked in, whatever SBCL is installed, and it cannot check anything on disk.
+- **With `SBCL_HOME` set**, the usual case on Windows, `bin/cons` loads other contribs from
+  `$SBCL_HOME/contrib/`, and checks at startup which SBCL compiled them. It reads the version
+  from the header of `sb-posix.fasl` there, without loading it.
+
+When an upgrade changes the `sbcl` on `PATH`, `cons` warns, and says what it could check:
 
 ```
 cons: this cons was built by SBCL 2.6.5, but SBCL 2.6.7 is now on PATH.
-cons: It still runs -- a dumped image carries its own runtime and contribs -- but `--fresh`
-cons: targets run under the PATH sbcl, so one build can span two compilers.
+cons: cons has no SBCL home (SBCL_HOME is not set or has no contrib/ directory, and neither has <executable's directory>/../lib/sbcl), so it cannot check the contribs on disk and can load only the ones it baked in.
+cons: `--fresh` targets run under the PATH sbcl, so one build can span two compilers.
 cons: Rebuild: sbcl --dynamic-space-size 4096 --script bootstrap.lisp
 ```
 
-This is a **warning, not a refusal**: the image genuinely works, and refusing would block you
-over a mismatch that often bites nothing — including the rebuild, which `cons` itself is not
-the tool for. It matters for `--fresh` targets, which run in a subprocess `sbcl` taken from
-`PATH` rather than in cons's warm image.
+With `SBCL_HOME` pointing at the old install, the second sentence instead says the contribs
+there are still SBCL 2.6.5's. This is a **warning, not a refusal**: the image works, and
+`--fresh` targets, which run in a subprocess `sbcl` taken from `PATH`, are the ones it affects.
+
+**When `SBCL_HOME` points at an install that was replaced in place** (the Windows installer
+over the same directory), the contrib directory holds the new version's fasls, and SBCL refuses
+a fasl compiled by another version. `cons` refuses to run a target (#701):
+
+```
+cons: this cons runs SBCL 2.6.8, but the contribs in C:\Program Files\SBCL\contrib\ were compiled by SBCL 2.6.9.
+cons: The SBCL install it was built from has been replaced. SBCL 2.6.8 cannot load another version's fasls, so the first REQUIRE of a contrib it did not bake in (sb-sprof, sb-simple-streams, ...) fails.
+cons: Rebuild: sbcl --dynamic-space-size 4096 --script bootstrap.lisp
+cons: not running build until the problem above is fixed, since build would run in cons's own image.
+```
+
+The built-in commands (`cons version`, `cons help`, `cons setup`, ...) still run. So does a target
+whose work runs in a subprocess, which uses the `sbcl` on `PATH` and its own contribs: a Lisp
+target run with `--fresh` or marked `:isolate t`, and an `:sh` target. A `:steps` target is
+refused when any of its steps does Lisp work, with or without `--fresh`, because `cons` performs
+the steps in its own image; the message names those steps.
+
+**When a contrib fails to load during a target** for any other reason, `cons` says where it
+loads contribs from before the error itself. With no SBCL home:
+
+```
+cons: a contrib could not be loaded: System "sb-sprof" not found
+cons: This cons has no SBCL home: SBCL_HOME is not set or has no contrib/ directory, and neither has <executable's directory>/../lib/sbcl. It can load only the contribs bootstrap.lisp baked in.
+cons: Export SBCL_HOME as the directory holding contrib/ of the SBCL that built cons (its lib/sbcl), or add the contrib to the list bootstrap.lisp bakes in and rebuild.
+cons build: System "sb-sprof" not found
+```
+
+A rebuild alone does not help in that case, since the rebuilt image has no SBCL home either.
 
 `cons version` reports both, so you can check without re-reading the scrollback:
 

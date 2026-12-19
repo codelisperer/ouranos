@@ -344,7 +344,8 @@ a changelog entry.
 ## Usage
 
 ```lisp
-(ql:quickload :mnemosyne)   ; first load compiles Coalton — minutes, then cached
+(ql:quickload '(:mnemosyne :mnemosyne/sqlite))   ; first load compiles Coalton — minutes, then cached
+;; each backend is a system of its own (#1427): add :mnemosyne/postgres for Postgres
 
 (defvar *be* (mnemosyne/backend:make-sqlite "app.db"))   ; or ":memory:"
 ;; prod: (mnemosyne/backend:make-postgres "localhost" 5432 "app" "user" "pass")

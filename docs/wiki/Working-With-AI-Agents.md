@@ -158,7 +158,7 @@ A few habits that make agent sessions productive in this codebase specifically:
   (a `FORMAT ~<newline>` on a CRLF checkout reports as a "macroexpansion" error). Reading
   the reference first is much cheaper than debugging it after.
 - **Give each parallel track its own worktree.** `git worktree add ../ouranos-<track> -b
-  work/<track>`, one agent per worktree, merge to `main` when green. Two agents in one
+  work/<track>`, one agent per worktree, report it ready when green (the hub merges). Two agents in one
   checkout share a fasl cache and a live image, and that ends badly.
 - **Keep the board honest.** The
   [Roadmap board](https://github.com/orgs/codelisperer/projects/1) and its issues (filter

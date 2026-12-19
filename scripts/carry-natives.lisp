@@ -44,6 +44,7 @@
            #:carry-declared-libraries
            #:carry-refused
            #:open-carried-libraries #:runtime-directory
+           #:stamp-install-name #:relink-bundle #:*carried-origins*
            #:sqlite-file-name
            #:tree-sqlite-carry))
 
@@ -101,6 +102,35 @@ the directory above does, as for SQLite, which is public domain and ships none. 
                                    (or (find #\/ (namestring path)) (find #\\ (namestring path)))
                                    (ignore-errors (truename path))))))))
 
+(defun %native-path (path)
+  "PATH as a pathname. A string is read as the operating system's name for a file, with
+UIOP:PARSE-NATIVE-NAMESTRING, never as a Lisp namestring. A Lisp namestring reads [ ] * and ?
+as wildcards, and on Linux and macOS a backslash as an escape, so a --carry path in a folder
+named lib [x] was a wild pathname that PROBE-FILE refused (#1145). A pathname is returned as it
+is."
+  (if (stringp path) (uiop:parse-native-namestring path) path))
+
+(defun %file-name (path)
+  "The operating system's name for the file PATH, without its directory. PATH is a pathname or
+a native string. CL:FILE-NAMESTRING is not used, because SBCL writes a [ in a file name as \\[,
+and given a string it parses it as a Lisp namestring first (#1145). On Windows a backslash also
+ends the directory, and so does the colon of a drive: C:sqlite3.dll, a file in drive C's current
+folder, is sqlite3.dll."
+  (let ((native (if (stringp path) path (uiop:native-namestring path))))
+    (subseq native (1+ (or (position-if (lambda (c) (or (char= c #\/)
+                                                       (and (uiop:os-windows-p)
+                                                            (or (char= c #\\) (char= c #\:)))))
+                                        native :from-end t)
+                           -1)))))
+
+(defun %in-directory (name directory &rest folders)
+  "The pathname of the file NAME, a native file name, in DIRECTORY, inside its subfolders
+FOLDERS when they are given. The parts are put together as pathname components, so no part is
+parsed as a Lisp namestring, where thing[1].dll would be a wild pathname (#1145)."
+  (merge-pathnames (make-pathname :directory (and folders (cons :relative folders))
+                                  :defaults (uiop:parse-native-namestring name))
+                   directory))
+
 (defun %same-file-name-p (a b)
   "True when file names A and B are the same, ignoring case on Windows, where the file
 system does."
@@ -135,12 +165,12 @@ cl-sqlite on a machine where Ouranos's setup installed libsqlite3.dll: the image
 libsqlite3.dll, the app carries its pinned sqlite3.dll, and both are names the definition asks
 for. Unmatched, SBCL would reopen libsqlite3.dll by bare name when the app starts, from
 wherever the user's search path leads."
-  (let ((name (file-namestring truename)))
+  (let ((name (%file-name truename)))
     (loop for (lib . resolved) in open
           when (or (if resolved
                        (equal resolved truename)
                        (let ((path (funcall (%cffi "FOREIGN-LIBRARY-PATHNAME") lib)))
-                         (and path (%same-file-name-p (file-namestring path) name))))
+                         (and path (%same-file-name-p (%file-name path) name))))
                    (member name (%spec-file-names lib) :test #'%same-file-name-p))
             collect lib)))
 
@@ -156,12 +186,18 @@ given to DIRECTORY is not: it missed a directory named licenses/."
                  '("LICENSE" "COPYING" "NOTICE")))
          (dir-name (d) (car (last (pathname-directory d)))))
     (flet ((in (dir)
-             (append (remove-if-not (lambda (f) (licensep (file-namestring f)))
+             (append (remove-if-not (lambda (f) (licensep (%file-name f)))
                                     (uiop:directory-files dir))
                      (remove-if-not (lambda (d) (licensep (dir-name d)))
                                     (uiop:subdirectories dir)))))
       (let ((dir (uiop:pathname-directory-pathname truename)))
         (or (in dir) (in (uiop:pathname-parent-directory-pathname dir)))))))
+
+(defun %without-type (name)
+  "NAME, a native file name, without its last dot and what follows it: libssl.3 for
+libssl.3.dylib, as CL:PATHNAME-NAME gives it, but without parsing NAME as a Lisp namestring."
+  (let ((dot (position #\. name :from-end t)))
+    (if (and dot (plusp dot)) (subseq name 0 dot) name)))
 
 (defun %copy-license (license lib-name bundle report)
   "Copy LICENSE, a file or a directory of notices, to BUNDLE/LICENSES/<lib-name>-<its name>."
@@ -170,16 +206,19 @@ given to DIRECTORY is not: it missed a directory named licenses/."
         (dolist (file (directory (merge-pathnames "**/*.*" license)))
           (unless (uiop:directory-pathname-p file)
             (let ((dst (merge-pathnames (uiop:enough-pathname file license)
-                                        (merge-pathnames (format nil "LICENSES/~A-~A/" lib-name root)
-                                                         bundle))))
+                                        (merge-pathnames
+                                         (make-pathname :directory (list :relative "LICENSES"
+                                                                         (format nil "~A-~A" lib-name root))
+                                                        :name nil :type nil :version nil)
+                                         bundle))))
               (ensure-directories-exist dst)
               (uiop:copy-file file dst))))
         (format report "~&            + LICENSES/~A-~A/~%" lib-name root))
-      (let ((dst (merge-pathnames (format nil "LICENSES/~A-~A" lib-name (file-namestring license))
-                                  bundle)))
+      (let* ((name (format nil "~A-~A" lib-name (%file-name license)))
+             (dst (%in-directory name bundle "LICENSES")))
         (ensure-directories-exist dst)
         (uiop:copy-file license dst)
-        (format report "~&            + LICENSES/~A~%" (file-namestring dst)))))
+        (format report "~&            + LICENSES/~A~%" name))))
 
 (defvar *relink* t
   "Whether CARRY-DECLARED-LIBRARIES relinks carried Mach-O files to each other on macOS. Only a
@@ -191,14 +230,112 @@ test turns it off, as the control for the relink.")
       (uiop:run-program args :output :string :error-output :string :ignore-error-status t)
     (values (concatenate 'string out err) code)))
 
+(defun %macho-p (file)
+  "Whether FILE starts with a Mach-O or universal (fat) header, read from its first four bytes,
+so the answer does not depend on otool being installed."
+  (with-open-file (in file :element-type '(unsigned-byte 8) :if-does-not-exist nil)
+    (and in
+         (let ((magic (make-array 4 :element-type '(unsigned-byte 8))))
+           (and (= 4 (read-sequence magic in))
+                (member (coerce magic 'list)
+                        '((#xfe #xed #xfa #xce) (#xce #xfa #xed #xfe)
+                          (#xfe #xed #xfa #xcf) (#xcf #xfa #xed #xfe)
+                          (#xca #xfe #xba #xbe) (#xbe #xba #xfe #xca))
+                        :test #'equal)
+                t)))))
+
+(defun %otool (flag file)
+  "The output of `otool FLAG FILE'. Signals CARRY-REFUSED when FILE is a Mach-O and otool exits
+non-zero. Without the Xcode Command Line Tools, /usr/bin/otool is a stub that does exactly that,
+and reading its silence as \"nothing to change\" would ship the file unchanged (#958's review).
+NIL for a file that is not a Mach-O and that otool cannot read."
+  (multiple-value-bind (out code) (%run-tool (list "otool" flag (uiop:native-namestring file)))
+    (cond ((eql code 0) out)
+          ((%macho-p file)
+           (error 'carry-refused
+                  :path file
+                  :reason (format nil "otool ~A exited ~A on it, so it cannot be checked or relinked. otool comes with the Xcode Command Line Tools (xcode-select --install): ~A"
+                                  flag code (string-trim '(#\Newline #\Space) out)))))))
+
+(defun %install-name (file)
+  "FILE's own install name, as otool -D prints it, or NIL for a file that has none. Signals
+CARRY-REFUSED when FILE is a Mach-O that otool cannot read (%OTOOL)."
+  (let ((out (%otool "-D" file)))
+    (and out
+         (second (uiop:split-string (string-trim '(#\Newline) out) :separator '(#\Newline))))))
+
+(defvar *stamp* t
+  "Whether STAMP-INSTALL-NAME changes anything. Only a test turns it off, as the control for
+the stamp.")
+
+(defvar *carried-origins* '()
+  "(DESTINATION INSTALL-NAME SOURCE) for each library STAMP-INSTALL-NAME was given, newest first:
+the truename of the copy in the bundle, the copy's install name before the stamp changed it, and
+the truename of the file it was copied from, or NIL when the caller did not say. RELINK-BUNDLE
+reads it to find a library that another carry step copied under a different file name (#1130).")
+
+(defun %record-origin (file source)
+  "Record FILE, a library just copied into a bundle from SOURCE, in *CARRIED-ORIGINS*, with its
+install name as it is now."
+  (let ((dst (ignore-errors (truename file))))
+    (when dst
+      (push (list dst (%install-name file) (and source (ignore-errors (truename source))))
+            *carried-origins*))))
+
+(defun stamp-install-name (file &key (report *standard-output*) source)
+  "On macOS, when FILE, a dylib just copied into a bundle, has an absolute install name, set it
+to @executable_path/<file name> and re-sign FILE ad hoc (#957). Returns the new install name
+when it changed FILE, otherwise NIL.
+
+A dylib built outside a bundle keeps the path it was built at as its install name, such as the
+tree's vendor/libuv/lib/libuv.1.dylib or a Homebrew prefix. Nothing loads a carried copy by that
+name, but the shipped file would then carry a path from the build machine. @executable_path/ is
+where the copy is, beside the executable, and the form the runtime's own load commands use
+(ADR-0014). An install name that is already relative, such as ./libpdfium.dylib, names no
+machine and is left as it is. Changing the install name invalidates the signature, and arm64
+does not load an invalidly signed dylib, so FILE is re-signed with `codesign --force -s -'.
+
+When install_name_tool cannot set the new name, FILE is left as it was, with its signature
+intact, a warning naming the reason goes to REPORT, and this returns NIL. That happens when the
+header has no room for the longer name, for a dylib linked with a short absolute install name
+and without -headerpad_max_install_names. The stamp only removes a build-machine path that
+nothing loads the copy by, so the bundle still works without it (#958's review).
+
+Before anything changes, FILE's install name and SOURCE, the file it was copied from, are
+recorded in *CARRIED-ORIGINS*, also when *STAMP* is NIL. Each carry step calls this for every
+library it copies, so the record covers all of them, and RELINK-BUNDLE uses it after the last
+step (#1130).
+
+Signals CARRY-REFUSED when FILE is a Mach-O that otool cannot read (%OTOOL), and when codesign
+cannot re-sign FILE after its install name changed."
+  (when (uiop:os-macosx-p)
+    (%record-origin file source))
+  (when (and *stamp* (uiop:os-macosx-p))
+    (let ((id (%install-name file))
+          (path (uiop:native-namestring file)))
+      (when (and id (plusp (length id)) (char= (char id 0) #\/))
+        (let ((new (concatenate 'string "@executable_path/" (%file-name file))))
+          (multiple-value-bind (out code) (%run-tool (list "install_name_tool" "-id" new path))
+            (cond
+              ((eql code 0)
+               (multiple-value-bind (out code) (%run-tool (list "codesign" "--force" "-s" "-" path))
+                 (unless (eql code 0)
+                   (error 'carry-refused :path file
+                                         :reason (format nil "codesign could not re-sign it after its install name changed: ~A" out))))
+               (format report "~&            install name is now ~A~%" new)
+               new)
+              (t
+               (format report "~&            warning: install name left as ~A, because install_name_tool could not set it to ~A: ~A~%"
+                       id new (string-trim '(#\Newline #\Space) out))
+               nil))))))))
+
 (defun %macho-dependencies (file)
   "The install names FILE's load commands name, as otool -L lists them, without FILE's own
-install name (otool -D). NIL for a file that is not a Mach-O."
-  (multiple-value-bind (out code) (%run-tool (list "otool" "-L" (uiop:native-namestring file)))
-    (when (eql code 0)
-      (let ((own (second (uiop:split-string
-                          (string-trim '(#\Newline) (%run-tool (list "otool" "-D" (uiop:native-namestring file))))
-                          :separator '(#\Newline)))))
+install name (otool -D). NIL for a file that is not a Mach-O. Signals CARRY-REFUSED when FILE
+is a Mach-O that otool cannot read (%OTOOL)."
+  (let ((out (%otool "-L" file)))
+    (when out
+      (let ((own (%install-name file)))
         (loop for line in (rest (uiop:split-string out :separator '(#\Newline)))
               for trimmed = (string-trim '(#\Space #\Tab) line)
               for dep = (subseq trimmed 0 (or (position #\Space trimmed) (length trimmed)))
@@ -217,40 +354,171 @@ libssl.3.dylib names .../Cellar/openssl@3/<version>/lib/libcrypto.3.dylib, while
 libcrypto.3.dylib's own name is .../opt/openssl@3/lib/libcrypto.3.dylib. Measured on #334:
 the app exited 3 on `Library not loaded' for libcrypto, and started once libssl was relinked.
 
-A load command is rewritten only when it names another carried file, by resolved path or by
-file name. System libraries and names already relative (@...) are never touched. Rewriting
-invalidates the signature, and arm64 will not load an invalidly signed dylib, so each changed
-file is re-signed with `codesign --force -s -'."
-  (let ((truenames (mapcar #'first plan))
-        (names (mapcar #'second plan)))
-    (loop for (nil name) in plan
-          for dst = (merge-pathnames name bundle)
-          for changed = nil
-          do (dolist (dep (%macho-dependencies dst))
-               (unless (or (char= (char dep 0) #\@)
-                           (uiop:string-prefix-p "/usr/lib/" dep)
-                           (uiop:string-prefix-p "/System/" dep))
-                 (let* ((dep-true (ignore-errors (probe-file dep)))
-                        (target (or (and dep-true
-                                         (let ((i (position dep-true truenames :test #'equal)))
-                                           (and i (nth i names))))
-                                    (find (file-namestring dep) names :test #'%same-file-name-p))))
-                   (when (and target (not (%same-file-name-p target name)))
-                     (multiple-value-bind (out code)
-                         (%run-tool (list "install_name_tool" "-change" dep
-                                          (format nil "@loader_path/~A" target)
-                                          (uiop:native-namestring dst)))
-                       (unless (eql code 0)
-                         (error 'carry-refused :path dst
-                                               :reason (format nil "install_name_tool could not point it at the carried ~A: ~A" target out))))
-                     (format report "~&            ~A now names @loader_path/~A~%" dep target)
-                     (setf changed t)))))
-             (when changed
-               (multiple-value-bind (out code)
-                   (%run-tool (list "codesign" "--force" "-s" "-" (uiop:native-namestring dst)))
-                 (unless (eql code 0)
-                   (error 'carry-refused :path dst
-                                         :reason (format nil "codesign could not re-sign it after relinking: ~A" out))))))))
+A load command is rewritten only when it names another carried file, as %RELINK-TARGET
+decides: by the file it resolves to from the dependent's source and rpaths, or, when it resolves
+to no file on this machine, by install name or file name. System libraries are never touched.
+Rewriting invalidates the signature, and arm64 will not load an invalidly signed dylib, so each
+changed file is re-signed with `codesign --force -s -'."
+  (%relink-files (mapcar #'second plan) (mapcar #'first plan) (mapcar #'second plan)
+                 bundle report))
+
+(defun %rpaths (file)
+  "The paths of FILE's LC_RPATH load commands, as otool -l prints them, in order."
+  (let ((lines (mapcar (lambda (l) (string-trim '(#\Space #\Tab) l))
+                       (uiop:split-string (or (%otool "-l" file) "") :separator '(#\Newline)))))
+    (loop for (line . rest) on lines
+          when (string= line "cmd LC_RPATH")
+            append (let ((path (find-if (lambda (l) (uiop:string-prefix-p "path " l)) rest)))
+                     (and path
+                          (list (subseq path 5 (or (search " (offset" path) (length path)))))))))
+
+(defun %resolve-load-command (dep from rpaths)
+  "The truename of the file DEP, a load command of a library copied from FROM, names on this
+machine, or NIL. FROM is NIL when the copy's source is not known. @loader_path/ is FROM's
+directory, and @rpath/ is tried with each of RPATHS, the library's LC_RPATH paths, in order, as
+dyld tries them. @executable_path/ names the executable that loads the library, which is not
+known here, so it resolves to NIL, as does any @ form that needs FROM when FROM is NIL."
+  (labels ((probe (native) (ignore-errors (probe-file (uiop:parse-native-namestring native))))
+           (under-loader (rest)
+             (and from (probe (concatenate 'string
+                                           (uiop:native-namestring
+                                            (uiop:pathname-directory-pathname from))
+                                           rest))))
+           (expand (path)
+             (cond ((uiop:string-prefix-p "@loader_path/" path)
+                    (and from (concatenate 'string
+                                           (uiop:native-namestring
+                                            (uiop:pathname-directory-pathname from))
+                                           (subseq path (length "@loader_path/")))))
+                   ((string= path "@loader_path")
+                    (and from (uiop:native-namestring (uiop:pathname-directory-pathname from))))
+                   ((char= (char path 0) #\@) nil)
+                   (t path))))
+    (cond ((uiop:string-prefix-p "@loader_path/" dep)
+           (under-loader (subseq dep (length "@loader_path/"))))
+          ((uiop:string-prefix-p "@rpath/" dep)
+           (let ((rest (subseq dep (length "@rpath/"))))
+             (loop for r in rpaths
+                   for dir = (expand r)
+                   for found = (and dir (probe (concatenate 'string (string-right-trim "/" dir)
+                                                            "/" rest)))
+                   when found return found)))
+          ((char= (char dep 0) #\@) nil)
+          (t (probe dep)))))
+
+(defun %relink-target (dep from rpaths truenames names origins)
+  "The name in NAMES that the load command DEP, of a library copied from FROM with LC_RPATH
+paths RPATHS, should point at, or NIL. When it is NIL, the second value is a carried name that
+DEP shares only a file name or an install name with, or NIL.
+
+DEP is first resolved to the file it names on this machine, as dyld would from FROM
+(%RESOLVE-LOAD-COMMAND). When it resolves, it matches only the carried file whose source is
+that file: by TRUENAMES, the carried files' sources in the same order as NAMES, or by the source
+ORIGINS recorded. A carried file with the same file name or the same install name but another
+source is a different library, and is not matched: two libraries can both have the install name
+@rpath/libb.dylib, and the dependent's rpaths decide which one it loads (#1155's review). When
+DEP resolves to no file, it matches the carried file whose install name ORIGINS recorded before
+the stamp, and failing that, when DEP does not start with @, a carried file with its file name
+(#1143)."
+  (let* ((at (char= (char dep 0) #\@))
+         (dep-true (%resolve-load-command dep from rpaths))
+         (i (and dep-true truenames (position dep-true truenames :test #'equal)))
+         (by-source (and dep-true (find dep-true origins :key #'third :test #'equal)))
+         (by-id (find dep origins :key #'second :test #'equal))
+         (by-name (and (not at) (find (%file-name dep) names :test #'%same-file-name-p))))
+    (flet ((carried (origin) (find (%file-name (first origin)) names
+                                   :test #'%same-file-name-p)))
+      (cond (i (nth i names))
+            (by-source (carried by-source))
+            (dep-true (values nil (or (and by-id (carried by-id)) by-name)))
+            (by-id (carried by-id))
+            (by-name by-name)
+            (t (values nil nil))))))
+
+(defun %relink-files (files truenames names bundle report &optional origins)
+  "Rewrite the load commands of each of FILES, file names in BUNDLE, that name one of NAMES,
+the carried files' names, to @loader_path/<name>, and re-sign each file that changed, as
+%RELINK-CARRIED describes. TRUENAMES, when given, are the files the carried ones were copied
+from, in the same order as NAMES. ORIGINS are entries of *CARRIED-ORIGINS* for files in BUNDLE.
+%RELINK-TARGET says which load commands match, resolving each one from the file the dependent
+was copied from and the dependent's LC_RPATH paths. A load command that names a different file
+with the same file name or install name as a carried one is left as it is, and a line saying so
+goes to REPORT."
+  (loop for name in files
+        for dst = (%in-directory name bundle)
+        for dst-true = (ignore-errors (truename dst))
+        for from = (or (and truenames (let ((i (position name names :test #'equal)))
+                                        (and i (nth i truenames))))
+                       (third (find dst-true origins :key #'first :test #'equal)))
+        for rpaths = (%rpaths dst)
+        for changed = nil
+        do (dolist (dep (%macho-dependencies dst))
+             (unless (or (uiop:string-prefix-p "/usr/lib/" dep)
+                         (uiop:string-prefix-p "/System/" dep))
+               (multiple-value-bind (target same-name)
+                   (%relink-target dep from rpaths truenames names origins)
+                 (cond
+                   ((and target (not (%same-file-name-p target name))
+                         (not (equal dep (format nil "@loader_path/~A" target))))
+                    (multiple-value-bind (out code)
+                        (%run-tool (list "install_name_tool" "-change" dep
+                                         (format nil "@loader_path/~A" target)
+                                         (uiop:native-namestring dst)))
+                      (unless (eql code 0)
+                        (error 'carry-refused :path dst
+                                              :reason (format nil "install_name_tool could not point it at the carried ~A: ~A" target out))))
+                    (format report "~&            ~A now names @loader_path/~A~%" dep target)
+                    (setf changed t))
+                   (same-name
+                    (format report "~&            ~A left as it is: it is a different file from the carried ~A, with the same name~%"
+                            dep same-name))))))
+           (when changed
+             (multiple-value-bind (out code)
+                 (%run-tool (list "codesign" "--force" "-s" "-" (uiop:native-namestring dst)))
+               (unless (eql code 0)
+                 (error 'carry-refused :path dst
+                                       :reason (format nil "codesign could not re-sign it after relinking: ~A" out)))))))
+
+(defun relink-bundle (bundle &key (report *standard-output*))
+  "On macOS, relink every dylib directly in BUNDLE against every other one there, after all the
+carry steps have run, as CARRY-DECLARED-LIBRARIES relinks the libraries of one --carry list.
+Returns the list of dylib file names it read. Does nothing when *RELINK* is NIL.
+
+Why: build-desktop-app.lisp carries in three steps, the app's --carry libraries, the tree's own
+libraries and the libraries the runtime links against, and each step relinks only its own
+files. A carried library from one step can need one from another: a --carry libarchive or
+libcurl links Homebrew's libzstd, which the runtime step carries. Before #957 the carried
+libzstd kept Homebrew's path as its install name, and dyld reused the copy already open by
+that name (#334). STAMP-INSTALL-NAME now gives it @executable_path/libzstd.1.dylib, so the
+names no longer match, and on a Mac without Homebrew dyld stops with `Library not loaded'
+unless the load command is rewritten to the copy beside it (#958's review).
+
+A load command is matched to a carried file by file name, and also by what *CARRIED-ORIGINS*
+recorded when each step copied it: the file's install name before the stamp, and the file it
+was copied from. A step can carry a library under another file name than the one a dependent
+records: the runtime step names libzstd.1.dylib from its symbolic link, and a dependent can name
+the versioned file or a path whose file name differs. Matching by file name alone left that
+dependent naming the build machine's path (#1130). A load command that starts with @, such as
+@rpath/libzstd.1.dylib, is resolved through the dependent's own source location and rpaths. A
+load command that resolves to a file on this machine matches only the carried copy of that file,
+never another carried file with the same file name or install name, because that is a different
+library. One that resolves to no file is matched by the recorded install name, and failing that
+by file name (#1143, #1155's review).
+
+Signals CARRY-REFUSED as %RELINK-CARRIED does."
+  (when (and *relink* (uiop:os-macosx-p))
+    (let* ((names (loop for f in (uiop:directory-files bundle)
+                        for name = (%file-name f)
+                        when (and (string-equal "dylib" (pathname-type f)) (%macho-p f))
+                          collect name))
+           (dir (ignore-errors (truename bundle)))
+           (origins (remove-if-not (lambda (o)
+                                     (and dir (equal (namestring
+                                                      (uiop:pathname-directory-pathname (first o)))
+                                                     (namestring dir))))
+                                   *carried-origins*)))
+      (%relink-files names nil names bundle report origins)
+      names)))
 
 (defun carry-declared-libraries (carries bundle &key vendor tree-carries
                                                      (report *standard-output*))
@@ -278,21 +546,23 @@ OPEN-CARRIED-LIBRARIES opens at startup."
            (loop for (tree . carry) in (append (mapcar (lambda (c) (cons nil c)) carries)
                                                (mapcar (lambda (c) (cons t c)) tree-carries))
                  for (path . named) = (if (consp carry) carry (list carry))
-                 for truename = (probe-file path)
-                 for name = (and truename (file-namestring truename))
+                 for truename = (probe-file (%native-path path))
+                 for name = (and truename (%file-name truename))
                  do (cond
                       ((null truename)
-                       (error 'carry-refused :path (pathname path) :reason "the file does not exist"))
-                      ((and (not tree) vendor (probe-file vendor)
-                            (uiop:subpathp truename (truename vendor)))
+                       (error 'carry-refused :path (%native-path path) :reason "the file does not exist"))
+                      ((and (not tree) vendor (probe-file (%native-path vendor))
+                            (uiop:subpathp truename (truename (%native-path vendor))))
                        (error 'carry-refused :path truename
                                              :reason "it is under vendor/, and the bundler already carries the tree's own libraries")))
                     (dolist (l named)
-                      (unless (probe-file l)
-                        (error 'carry-refused :path (pathname l)
+                      (unless (probe-file (%native-path l))
+                        (error 'carry-refused :path (%native-path l)
                                               :reason (format nil "it is named by --carry-license for ~A and does not exist" name))))
                  collect (list truename name
-                               (if named (mapcar #'probe-file named) (%license-files truename))
+                               (if named
+                                   (mapcar (lambda (l) (probe-file (%native-path l))) named)
+                                   (%license-files truename))
                                (%matching-open-libraries truename open)))))
     (loop for (entry . rest) on plan
           for (truename name) = entry
@@ -305,14 +575,15 @@ OPEN-CARRIED-LIBRARIES opens at startup."
                                      :reason "no LICENSE*, COPYING* or NOTICE* file is beside it or in the directory above it, and no --carry-license names one. The bundle carries a library's license text with its code"))
     (let ((opened '()))
       (loop for (truename name licenses libs) in plan
-            for dst = (merge-pathnames name bundle)
+            for dst = (%in-directory name bundle)
             do (ensure-directories-exist dst)
                (uiop:copy-file truename dst)
                (unless (uiop:os-windows-p)
                  (uiop:run-program (list "chmod" "+x" (uiop:native-namestring dst)) :ignore-error-status t))
                (format report "~&  carry     ~A  <- ~A~%" name (uiop:native-namestring truename))
+               (stamp-install-name dst :report report :source truename)
                (dolist (license licenses)
-                 (%copy-license license (pathname-name name) bundle report))
+                 (%copy-license license (%without-type name) bundle report))
                (cond
                  (libs
                   (dolist (lib libs) (funcall (%cffi "CLOSE-FOREIGN-LIBRARY") lib))
@@ -388,7 +659,7 @@ PLATFORM (:macos, :linux or :windows) is for tests; it defaults to this machine'
   catch."
   (unless loaded (return-from tree-sqlite-carry (values nil nil)))
   (let ((own (find-if (lambda (c)
-                        (member (file-namestring (if (consp c) (car c) c)) *sqlite-file-names*
+                        (member (%file-name (if (consp c) (car c) c)) *sqlite-file-names*
                                 :test #'%same-file-name-p))
                       carries)))
     (when own
@@ -435,7 +706,7 @@ with exit code 3 and a message naming the file, because the app cannot run witho
   (let ((dir (runtime-directory))
         (load-lib (%cffi "LOAD-FOREIGN-LIBRARY")))
     (dolist (name names)
-      (let ((path (merge-pathnames name dir)))
+      (let ((path (%in-directory name dir)))
         (handler-case (funcall load-lib path)
           (error (e)
             (format *error-output* "~&This app cannot open ~A, which it carries beside its executable:~%  ~A~%~A~%"

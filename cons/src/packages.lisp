@@ -60,11 +60,14 @@
     against SBCL_HOME and SBCL_HOME does not. Asks the CAPABILITY (can a contrib be
     required?) rather than comparing the variable -- a healthy SBCL overwrites SBCL_HOME
     with its own answer, so the variable agrees precisely when it does not matter. Also
-    names the quieter case: an SBCL upgrade leaves a dumped bin/cons working but stale,
-    while `--fresh` targets run under the new sbcl. DIAGNOSE is pure over gathered FACTS,
-    so the fatal branch is testable on a machine where it is false. uiop-only.")
+    names what an SBCL upgrade does to a dumped bin/cons: stale but working while the old
+    install's contribs are on disk, and unable to load a contrib it did not bake in once
+    they are replaced (#701), which it reads from a contrib fasl's header. DIAGNOSE is pure
+    over gathered FACTS, so the fatal branch is testable on a machine where it is false.
+    uiop-only.")
   (:export #:check #:diagnose #:facts #:report #:fatal-p #:sbcl-on-path-version
-           #:*probe-contrib*))
+           #:*probe-contrib* #:fasl-header-version #:contrib-version-in #:contrib-load-failure-p
+           #:contrib-failure-lines #:explain-contrib-failure))
 
 (cl:defpackage #:cons/setup
   (:use #:cl)
@@ -143,6 +146,28 @@
   (:export #:report #:checkout-advisory #:drift-lines #:packages-touched
            #:framework-directory #:*stale-fetch-seconds*))
 
+(cl:defpackage #:cons/ouranos-pin
+  (:use #:cl)
+  (:documentation
+   "ouranos.pin: the Ouranos release an app was made from (#716). `cons init' writes it into a
+    new app and `cons conform' into an existing one that lacks it; `cons outdated' reads it.
+    Two fields, in the style of this tree's other .pin files: `release', the newest v* tag at
+    or before the framework commit, and `commit', that commit. Reading git fails open: a
+    framework that is not a git checkout gives no pin, never an error.")
+  (:export #:framework-root #:framework-release #:pin-text #:write-ouranos-pin
+           #:read-ouranos-pin #:+pin-file+ #:*framework*))
+
+(cl:defpackage #:cons/outdated-command
+  (:use #:cl)
+  (:local-nicknames (#:inv #:cons/inventory) (#:pin #:cons/ouranos-pin) (#:upstream #:cons/upstream))
+  (:documentation
+   "`cons outdated': is an app current with the framework it builds on, the toolchain that
+    framework pins, and its own upstream.sexp? (#716, point 4). Offline unless --online, which
+    loads cons/outdated at run time; core cons never depends on it. Exit 0 unless --strict, which
+    exits 1 on any gap.")
+  (:export #:run #:exit-code #:release< #:act-entries-after #:toolchain-gaps #:pin-gaps
+           #:app-pin-gaps))
+
 (cl:defpackage #:cons/db
   (:use #:cl)
   (:local-nicknames (#:sec #:aion/secret))
@@ -203,7 +228,7 @@
     sbcl (the Makefile model) -- required implicitly by save-lisp-and-die targets,
     which use :sh. Quicklisp is reached via (uiop:symbol-call :ql ...) so cons keeps no
     compile-time dep on it.")
-  (:export #:run #:cli-run #:list-targets #:load-system-strictly))
+  (:export #:run #:cli-run #:list-targets #:load-system-strictly #:toolchain-refusal))
 
 ;;; --- cons-user: the package a cons.lisp manifest is read in ---------------
 (cl:defpackage #:cons-user

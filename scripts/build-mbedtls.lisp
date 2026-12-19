@@ -90,6 +90,7 @@
 
 (require :uiop)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
+(load (merge-pathnames "sources-dir.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; an offline build (#1469)
 (load (merge-pathnames "fs.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; aion/fs:delete-tree (#347)
 ;;; Finding MSVC and running a command inside its environment, shared with build-libuv.lisp and
 ;;; build-desktop-app.lisp (#410). Loaded before any form below is read, because those forms
@@ -136,6 +137,8 @@ are written down rather than left to the next failed build.")
     "ouranos_tls_ssl_new" "ouranos_tls_conf_version_range" "ouranos_tls_crt_der"
     "ouranos_tls_pk_generate_ec_p256" "ouranos_tls_x509write_set_san"
     "ouranos_tls_crt_check_key" "ouranos_tls_crt_next" "ouranos_tls_conf_session_tickets"
+    "ouranos_tls_crl_new" "ouranos_tls_crt_subject" "ouranos_tls_crt_serial"
+    "ouranos_tls_x509write_set_eku" "mbedtls_x509_crl_parse"
     ;; Exported only when MBEDTLS_THREADING_C is on, so its presence shows that
     ;; ouranos_tls_config.h reached the compile.
     "mbedtls_mutex_init")
@@ -203,7 +206,7 @@ killed everything.")
     (if (> (length text) 160) (concatenate 'string (subseq text 0 160) " ...") text)))
 
 (defun %run-bounded (command &key directory capture (timeout *command-timeout*)
-                                  ignore-error-status)
+                                  ignore-error-status (error-output :interactive))
   "Run COMMAND -- a list, or a string that cmd.exe runs -- and return (values OUTPUT CODE).
 OUTPUT is its standard output as a string when CAPTURE is true, trailing whitespace removed,
 and NIL otherwise, when the output goes straight to ours. Signals if it exits non-zero, unless
@@ -217,7 +220,7 @@ cmd.exe; a child it started may outlive it, but the build has already failed by 
     (let ((process (uiop:launch-program command :directory directory :input nil
                                                 :output (if capture out :interactive)
                                                 :if-output-exists :supersede
-                                                :error-output :interactive))
+                                                :error-output error-output))
           (deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
       (loop while (uiop:process-alive-p process)
             do (when (> (get-internal-real-time) deadline)
@@ -241,7 +244,10 @@ there is no sh on a stock Windows, which is the same split build-libuv.lisp make
                   (%run-bounded (if (uiop:os-windows-p)
                                     (list "where" c)
                                     (list "sh" "-c" (format nil "command -v ~A" c)))
-                                :capture t :ignore-error-status t :timeout 30))))
+                                :capture t :ignore-error-status t :timeout 30
+                                ;; Discarded: where.exe reports finding nothing on standard
+                                ;; error, and in a build log that line reads like an error (#504).
+                                :error-output nil))))
       (when (and found (plusp (length found))) (return c)))))
 
 (defun run (program args &key (timeout *command-timeout*))
@@ -263,7 +269,10 @@ there is no sh on a stock Windows, which is the same split build-libuv.lisp make
        (let* ((out (%run-bounded (list "certutil" "-hashfile" (namestring file) "SHA256")
                                  :capture t :timeout 120))
               (lines (uiop:split-string out :separator '(#\Newline))))
-         (string-downcase (remove #\Space (or (second lines) "")))))
+         ;; certutil ends its lines with CR LF, and splitting on LF alone leaves the CR on the
+         ;; hash, so it is removed here with the spaces older Windows put between the bytes.
+         (string-downcase (remove-if (lambda (c) (member c '(#\Space #\Return)))
+                                     (or (second lines) "")))))
       (t (error "No sha256 tool found (looked for sha256sum, shasum, certutil).")))))
 
 (defun platform ()
@@ -292,7 +301,8 @@ there is no sh on a stock Windows, which is the same split build-libuv.lisp make
     (when (probe-file (merge-pathnames "library/ssl_tls.c" srcdir))
       (return-from ensure-source srcdir))
     (ensure-directories-exist tarball)
-    (unless (probe-file tarball)
+    (unless (or (probe-file tarball)
+                (sources-dir:take-from-sources-dir (file-namestring tarball) tarball))
       (format t "~&Fetching ~A~%" url)
       (let ((fetcher (which "curl" "wget")))
         (unless fetcher (error "Need curl or wget to fetch the mbedTLS source."))

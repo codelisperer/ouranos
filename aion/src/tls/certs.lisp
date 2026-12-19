@@ -222,6 +222,74 @@ report, and, for a server, the one it presents."
     (let ((p (%crt-der crt len)))
       (%foreign-octets p (cffi:mem-ref len :size)))))
 
+;;; --- a certificate's validity, read from its DER (#125) -----------------------------------
+;;;
+;;; mbedTLS parses the validity into mbedtls_x509_crt, but that structure's layout depends on
+;;; the build, so it is read here from the DER instead. Only the path to the validity is
+;;; walked: Certificate SEQUENCE, tbsCertificate SEQUENCE, the optional [0] version, the
+;;; serial number, the signature algorithm, the issuer, then validity SEQUENCE { notBefore,
+;;; notAfter }, each a UTCTime or a GeneralizedTime (RFC 5280 4.1).
+
+(defun %der-element (der start)
+  "The DER element at START in DER: (values TAG CONTENT-START CONTENT-END)."
+  (let ((end (length der)))
+    (flet ((byte-at (i)
+             (if (< i end) (aref der i) (error "aion/tls: the certificate's DER ends early"))))
+      (let* ((tag (byte-at start))
+             (first (byte-at (1+ start))))
+        (if (< first 128)
+            (values tag (+ start 2) (+ start 2 first))
+            (let ((count (logand first 127)) (length 0))
+              (when (or (zerop count) (> count 4))
+                (error "aion/tls: the certificate's DER has a length form this reader does not take"))
+              (dotimes (i count) (setf length (+ (* length 256) (byte-at (+ start 2 i)))))
+              (let ((content (+ start 2 count)))
+                (when (> (+ content length) end)
+                  (error "aion/tls: the certificate's DER ends early"))
+                (values tag content (+ content length)))))))))
+
+(defun %der-time (der tag start end)
+  "The universal time of the UTCTime (tag #x17) or GeneralizedTime (#x18) from START to END."
+  (let* ((text (map 'string #'code-char (subseq der start end)))
+         (digits (string-right-trim "Z" text)))
+    (unless (and (char= #\Z (char text (1- (length text))))
+                 (every #'digit-char-p digits)
+                 (= (length digits) (if (= tag #x17) 12 14)))
+      (error "aion/tls: ~S is not a certificate time this reader takes" text))
+    (flet ((num (from to) (parse-integer digits :start from :end to)))
+      (let* ((long (= tag #x18))
+             (year (if long (num 0 4) (let ((yy (num 0 2))) (if (< yy 50) (+ 2000 yy) (+ 1900 yy)))))
+             (at (if long 4 2)))
+        (encode-universal-time (num (+ at 8) (+ at 10)) (num (+ at 6) (+ at 8))
+                               (num (+ at 4) (+ at 6)) (num (+ at 2) (+ at 4))
+                               (num at (+ at 2)) year 0)))))
+
+(defun certificate-validity (der)
+  "The validity of the certificate in DER octets: (values NOT-BEFORE NOT-AFTER), universal
+times. Signals when DER is not a certificate this reader can walk."
+  (multiple-value-bind (tag cert-start) (%der-element der 0)
+    (unless (= tag #x30) (error "aion/tls: this is not a DER certificate"))
+    (multiple-value-bind (tag tbs-start) (%der-element der cert-start)
+      (unless (= tag #x30) (error "aion/tls: this is not a DER certificate"))
+      (let ((at tbs-start))
+        (flet ((skip ()
+                 (multiple-value-bind (tag start end) (%der-element der at)
+                   (declare (ignore start))
+                   (setf at end)
+                   tag)))
+          ;; The version, [0] EXPLICIT, is present in a version 2 or 3 certificate.
+          (when (= (%der-element der at) #xa0) (skip))
+          (skip)                        ; serialNumber
+          (skip)                        ; signature
+          (skip)                        ; issuer
+          (multiple-value-bind (tag start) (%der-element der at)
+            (unless (= tag #x30) (error "aion/tls: the certificate has no validity where expected"))
+            (multiple-value-bind (t1 s1 e1) (%der-element der start)
+              (multiple-value-bind (t2 s2 e2) (%der-element der e1)
+                (unless (and (member t1 '(#x17 #x18)) (member t2 '(#x17 #x18)))
+                  (error "aion/tls: the certificate's validity is not two times"))
+                (values (%der-time der t1 s1 e1) (%der-time der t2 s2 e2))))))))))
+
 (defun certificate-chain-der (chain)
   "The DER octets of CHAIN's first certificate."
   (%crt-pointer-der (%pointer chain)))
@@ -245,6 +313,83 @@ check: it reports such a key as wrong whether or not it matches, so NIL would be
       (%crt-free p)))
   (values))
 
+(defmacro %with-certificate ((pointer der) &body body)
+  "Bind POINTER to an mbedTLS certificate parsed from the octets DER for the extent of BODY."
+  (let ((chain (gensym "CHAIN")))
+    `(let ((,chain (make-certificate-chain ,der)))
+       (unwind-protect (let ((,pointer (%pointer ,chain))) ,@body)
+         (free-certificate-chain ,chain)))))
+
+(defun certificate-subject (der)
+  "The subject distinguished name of the certificate DER, as a string such as
+\"CN=Client, O=Example\". DER is one certificate's octets, such as an element of
+ENGINE-PEER-CERTIFICATE-CHAIN-DER or of the chain a :VERIFY-CLIENT function is given. PEM is
+accepted too; the first certificate is read.
+
+The buffer for the text starts at 1024 octets and is doubled while mbedTLS reports it too
+small, up to eight times the length of DER. mbedTLS writes at most three characters for each
+octet of an attribute's value, plus a short name and a separator for each attribute, so the
+subject of a certificate fits in that. mbedTLS also reports \"too small\" when one attribute's
+value, as written, is longer than its own limit of 256 characters (MBEDTLS_X509_MAX_DN_NAME_SIZE).
+No buffer cures that, so that case signals TLS-ERROR once the buffer reaches the limit."
+  (%with-certificate (crt der)
+    (loop with limit = (max 1024 (* 8 (length der)))
+          for size = 1024 then (* 2 size)
+          do (cffi:with-foreign-object (buf :char size)
+               (let ((code (%crt-subject crt buf size)))
+                 (unless (and (= code +err-x509-buffer-too-small+) (< size limit))
+                   (%check code "mbedtls_x509_dn_gets")
+                   (return (cffi:foreign-string-to-lisp buf))))))))
+
+(defun certificate-serial (der)
+  "The serial number of the certificate DER, as the octets the certificate encodes it with, most
+significant first. DER is as for CERTIFICATE-SUBJECT."
+  (%with-certificate (crt der)
+    (cffi:with-foreign-object (len :size)
+      (let ((p (%crt-serial crt len)))
+        (%foreign-octets p (cffi:mem-ref len :size))))))
+
+(defparameter +extended-key-usage-oids+
+  '((:server-auth . #(#x2B #x06 #x01 #x05 #x05 #x07 #x03 #x01))
+    (:client-auth . #(#x2B #x06 #x01 #x05 #x05 #x07 #x03 #x02)))
+  "id-kp-serverAuth and id-kp-clientAuth (RFC 5280 section 4.2.1.12), DER-encoded without
+their tag and length.")
+
+(defun certificate-allows-usage-p (der usage)
+  "Whether the certificate DER may be used for USAGE, :SERVER-AUTH or :CLIENT-AUTH, by its
+extended key usage extension. A certificate without that extension allows every usage, as RFC
+5280 says, and mbedTLS checks it the same way during a handshake."
+  (let ((oid (or (cdr (assoc usage +extended-key-usage-oids+))
+                 (error "aion/tls: ~S is not :SERVER-AUTH or :CLIENT-AUTH" usage))))
+    (%with-certificate (crt der)
+      (cffi:with-foreign-object (p :unsigned-char (length oid))
+        (dotimes (i (length oid)) (setf (cffi:mem-aref p :unsigned-char i) (aref oid i)))
+        (zerop (%x509-crt-check-eku crt p (length oid)))))))
+
+;;; --- certificate revocation lists --------------------------------------------------
+
+(defclass certificate-revocation-list ()
+  ((pointer :initarg :pointer :accessor %pointer))
+  (:documentation "One or more CRLs, in an mbedtls_x509_crl this object owns."))
+
+(defun %make-crl (octets)
+  "A CERTIFICATE-REVOCATION-LIST parsed from OCTETS: one DER CRL, or any number of PEM ones."
+  (ensure-loaded)
+  (let* ((p (%crl-new))
+         (crl (make-instance 'certificate-revocation-list :pointer p)))
+    (when (cffi:null-pointer-p p) (error "aion/tls: out of memory allocating a CRL"))
+    (handler-bind ((error (lambda (e) (declare (ignore e)) (%free-crl crl))))
+      (%with-foreign-octets (buf n octets)
+        (%check (%x509-crl-parse p buf n) "mbedtls_x509_crl_parse")))
+    crl))
+
+(defun %free-crl (crl)
+  (let ((p (%pointer crl)))
+    (when p
+      (setf (%pointer crl) nil)
+      (%crl-free p)))
+  (values))
+
 ;;; --- issuing certificates ----------------------------------------------------------
 
 (defun %validity-string (universal-time)
@@ -255,18 +400,28 @@ check: it reports such a key as wrong whether or not it matches, so NIL would be
 (defun issue-certificate (&key subject subject-key issuer issuer-key
                                (not-before (- (get-universal-time) 3600))
                                (not-after (+ (get-universal-time) (* 30 86400)))
-                               dns-name ipv4 ca serial)
+                               dns-name ipv4 ca serial extended-key-usage)
   "A certificate for SUBJECT-KEY, signed by ISSUER-KEY, as PEM octets.
 
 SUBJECT and ISSUER are distinguished names such as \"CN=Test CA\". Leave ISSUER and
 ISSUER-KEY out for a self-signed certificate. CA true makes it a CA certificate, which may
-sign others; otherwise it is a leaf for DNS-NAME and IPV4 (a vector of four octets), its
+sign others and CRLs; otherwise it is a leaf for DNS-NAME and IPV4 (a vector of four octets), its
 subject alternative names. SERIAL defaults to 16 random octets. NOT-BEFORE and NOT-AFTER are
 universal times; the defaults are an hour ago and thirty days from now.
 
+EXTENDED-KEY-USAGE is a list of :SERVER-AUTH and :CLIENT-AUTH. Given, the certificate carries an
+extended key usage extension naming those, and a peer that checks it accepts the certificate
+only for them: a server certificate needs :SERVER-AUTH, a client certificate :CLIENT-AUTH. NIL,
+the default, writes no such extension, which allows every usage.
+
 For tests and for an operator's own CA. It writes only what those need: version 3, SHA-256,
-basic constraints, key usage and subject alternative names."
+basic constraints, key usage, subject alternative names and extended key usage."
   (ensure-loaded)
+  ;; Checked before the writer is allocated: an error between %X509WRITE-NEW and the
+  ;; UNWIND-PROTECT below would leak the writer, which the Lisp GC cannot free.
+  (dolist (usage extended-key-usage)
+    (unless (member usage '(:server-auth :client-auth))
+      (error "aion/tls: an extended key usage must be :SERVER-AUTH or :CLIENT-AUTH, not ~S" usage)))
   (let ((ctx (%x509write-new))
         (issuer (or issuer subject))
         (issuer-key (or issuer-key subject-key))
@@ -294,9 +449,16 @@ basic constraints, key usage and subject alternative names."
              (%check (%x509write-set-serial-raw ctx sp (length serial)) op))
            (%check (%x509write-set-basic-constraints ctx (if ca 1 0) -1) op)
            (%check (%x509write-set-key-usage ctx (if ca
-                                                     (logior +ku-key-cert-sign+ +ku-digital-signature+)
+                                                     ;; cRLSign too, or mbedTLS refuses every CRL
+                                                     ;; the CA signs as not signed by it (#1452).
+                                                     (logior +ku-key-cert-sign+ +ku-crl-sign+
+                                                             +ku-digital-signature+)
                                                      +ku-digital-signature+))
                    op)
+           (when extended-key-usage
+             (%check (%x509write-set-eku ctx (if (member :server-auth extended-key-usage) 1 0)
+                                         (if (member :client-auth extended-key-usage) 1 0))
+                     op))
            (when (or dns-name ipv4)
              (cffi:with-foreign-object (ip :unsigned-char 4)
                (when ipv4 (dotimes (i 4) (setf (cffi:mem-aref ip :unsigned-char i) (aref ipv4 i))))

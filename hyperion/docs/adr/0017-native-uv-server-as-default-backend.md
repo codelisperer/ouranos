@@ -12,6 +12,11 @@ Decision 1 was carried out by #710 on 2026-10-24: `:uv` heads `+backends+`, and
 `hyperion/server-uv` is loaded but libuv itself does not load. The code quoted under Context
 below is the table as it was before that change.
 
+Decision 4 was carried out by step 5 of #373 on 2026-11-15, on the maintainer's ruling of that
+day: no system in `hyperion.asd`, `praxeon.asd` or `klio.asd` declares Woo, Hunchentoot or
+their Clack handlers, test and example systems included. An application that wants one adds
+the handler system itself (`hyperion/docs/user-guide.md`, "Choosing a server").
+
 ## Context
 
 pre-publication issue 117 M2 lands the native libuv server —
@@ -126,6 +131,16 @@ replacement for Hunchentoot, and on this axis both are equally empty — a reade
 **on-prem** deployment would reasonably infer a capability neither has. Termination is
 [#125](https://github.com/codelisperer/ouranos/issues/125); an ACME client for it is
 [#126](https://github.com/codelisperer/ouranos/issues/126). Neither gates this flip.
+
+**Update, 2026-12-18.** The paragraphs above were true when this ADR was accepted and are
+no longer true of `:uv`. Since train 115 (#1516), `hyperion/server-uv` terminates TLS: an app
+loads the opt-in system `hyperion/server-uv/tls`, makes a certificate set with
+`make-certificate-set`, and passes it to `hyperion/server-uv:start` as `:tls`. That covers
+one certificate, a certificate per name (SNI), client certificates, and
+`reload-certificates` on a running server. It uses the mbedTLS this tree builds, and a desktop
+bundle carries that library when the app loads `aion/tls` (#481). `hyperion/server-uv` itself
+still loads no TLS library, and the Clack handlers still terminate no TLS. An ACME client is
+still #126.
 
 ## What this decision does *not* rest on
 

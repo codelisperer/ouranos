@@ -9,6 +9,14 @@
 ;;;;          [--carry path/to/lib [--carry-license path/to/license] ...]
 ;;;;          [--product NAME] [--display-name TEXT] [--public-key-file PATH]
 ;;;;          [--update-source github=URL|s3=URL ...] [--default-channel NAME] [--release]
+;;;;          [--compress]
+;;;;
+;;;; --compress dumps a zstd-compressed core, smaller on disk and slower to start, on every OS.
+;;;; It needs an SBCL built with core compression (scripts/build-sbcl.sh builds one), and the
+;;;; build stops at once, before loading the app, on an SBCL without it. On macOS the core stays
+;;;; a separate file beside the runtime and the launcher, so the bundle can still be signed;
+;;;; the runtime then links libzstd, which the build carries like any other library it links
+;;;; (ADR-0014, #1428).
 ;;;;
 ;;;; --product, --display-name, --public-key-file, --update-source, --default-channel and
 ;;;; --release set hyperion/update's settings in the dumped image: its product name, signing
@@ -45,6 +53,15 @@
 ;;;;
 ;;;; This is scripting, not framework: `cons desktop build` absorbs it (ADR-0007).
 
+;;; The contribs the app image carries; a contrib that does not load stops the build (#1099).
+;;; Before (require :asdf), because ASDF is a contrib too and is on the list; see
+;;; bake-contribs.lisp. Each re-exec'd child below runs this again, which takes a second.
+(load (merge-pathnames "bake-contribs.lisp"
+                       (make-pathname :name nil :type nil :version nil
+                                      :defaults (or *load-truename* *load-pathname*))))
+(funcall (read-from-string "ouranos-bake:bake-contribs-or-die")
+         "build-desktop-app" "the app image")
+
 (require :asdf)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
 (load (merge-pathnames "fs.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; aion/fs:delete-tree (#347)
@@ -53,6 +70,7 @@
 (load (merge-pathnames "bundle-sources.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; a library that travels with its source (#429)
 (load (merge-pathnames "tree-natives.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; carrying them (#513)
 (load (merge-pathnames "missing-natives.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; a native file not found (#956)
+(load (merge-pathnames "dump-image.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))  ; the dump, and the runtime's linked libraries (#1429)
 
 ;;; --- argv -------------------------------------------------------------------
 (defun argv-value (name &optional default)
@@ -64,6 +82,17 @@
 (defparameter *name*    (or (argv-value "--name")    (error "build-desktop-app: --name is required")))
 (defparameter *version* (or (argv-value "--version") "0.0.0"))
 (defparameter *out*     (argv-value "--out" "dist"))
+(defparameter *compress* (and (member "--compress" (rest sb-ext:*posix-argv*) :test #'string=) t)
+  "Whether --compress was given: dump a compressed core (#1428).")
+(defun compress-args ()
+  "--compress again, for a build that re-runs itself as a child, which is the one that dumps."
+  (and *compress* (list "--compress")))
+;;; Checked here, before the minutes-long load, for the same reason as --carry below. The same
+;;; test as ouranos-dump:compression-supported-p, which is loaded later and checks again.
+(when (and *compress* (not (member :sb-core-compression *features*)))
+  (format *error-output* "~&build-desktop-app: --compress needs an SBCL built with core compression, and this one (~A, ~A) was built without it. scripts/build-sbcl.sh builds one; or build without --compress.~%"
+          (lisp-implementation-version) sb-ext:*runtime-pathname*)
+  (sb-ext:exit :code 3))
 ;;; --allow-missing-natives: go on, with a warning, when hyperion-view or a library the runtime
 ;;; links against is missing. Without it the build stops and names the file (#956).
 (defparameter *allow-missing-natives*
@@ -108,9 +137,12 @@ unless --allow-missing-natives was given; then warn and record it for the summar
 
 ;;; Checked here, before the minutes-long load, so a mistyped path is reported at once.
 ;;; CARRY-DECLARED-LIBRARIES checks it again, with the rest of its rules, before copying.
+;;; Each path is the operating system's name for the file, so it is read with
+;;; UIOP:PARSE-NATIVE-NAMESTRING: as a Lisp namestring, a folder named lib [x] is a wild
+;;; pathname that PROBE-FILE refuses with an error (#1145).
 (loop for (path . licenses) in *carry*
       do (dolist (file (cons path licenses))
-           (unless (probe-file file)
+           (unless (probe-file (uiop:parse-native-namestring file))
              (format *error-output* "~&build-desktop-app: ~:[--carry~;--carry-license~] ~A: no such file.~%"
                      (not (eq file path)) file)
              (sb-ext:exit :code 3))))
@@ -172,32 +204,13 @@ patched runtime."
 ;;; own first-party toolchain, which the house rule allows on the BUILD path (it excludes
 ;;; third-party build drivers like patchelf, and anything on the LOAD path).
 
-(defun run-capturing (program &rest args)
-  "PROGRAM's stdout as a string, or NIL if it cannot be run."
-  (handler-case
-      (uiop:run-program (cons program args) :output :string :error-output nil)
-    (error () nil)))
-
 (defun non-system-linked-libraries (binary)
   "Absolute paths of BINARY's LC_LOAD_DYLIB entries that are not OS-provided.
 /usr/lib and /System are present on every Mac by definition (and live in the dyld shared
-cache); anything else came from the machine that built this SBCL and will not be there."
-  (let ((out (run-capturing "otool" "-L" (namestring binary)))
-        (found '()))
-    (when out
-      (with-input-from-string (in out)
-        (read-line in nil)                      ; the file's own name
-        (loop for line = (read-line in nil)
-              while line
-              do (let* ((trimmed (string-trim '(#\Space #\Tab #\Return) line))
-                        (space (position #\Space trimmed))
-                        (path (subseq trimmed 0 (or space (length trimmed)))))
-                   (when (and (plusp (length path))
-                              (eql #\/ (char path 0))
-                              (not (uiop:string-prefix-p "/usr/lib/" path))
-                              (not (uiop:string-prefix-p "/System/" path)))
-                     (pushnew path found :test #'string=))))))
-    (nreverse found)))
+cache); anything else came from the machine that built this SBCL and will not be there. The
+rule is ouranos-dump:runtime-libraries-outside-the-os, which a `cons init' project's build
+script uses too (#1429)."
+  (ouranos-dump:runtime-libraries-outside-the-os binary))
 
 (defun patch-runtime (runtime dependencies target)
   "Copy RUNTIME to TARGET with each of DEPENDENCIES repointed at @executable_path, and
@@ -307,7 +320,8 @@ itself already finished, and its exit code is what the caller returns."
                                 (%window-icon-args)
                                 (carry-args)
                                 (release-args)
-                                (allow-missing-args))
+                                (allow-missing-args)
+                                (compress-args))
                         :output t :error-output t :ignore-error-status t
                         ;; The child's own runtime now says @executable_path, so it cannot
                         ;; rediscover which files to carry -- it is told.
@@ -399,7 +413,8 @@ Returns the child's exit code."
          (%window-icon-args)
          (carry-args)
          (release-args)
-         (allow-missing-args))
+         (allow-missing-args)
+         (compress-args))
         :output t :error-output t :ignore-error-status t
         ;; A copied runtime sits in <out>/.runtime, away from SBCL's own directory, so it is
         ;; told where its contribs are. OURANOS_PATCHED_RUNTIME marks the child, which then
@@ -598,15 +613,22 @@ a later step does: a resource update rewrites the file and drops an Authenticode
       (%finish-windows-bundle (%bundle-directory))
       (sb-ext:exit :code 0))))
 
-(dolist (contrib '(:sb-cltl2 :sb-bsd-sockets :sb-posix :sb-rotate-byte
-                   :sb-md5 :sb-introspect :sb-concurrency))
-  (ignore-errors (require contrib)))
-
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
 
 (format t "~&build-desktop-app: loading ~A (first Coalton compile takes minutes)~%" *system*)
 (finish-output)
 (funcall (read-from-string "ql:quickload") *system*)
+
+;;; NO CL+SSL IN A macOS IMAGE (#905). On macOS, aion/http-client makes https requests over
+;;; aion/tls and checks certificates with Security.framework, so it loads no cl+ssl there. Woo
+;;; still does unless :WOO-NO-SSL is on *FEATURES* (#1310), and so may an app's own dependency.
+;;; An image that does hold it opens an OpenSSL from the build machine's path when
+;;; it starts, which a Mac without Homebrew does not have (#191), so it is refused here, before
+;;; anything is written, rather than found by verify-bundle-macos.sh afterwards.
+(when (and (uiop:os-macosx-p) (find-package "CL+SSL"))
+  (format *error-output* "~&build-desktop-app: ~A loaded cl+ssl, so the bundle would need an OpenSSL from this machine's path. On macOS aion/http-client uses aion/tls and needs no cl+ssl (#905). Find what loaded it with (asdf:system-depends-on ...) on ~A's dependencies, or, if dexador did, delete dexador's compiled files, as loading aion/http-client explains.~%"
+          *system* *system*)
+  (sb-ext:exit :code 3))
 
 ;;; --- the bundle ---------------------------------------------------------------
 (defparameter *bundle* (%bundle-directory))
@@ -680,6 +702,10 @@ nothing."
                (uiop:copy-file source dst)
                (uiop:run-program (list "chmod" "+x" (namestring dst)) :ignore-error-status t)
                (format t "~&  carry     ~A  <- ~A~%" (file-namestring dst) (human-path:human-path source))
+               (handler-case (ouranos-carry:stamp-install-name dst :source source) ; #957, #1130
+                 (ouranos-carry:carry-refused (e)
+                   (format *error-output* "~&build-desktop-app: ~A~%" e)
+                   (sb-ext:exit :code 3)))
                ;; Homebrew keeps the license at the formula prefix: <prefix>/lib/x.dylib
                ;; -> <prefix>/LICENSE*. We ship the code, so we ship the license.
                (let* ((prefix (uiop:pathname-parent-directory-pathname
@@ -720,6 +746,13 @@ nothing."
     (sb-ext:exit :code 3)))
 (ouranos-tree-natives:carry-native-libraries :already-carried *tree-carried*)
 (carry-runtime-linked-libraries)
+;; Each step above relinks only its own files. A library one step carried can need one another
+;; step carried, such as a --carry libarchive that links the runtime's libzstd, so the
+;; bundle's dylibs are relinked against each other once all three have run (#958's review).
+(handler-case (ouranos-carry:relink-bundle *bundle*)
+  (ouranos-carry:carry-refused (e)
+    (format *error-output* "~&build-desktop-app: ~A~%" e)
+    (sb-ext:exit :code 3)))
 (format t "~&~A~%" (ouranos-missing-natives:missing-summary (reverse *missing-natives*)))
 
 ;;; VERSION is what a fresh install reports before the app has ever run, and what the
@@ -750,7 +783,7 @@ nothing."
 ;;; with no way past it but a terminal; split, the .app signs ad hoc in build-dmg.sh and
 ;;; Gatekeeper offers Open Anyway. See scripts/macos-launcher.c for why the launcher exists:
 ;;; a core dumped without its runtime cannot keep the heap size or the app's own arguments.
-(load (merge-pathnames "dump-image.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))
+;;; scripts/dump-image.lisp is loaded at the top of this file.
 
 (defun %compile-macos-launcher (target heap-mb)
   "Compile scripts/macos-launcher.c to TARGET, starting the runtime with HEAP-MB megabytes.
@@ -808,10 +841,10 @@ Exits with code 3, naming the compiler's output, if it does not compile."
       (format t "~&build-desktop-app: runtime  -> ~A~%" (human-path:human-path runtime))
       (%compile-macos-launcher launcher heap-mb)
       (format t "~&build-desktop-app: launcher -> ~A (heap ~D MB)~%" (human-path:human-path launcher) heap-mb)
-      (format t "~&build-desktop-app: dumping ~A -> ~A~%" *entry* (human-path:human-path core))
+      (format t "~&build-desktop-app: dumping ~A -> ~A~:[~; (compressed)~]~%" *entry* (human-path:human-path core) *compress*)
       (finish-output)
       (funcall (read-from-string "ouranos-dump:dump-core")
-               core (fdefinition (read-from-string *entry*)))))
+               core (fdefinition (read-from-string *entry*)) :compression *compress*)))
   ((uiop:os-windows-p)
    ;; This is the child (see "Windows: the build runs in a child"). It writes the runtime and
    ;; the core; the parent then compiles <name>.exe with the core's SHA-256.
@@ -821,13 +854,13 @@ Exits with code 3, naming the compiler's output, if it does not compile."
      ;; given, so Task Manager shows the app's icon for it too.
      (uiop:copy-file sb-ext:*runtime-pathname* runtime)
      (format t "~&build-desktop-app: runtime  -> ~A~%" (human-path:human-path runtime))
-     (format t "~&build-desktop-app: dumping ~A -> ~A~%" *entry* (human-path:human-path core))
+     (format t "~&build-desktop-app: dumping ~A -> ~A~:[~; (compressed)~]~%" *entry* (human-path:human-path core) *compress*)
      (finish-output)
      (funcall (read-from-string "ouranos-dump:dump-core")
-              core (fdefinition (read-from-string *entry*)))))
+              core (fdefinition (read-from-string *entry*)) :compression *compress*)))
   (t
    (let ((bin (merge-pathnames *name* *bundle*)))
-     (format t "~&build-desktop-app: dumping ~A -> ~A~%" *entry* (human-path:human-path bin))
+     (format t "~&build-desktop-app: dumping ~A -> ~A~:[~; (compressed)~]~%" *entry* (human-path:human-path bin) *compress*)
      (finish-output)
      (funcall (read-from-string "ouranos-dump:dump-executable")
-              bin (fdefinition (read-from-string *entry*))))))
+              bin (fdefinition (read-from-string *entry*)) :compression *compress*))))

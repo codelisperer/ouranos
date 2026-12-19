@@ -17,7 +17,7 @@
 ;;;; prevent.
 ;;;;
 ;;;; The earlier version loaded everything into ONE image: `+systems+` first, then
-;;;; `+test-systems+`. `+systems+` contains `praxeon/web`, which declares
+;;;; `+test-systems+`. `+systems+` contains `praxeon/web`, which then declared
 ;;;; `clack-handler-woo` on non-Windows. `hyperion/tests` declared no HTTP backend at all
 ;;;; after pre-publication issue 139 -- but by the time it ran, praxeon/web had already pulled one into the same
 ;;;; image, so `available-servers` found one and the suite passed. `asdf:test-system
@@ -135,6 +135,11 @@
 (load (merge-pathnames "caught-errors.lisp"
                        (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))
 
+;;; A compiled system whose /tests system nothing runs (#992). Split out so that
+;;; checkers/tests can hand it a fixture tree; CHECK-UNRUN-SUITES below calls it.
+(load (merge-pathnames "unrun-suites.lisp"
+                       (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))
+
 ;;; The NOT COVERED section (#182). Split out for the same reason as the two above, so a test
 ;;; can hand the printer known inputs; REPORT-NOT-COVERED below passes it this run's state.
 (load (merge-pathnames "not-covered.lisp"
@@ -147,35 +152,57 @@
 
 (defparameter +systems+
   '(;; core
-    :aion :aion/csv :aion/sexp :aion/tz :aion/platform :aion/fs :aion/clock :aion/log :aion/boundary :aion/dynamic :aion/pool :aion/interceptor :aion/signature :aion/http-client :cons :mnemosyne :elenchon :hyperion :praxeon
+    :aion :aion/csv :aion/sexp :aion/tz :aion/platform :aion/fs :aion/path :aion/clock :aion/log :aion/boundary :aion/dynamic :aion/pool :aion/interceptor :aion/signature :aion/http-client :aion/retry :cons :mnemosyne :mnemosyne/sqlite :mnemosyne/postgres :elenchon :hyperion :praxeon
     :hermes
     :klio
     :hades :hades/single-instance :hades/credentials :hades/notify :hades/program :hades/open
+    :dokimasia/core :dokimasia
+    ;; dokimasia's stored-data probes through mnemosyne (#1028), an aux system that reaches right.
+    :dokimasia/mnemosyne
+    ;; dokimasia's target for a hyperion app (#1028), another aux system that reaches right.
+    :dokimasia/hyperion
+    ;; dokimasia's worked example against hyperion's active-search app (#1028, step 4).
+    :dokimasia/examples/active-search
     ;; aux systems -- these hold real code and were previously never compiled here,
     ;; so a change to any of them could break unnoticed. praxeon/web is the case that
     ;; exposed it: a refactor landed in praxeon/src/web.lisp and a green run of this
     ;; script did not touch the file.
-    :cons/env :cons/cli :cons/coalton-repl
+    :cons/env :cons/cli :cons/coalton-repl :cons/sbom
     :hermes/blob
     :hermes/payments
     :hyperion/import :hyperion/desktop :hyperion/update :hyperion/update-ui :hyperion/assets :hyperion/calendar :hyperion/kit :hyperion/session-db
     :hyperion/auth-db :hyperion/db-connection :hyperion/cli
     ;; The query-string list component and its mnemosyne half (#488).
     :hyperion/list :hyperion/list-db
-    :aion/random
+    ;; In-app notifications and their mnemosyne store (#792).
+    :hyperion/notifications :hyperion/notifications-db
+    :aion/random :aion/random/openssl
+    ;; SHA-256 through the system's libcrypto, for model checksums (#1458).
+    :aion/evp
     ;; The credential wrapper (pre-publication issue 209) and its Coalton view. Two systems because
     ;; aion/secret must stay Coalton-free for cons; both belong in the gate, since a
     ;; break here silently un-redacts a password in three frameworks at once.
     :aion/secret :aion/secret/types
     :hyperion/http1
+    ;; The WebSocket protocol (#376): pure, and here for the reason hyperion/http1 is.
+    :aion/websocket
+    ;; The browser driver (#1028, dokimasia ADR-0001). Its suite runs a CDP server written in
+    ;; the suite on every machine, and a real headless browser where one is found.
+    :aion/cdp
     :praxeon/translate :praxeon/web :praxeon/web-search :praxeon/memory-db :praxeon/results-db
     :praxeon/retrieval
+    ;; The model manifest, checked at startup (#1458).
+    :praxeon/models
     ;; The chat widget's parts, which praxeon/web's page and its embed panel share (#67). It
     ;; loads here on its own, so a dependency it uses but does not declare is not hidden by
     ;; praxeon/web loading it first. Its tests are in praxeon/web/tests.
     :praxeon/chat-ui
     ;; The MCP client and its OAuth sign-in (#527).
     :praxeon/mcp :aion/oauth :hyperion/oauth
+    ;; OpenTelemetry spans from the event stream (#1225).
+    :praxeon/trace
+    ;; Agent evaluations and their example dataset (#1224).
+    :praxeon/eval :praxeon/examples/eval
     ;; The job scheduler and its database store (#689).
     :aion/schedule :mnemosyne/jobs
     ;; Test support: one migrated SQLite template per run, a copy per test (#1047). Its
@@ -187,6 +214,11 @@
     :praxeon/elise :praxeon/chat-rbt
     :hyperion/examples/active-search :hyperion/examples/active-search-db
     :hyperion/examples/coalton-repl
+    ;; The window desktop the Ouranos IDE example is built on (#1218). The example itself is
+    ;; in +UV-SYSTEMS+, because it is served by hyperion/server-uv.
+    :hyperion/desktop-ui
+    ;; The spike of a Coalton language backend for the IDE's editor (#1218).
+    :praxeon/examples/ouranos-ide/runtime
     ;; The mnemosyne example was absent from this list while three hyperion examples were
     ;; in it, so nothing here ever compiled it (#94). It is the example the conformance
     ;; pack ships beside, which makes it the one a reader is most likely to copy.
@@ -197,30 +229,36 @@ scripts/build-libuv.lisp first, so their absence here is not evidence of anythin
 Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ below.")
 
 (defparameter +test-systems+
-  '(:aion/tests :aion/sexp/tests :aion/tz/tests :aion/boundary/tests :aion/dynamic/tests :aion/test-threads/tests :aion/platform/tests :aion/fs/tests :aion/pool/tests :aion/interceptor/tests :aion/signature/tests :aion/http-client/tests :cons/tests :mnemosyne/tests :hyperion/tests :praxeon/tests :hermes/tests :hermes/payments/tests
+  '(:aion/tests :aion/sexp/tests :aion/tz/tests :aion/boundary/tests :aion/dynamic/tests :aion/test-threads/tests :aion/platform/tests :aion/fs/tests :aion/pool/tests :aion/interceptor/tests :aion/signature/tests :aion/http-client/tests :aion/retry/tests :cons/tests :mnemosyne/tests :hyperion/backends/tests :praxeon/tests :hermes/tests :hermes/payments/tests
     :elenchon/tests :klio/tests :hades/single-instance/tests :hades/credentials/tests
-    :hades/notify/tests :hades/open/tests
+    :hades/notify/tests :hades/open/tests :dokimasia/tests :dokimasia/mnemosyne/tests
+    ;; dokimasia/hyperion/tests and dokimasia/examples/active-search/tests serve real requests,
+    ;; so they are in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; aux suites that existed but were never run from here
     :cons/coalton-repl/tests :hyperion/session-db/tests :hyperion/auth-db/tests
+    ;; cons sbom (#1461), registered in the commit that adds the suite.
+    :cons/sbom/tests
     ;; The pooled-connection middleware (#325), registered in the commit that adds it.
     :hyperion/db-connection/tests
     ;; The desktop Coalton REPL example's answers to (exit), a long evaluation and a cancel
     ;; (#355), registered in the commit that adds the suite.
     :hyperion/examples/coalton-repl/tests
-    :hyperion/assets/tests :hyperion/calendar/tests :hermes/blob/tests
+    ;; The window desktop (#1218), registered in the commit that adds it. The Ouranos IDE
+    ;; example's suite is in +UV-TEST-SYSTEMS+, because the example is served by server-uv.
+    :hyperion/desktop-ui/tests
+    ;; The runtime client spike (#1218), registered in the commit that adds it. Its suite
+    ;; starts a child SBCL that loads Coalton's mine/runtime, and kills it.
+    :praxeon/examples/ouranos-ide/runtime/tests
+    :hyperion/calendar/tests :hermes/blob/tests
     ;; The collection-page components (#981), registered in the commit that adds them.
     :hyperion/kit/tests
     ;; The list component (#488), registered in the commit that adds it. The -db suite
     ;; reports Postgres, and +REQUIRED-BACKEND-REPORTS+ holds it to that.
     :hyperion/list/tests :hyperion/list-db/tests
-    ;; praxeon/web's own suite (pre-publication issue 151) -- THE GAP THIS FILE ALREADY NAMES. Two entries below,
-    ;; `hyperion/update/tests' is justified as "invisible to this checker until someone
-    ;; looked, which is the praxeon/web gap exactly", and the praxeon/web gap was still open
-    ;; when that was written. `+systems+' LOADED praxeon/web, so a refactor there compiled;
-    ;; nothing EXERCISED it, so elise hand-rolled a sleep loop around a blocking entry that
-    ;; did not exist and no check count ever moved. The suite declares a Clack handler, which
-    ;; is safe here only because every suite now gets its own fresh SBCL (see the header).
-    :praxeon/web/tests
+    ;; In-app notifications (#792), registered in the commit that adds them. The -db suite
+    ;; reports Postgres, and +REQUIRED-BACKEND-REPORTS+ holds it to that.
+    :hyperion/notifications/tests :hyperion/notifications-db/tests
+    ;; praxeon/web's own suite (pre-publication issue 151) is in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; Observational memory in a real database (#138). Registered in the same commit that
     ;; adds it: an unregistered suite, an unrun suite and a passing suite are identical at
     ;; the exit code, and this one would be the easiest of the three to leave that way --
@@ -230,22 +268,30 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :praxeon/results-db/tests
     ;; Document retrieval (#138), registered in the commit that adds it, for the reason above.
     :praxeon/retrieval/tests
+    ;; The model manifest (#1458): a check that decides whether a model file may be loaded.
+    :praxeon/models/tests
     ;; The Claude Code report and hook (#452), registered in the commit that adds it. No check
     ;; in it calls a model, so it runs on every leg with nothing configured.
     :praxeon/claude-code/tests
     ;; The MCP client (#527), registered in the commit that adds it. Its MCP servers run on
     ;; 127.0.0.1 in the test image, so it runs on every leg with no network.
     :praxeon/mcp/tests
-    ;; Dev sidecars (#700). It was left out of the pull request's first commit, and its first CI run
-    ;; reported the same total as main; registered here so that it runs. Each sidecar is a child SBCL,
-    ;; so it needs nothing installed.
-    :hyperion/sidecar/tests
+    ;; OpenTelemetry spans (#1225), registered in the commit that adds them. Its collector runs
+    ;; on 127.0.0.1 in the test image, so it runs on every leg with no network.
+    :praxeon/trace/tests
+    ;; Agent evaluations (#1224), registered in the commit that adds them. The agent and the
+    ;; rubric grader's judge are stub providers, so it runs on every leg with no network.
+    :praxeon/eval/tests
+    ;; Dev sidecars (#700): in +UV-TEST-SYSTEMS+ since #373, which says why.
     ;; The OAuth client and its routes (#527 part 2), registered in the commit that adds them.
     ;; Their authorization server runs on 127.0.0.1 in the test image.
     :aion/oauth/tests :hyperion/oauth/tests
     ;; The job scheduler (#689) and its database store, registered in the commit that adds
     ;; them. The store's suite runs on SQLite everywhere and on Postgres where the gate has it.
     :aion/schedule/tests :mnemosyne/jobs/tests
+    ;; The mnemosyne core in an image with no database driver (#1427), registered in the commit
+    ;; that adds it.
+    :mnemosyne/no-driver/tests
     ;; The gate's own checkers, tested against trees built to break them (#163). Here
     ;; rather than in the +CHECKERS+ block because that block must not move the check
     ;; count, and a fix for "nothing attests these work" that produces no number would be
@@ -274,12 +320,21 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :hyperion/update-ui/tests
     ;; The CSPRNG behind session ids (pre-publication issue 95). A security primitive belongs inside the gate.
     :aion/random/tests
+    ;; RAND_bytes as aion/random's source, for FIPS deployments (#1484).
+    :aion/random/openssl/tests
+    ;; SHA-256 through libcrypto (#1458): a hash that decides whether a model file may be loaded.
+    :aion/evp/tests
     ;; Credential redaction (pre-publication issue 209) -- same argument as the CSPRNG above.
     :aion/secret/tests :aion/secret/types/tests
     ;; The HTTP parser (pre-publication issue 117). PURE and dependency-free precisely so it can live here --
     ;; aion/uv* is excluded from this checker for needing a C toolchain, and the most
     ;; security-critical code in the tree must not sit outside it. See ADR-0015.
     :hyperion/http1/tests
+    ;; The WebSocket frame parser and handshake (#376), for the same reason.
+    :aion/websocket/tests
+    ;; The browser driver (#1028): the command line it refuses to widen, the connection
+    ;; against a CDP server in the suite, and a headless browser when one is found.
+    :aion/cdp/tests
     ;; The contacts example's changeset path (#94). Its test system existed with an empty
     ;; component list and no :perform -- declared, loadable, and asserting nothing. Named
     ;; under its parent so its checks land in mnemosyne's README row (pre-publication issue 357).
@@ -318,8 +373,16 @@ decision someone made, not an accident -- which is the difference that matters."
     :hyperion/server-uv
     ;; Its Clack handler (#373, ADR-0020), here for the same reason: it starts server-uv.
     :hyperion/clack-handler-uv
+    ;; WebSockets on server-uv (#376).
+    :hyperion/server-uv/websocket
     ;; The scheduler's libuv driver (#689).
-    :aion/schedule/uv)
+    :aion/schedule/uv
+    ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
+    :aion/folder-watch
+    ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
+    ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
+    ;; built on, declares no server and is in +SYSTEMS+.
+    :praxeon/examples/ouranos-ide)
   "The libuv-backed systems. Absent from +SYSTEMS+ because they need
 scripts/build-libuv.lisp to have run first, so on a machine without it their absence is
 not evidence of anything.")
@@ -327,7 +390,30 @@ not evidence of anything.")
 (defparameter +uv-test-systems+
   '(:aion/uv/tests :aion/uv/net/tests :aion/uv/process/tests
     :hyperion/server-uv/tests :hyperion/clack-handler-uv/tests
-    :aion/schedule/uv/tests)
+    :hyperion/server-uv/websocket/tests
+    :aion/schedule/uv/tests
+    :aion/folder-watch/tests
+    ;; Suites that serve real requests (#373). They declared clack-handler-hunchentoot and ran
+    ;; in +TEST-SYSTEMS+ until the maintainer's ruling of 2026-11-15 took Woo and Hunchentoot
+    ;; out of every :depends-on in the tree. They serve on hyperion/server-uv now, which needs
+    ;; a built libuv, so they are here. hyperion/tests' checks that need no server, the
+    ;; backend-choice tests among them, are in hyperion/backends/tests, which stays in
+    ;; +TEST-SYSTEMS+.
+    :hyperion/tests :hyperion/assets/tests :hyperion/sidecar/tests
+    ;; dokimasia's two suites that start a hyperion app (#1028) serve on :uv for the same reason.
+    :dokimasia/hyperion/tests :dokimasia/examples/active-search/tests
+    ;; praxeon/web's own suite (pre-publication issue 151) -- THE GAP THIS FILE ALREADY NAMES. Two entries
+    ;; in +TEST-SYSTEMS+, `hyperion/update/tests' is justified as "invisible to this checker
+    ;; until someone looked, which is the praxeon/web gap exactly", and the praxeon/web gap was
+    ;; still open when that was written. `+systems+' LOADED praxeon/web, so a refactor there
+    ;; compiled; nothing EXERCISED it, so elise hand-rolled a sleep loop around a blocking
+    ;; entry that did not exist and no check count ever moved.
+    :praxeon/web/tests
+    ;; The Ouranos IDE example's suite (#1218), here with the example because it starts the IDE
+    ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
+    ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in
+    ;; +TEST-SYSTEMS+.
+    :praxeon/examples/ouranos-ide/tests)
   "Their suites -- real checks over a real libuv, verified by nothing automatic until CI.")
 
 (defparameter +tls-systems+ '(:aion/tls)
@@ -336,6 +422,13 @@ OURANOS_WITH_TLS=1, for the reasons WITH-UV-P gives for libuv.")
 
 (defparameter +tls-test-systems+ '(:aion/tls/tests)
   "Their suites: real handshakes over the mbedTLS this tree builds.")
+
+(defparameter +uv-tls-systems+ '(:hyperion/server-uv/tls)
+  "Opt-in systems that need both libuv and mbedTLS: HTTPS in hyperion/server-uv (#125). Loaded
+only when OURANOS_WITH_UV=1 and OURANOS_WITH_TLS=1 are both set.")
+
+(defparameter +uv-tls-test-systems+ '(:hyperion/server-uv/tls/tests)
+  "Their suites: real TLS handshakes with hyperion/server-uv over real sockets.")
 
 (defun with-tls-p ()
   "Should this run include the mbedTLS systems? OURANOS_WITH_TLS=1 says yes. An opt-in, not
@@ -525,6 +618,9 @@ the section reports and why."
   (dolist (s +tls-systems+)
     (format t "          ~(~a~)~%" s))
   (format t "          OURANOS_WITH_TLS is unset. Set it to 1 to include them (needs scripts/build-mbedtls.lisp to have run).~%")
+  (format t "          With it, and OURANOS_WITH_UV, these also run:~%")
+  (dolist (s +uv-tls-systems+)
+    (format t "          ~(~a~)~%" s))
   (format t "          Their checks are NOT in the total below, and no figure here says how many.~%"))
 
 (defun report-pdfium-declined (name)
@@ -547,9 +643,12 @@ the section reports and why."
   "The uv axis is off. One cause only: the caller did not ask for it."
   (format t "  off     ~a axis~34tthis host CAN answer these; the caller declined~%" name)
   (dolist (s '(:aion/uv :aion/uv/net :aion/uv/process :hyperion/server-uv
-               :hyperion/clack-handler-uv))
+               :hyperion/clack-handler-uv :hyperion/server-uv/websocket))
     (format t "          ~(~a~)~%" s))
   (format t "          OURANOS_WITH_UV is unset. Set it to 1 to include them (needs scripts/build-libuv.lisp to have run).~%")
+  (format t "          With it, and OURANOS_WITH_TLS, these also run:~%")
+  (dolist (s +uv-tls-systems+)
+    (format t "          ~(~a~)~%" s))
   (format t "          Their checks are NOT in the total below, and no figure here says how many.~%"))
 
 ;;; --- the platform axis (pre-publication issue 182) ----------------------------------------------
@@ -585,6 +684,7 @@ inventing a suite name that does not exist would fail the gate for the wrong rea
   (append +systems+
           (when (with-uv-p) +uv-systems+)
           (when (with-tls-p) +tls-systems+)
+          (when (and (with-uv-p) (with-tls-p)) +uv-tls-systems+)
           (when (with-libgit-p) +libgit-systems+)
           (when (with-pdfium-p) +pdfium-systems+)
           (platform-required-systems)))
@@ -593,6 +693,7 @@ inventing a suite name that does not exist would fail the gate for the wrong rea
   (append +test-systems+
           (when (with-uv-p) +uv-test-systems+)
           (when (with-tls-p) +tls-test-systems+)
+          (when (and (with-uv-p) (with-tls-p)) +uv-tls-test-systems+)
           (when (with-libgit-p) +libgit-test-systems+)
           (when (with-pdfium-p) +pdfium-test-systems+)
           (platform-required-test-systems)))
@@ -603,6 +704,12 @@ inventing a suite name that does not exist would fail the gate for the wrong rea
   (uiop:pathname-parent-directory-pathname
    (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*)))
   "The repo root -- the parent of scripts/.")
+
+;;; This image resolves systems too, in CHECK-UNRUN-SUITES and PLATFORM-REQUIRED-TEST-SYSTEMS,
+;;; so it searches THIS tree first, as CHILD-ENVIRONMENT makes every child do. Otherwise a
+;;; registry naming another checkout answers for this one, and a suite added only in this
+;;; tree is not found (review of #1072).
+(asdf:initialize-source-registry `(:source-registry (:tree ,*root*) :inherit-configuration))
 
 (defparameter *quicklisp*
   (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
@@ -762,7 +869,7 @@ surfaces -- it just is not confused with a failing test."
 
 (defparameter +checkers+
   '(("check-pins.lisp" ("--report") nil
-     "every pin declares an advisory source and a review date")
+     "every pin declares an advisory source and a review date, and every vendored asset's file hashes to its pin")
     ("check-coalton.lisp" () t
      "the Coalton that LOADS is the pinned one")
     ("check-assets.lisp" () nil
@@ -775,6 +882,8 @@ surfaces -- it just is not confused with a failing test."
      "no system name is defined by two .asd files")
     ("check-format-continuations.lisp" () nil
      "no string literal holds a FORMAT ~<newline> continuation (#146)")
+    ("check-child-scripts.lisp" () nil
+     "no test child script has an undefined function or a compiler warning (#1086)")
     ("check-source-deps.lisp" () t
      "every system declares the packages its source names (#166)")
     ("check-source-deps.lisp" ("--self-test") t
@@ -856,7 +965,8 @@ it, hades/credentials/tests on Windows, macOS and Linux.")
     (:praxeon/memory-db/tests "postgres")
     (:praxeon/results-db/tests "postgres")
     (:praxeon/retrieval/tests "postgres")
-    (:hyperion/list-db/tests "postgres"))
+    (:hyperion/list-db/tests "postgres")
+    (:hyperion/notifications-db/tests "postgres"))
   "Each suite that must print a BACKEND-CHECKS line for a backend, as (SUITE BACKEND &key HOSTS),
 on every host or only on HOSTS (values of OURANOS-PLATFORM:HOST-OS). +BACKEND-RULES+ judges a
 line that is there; a missing line passed silently, so a suite that stopped printing it, because
@@ -922,6 +1032,12 @@ storage engine and have nothing to say here."
                  (push (format nil "~a executed ZERO checks" want) problems)))
               (t (push (format nil "~a reported an unparseable coverage value ~s" want value)
                        problems)))))))))
+
+;;; --- the packages this tree defines (#1076) ------------------------------------------
+
+(defparameter *tree-packages* (ouranos-compile-warnings:tree-packages *root*)
+  "Every package a .lisp file in this tree defines. WARNINGS-IN fails a call to an undefined
+function in one of them, and leaves one in a dependency's package to that dependency.")
 
 ;;; --- counting -------------------------------------------------------------
 
@@ -1000,7 +1116,8 @@ fallback for a child that died without printing a condition at all."
 
 ;;; --- caught ERROR fails the gate (#263) -----------------------------------------------
 ;;;
-;;; WARNINGS-IN (scripts/compile-warnings.lisp) matches `caught WARNING' only. A FiveAM test body is compiled when its
+;;; WARNINGS-IN (scripts/compile-warnings.lisp) matches `caught WARNING', and a STYLE-WARNING
+;;; only for an undefined function in this tree's packages. A FiveAM test body is compiled when its
 ;;; fasl loads, so a body SBCL cannot compile prints `caught ERROR' where neither compile-file
 ;;; nor ASDF sees it, and this scan is its only compile check. scripts/caught-errors.lisp
 ;;; explains the mechanism and records the measurement taken before this became a failure:
@@ -1019,7 +1136,7 @@ fallback for a child that died without printing a condition at all."
 failing or warning system with a redefinition reports both, and a suite's checks still count."
   (when redefined
     (format t "  REDEF   ~a~%~{          ~a~%~}" system redefined)
-    (fail "~a defines ~D function~:P a second time in another file: ~{~a~^; ~}"
+    (fail "~a replaces ~D definition~:P with one from another file: ~{~a~^; ~}"
           system (length redefined) redefined)))
 
 (defun report-caught-errors (label output)
@@ -1149,6 +1266,28 @@ let this run claim `view' while the five assertions skipped."
         (:built
          (format t "  ok      built in ~,1F s~%" (seconds-since start))))))
   *view-state*)
+(defun check-unrun-suites ()
+  "Fail for each system this run compiles whose <system>/tests suite this run does not run:
+a suite counts as run when it is in the run list, or reached from it through :in-order-to
+test-op wiring (#992). Before #992 such a suite was noticed only when someone saw that a new
+suite's first commit left the total unchanged. Also fail when no compiled system has a /tests
+suite at all, because a check that found nothing to check looks the same as one that passed."
+  (format t "~%========== SUITES THE RUN LIST MUST NAME (#992) ==========~%")
+  (multiple-value-bind (unrun checked)
+      (ouranos-unrun-suites:unrun-suites (all-systems) (all-test-systems))
+    (cond
+      ((zerop checked)
+       (format t "  FAIL    no compiled system has a /tests suite, so nothing was checked~%")
+       (fail "check-unrun-suites found no /tests suite of any compiled system to check"))
+      ((null unrun)
+       (format t "  ok      every compiled system's /tests suite is run (~D checked)~%" checked))
+      (t
+       (dolist (pair unrun)
+          (format t "  FAIL    ~a has ~a, which the gate does not run~%" (car pair) (cdr pair))
+          (fail "~a is compiled and ~a exists, but the gate does not run it: ~a"
+                (car pair) (cdr pair)
+                "add it to +TEST-SYSTEMS+, or to the axis list beside its system"))))))
+
 (defun seconds-since (start)
   (/ (float (- (get-internal-real-time) start)) internal-time-units-per-second))
 
@@ -1159,6 +1298,10 @@ let this run claim `view' while the five assertions skipped."
   ;; (pre-publication issue 410). Best effort: a host that cannot build declines the axis and says so, rather than
   ;; failing a gate over a C++ toolchain.
   (build-view-launcher)
+
+  ;; Before LOADING, because it reads only .asd files and a missing suite is cheaper to
+  ;; report than to discover from an unchanged total.
+  (check-unrun-suites)
 
   (format t "~%========== LOADING (each in its own image) ==========~%")
   (dolist (s (all-systems))
@@ -1172,7 +1315,7 @@ let this run claim `view' while the five assertions skipped."
         (run-checked (ouranos-redefinitions:wrap-form (format nil "(asdf:load-system :~(~a~))" s)
                                                       (format nil "(list ~S)" (namestring *root*)))
                      s)
-      (let ((warned (ouranos-compile-warnings:warnings-in out))
+      (let ((warned (ouranos-compile-warnings:warnings-in out *tree-packages*))
             (redefined (ouranos-redefinitions:redefinitions-in out)))
         (cond
           ((not (zerop code))
@@ -1222,10 +1365,12 @@ let this run claim `view' while the five assertions skipped."
                         (fail "~a ran ZERO checks" s))))
             ;; Every report must say Fail: 0, not just one of them (#605).
             ((and (ouranos-fiveam-report:every-report-passed-p text)
-                  (ouranos-compile-warnings:warnings-in text))
+                  (ouranos-compile-warnings:warnings-in text *tree-packages*))
              (incf grand n)
-             (format t "  WARN    ~a~34t~a checks~%~{          ~a~%~}" s n (ouranos-compile-warnings:warnings-in text))
-             (fail "~a compiled with ~D warning~:P" s (length (ouranos-compile-warnings:warnings-in text))))
+             (format t "  WARN    ~a~34t~a checks~%~{          ~a~%~}" s n
+                     (ouranos-compile-warnings:warnings-in text *tree-packages*))
+             (fail "~a compiled with ~D warning~:P" s
+                   (length (ouranos-compile-warnings:warnings-in text *tree-packages*))))
             ((ouranos-fiveam-report:every-report-passed-p text)
              (incf grand n)
              (let ((skipped (count-skips text)))

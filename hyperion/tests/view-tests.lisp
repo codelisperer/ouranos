@@ -250,12 +250,11 @@ code when it did not exit 0."
 
 (test exercise-placement-takes-one-path
   ;; Refused before webview_create, so no window is made on any OS. With one path it would make
-  ;; a window, so under HYPERION_VIEW_NO_WINDOW=1 it exits 3 on Windows and macOS; on Linux the
-  ;; mode is not supported and exits 1 before making one.
+  ;; a window, so under HYPERION_VIEW_NO_WINDOW=1 it exits 3, on Linux too since #485.
   (with-launcher
     (is (eql 2 (run-launcher "--exercise-placement")) "no path")
     (is (eql 2 (run-launcher "--exercise-placement" "a" "b")) "two paths")
-    (is (eql #+(or win32 darwin) 3 #-(or win32 darwin) 1 (run-launcher "--exercise-placement" "a"))
+    (is (eql 3 (run-launcher "--exercise-placement" "a"))
         "one path: no window here")))
 
 ;;; --- the placement on a real window, on CI only (review of train 20) ----------------------
@@ -1003,6 +1002,206 @@ the file as it was. A start from a file that says ZOOMED 1 opens zoomed."
                            "and a file saying ZOOMED 1 opened zoomed: ~S" out)))))
             (aion/fs:delete-tree dir))))))
 
+;;; --- the placement on a real Linux window (#485) ----------------------------------------
+;;;
+;;; GTK 3. Under X11 the window is moved and sized; under Wayland only sized, because the
+;;; compositor places windows there. These run on GitHub Actions only (#885), and only where a
+;;; display exists: the Linux leg has one when the gate runs under Xvfb. Xvfb has no window
+;;; manager, so the window has no frame, a move lands exactly, and nothing answers a maximise.
+;;; The maximise checks therefore run only when a maximise took effect; the WSLg runs on #485 are
+;;; the evidence for them under a window manager.
+
+(defun %linux-window-skip-reason ()
+  "NIL when a Linux test may show a real window here, or the reason it may not."
+  (cond ((not (%real-window-allowed-p))
+         "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it shows a window")
+        ((not (or (uiop:getenvp "DISPLAY") (uiop:getenvp "WAYLAND_DISPLAY")))
+         "No display here: neither DISPLAY nor WAYLAND_DISPLAY is set (the Linux leg needs Xvfb, #485)")))
+
+(defun %linux-report (width height &rest file)
+  "`hyperion-view --report-placement WIDTH HEIGHT [FILE]' on a shown window: (values CODE OUTPUT)."
+  (apply #'%run-shown-launcher 60 "--report-placement" (princ-to-string width)
+         (princ-to-string height) (mapcar #'uiop:native-namestring file)))
+
+(defun %linux-placement-numbers (out)
+  "The 15 integers of the `backend ...' line: work area (4), DPI, frame (2), placement (4) and
+window (4); or NIL."
+  (let* ((line (%report-line out "backend "))
+         (n (and line (%report-numbers line))))
+    (and (eql 15 (length n)) n)))
+
+(test the-window-is-placed-in-the-work-area-on-a-real-linux-window
+  "On a GitHub Linux runner with a display, a real window is placed where --placement says,
+inside the monitor's work area, and a window taller than the work area is cut to its height.
+The report names the backend."
+  #-linux (skip "The GTK placement calls run on Linux only")
+  #+linux
+  (with-launcher
+    (let ((why (%linux-window-skip-reason)))
+      (if why
+          (skip why)
+          (dolist (height '(860 5000))
+            (multiple-value-bind (code out) (%linux-report 1280 height)
+              (is (eql 0 code) "--report-placement 1280 ~D exited ~S: ~A" height code out)
+              (let ((n (%linux-placement-numbers out))
+                    (applied (search "position applied" out)))
+                (is-true n "it printed a report: ~S" out)
+                (is (or applied (search "backend wayland" out))
+                    "the position is applied everywhere but Wayland: ~S" out)
+                (when n
+                  (destructuring-bind (wl wt wr wb dpi fw fh x y w h l tp r b) n
+                    (is (equal (list x y w h)
+                               (%placement wl wt wr wb 1280 height dpi fw fh))
+                        "the real calls computed what --placement computes: ~S" out)
+                    (is (equal (list (- r l) (- b tp)) (list (- w fw) (- h fh)))
+                        "GTK reports the client size the placement asked for: ~S" out)
+                    (when applied
+                      (is (equal (list l tp) (list x y))
+                          "and the window where the placement put it: ~S" out)
+                      (is (and (<= wl l) (<= wt tp) (<= r wr) (<= b wb))
+                          "inside the work area: ~S" out))
+                    (when (eql height 5000)
+                      (is (eql h (- wb wt)) "a 5000-pixel window is cut to the work area: ~S"
+                          out)))))))))))
+
+(defun %linux-work-area ()
+  (multiple-value-bind (code out) (%linux-report 1280 860)
+    (let ((n (and (eql code 0) (%linux-placement-numbers out))))
+      (and n (subseq n 0 4)))))
+
+(test a-real-linux-window-is-restored-into-the-work-area-and-saves-it
+  "On a GitHub Linux runner with a display: a saved rectangle inside the work area is restored as
+it is; one partly off the monitor is moved into it, where --restore-placement says; each is saved
+back; and a rectangle on no monitor is ignored, and the window is placed and saved as without a
+file. Under X11 only: under Wayland the saved position is not used."
+  #-linux (skip "The GTK placement calls run on Linux only")
+  #+linux
+  (with-launcher
+    (let ((why (%linux-window-skip-reason)))
+      (if why
+          (skip why)
+          (let ((dir (%fresh-dir))
+                (work (%linux-work-area)))
+            (unwind-protect
+                 (progn
+                   (is-true work "the work area was reported")
+                   (when work
+                     (destructuring-bind (wl wt wr wb) work
+                       (declare (ignore wb))
+                       (let ((file (merge-pathnames "window-placement" dir)))
+                         (flet ((restored (rect expected)
+                                  (%write-placement dir "window-placement" (%placement-line rect 0))
+                                  (multiple-value-bind (code out) (%linux-report 1280 860 file)
+                                    (is (eql 0 code) "--report-placement with a file exited ~S: ~A"
+                                        code out)
+                                    (let ((line (%report-line out "restored ")))
+                                      (is-true line "the saved rectangle was restored: ~S" out)
+                                      (when line
+                                        (is (search "position applied" line)
+                                            "under X11: ~S" line)
+                                        (is (equal (append expected (list 0) expected)
+                                                   (%report-numbers line))
+                                            "at ~S, and GTK reports the window there: ~S"
+                                            expected line)))
+                                    (is-true (%report-line out "saved") "and it was saved: ~S" out))
+                                  (is (equal (%placement-line expected 0)
+                                             (uiop:read-file-string file))
+                                      "the file holds the restored rectangle")))
+                           (let ((inside (list (+ wl 40) (+ wt 30) (+ wl 940) (+ wt 630))))
+                             (restored inside inside))
+                           ;; Partly off the right edge. --restore-placement is the macOS rule,
+                           ;; which Linux uses; the arithmetic does not depend on which way y runs.
+                           (let* ((off (list (- wr 300) (+ wt 30) (+ wr 600) (+ wt 630)))
+                                  (decision (apply #'%restore-placement
+                                                   (%write-placement dir "decision"
+                                                                     (%placement-line off 0))
+                                                   work))
+                                  (expected (subseq (%report-numbers decision) 0 4)))
+                             (is (not (equal off expected)) "the decision moved it: ~S" decision)
+                             (restored off expected)))
+                         (%write-placement dir "window-placement"
+                                           (%placement-line '(-100000 -100000 -99000 -99300) 0))
+                         (multiple-value-bind (code out) (%linux-report 1280 860 file)
+                           (is (eql 0 code) "--report-placement exited ~S: ~A" code out)
+                           (is-true (%report-line out "restore-ignored off-screen")
+                                    "a rectangle on no monitor is ignored: ~S" out)
+                           (let ((n (%linux-placement-numbers out)))
+                             (is-true n "and the window is placed as without a file: ~S" out)
+                             (when n
+                               (is (equal (%placement-line (subseq n 11 15) 0)
+                                          (uiop:read-file-string file))
+                                   "and that rectangle is saved: ~S" out))))))))
+              (aion/fs:delete-tree dir)))))))
+
+(test the-placement-is-saved-while-a-real-linux-window-is-open
+  "On a GitHub Linux runner with a display, through --exercise-placement, which connects the
+handlers a launch connects: a move and resize is saved once, when its events stop; closing leaves
+the file as it was. Where a maximise takes effect (under a window manager, not Xvfb), maximising
+saves the normal rectangle with MAXIMIZED 1, unmaximising saves it with 0, and a start from a file
+that says 1 opens maximised. A start from such a file always reads it as maximised."
+  #-linux (skip "The GTK placement calls run on Linux only")
+  #+linux
+  (with-launcher
+    (let ((why (%linux-window-skip-reason)))
+      (if why
+          (skip why)
+          (let ((dir (%fresh-dir))
+                (work (%linux-work-area))
+                (maximise-works nil))
+            (unwind-protect
+                 (progn
+                   (is-true work "the work area was reported")
+                   (when work
+                     (let* ((file (merge-pathnames "window-placement" dir))
+                            (start (list (+ (first work) 50) (+ (second work) 50)
+                                         (+ (first work) 650) (+ (second work) 500))))
+                       (%write-placement dir "window-placement" (%placement-line start 0))
+                       (multiple-value-bind (code out)
+                           (%run-shown-launcher 60 "--exercise-placement" (uiop:native-namestring file))
+                         (is (eql 0 code) "--exercise-placement exited ~S: ~A" code out)
+                         (is (equal "start-zoomed 0" (%report-line out "start-zoomed"))
+                             "it started unmaximised: ~S" out)
+                         (is (equal "move-saves 1" (%report-line out "move-saves"))
+                             "the move and resize wrote the file once, when its events stopped: ~S"
+                             out)
+                         (let* ((line (%report-line out "moved "))
+                                (moved (and line (%report-numbers line))))
+                           (is (= 4 (length moved)) "it reported where the move put the window: ~S"
+                               out)
+                           (when (= 4 (length moved))
+                             (is (not (equal moved start)) "and the move changed it: ~S" moved)
+                             (setf maximise-works (equal "zoomed 1" (%report-line out "zoomed ")))
+                             (flet ((saved (maximized)
+                                      (string-right-trim '(#\Newline) (%placement-line moved maximized)))
+                                    (after (step)
+                                      (let ((l (%report-line out (format nil "~A " step))))
+                                        (and l (subseq l (1+ (length step)))))))
+                               (is (equal (saved 0) (after "after-move"))
+                                   "the move and resize was saved: ~S" out)
+                               (if maximise-works
+                                   (progn
+                                     (is (equal (saved 1) (after "after-maximize"))
+                                         "maximising saved the normal rectangle, maximised: ~S" out)
+                                     (is (equal (saved 0) (after "after-restore"))
+                                         "unmaximising saved it unmaximised: ~S" out))
+                                   (is (equal (saved 0) (after "after-maximize"))
+                                       "a maximise nothing answered changed nothing: ~S" out))
+                               (is (equal (saved 0) (after "after-close"))
+                                   "closing left the file as it was: ~S" out)))))
+                       (%write-placement dir "window-placement" (%placement-line start 1))
+                       (multiple-value-bind (code out)
+                           (%run-shown-launcher 60 "--exercise-placement" (uiop:native-namestring file))
+                         (is (eql 0 code) "--exercise-placement exited ~S: ~A" code out)
+                         (let ((line (%report-line out "restored ")))
+                           (is-true line "the saved rectangle was restored: ~S" out)
+                           (when line
+                             (is (eql 1 (fifth (%report-numbers line)))
+                                 "and read as maximised: ~S" line)))
+                         (when maximise-works
+                           (is (equal "start-zoomed 1" (%report-line out "start-zoomed"))
+                               "and a file saying MAXIMIZED 1 opened maximised: ~S" out))))))
+              (aion/fs:delete-tree dir)))))))
+
 (defun run-tests ()
   (let ((results (run 'view)))
     (explain! results)
@@ -1026,3 +1225,415 @@ the launcher, so it runs everywhere."
            (is-true (%real-window-allowed-p) "GITHUB_ACTIONS=true did not allow a window"))
       (setf (uiop:getenv "CI") (or ci "")
             (uiop:getenv "GITHUB_ACTIONS") (or gha "")))))
+
+;;; --- native dialogs (#986): the checks on a page's call, with no window ---------------------
+;;;
+;;; `hyperion-view --dialog-request TOKEN PARAMS' runs the checks the binding runs on every call
+;;; before a dialog is shown, and prints `ok KIND ...' or `refuse REASON'. They are the same on
+;;; every OS, so these run everywhere.
+
+(defun %json-quote (text)
+  "TEXT as a JSON string, escaping backslashes and double quotes."
+  (with-output-to-string (out)
+    (write-char #\" out)
+    (loop for c across text
+          do (when (find c "\\\"") (write-char #\\ out))
+             (write-char c out))
+    (write-char #\" out)))
+
+(defun %dialog-request (token params)
+  "The line `hyperion-view --dialog-request TOKEN PARAMS' prints. In PARAMS, ' stands for \"."
+  (multiple-value-bind (code out)
+      (run-launcher "--dialog-request" token (substitute #\" #\' params))
+    (is (eql 0 code) "--dialog-request ~S ~S exited ~S" token params code)
+    (string-right-trim '(#\Return #\Newline) out)))
+
+(test a-dialog-call-without-the-launchs-token-is-refused-natively
+  ;; The page's hyperionDialog holds the token in a closure. A script that calls the binding
+  ;; another way, without it, is refused here, before anything else is read.
+  (with-launcher
+    (is (equal "ok open" (%dialog-request "t0k3n" "['t0k3n',1,{'kind':'open'}]")) "the token")
+    (is (equal "refuse token" (%dialog-request "t0k3n" "['other',1,{'kind':'open'}]")) "another token")
+    (is (equal "refuse token" (%dialog-request "t0k3n" "['',1,{'kind':'open'}]")) "an empty token")
+    (is (equal "refuse token" (%dialog-request "t0k3n" "[{'kind':'open'},1]")) "no token at all")
+    (is (equal "refuse token" (%dialog-request "t0k3n" "[1,1,{'kind':'open'}]")) "a number")
+    (is (equal "refuse token" (%dialog-request "" "['',1,{'kind':'open'}]"))
+        "a launch with no token refuses every call")))
+
+(test a-good-dialog-request-is-read-whole
+  (with-launcher
+    ;; A folder this OS accepts: a drive path on Windows and Linux, an absolute path on macOS (#1423).
+    (is (equal #-darwin "ok save title=\"Save as\" folder=\"C:\\\\Users\" name=\"a.txt\" filter=\"Text\":*.txt;*.md filter=\"All files\":*"
+               #+darwin "ok save title=\"Save as\" folder=\"/Users\" name=\"a.txt\" filter=\"Text\":*.txt;*.md filter=\"All files\":*"
+               (%dialog-request "t" #-darwin "['t',1,{'kind':'save','title':'Save as','folder':'C:\\\\Users','name':'a.txt','filters':[['Text','*.txt;*.md'],['All files','*']]}]"
+                                    #+darwin "['t',1,{'kind':'save','title':'Save as','folder':'/Users','name':'a.txt','filters':[['Text','*.txt;*.md'],['All files','*']]}]")))
+    (is (equal "ok open-many filter=\"Databases\":*.accdb;*.MDB"
+               (%dialog-request "t" "['t',2,{'kind':'open-many','filters':[['Databases','*.accdb;*.MDB']]}]")))
+    (is (equal "ok folder" (%dialog-request "t" "['t',123456789,{'kind':'folder'}]")))
+    (is (equal "ok open title=\"a\\\"b\\\\c\""
+               (%dialog-request "t" "['t',1,{'kind':'open','title':'a\\'b\\\\c'}]"))
+        "a quote and a backslash in a title come through escaped once")))
+
+(test each-bad-dialog-request-is-refused-with-its-reason
+  (with-launcher
+    (flet ((refused (reason request)
+             (is (equal (format nil "refuse ~A" reason)
+                        (%dialog-request "t" (format nil "['t',1,~A]" request)))
+                 "~A for ~A" reason request)))
+      (is (equal "refuse malformed" (%dialog-request "t" "{'kind':'open'}")) "not an array")
+      (is (equal "refuse malformed" (%dialog-request "t" "['t',1,{'kind':'open'},1]")) "a third value")
+      (is (equal "refuse malformed" (%dialog-request "t" "['t',1,'open']")) "a request that is not an object")
+      (dolist (id '("" "0" "-1" "1.5" "'1'" "1234567890" "01" "true"))
+        (is (equal "refuse id" (%dialog-request "t" (format nil "['t',~A{'kind':'open'}]"
+                                                           (if (string= id "") "" (format nil "~A," id)))))
+            "the call's id ~S" id))
+      (refused "kind" "{}")
+      (refused "kind" "{'kind':'delete'}")
+      (refused "kind" "{'kind':1}")
+      (refused "title" "{'kind':'open','title':'a\\u0001b'}")
+      (refused "title" "{'kind':'open','title':'a\\tb'}")
+      ;; A raw DEL, which is how JSON.stringify sends one, is refused before the title is checked:
+      ;; webview.h's JSON reader does not return the request at all.
+      (refused "malformed" (format nil "{'kind':'open','title':'a~Cb'}" (code-char 127)))
+      (refused "title" (format nil "{'kind':'open','title':'~A'}" (make-string 201 :initial-element #\a)))
+      (refused "folder" (format nil "{'kind':'open','folder':'~A'}" (make-string 4097 :initial-element #\a)))
+      ;; Refused on every OS: a network path in each of its forms, a relative path, an empty one.
+      (dolist (folder '("\\\\server\\share" "//server/share" "file://host/share"
+                        "\\??\\UNC\\h\\s" "\\\\?\\C:\\x" "Users\\me" "C:" "C:x" "1:\\x" ""))
+        (refused "folder" (format nil "{'kind':'open','folder':~A}" (%json-quote folder))))
+      ;; On Windows and Linux only a local drive path. On macOS an absolute path, written plainly,
+      ;; and not where a path names the server the automounter mounts (#1423).
+      (dolist (folder #-darwin '("/\\server" "FILE:///C:/x" "/home/me")
+                      #+darwin (list "C:\\Users" "c:/data" "/net/host" "/NET/host/x"
+                                     "/Network/Servers/h" "/System/Volumes/Data/net/h"
+                                     "/system/volumes/data/network"
+                                     "/Users//me" "/Users/./me" "/Users/../net/h" "~/Documents"
+                                     ;; APFS folds these onto ASCII: KELVIN SIGN is k, the
+                                     ;; ligature st is st, LONG S is s.
+                                     (format nil "/Networ~C/Servers/h" (code-char #x212A))
+                                     (format nil "/Sy~Cem/Volumes/Data/net/h" (code-char #xFB06))
+                                     (format nil "/System/Volume~C/Data/net/h" (code-char #x17F))))
+        (refused "folder" (format nil "{'kind':'open','folder':~A}" (%json-quote folder))))
+      #-darwin
+      (is (equal "ok open folder=\"c:/data\""
+                 (%dialog-request "t" "['t',1,{'kind':'open','folder':'c:/data'}]"))
+          "a drive path with a slash is accepted")
+      #+darwin
+      (is (equal (format nil "ok open folder=\"/Users/Jos~C\"" (code-char #xE9))
+                 (%dialog-request "t" (format nil "['t',1,{'kind':'open','folder':'/Users/Jos~C'}]"
+                                              (code-char #xE9))))
+          "a name that is not ASCII is accepted below the first component")
+      #+darwin
+      (is (equal "ok open folder=\"/Volumes/USB/network/\""
+                 (%dialog-request "t" "['t',1,{'kind':'open','folder':'/Volumes/USB/network/'}]"))
+          "an absolute path is accepted, with network as a later component and a trailing slash")
+      (refused "name" "{'kind':'open','name':'a.txt'}")
+      (refused "name" "{'kind':'save','name':'dir/a.txt'}")
+      (refused "name" "{'kind':'save','name':'dir\\\\a.txt'}")
+      (refused "filters" "{'kind':'folder','filters':[['All','*']]}")
+      (refused "filters" "{'kind':'open','filters':'*.txt'}")
+      (refused "filters" "{'kind':'open','filters':['*.txt']}")
+      (refused "filters" "{'kind':'open','filters':[['All','*','x']]}")
+      (refused "filters" (format nil "{'kind':'open','filters':[~{~A~^,~}]}"
+                                 (loop repeat 33 collect "['All','*']")))
+      (refused "filter-label" "{'kind':'open','filters':[['','*']]}")
+      (refused "filter-label" "{'kind':'open','filters':[[1,'*']]}")
+      (refused "filter-patterns" "{'kind':'open','filters':[['All','']]}")
+      (refused "filter-patterns" (format nil "{'kind':'open','filters':[['Many','~{~A~^;~}']]}"
+                                         (loop for i below 33 collect (format nil "*.e~D" i))))
+      (dolist (pattern '("*." "a.txt" "*.t t" "*.*" "*.txt;" "*.12345678901234567"))
+        (refused "pattern" (format nil "{'kind':'open','filters':[['Odd','~A']]}" pattern))))))
+
+(test a-dialog-folder-is-resolved-through-its-links-and-refused-where-a-link-leads-to-net
+  "On macOS, before a panel opens, hyperion-view follows the symbolic links in the folder it was
+asked for one at a time, checking each step with the folder rule before looking it up, so a link
+into /net is refused without the host under it being looked up (#1423). Elsewhere --dialog-folder
+is refused."
+  (with-launcher
+    #-darwin
+    (is (eql 2 (run-launcher "--dialog-folder" "/tmp")) "--dialog-folder is for macOS only")
+    #+darwin
+    ;; A fresh directory, removed with rm -rf, which deletes a link rather than following it.
+    (let* ((dir (uiop:ensure-directory-pathname
+                 (merge-pathnames (format nil "hyperion-view-folder-~36R/"
+                                          (random (expt 2 40) (make-random-state t)))
+                                  (uiop:temporary-directory))))
+           (root nil))
+      (ensure-directories-exist dir)
+      (unwind-protect
+           (progn
+             (setf root (string-right-trim "/" (namestring (truename dir))))
+             (ensure-directories-exist (format nil "~A/real/" root))
+             (with-open-file (out (format nil "~A/file" root) :direction :output)
+               (write-string "x" out))
+             (flet ((link (name target)
+                      (uiop:run-program (list "ln" "-s" target (format nil "~A/~A" root name))))
+                    (folder (path)
+                      (string-right-trim '(#\Return #\Newline)
+                                         (nth-value 1 (run-launcher "--dialog-folder" path)))))
+               (let ((real (format nil "~A/real" root)))
+                 (link "rel" "real")
+                 (link "up" (format nil "../~A/real" (car (last (pathname-directory (truename dir))))))
+                 (link "n" "/net")
+                 (link "srv" "/Network/Servers")
+                 (link "loop1" (format nil "~A/loop2" root))
+                 (link "loop2" (format nil "~A/loop1" root))
+                 (is (equal (format nil "ok ~A" real) (folder real)) "a directory")
+                 (is (equal (format nil "ok ~A" real) (folder (format nil "~A/rel" root))) "a relative link")
+                 (is (equal (format nil "ok ~A" real) (folder (format nil "~A/up" root))) "a link through ..")
+                 (is (equal "refuse" (folder (format nil "~A/n/host" root))) "a link to /net")
+                 (is (equal "refuse" (folder (format nil "~A/srv/h" root))) "a link to /Network")
+                 (is (equal "refuse" (folder (format nil "~A/loop1" root))) "a loop of links")
+                 (is (equal "refuse" (folder (format nil "~A/file" root))) "a file")
+                 (is (equal "refuse" (folder (format nil "~A/missing" root))) "a folder that does not exist")
+                 (is (equal "refuse" (folder "/net/host")) "/net itself"))))
+        (uiop:run-program (list "rm" "-rf" (or root (namestring dir))))))))
+
+(test a-save-panel-keeps-the-spelling-of-its-filters-extension
+  "On macOS, a save panel restricted to a type adds that type's usual extension to a bare name, so
+hyperion-view restricts it only when the first filter's extension is that one, and otherwise adds
+the extension to the request's name itself: *.htm must not save as .html (#1423). Elsewhere
+--dialog-save-extension is refused."
+  (with-launcher
+    #-darwin
+    (is (eql 2 (run-launcher "--dialog-save-extension" "htm"))
+        "--dialog-save-extension is for macOS only")
+    #+darwin
+    (flet ((who (ext)
+             (multiple-value-bind (code out) (run-launcher "--dialog-save-extension" ext)
+               (is (eql 0 code) "--dialog-save-extension ~S exited ~S" ext code)
+               (string-right-trim '(#\Return #\Newline) out))))
+      (is (equal "panel" (who "html")) "html is the web page type's usual extension")
+      (is (equal "panel" (who "TXT")) "compared without case")
+      (is (equal "name" (who "htm")) "htm is a web page too, but the panel would write html")
+      (is (equal "name" (who "jpg")) "the image type's usual extension is jpeg"))))
+
+(test dialog-request-takes-a-token-and-params-and-nothing-else
+  (with-launcher
+    (is (eql 2 (run-launcher "--dialog-request" "t")) "no params")
+    (is (eql 2 (run-launcher "--dialog-request" "t" "[]" "x")) "a third value")
+    (is (eql 2 (run-launcher "http://127.0.0.1:1/" "--dialog-request" "t" "[]")) "after a URL")
+    (is (eql 2 (run-launcher "--dialog-origin")) "--dialog-origin with no URL")))
+
+(test the-dialogs-are-offered-to-the-origin-of-the-url-the-view-started-with
+  (with-launcher
+    (flet ((origin (url) (string-right-trim '(#\Return #\Newline)
+                                            (nth-value 1 (run-launcher "--dialog-origin" url)))))
+      (is (equal "http://127.0.0.1:8080" (origin "http://127.0.0.1:8080/app?x=1#y")))
+      (is (equal "http://localhost:1" (origin "HTTP://LocalHost:1")))
+      (is (equal "https://example.test" (origin "https://example.test?q")))
+      (is (equal "" (origin "127.0.0.1:8080/")) "no scheme, no origin, so no dialogs"))))
+
+(test exit-after-takes-seconds-from-1-to-3600
+  (with-launcher
+    (dolist (bad '("0" "3601" "x" "-1"))
+      (is (eql 2 (run-launcher "http://127.0.0.1:1/" "--exit-after" bad)) "--exit-after ~A" bad))
+    (is (eql 2 (run-launcher "http://127.0.0.1:1/" "--exit-after")) "--exit-after with nothing")
+    (is (eql 3 (run-launcher "http://127.0.0.1:1/" "--dialogs" "--exit-after" "5"))
+        "a good launch with --dialogs still makes no window under HYPERION_VIEW_NO_WINDOW=1")))
+
+(test dialogs-refuse-to-start-without-an-origin
+  ;; With --dialogs and a URL that has no origin, the view exits 2 before it would make a window,
+  ;; rather than running a window whose page has no dialog while RUN-APP says it has one. The
+  ;; check comes before HYPERION_VIEW_NO_WINDOW's, so this makes no window either way.
+  (with-launcher
+    (multiple-value-bind (code out err) (run-launcher "127.0.0.1:1/" "--dialogs")
+      (declare (ignore out))
+      (is (eql 2 code) "exit 2, got ~S" code)
+      (is (search "--dialogs" err) "and the reason names --dialogs: ~S" err))
+    (is (eql 3 (run-launcher "127.0.0.1:1/"))
+        "the same URL without --dialogs gets as far as the window, which is refused")))
+
+;;; --- native dialogs on a real window, on CI only (#986) ------------------------------------
+;;;
+;;; The view is started on a page served here, with --dialogs, and closes itself after a few
+;;; seconds. The page and its frames report what they can see to /report on the server, and the
+;;; test reads those requests.
+;;;
+;;; The first run checks: the app's top-level page has hyperionDialog and not the raw binding; a
+;;; frame from another origin, a frame from the app's own origin, and a top-level page from another
+;;; origin have neither; and a call made outside a user action is refused. No dialog is shown.
+;;;
+;;; The second run, on Windows and macOS, sets HYPERION_VIEW_FAKE_DIALOG=1: a call needs no user action
+;;; and is answered {"path":"fake-path"} three seconds later, from a timer, with no dialog shown. It
+;;; checks: a direct call to the binding with the wrong token does not start a job, so the next
+;;; real call gets the path rather than "busy"; a second call while the first is open gets "busy";
+;;; and when the page goes to another origin while a call is open, the answer is not delivered
+;;; there, even to a page that defines the functions an answer would be handed to.
+
+(defun %percent-decode (text)
+  (let ((octets (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+    (loop with i = 0 while (< i (length text))
+          do (let ((c (char text i)))
+               (cond ((and (char= c #\%) (<= (+ i 3) (length text)))
+                      (vector-push-extend (parse-integer text :start (1+ i) :end (+ i 3) :radix 16)
+                                          octets)
+                      (incf i 3))
+                     (t (vector-push-extend (char-code c) octets) (incf i)))))
+    (sb-ext:octets-to-string (coerce octets '(vector (unsigned-byte 8))) :external-format :utf-8)))
+
+(defparameter +dialog-send-js+
+  "function send(k,v){return fetch('/report?'+k+'='+encodeURIComponent(v));}")
+
+(defun %dialog-page (port path)
+  "The HTML the test server answers for PATH. The app's origin is 127.0.0.1:PORT, and the other
+origin is localhost:PORT."
+  (flet ((reporter (key)
+           ;; After its report has arrived, a frame tells the page holding it, which waits for
+           ;; both frames before it navigates away and so destroys them (run 40638207128 lost
+           ;; the cross-origin frame's report that way). postMessage works across origins.
+           (format nil "<!doctype html><script>~A send('~A',typeof window.hyperionDialog+','+typeof window.__hyperion_dialog_raw+','+location.origin).then(function(){if(window.parent!==window)window.parent.postMessage('~A','*');});</script>" +dialog-send-js+ key key)))
+    (cond
+      ;; The first run's top-level page.
+      ;; The listener for the frames' messages is registered before the frames exist, so a frame
+      ;; that reports quickly is not missed. It counts a message only when it comes from the frame
+      ;; whose data-key it names, so another page cannot stand in for a frame (the hub's review
+      ;; of #999).
+      ((string= path "/")
+       (format nil "<!doctype html><html><body><script>
+var framesIn=new Promise(function(resolve){var seen={};window.addEventListener('message',function(e){var fs=document.getElementsByTagName('iframe');for(var i=0;i<fs.length;i++){if(fs[i].contentWindow===e.source&&fs[i].getAttribute('data-key')===e.data)seen[e.data]=true;}if(seen.child&&seen.same)resolve();});setTimeout(resolve,10000);});
+</script><iframe data-key=\"child\" src=\"http://localhost:~D/child\"></iframe><iframe data-key=\"same\" src=\"/same\"></iframe><script>~A
+var sent=send('top',typeof window.hyperionDialog+','+typeof window.__hyperion_dialog_raw+','+location.origin);
+var noUser=(window.hyperionDialog?window.hyperionDialog({kind:'open'}):Promise.resolve({error:'absent'}))
+.then(function(r){return send('nouser',JSON.stringify(r));});
+Promise.all([sent,noUser,framesIn]).then(function(){return send('navigating','1');}).then(function(){setTimeout(function(){location.href='http://localhost:~D/away';},100);});
+</script></body></html>" port +dialog-send-js+ port))
+      ((string= path "/child") (reporter "child"))
+      ((string= path "/same") (reporter "same"))
+      ((string= path "/away") (reporter "away"))
+      ;; The second run's page, under HYPERION_VIEW_FAKE_DIALOG=1.
+      ((string= path "/fake")
+       (format nil "<!doctype html><html><body><script>~A
+window.external.invoke(JSON.stringify({id:1,method:'__hyperion_dialog_raw',params:['not-the-token',1,{kind:'open'}]}));
+setTimeout(function(){
+var a=window.hyperionDialog({kind:'open'});
+var b=window.hyperionDialog({kind:'open'});
+b.then(function(r){send('second',JSON.stringify(r));});
+a.then(function(r){
+send('first',JSON.stringify(r));
+window.hyperionDialog({kind:'open'}).then(function(r){send('lost',JSON.stringify(r));});
+setTimeout(function(){location.href='http://localhost:~D/trap';},200);
+});
+},500);
+</script></body></html>" +dialog-send-js+ port))
+      ;; A page on another origin that defines what an answer would be handed to, to catch one.
+      ((string= path "/trap")
+       (format nil "<!doctype html><script>~A
+var rpc={nextSeq:1};for(var i=1;i<100;i++){rpc[i]={resolve:function(r){send('trap',JSON.stringify(r));},reject:function(r){send('trap',JSON.stringify(r));}};}
+window._rpc=rpc;
+try{Object.defineProperty(window,'__hyperion_dialog_reply',{value:function(id,r){send('trap',JSON.stringify(r));}});}catch(e){send('trap','could not define: '+e);}
+send('trapready',location.origin);
+</script>" +dialog-send-js+))
+      (t nil))))
+
+(defun %dialog-reports (server)
+  "An alist of what the pages reported to SERVER, KEY to VALUE, oldest first."
+  (loop for request in (reverse (aion/test-http:server-requests server))
+        for path = (aion/test-http:request-path request)
+        when (and (> (length path) 8) (string= "/report?" path :end2 8))
+          collect (let* ((query (subseq path 8))
+                         (eq (position #\= query)))
+                    (cons (subseq query 0 eq) (%percent-decode (subseq query (1+ eq)))))))
+
+(defmacro %with-dialog-server ((server port &optional (requests (gensym "REQUESTS"))) &body body)
+  "Run BODY with SERVER serving %DIALOG-PAGE on 127.0.0.1, and PORT its port. REQUESTS is bound to
+a cons whose car lists every request the server answered, newest first, as \"SECONDS PATH\", with
+SECONDS counted from the server's start. A failure message prints it, so a missing report shows
+whether its page was ever requested. The handler runs on the server's threads, so the list is kept
+in this cons and not in a special variable bound on the test's thread.
+
+The server serves each connection on its own thread (:CONCURRENT). WebView2 can open a connection
+and send nothing on it until the window closes; served one at a time, the request for /away then
+waited behind that connection until the view exited, 38 seconds after the page asked for it, and
+its report never arrived (run 41333548687, which printed the requests and their times)."
+  (let ((start (gensym "START")))
+    `(let ((,port nil)
+           (,requests (list nil))
+           (,start (get-internal-real-time)))
+       (aion/test-http:with-server
+           (,server (lambda (request stream)
+                      (sb-ext:atomic-push
+                       (format nil "~,1Fs ~A"
+                               (/ (- (get-internal-real-time) ,start) internal-time-units-per-second)
+                               (aion/test-http:request-path request))
+                       (car ,requests))
+                      (let ((page (%dialog-page ,port (aion/test-http:request-path request))))
+                        (if page
+                            (aion/test-http:write-response
+                             stream 200 '(("Content-Type" . "text/html; charset=utf-8")) page)
+                            (aion/test-http:write-response stream 404 '() ""))))
+                    :concurrent t)
+         (setf ,port (aion/test-http:server-port ,server))
+         ,@body))))
+
+(defun %run-dialog-view (url)
+  "Start the view on URL with --dialogs, closing itself after 40 seconds, as a real window: hidden
+on Windows, shown on macOS. Returns its exit code. Forty, not twenty: on the Windows runner the
+first run's last report, from the page it navigates to, had not arrived by twenty seconds, while
+every earlier report had (run 40633167094)."
+  #+win32 (values (%run-hidden-launcher url "Dialogs" "--dialogs" "--exit-after" "40"))
+  #+darwin (values (%run-shown-launcher 80 url "Dialogs" "--dialogs" "--exit-after" "40"))
+  #-(or win32 darwin) (error "no real-window run for ~A here" url))
+
+(test a-dialog-binding-reaches-only-the-apps-own-top-level-page-on-a-real-window
+  "On a GitHub Actions runner, a real view started with --dialogs offers hyperionDialog to the app's
+top-level page only, and refuses a call made outside a user action."
+  #-(or win32 darwin) (skip "Linux shows no dialog yet, and its runner has no display for a window")
+  #+(or win32 darwin)
+  (with-launcher
+    (if (not (%real-window-allowed-p))
+        (skip "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it creates a window")
+        (%with-dialog-server (server port requests)
+          (let* ((url (aion/test-http:server-url server "/"))
+                 (app (subseq url 0 (1- (length url))))
+                 (other (format nil "http://localhost:~D" port))
+                 (code (%run-dialog-view url))
+                 (reports (%dialog-reports server)))
+            (flet ((report (key) (cdr (assoc key reports :test #'string=))))
+              (is (eql 0 code) "the view exited ~S" code)
+              (is (equal (format nil "function,undefined,~A" app) (report "top"))
+                  "the app's page has hyperionDialog and not the raw binding: ~S" reports)
+              (is (equal (format nil "undefined,undefined,~A" other) (report "child"))
+                  "a frame from another origin has neither: ~S" reports)
+              (is (equal (format nil "undefined,undefined,~A" app) (report "same"))
+                  "a frame from the app's own origin has neither: ~S" reports)
+              (is (equal "{\"error\":\"no-user-action\"}" (report "nouser"))
+                  "a call outside a user action is refused: ~S" reports)
+              (is (equal "1" (report "navigating"))
+                  "the page started its navigation to the other origin: ~S" reports)
+              (is (equal (format nil "undefined,undefined,~A" other) (report "away"))
+                  "a top-level page from another origin has neither: ~S~%requests: ~S"
+                  reports (reverse (car requests)))))))))
+
+(test a-dialog-call-is-answered-once-at-a-time-and-only-to-the-apps-origin-on-a-real-window
+  "On a GitHub Actions Windows or macOS runner, with HYPERION_VIEW_FAKE_DIALOG=1: a call without the
+token starts nothing, a second call while one is open gets busy, and an answer is not delivered to a
+page on another origin. The fake dialog is a window timer on Windows and the main queue on macOS
+(#1423), not a modal loop or a sheet, so this does not show that a job posted while a real dialog's
+modal loop runs is kept; on Windows that rests on PostMessage to the window, which a modal loop
+dispatches."
+  #-(or win32 darwin) (skip "Linux answers every dialog call unavailable")
+  #+(or win32 darwin)
+  (with-launcher
+    (if (not (%real-window-allowed-p))
+        (skip "Runs only on GitHub Actions (GITHUB_ACTIONS is not set here): it creates a window")
+        (%with-dialog-server (server port)
+          (let ((previous (uiop:getenv "HYPERION_VIEW_FAKE_DIALOG")))
+            (setf (uiop:getenv "HYPERION_VIEW_FAKE_DIALOG") "1")
+            (unwind-protect
+                 (let* ((code (%run-dialog-view (aion/test-http:server-url server "/fake")))
+                        (reports (%dialog-reports server)))
+                   (flet ((report (key) (cdr (assoc key reports :test #'string=))))
+                     (is (eql 0 code) "the view exited ~S" code)
+                     (is (equal "{\"path\":\"fake-path\"}" (report "first"))
+                         "the first call gets the path, so the call with the wrong token started no job: ~S"
+                         reports)
+                     (is (equal "{\"error\":\"busy\"}" (report "second"))
+                         "a second call while the first is open gets busy: ~S" reports)
+                     (is (equal (format nil "http://localhost:~D" port) (report "trapready"))
+                         "the page on another origin loaded and set its traps: ~S" reports)
+                     (is (null (report "trap"))
+                         "and received no answer: ~S" reports)
+                     (is (null (report "lost"))
+                         "the call left behind is not answered either: ~S" reports)))
+              (setf (uiop:getenv "HYPERION_VIEW_FAKE_DIALOG") (or previous ""))))))))

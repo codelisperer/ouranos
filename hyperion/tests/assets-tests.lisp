@@ -59,12 +59,12 @@
            do (format s "~2,'0x" b)))))
 
 (test every-declared-asset-is-present
-  "The three vendored assets, the calendar stylesheet (#489) and the kit stylesheet (#981)
-exist, are keyed as expected, and carry bytes."
-  (is (= 5 (length (assets:assets))))
+  "The four vendored assets (htmx's SSE extension since #1479), the calendar stylesheet (#489)
+and the kit stylesheet (#981) exist, are keyed as expected, and carry bytes."
+  (is (= 6 (length (assets:assets))))
   (is (equal '(:calendar :kit) (mapcar #'assets:asset-key
                                        (remove-if-not #'assets:first-party-p (assets:assets)))))
-  (dolist (key '(:htmx :alpine :bulma :calendar :kit))
+  (dolist (key '(:htmx :alpine :bulma :htmx-sse :calendar :kit))
     (let ((a (assets:asset key)))
       (is (not (null a)) "no asset ~S" key)
       (is (plusp (length (assets:asset-bytes a))) "~S is empty" key))))
@@ -74,11 +74,13 @@ exist, are keyed as expected, and carry bytes."
 This is what makes the pin meaningful: it fails on a stale fasl or a swapped file,
 where a mere non-emptiness check would pass."
   (let ((pinned (%pin-hashes)))
-    (is (= 3 (hash-table-count pinned)) "ASSETS.pin should record three hashes")
+    (is (= 4 (hash-table-count pinned)) "ASSETS.pin should record four hashes")
     (dolist (a (remove-if #'assets:first-party-p (assets:assets)))
       (let* ((name (string-downcase (symbol-name (assets:asset-key a))))
-             ;; :alpine is recorded under its npm name.
-             (name (if (string= name "alpine") "alpinejs" name))
+             ;; :alpine and :htmx-sse are recorded under their npm names.
+             (name (cond ((string= name "alpine") "alpinejs")
+                         ((string= name "htmx-sse") "htmx-ext-sse")
+                         (t name)))
              (want (gethash name pinned)))
         (is (not (null want)) "ASSETS.pin has no entry for ~a" name)
         (when want
@@ -113,6 +115,7 @@ byte changed gives another fingerprint."
 (test content-types-are-right
   (is (search "javascript" (assets:asset-content-type (assets:asset :htmx))))
   (is (search "javascript" (assets:asset-content-type (assets:asset :alpine))))
+  (is (search "javascript" (assets:asset-content-type (assets:asset :htmx-sse))))
   (is (search "text/css" (assets:asset-content-type (assets:asset :bulma))))
   (is (search "text/css" (assets:asset-content-type (assets:asset :calendar)))))
 
@@ -233,8 +236,8 @@ octets -- headers and body -- with no decoding anywhere."
                           sock :input t :output t :element-type '(unsigned-byte 8))))
              (write-sequence
               (sb-ext:string-to-octets
-               (format nil "GET ~A HTTP/1.0~A~AHost: 127.0.0.1~A~A~A~A"
-                       path #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+               (format nil "GET ~A HTTP/1.0~A~AHost: 127.0.0.1:~D~A~A~A~A"
+                       path #\Return #\Newline port #\Return #\Newline #\Return #\Newline)
                :external-format :latin-1)
               stream)
              (finish-output stream)

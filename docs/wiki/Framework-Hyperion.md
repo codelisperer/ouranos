@@ -201,6 +201,15 @@ setting that follows the system, so that the CSS media queries can decide.
 **Colours.** Components are coloured with the `--hy-*` tokens:
 - `surface`, `surface-raised`, `header`, `button`, `button-primary` and `button-danger`,
   each with a `-text` token;
+- `muted-text`, for secondary text such as a subtitle or a count. Bulma's grey text classes
+  take it in the themes where Bulma's own grey fails WCAG AA (#1281): `.has-text-grey` in both
+  themes, `.has-text-grey-dark` and `-darker` in dark, and `.has-text-grey-light` and `-lighter`
+  in light;
+- `link-text`, for links. Bulma's `--bulma-link-text`, its hover and pressed forms, and
+  `.has-text-link` take it in every scheme (#1281). Because a link keeps that colour on hover
+  and while pressed, a plain link, breadcrumb links included, is underlined in those states;
+  buttons, tags, tabs, menus and navbar, dropdown, pagination, panel and card footer items are
+  left out (`*link-underline-exclusions*`, #1363);
 - `--hy-space-1` to `--hy-space-7` for spacing.
 
 An app writes its values once, as a table with one plist per scheme (light, dark, and the
@@ -209,10 +218,18 @@ high-contrast form of each). `appearance-css` generates the rules for all eight 
 **Gradients and contrast.** The two looks use the same token names, so a component never
 checks which look is active. In the gradient look a background token may be a
 `linear-gradient`. Because of that, components set `background:`, not `background-color:`.
-`appearance-contrast-failures` checks every text token against its background in every
-combination, sampling along each gradient, and a button's text on hover and when pressed as well
+`appearance-contrast-failures` checks every text token against its background, and the muted
+text and the link text against the surface, the raised surface and the header, in every combination, sampling along each gradient, and a button's text on hover and when pressed as well
 as at rest. An app runs it in its own tests, so a gradient that drops text below WCAG AA fails
 the build, not a visitor.
+
+**Changing the choice.** `hyperion/kit/appearance` has the picker a visitor uses. It is a POST
+form with a group of buttons for each setting, and works without script: the browser posts the
+pressed button, such as `theme=dark`, and the handler redirects back to the page.
+`appearance-from-form` reads the body and refuses, as a whole, any value that is not one of the
+allowed values. With htmx the handler answers 204 with `appearance-response-headers`, whose
+`HX-Trigger` event `apply-appearance-js` applies to `<html>` and to every picker on the page
+without a reload. The picker's text comes from a plist, so an app can translate it.
 
 ### Collection-page components (`hyperion/kit`)
 
@@ -231,7 +248,8 @@ The components so far:
   Space;
 - `dialog`, `dialog-opener`, `confirm-dialog`, `notice-region` and `undo-notice`, described
   below;
-- `list-toolbar`, and `selectable-row` with `properties-panel`, described below.
+- `list-toolbar`, and `selectable-row` with `properties-panel`, described below;
+- `appearance-picker` (`hyperion/kit/appearance`), described above.
 
 The tests parse the HTML the components write and check roles, names and pressed state. They
 do not search the HTML as a string.
@@ -338,12 +356,20 @@ browser refreshes, session intact" loop is a genuine differentiator; lean into i
 
 ### Server backends behind a protocol — and when to poll and when to stream
 
-Hyperion declares **no HTTP server** (pre-publication issue 139). The application depends on the Clack handler
-it wants — `clack-handler-hunchentoot` (pure CL, every platform) or `clack-handler-woo`
-(Unix, and it binds libev at load time) — and `default-server` picks from the backends
-actually loaded into the image, overridable with `HYPERION_SERVER`. No backend shape leaks
-above the protocol, and neither of these two is a destination: both go when the native
-libuv server lands (pre-publication issue 117).
+Hyperion declares **no HTTP server** (pre-publication issue 139). The application depends on the server
+it wants. Normally that is `hyperion/server-uv`, the native libuv server (pre-publication
+issue 117), which `cons init` writes and which is the default. Since #373 no system in the
+tree declares Woo or Hunchentoot, not even a test suite or an example.
+
+**Choosing a server other than `:uv`.** An app that wants Hunchentoot or Woo adds the Clack
+handler system to its own `:depends-on`: `clack-handler-hunchentoot` (pure CL, every
+platform; list it after `hyperion`, so it is built without SSL) or `clack-handler-woo` (Unix,
+and it binds libev at load time). It selects it with `:server :hunchentoot` (or `:woo`) to
+`start`, or with `HYPERION_SERVER`. When several are loaded and none is selected,
+`default-server` takes `:uv`, then Woo, then Hunchentoot; `:uv` is skipped when libuv does not
+load. A server named in `HYPERION_SERVER` that is not loaded signals `no-server-backend`, and
+hyperion does not fall back to another. The full rules are in the user guide, "Choosing a
+server". No backend shape leaks above the protocol.
 
 Framework-declared backends were how every Linux desktop bundle came to die at startup on
 `libev.so.4` — the framework had made a native-dependency decision on behalf of apps that
@@ -364,7 +390,9 @@ True SSE therefore needs a thread-per-connection server (Hunchentoot) or a Woo-s
 `ev_async` integration that would be fragile and non-portable — defeating the "backend is
 configurable" goal. So the shipped transport is **HTMX polling**: handlers stay quick and
 non-blocking, long work runs on a background thread, and a small poller picks up results.
-It behaves **identically on Woo and Hunchentoot with no per-server code.**
+It behaves **identically on Woo and Hunchentoot with no per-server code.** (This section was
+written when Woo and Hunchentoot were the backends in use; the tree now serves on
+`hyperion/server-uv`, and Woo and Hunchentoot are servers an app may add.)
 
 The upshot: **polling is the portable floor, not a ceiling.** `hyperion/channel` is
 deliberately transport-agnostic — a poller reads it via `since`; a WebSocket or SSE
@@ -406,9 +434,9 @@ The parts have since landed separately, and an earlier version of this paragraph
 they did not exist; it was written before they landed and not updated when they did.
 `hyperion/security-headers` sends the security headers by default (#119). `hyperion/csrf`
 has `wrap-csrf`, which checks a token held in the session, and `wrap-same-origin`, which
-checks Host, Sec-Fetch-Site and Origin for an app with no session and which
-`hyperion/desktop:run-app` installs by default (#293). What is missing is the one call that
-composes them.
+checks Host, Sec-Fetch-Site and Origin for an app with no session. `hyperion/desktop:run-app`
+installs it by default (#293), and so do `hyperion/server:start` and `serve-forever` (#1037).
+What is missing is the one call that composes them.
 
 XSS *is* already defended **at output** — Spinneret auto-escapes and
 `hyperion/markdown:render` is safe by default — which is real, and is the reason the
@@ -660,9 +688,9 @@ Hyperion supplies the *template*; `cons` supplies the *machinery*. This is why t
 
 The ambition is a stack that competes with the JS ecosystem without leaving Lisp. Beyond
 Parenscript: **Coalton→TypeScript** (typed "functional JavaScript" for when HTMX genuinely
-isn't enough), **Coalton→Dart** for mobile, and **libev on Windows** integrated into Woo so
-the async server story is truly cross-platform rather than falling back to Hunchentoot. All
-of it is gated on `aion` maturing, and sequenced well after the core framework.
+isn't enough), and **Coalton→Dart** for mobile. (A plan to integrate libev on Windows into Woo
+was overtaken by `hyperion/server-uv`, which runs on libuv on every platform; the tree no
+longer declares Woo or Hunchentoot, #373.) All of it is gated on `aion` maturing, and sequenced well after the core framework.
 
 ### Constraints (don't violate without cause)
 

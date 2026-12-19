@@ -17,22 +17,36 @@
 #include <cerrno>
 #include <climits>
 #include <cstdio>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
+#include <thread>
 #include <vector>
 #include "webview.h"
 #include "window-placement.h"
+#include "dialog-request.h"
 
 #if defined(_WIN32)
 #include <windows.h>
 #include <shellapi.h>  // CommandLineToArgvW; webview.h includes windows.h in lean mode, without it
+#include <bcrypt.h>    // BCryptGenRandom, for the dialog binding's token (#986)
+#include <shobjidl.h>  // IFileOpenDialog, IFileSaveDialog (#986)
 #elif defined(__APPLE__)
+#include <dispatch/dispatch.h>  // dispatch_after_f, for HYPERION_VIEW_FAKE_DIALOG (#1423)
 #include <dlfcn.h>
 #include <objc/objc-runtime.h>
+#include <sys/stat.h>  // lstat, for the folder a dialog opens in (#1423)
+#include <unistd.h>    // readlink
 #else
 #include <gtk/gtk.h>
+// Window placement on Linux goes through GTK 3, which WebKitGTK 4.x uses (#485). A GTK 4 build
+// places nothing, as before.
+#if GTK_MAJOR_VERSION < 4
+#define HV_GTK3_PLACEMENT 1
+#endif
 #endif
 
 // --- macOS main menu -------------------------------------------------------
@@ -285,8 +299,8 @@ static void set_window_icon(webview_t w, const char *path) {
 // It is printed here, before webview_create, because everything after that point needs a
 // window server. A --help that requires a display is not a --help.
 // Put the window in the work area of the monitor it opened on: centred, and shrunk to fit
-// when it is larger (window-placement.h, #485). Windows and macOS; on Linux the window
-// manager places it.
+// when it is larger (window-placement.h, #485). On Linux under Wayland the window is shrunk to
+// fit and the compositor decides where it goes.
 //
 // With REPORT, it also prints one line there: the work area, the DPI, what the frame adds, the
 // placement computed, and the window's rectangle as the system reports it after placing it --
@@ -294,6 +308,73 @@ static void set_window_icon(webview_t w, const char *path) {
 // macOS the rectangles are in points, measured upwards from the bottom of the main screen, so
 // each is printed as left, bottom, right, top. A step that fails is reported as
 // "placement-failed STEP" and nothing is moved.
+#if defined(HV_GTK3_PLACEMENT)
+// --- Linux: the GTK 3 calls window placement needs (#485) --------------------------------
+//
+// GDK measures in logical pixels, its "application pixels", so the arithmetic in
+// window-placement.h runs at a DPI of 96, as on macOS in points. Under X11 (XWayland included)
+// a client places its own window. Under Wayland it cannot: the compositor decides where a window
+// goes, gtk_window_move does nothing, and gtk_window_get_position does not report a place on the
+// screen (on WSLg it reported 26 23, the decoration's shadow margin). So under Wayland
+// the window is still shrunk to fit and keeps its saved size and maximised state, and its
+// position is the compositor's (the hub's ruling on #485, 2026-11-24).
+
+// Whether the window's display is a Wayland one, where the compositor places windows.
+static bool on_wayland(GtkWidget *widget) {
+  const char *type = G_OBJECT_TYPE_NAME(gtk_widget_get_display(widget));
+  return type != nullptr && std::strstr(type, "Wayland") != nullptr;
+}
+
+// The backend's name for --report-placement: "x11", "wayland", or GDK's own type name.
+static const char *backend_name(GtkWidget *widget) {
+  const char *type = G_OBJECT_TYPE_NAME(gtk_widget_get_display(widget));
+  if (type == nullptr) return "unknown";
+  if (std::strstr(type, "Wayland") != nullptr) return "wayland";
+  if (std::strstr(type, "X11") != nullptr) return "x11";
+  return type;
+}
+
+// Let GTK and the window manager act on what has been asked of the window, for up to MS
+// milliseconds: a move or resize is a request that is answered with events.
+static void settle(int ms) {
+  gint64 end = g_get_monotonic_time() + static_cast<gint64>(ms) * 1000;
+  while (g_get_monotonic_time() < end) {
+    while (gtk_events_pending()) gtk_main_iteration_do(FALSE);
+    g_usleep(10000);
+  }
+}
+
+// The monitor the window is on, or the primary one, or the first.
+static GdkMonitor *window_monitor(GtkWidget *widget) {
+  GdkDisplay *display = gtk_widget_get_display(widget);
+  gtk_widget_realize(widget);
+  GdkWindow *gw = gtk_widget_get_window(widget);
+  GdkMonitor *m = gw != nullptr ? gdk_display_get_monitor_at_window(display, gw) : nullptr;
+  if (m == nullptr) m = gdk_display_get_primary_monitor(display);
+  if (m == nullptr && gdk_display_get_n_monitors(display) > 0) m = gdk_display_get_monitor(display, 0);
+  return m;
+}
+
+// What the decorations add to a client area of CW x CH, from the frame extents once the window
+// manager has framed the window; 0 before that, and under a window manager that adds none.
+static void frame_size(GtkWidget *widget, int cw, int ch, long *fw, long *fh) {
+  *fw = 0;
+  *fh = 0;
+  GdkWindow *gw = gtk_widget_get_window(widget);
+  if (gw == nullptr || !gdk_window_is_visible(gw)) return;
+  GdkRectangle fe;
+  gdk_window_get_frame_extents(gw, &fe);
+  if (fe.width > cw) *fw = fe.width - cw;
+  if (fe.height > ch) *fh = fe.height - ch;
+}
+
+// The window's position and client size, as GTK reports them.
+static void window_rect(GtkWindow *win, int *x, int *y, int *cw, int *ch) {
+  gtk_window_get_position(win, x, y);
+  gtk_window_get_size(win, cw, ch);
+}
+#endif
+
 static bool place_window(webview_t w, int width, int height, std::FILE *report = nullptr) {
 #if defined(_WIN32)
   auto failed = [report](const char *step) {
@@ -386,6 +467,50 @@ static bool place_window(webview_t w, int width, int height, std::FILE *report =
                  left + std::lround(placed.size.width), bottom + std::lround(placed.size.height));
   }
   return true;
+#elif defined(HV_GTK3_PLACEMENT)
+  // webview_set_size has asked for a client area of WIDTH x HEIGHT; the window manager has
+  // probably not framed the window yet, so the frame is measured after the requests settle, and
+  // counts as 0 until there is one.
+  (void)width;
+  (void)height;
+  auto failed = [report](const char *step) {
+    if (report != nullptr) std::fprintf(report, "placement-failed %s\n", step);
+    return false;
+  };
+  GtkWidget *widget = static_cast<GtkWidget *>(webview_get_window(w));
+  if (widget == nullptr) return failed("webview_get_window");
+  GtkWindow *win = GTK_WINDOW(widget);
+  settle(100);
+  GdkMonitor *monitor = window_monitor(widget);
+  if (monitor == nullptr) return failed("gdk_monitor");
+  GdkRectangle work;
+  gdk_monitor_get_workarea(monitor, &work);
+  int cw = 0, ch = 0;
+  gtk_window_get_size(win, &cw, &ch);
+  long fw = 0, fh = 0;
+  frame_size(widget, cw, ch, &fw, &fh);
+  long work_left = work.x, work_top = work.y;
+  long work_right = static_cast<long>(work.x) + work.width;
+  long work_bottom = static_cast<long>(work.y) + work.height;
+  if (!placement_inputs_in_range(work_left, work_top, work_right, work_bottom, cw, ch, 96, fw, fh))
+    return failed("out-of-range");
+  window_placement p = place_in_work_area(work_left, work_top, work_right, work_bottom, cw, ch,
+                                          96, fw, fh);
+  bool positioned = !on_wayland(widget);
+  gtk_window_resize(win, static_cast<int>(p.width - fw), static_cast<int>(p.height - fh));
+  if (positioned) gtk_window_move(win, static_cast<int>(p.x), static_cast<int>(p.y));
+  if (report != nullptr) {
+    settle(300);
+    int x = 0, y = 0, ww = 0, wh = 0;
+    window_rect(win, &x, &y, &ww, &wh);
+    std::fprintf(report,
+                 "backend %s work %ld %ld %ld %ld dpi 96 frame %ld %ld placement %ld %ld %ld %ld "
+                 "window %d %d %d %d position %s\n",
+                 backend_name(widget), work_left, work_top, work_right, work_bottom, fw, fh, p.x,
+                 p.y, p.width, p.height, x, y, x + ww, y + wh,
+                 positioned ? "applied" : "compositor");
+  }
+  return true;
 #else
   (void)w;
   (void)width;
@@ -399,7 +524,8 @@ static bool place_window(webview_t w, int width, int height, std::FILE *report =
 //
 // --placement-file PATH puts the window back where it was last time, and keeps PATH up to date
 // while it is open. The line's format and the rule for when a saved rectangle is used are in
-// window-placement.h. Windows and macOS: on Linux the option is accepted and does nothing.
+// window-placement.h. On Linux under Wayland the saved size and maximised state are restored and
+// the saved position is not, because the compositor places windows there.
 //
 // The file is written when a move or resize made by dragging ends, when the window is
 // maximised or restored, and when it is closed, not only at the end: hyperion/desktop:run-app
@@ -467,7 +593,7 @@ static bool load_saved_placement(const char *path, saved_placement *out, const c
   return true;
 }
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(HV_GTK3_PLACEMENT)
 static std::string g_placement_path_utf8;
 // A save that fails is reported on stderr once per run, so an app that asked for the placement
 // to be kept learns that it is not, without a line for every move (review of #521).
@@ -999,6 +1125,863 @@ static int exercise_placement(webview_t w, const char *path) {
 }
 #endif
 
+#if defined(HV_GTK3_PLACEMENT)
+// --- the last placement on Linux (#485) ------------------------------------------------
+//
+// The saved line has the format in window-placement.h, with the window's position as
+// gtk_window_get_position reports it and its client size as gtk_window_get_size does, in GDK's
+// logical pixels, y downwards. Under Wayland the position is not a place on the screen and is not
+// used on restore.
+// A saved rectangle is put back with restore_into_screens, as on macOS: on the monitor whose work
+// area it overlaps most, shrunk and moved into it, because a Linux laptop changes displays the
+// way a Mac does.
+//
+// GTK reports a move or resize as a stream of configure-events with no event for the end of a
+// drag, so a move or resize is saved once its events have stopped for kSaveDelayMs. A change of
+// maximised state and a close are saved at once.
+
+static const guint kSaveDelayMs = 300;
+
+// The window's rectangle when it was last saved while not maximised: what is saved while it is
+// maximised, so that unmaximising after a restore goes back there.
+static long g_normal_left = 0, g_normal_top = 0, g_normal_width = 0, g_normal_height = 0;
+static bool g_have_normal = false;
+static guint g_save_timer = 0;
+
+static void set_placement_path(const char *path) { g_placement_path_utf8 = path; }
+
+// Whether the window is maximised, from GDK's window state. GtkWindow's own flag
+// (gtk_window_is_maximized) is updated by its window-state-event class handler, which runs after
+// a handler connected to that signal, and a configure-event that comes with a maximise arrives
+// before either; reading GDK's state gives the current answer in both (found on WSLg, #485).
+static bool maximized_now(GtkWidget *widget) {
+  GdkWindow *gw = gtk_widget_get_window(widget);
+  return gw != nullptr && (gdk_window_get_state(gw) & GDK_WINDOW_STATE_MAXIMIZED) != 0;
+}
+
+// A minimised or full-screen window's rectangle is not one the user arranged.
+static bool window_saveable(GtkWidget *widget) {
+  GdkWindow *gw = gtk_widget_get_window(widget);
+  if (gw == nullptr) return false;
+  GdkWindowState state = gdk_window_get_state(gw);
+  return (state & (GDK_WINDOW_STATE_ICONIFIED | GDK_WINDOW_STATE_FULLSCREEN)) == 0;
+}
+
+static void record_normal(GtkWindow *win) {
+  int x = 0, y = 0, cw = 0, ch = 0;
+  window_rect(win, &x, &y, &cw, &ch);
+  g_normal_left = x;
+  g_normal_top = y;
+  g_normal_width = cw;
+  g_normal_height = ch;
+  g_have_normal = true;
+}
+
+// Write where WIDGET's window is to the placement file. False when there is no file, the window
+// is minimised or full screen, or the write failed. The line goes to PATH.tmp, renamed over PATH.
+static bool save_placement(GtkWidget *widget) {
+  if (g_placement_path_utf8.empty() || !window_saveable(widget)) return false;
+  GtkWindow *win = GTK_WINDOW(widget);
+  bool maximized = maximized_now(widget);
+  if (!maximized || !g_have_normal) {
+    record_normal(win);
+    maximized = false;
+  }
+  saved_placement p = {g_normal_left, g_normal_top, g_normal_left + g_normal_width,
+                       g_normal_top + g_normal_height, maximized};
+  char line[128];
+  int n = format_saved_placement(p, line, sizeof line);
+  if (n <= 0 || n >= static_cast<int>(sizeof line)) return save_failed("format");
+  std::string tmp = g_placement_path_utf8 + ".tmp";
+  std::FILE *f = std::fopen(tmp.c_str(), "wb");
+  if (f == nullptr) return save_failed("opening the temporary file");
+  bool ok = std::fwrite(line, 1, static_cast<size_t>(n), f) == static_cast<size_t>(n);
+  ok = (std::fclose(f) == 0) && ok;
+  if (!ok) {
+    std::remove(tmp.c_str());
+    return save_failed("writing the temporary file");
+  }
+  if (std::rename(tmp.c_str(), g_placement_path_utf8.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    return save_failed("replacing the file");
+  }
+  g_save_count++;
+  return true;
+}
+
+static gboolean on_save_timer(gpointer widget) {
+  g_save_timer = 0;
+  save_placement(static_cast<GtkWidget *>(widget));
+  return G_SOURCE_REMOVE;
+}
+
+// A move or resize: save when its events stop. A maximised window's rectangle is not saved this
+// way; the change of state is (on_window_state).
+static gboolean on_configure(GtkWidget *widget, GdkEvent *, gpointer) {
+  if (!maximized_now(widget)) {
+    if (g_save_timer != 0) g_source_remove(g_save_timer);
+    g_save_timer = g_timeout_add(kSaveDelayMs, on_save_timer, widget);
+  }
+  return FALSE;
+}
+
+static gboolean on_window_state(GtkWidget *widget, GdkEventWindowState *event, gpointer) {
+  if (event->changed_mask & GDK_WINDOW_STATE_MAXIMIZED) {
+    // A configure-event that came with the maximise may have started the timer; the state is
+    // what is saved now, and the rectangle the timer would record is the maximised one.
+    if ((event->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) != 0 && g_save_timer != 0) {
+      g_source_remove(g_save_timer);
+      g_save_timer = 0;
+    }
+    save_placement(widget);
+  }
+  return FALSE;
+}
+
+static gboolean on_delete(GtkWidget *widget, GdkEvent *, gpointer) {
+  if (g_save_timer != 0) {
+    g_source_remove(g_save_timer);
+    g_save_timer = 0;
+  }
+  save_placement(widget);
+  return FALSE;
+}
+
+// Keep PATH up to date while the window of W is open.
+static void watch_placement(webview_t w, const char *path) {
+  GtkWidget *widget = static_cast<GtkWidget *>(webview_get_window(w));
+  if (widget == nullptr) return;
+  set_placement_path(path);
+  if (!g_have_normal && !maximized_now(widget)) record_normal(GTK_WINDOW(widget));
+  g_signal_connect(widget, "configure-event", G_CALLBACK(on_configure), nullptr);
+  // After GtkWindow's own handler, so GDK and GTK agree on the state when it is read.
+  g_signal_connect_after(widget, "window-state-event", G_CALLBACK(on_window_state), nullptr);
+  g_signal_connect(widget, "delete-event", G_CALLBACK(on_delete), nullptr);
+}
+
+// Put the window of W where the file at PATH says, clamped into the work area of the monitor that
+// rectangle overlaps most. False when it was not used, and the caller places the window instead.
+// With REPORT, one line: "restored L T R B MAXIMIZED window L T R B position applied|compositor",
+// or "restore-ignored REASON". MAXIMIZE false leaves a saved maximised window unmaximised.
+static bool restore_placement(webview_t w, const char *path, std::FILE *report, bool maximize) {
+  auto ignored = [report](const char *why) {
+    if (report != nullptr) std::fprintf(report, "restore-ignored %s\n", why);
+    return false;
+  };
+  GtkWidget *widget = static_cast<GtkWidget *>(webview_get_window(w));
+  if (widget == nullptr) return ignored("webview_get_window");
+  saved_placement p;
+  const char *reason = nullptr;
+  if (!load_saved_placement(path, &p, &reason)) return ignored(reason);
+  GdkDisplay *display = gtk_widget_get_display(widget);
+  std::vector<span_rect> areas;
+  int n = gdk_display_get_n_monitors(display);
+  for (int i = 0; i < n && areas.size() < static_cast<size_t>(kMaxScreens); i++) {
+    GdkRectangle r;
+    gdk_monitor_get_workarea(gdk_display_get_monitor(display, i), &r);
+    span_rect a = {r.x, r.y, static_cast<long>(r.x) + r.width, static_cast<long>(r.y) + r.height};
+    if (a.x0 < -kMaxCoordinate || a.y0 < -kMaxCoordinate || a.x1 > kMaxCoordinate ||
+        a.y1 > kMaxCoordinate)
+      continue;
+    areas.push_back(a);
+  }
+  clamped_placement c = restore_into_screens(p, areas.data(), static_cast<int>(areas.size()));
+  if (c.ignored != nullptr) return ignored(c.ignored);
+  GtkWindow *win = GTK_WINDOW(widget);
+  bool positioned = !on_wayland(widget);
+  gtk_window_resize(win, static_cast<int>(c.x1 - c.x0), static_cast<int>(c.y1 - c.y0));
+  if (positioned) gtk_window_move(win, static_cast<int>(c.x0), static_cast<int>(c.y0));
+  g_normal_left = c.x0;
+  g_normal_top = c.y0;
+  g_normal_width = c.x1 - c.x0;
+  g_normal_height = c.y1 - c.y0;
+  g_have_normal = true;
+  if (p.maximized && maximize) gtk_window_maximize(win);
+  if (report != nullptr) {
+    settle(300);
+    int x = 0, y = 0, cw = 0, ch = 0;
+    window_rect(win, &x, &y, &cw, &ch);
+    std::fprintf(report, "restored %ld %ld %ld %ld %d window %d %d %d %d position %s\n", c.x0,
+                 c.y0, c.x1, c.y1, p.maximized ? 1 : 0, x, y, x + cw, y + ch,
+                 positioned ? "applied" : "compositor");
+  }
+  return true;
+}
+
+// --exercise-placement on Linux: what a launch does with a placement file, then a move and a
+// resize, a maximise, an unmaximise and a close, printing the file after each. Without a window
+// manager, as under Xvfb, nothing answers a maximise; "zoomed 0" says so.
+static int exercise_placement(webview_t w, const char *path) {
+  GtkWidget *widget = static_cast<GtkWidget *>(webview_get_window(w));
+  if (widget == nullptr) {
+    std::printf("placement-failed webview_get_window\n");
+    return 1;
+  }
+  GtkWindow *win = GTK_WINDOW(widget);
+  std::printf("backend %s\n", backend_name(widget));
+  // With no usable saved placement, the first-open placement is printed too, so one run shows
+  // both halves of #485.
+  if (!restore_placement(w, path, stdout, true)) place_window(w, 800, 600, stdout);
+  watch_placement(w, path);
+  settle(400);
+  std::printf("start-zoomed %d\n", maximized_now(widget) ? 1 : 0);
+  if (maximized_now(widget)) {
+    std::fflush(stdout);
+    return 0;
+  }
+  int x = 0, y = 0, cw = 0, ch = 0;
+  window_rect(win, &x, &y, &cw, &ch);
+  settle(static_cast<int>(kSaveDelayMs) + 200);
+  int saves_before_move = g_save_count;
+  if (!on_wayland(widget)) gtk_window_move(win, x + 40, y + 30);
+  gtk_window_resize(win, cw - 20, ch - 10);
+  settle(static_cast<int>(kSaveDelayMs) + 500);
+  std::printf("move-saves %d\n", g_save_count - saves_before_move);
+  window_rect(win, &x, &y, &cw, &ch);
+  std::printf("moved %d %d %d %d\n", x, y, x + cw, y + ch);
+  print_placement_file("after-move");
+  gtk_window_maximize(win);
+  settle(800);
+  std::printf("zoomed %d\n", maximized_now(widget) ? 1 : 0);
+  print_placement_file("after-maximize");
+  gtk_window_unmaximize(win);
+  settle(800);
+  print_placement_file("after-restore");
+  // What a close does to the file; the window goes when the process ends. Destroying it here
+  // would run webview.h's handler, which calls gtk_main_quit outside a main loop.
+  on_delete(widget, nullptr, nullptr);
+  print_placement_file("after-close");
+  std::fflush(stdout);
+  return 0;
+}
+#endif
+
+// --- native file dialogs (#986) --------------------------------------------
+//
+// With --dialogs, the app's page gets window.hyperionDialog(request), which shows a native open,
+// save-as or folder dialog owned by this window and resolves to {path}, {paths}, {cancelled} or
+// {error}. The page then sends the path to the app's own route.
+//
+// THE GATE, so a page on another origin cannot ask for a path from the user's machine or receive
+// one:
+// - The binding exists only in the top-level frame while it shows the app's own origin. The
+//   script below runs at the start of every document, deletes the raw binding webview.h defines
+//   everywhere, and defines hyperionDialog only when location.origin is the origin of the URL
+//   this view was started with. Any other origin, and any iframe, has neither. A URL with a user
+//   name or with its scheme's default port written out (http://h:80/) never matches
+//   location.origin, so the page there gets no function.
+// - The per-launch TOKEN is held only in that function's closure, and the native side refuses a
+//   call without it (PARSE-DIALOG-REQUEST), so a script that reaches window.external.invoke
+//   directly cannot open a dialog.
+// - A call made outside a user action is refused, through navigator.userActivation, whose getter
+//   is taken at document start so a page cannot replace it. WebView2 (Windows) and WebKit on macOS
+//   13.3 and later have it; where a WebKitGTK does not, only the origin rule and "busy" apply.
+// - THE REPLY GOES ONLY TO THE APP'S ORIGIN. webview.h's own reply (webview_return) runs
+//   window._rpc[seq].resolve in whatever document is on top when it is sent, so a page on another
+//   origin, navigated to while the dialog was open, could define window._rpc and receive the path.
+//   So the page's call carries an id, and every answer is sent by DIALOG_REPLY: a script that does
+//   nothing unless location.origin is still the app's, and then hands the answer to the function
+//   the guard defined for that id. webview_return is never called for this binding.
+// - One dialog at a time: a call while one is open is answered {"error": "busy"}.
+//
+// Every answer is sent with webview_eval, which on Windows calls ExecuteScript directly, and the
+// dialog itself is started by a message posted to the window. Nothing here uses webview.h's
+// dispatch, which posts a thread message: a modal loop, the dialog's own or the one Windows runs
+// while the window is moved or resized, discards thread messages, so a job or an answer sent that
+// way can be lost and leave "busy" set for good.
+//
+// HYPERION_VIEW_FAKE_DIALOG=1 is for the CI-only window tests. It skips the user-action check and
+// answers {"path":"fake-path"} three seconds after a call, from a window timer on Windows and the
+// main queue on macOS, without showing a dialog, so a test can see "busy" and where the answer goes. It is honoured only when
+// GITHUB_ACTIONS is set too, and says so on stderr.
+//
+// Windows and macOS show a dialog (macOS since #1423). Linux answers {"error": "unavailable"} after
+// the same checks, and its dialog follows in its own lane's change.
+
+static std::string g_dialog_token;
+static std::string g_app_origin;
+static bool g_fake_dialog = false;
+#if defined(_WIN32) || defined(__APPLE__)
+static bool g_dialog_busy = false;  // the OSes that show a dialog
+#endif
+
+// The origin of URL, as location.origin writes it: the scheme, "://", and the host with its port,
+// in lower case. "" when URL has no scheme.
+static std::string url_origin(const char *url) {
+  std::string u(url);
+  size_t scheme_end = u.find("://");
+  if (scheme_end == std::string::npos) return "";
+  size_t host_end = u.find_first_of("/?#", scheme_end + 3);
+  std::string origin = u.substr(0, host_end == std::string::npos ? u.size() : host_end);
+  for (char &c : origin)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return origin;
+}
+
+// 32 hexadecimal characters from the OS's random source, or "" when it cannot give them.
+static std::string random_token() {
+  unsigned char bytes[16];
+#if defined(_WIN32)
+  if (BCryptGenRandom(nullptr, bytes, sizeof bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+    return "";
+#else
+  std::FILE *f = std::fopen("/dev/urandom", "rb");
+  if (f == nullptr) return "";
+  size_t got = std::fread(bytes, 1, sizeof bytes, f);
+  std::fclose(f);
+  if (got != sizeof bytes) return "";
+#endif
+  std::string out;
+  char buf[3];
+  for (unsigned char b : bytes) {
+    std::snprintf(buf, sizeof buf, "%02x", b);
+    out += buf;
+  }
+  return out;
+}
+
+// The script that defines window.hyperionDialog, run at the start of every document.
+static std::string dialog_guard_script() {
+  return std::string(
+             "(function(){var raw=window.__hyperion_dialog_raw;"
+             "try{delete window.__hyperion_dialog_raw;}catch(e){window.__hyperion_dialog_raw=undefined;}"
+             "if(typeof raw!=='function'||window.top!==window||location.origin!==") +
+         dialog_json_quote(g_app_origin) +
+         ")return;"
+         "var ua=null,isActive=null;"
+         "try{ua=navigator.userActivation;"
+         "var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ua),'isActive');"
+         "isActive=d&&d.get;}catch(e){}"
+         "var token=" +
+         dialog_json_quote(g_dialog_token) +
+         ",checkActivation=" + (g_fake_dialog ? "false" : "true") +
+         ",next=1,pending={};"
+         "Object.defineProperty(window,'__hyperion_dialog_reply',{value:function(id,r){"
+         "var p=pending[id];if(p){delete pending[id];p(r);}},writable:false,configurable:false});"
+         "Object.defineProperty(window,'hyperionDialog',{value:function(request){"
+         "if(checkActivation&&isActive&&!isActive.call(ua))return Promise.resolve({error:'no-user-action'});"
+         "var id=next++;"
+         "return new Promise(function(resolve){pending[id]=resolve;raw(token,id,request||{});});"
+         "},writable:false,configurable:false});"
+         "})();";
+}
+
+// Send RESULT, a JSON object, to the page's call ID, but only if the top-level document is still
+// on the app's origin. ID is the digits PARSE-DIALOG-REQUEST checked.
+static void dialog_reply(webview_t w, const std::string &id, const std::string &result) {
+  std::string js = "(function(){if(location.origin!==" + dialog_json_quote(g_app_origin) +
+                   ")return;var f=window.__hyperion_dialog_reply;"
+                   "if(typeof f==='function')f(" + id + "," + result + ");})();";
+  webview_eval(w, js.c_str());
+}
+
+#if defined(_WIN32)
+static std::string narrow_utf8(const wchar_t *wide) {
+  int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+  if (len <= 0) return "";
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide, -1, &out[0], len, nullptr, nullptr);
+  out.resize(static_cast<size_t>(len - 1));
+  return out;
+}
+
+// The file-system path of ITEM, or "" when it has none.
+static std::string shell_item_path(IShellItem *item) {
+  PWSTR path = nullptr;
+  if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || path == nullptr) return "";
+  std::string out = narrow_utf8(path);
+  CoTaskMemFree(path);
+  return out;
+}
+
+// One client GUID for each kind, so Windows remembers the last folder for open, open-many, save
+// and folder separately, and starts in Documents the first time.
+static const GUID kDialogGuidOpen = {0x3c6e5c1a, 0x9b2d, 0x4f61, {0x8a, 0x10, 0x5e, 0x9a, 0x71, 0x0c, 0x98, 0x61}};
+static const GUID kDialogGuidOpenMany = {0x3c6e5c1a, 0x9b2d, 0x4f61, {0x8a, 0x10, 0x5e, 0x9a, 0x71, 0x0c, 0x98, 0x62}};
+static const GUID kDialogGuidSave = {0x3c6e5c1a, 0x9b2d, 0x4f61, {0x8a, 0x10, 0x5e, 0x9a, 0x71, 0x0c, 0x98, 0x63}};
+static const GUID kDialogGuidFolder = {0x3c6e5c1a, 0x9b2d, 0x4f61, {0x8a, 0x10, 0x5e, 0x9a, 0x71, 0x0c, 0x98, 0x64}};
+
+// Show the dialog R asks for, owned by OWNER, on this thread, and return the JSON the page gets.
+// Runs on the webview's UI thread, which webview.h has already made a COM single-threaded
+// apartment, from the window procedure, not inside WebView2's message handler: a modal loop
+// inside a WebView2 event handler is a reentrancy WebView2 documents as unsupported.
+static std::string show_file_dialog(HWND owner, const dialog_request &r) {
+  bool save = r.kind == "save";
+  IFileDialog *dialog = nullptr;
+  HRESULT hr = save ? CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_IFileSaveDialog, reinterpret_cast<void **>(&dialog))
+                    : CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_IFileOpenDialog, reinterpret_cast<void **>(&dialog));
+  if (FAILED(hr) || dialog == nullptr) return "{\"error\":\"failed\"}";
+  DWORD options = 0;
+  dialog->GetOptions(&options);
+  options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+  if (r.kind == "open") options |= FOS_FILEMUSTEXIST;
+  if (r.kind == "open-many") options |= FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+  if (r.kind == "folder") options |= FOS_PICKFOLDERS;
+  if (save) options |= FOS_OVERWRITEPROMPT;
+  dialog->SetOptions(options);
+  dialog->SetClientGuid(r.kind == "open"        ? kDialogGuidOpen
+                        : r.kind == "open-many" ? kDialogGuidOpenMany
+                        : save                  ? kDialogGuidSave
+                                                : kDialogGuidFolder);
+  std::wstring wide;
+  if (!r.title.empty() && widen_utf8(r.title.c_str(), &wide)) dialog->SetTitle(wide.c_str());
+  // The filter specs must outlive SetFileTypes, which copies them; kept here until it returns.
+  std::vector<std::wstring> names, specs;
+  for (const dialog_filter &f : r.filters) {
+    std::string spec;
+    for (size_t i = 0; i < f.patterns.size(); i++) spec += (i ? ";" : "") + f.patterns[i];
+    std::wstring wname, wspec;
+    widen_utf8(f.label.c_str(), &wname);
+    widen_utf8(spec.c_str(), &wspec);
+    names.push_back(wname);
+    specs.push_back(wspec);
+  }
+  if (!names.empty()) {
+    std::vector<COMDLG_FILTERSPEC> types;
+    for (size_t i = 0; i < names.size(); i++) types.push_back({names[i].c_str(), specs[i].c_str()});
+    dialog->SetFileTypes(static_cast<UINT>(types.size()), types.data());
+    dialog->SetFileTypeIndex(1);  // the first filter, counted from 1
+    // A save dialog adds an extension to a name typed without one: the first filter's first
+    // pattern's, when it names one, and the dialog follows the filter the user picks after that.
+    // Without it, a user who types "notes" under a "*.txt" filter saves a file named notes.
+    const std::string &first = r.filters.front().patterns.front();
+    std::wstring extension;
+    if (save && first.size() > 2 && first.compare(0, 2, "*.") == 0 &&
+        widen_utf8(first.substr(2).c_str(), &extension))
+      dialog->SetDefaultExtension(extension.c_str());
+  }
+  if (!r.folder.empty() && widen_utf8(r.folder.c_str(), &wide)) {
+    // A shell parsing name takes backslashes; a request may use forward slashes ("c:/data"),
+    // which the request checks accept, so they are turned into backslashes first.
+    std::replace(wide.begin(), wide.end(), L'/', L'\\');
+    IShellItem *folder = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(wide.c_str(), nullptr, IID_IShellItem,
+                                              reinterpret_cast<void **>(&folder)))) {
+      dialog->SetFolder(folder);
+      folder->Release();
+    }
+  }
+  if (save && !r.name.empty() && widen_utf8(r.name.c_str(), &wide)) dialog->SetFileName(wide.c_str());
+  hr = dialog->Show(owner);
+  std::string result;
+  if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+    result = "{\"cancelled\":true}";
+  } else if (FAILED(hr)) {
+    result = "{\"error\":\"failed\"}";
+  } else if (r.kind == "open-many") {
+    IFileOpenDialog *open = nullptr;
+    IShellItemArray *items = nullptr;
+    DWORD count = 0;
+    result = "{\"error\":\"failed\"}";
+    if (SUCCEEDED(dialog->QueryInterface(IID_IFileOpenDialog, reinterpret_cast<void **>(&open)))) {
+      if (SUCCEEDED(open->GetResults(&items)) && SUCCEEDED(items->GetCount(&count))) {
+        result = "{\"paths\":[";
+        bool first = true;  // the comma goes before every item written except the first
+        for (DWORD i = 0; i < count; i++) {
+          IShellItem *item = nullptr;
+          if (SUCCEEDED(items->GetItemAt(i, &item))) {
+            result += (first ? "" : ",") + dialog_json_quote(shell_item_path(item));
+            first = false;
+            item->Release();
+          }
+        }
+        result += "]}";
+      }
+      if (items != nullptr) items->Release();
+      open->Release();
+    }
+  } else {
+    IShellItem *item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item))) {
+      result = "{\"path\":" + dialog_json_quote(shell_item_path(item)) + "}";
+      item->Release();
+    } else {
+      result = "{\"error\":\"failed\"}";
+    }
+  }
+  dialog->Release();
+  return result;
+}
+
+struct dialog_job {
+  std::string id;
+  dialog_request request;
+};
+
+static webview_t g_dialog_view = nullptr;
+static UINT g_dialog_message = 0;  // registered in INSTALL_DIALOGS; carries a DIALOG_JOB
+static WNDPROC g_dialog_previous_proc = nullptr;
+static dialog_job *g_fake_job = nullptr;
+static const UINT_PTR kFakeDialogTimer = 0x4859;
+
+static void finish_dialog_job(dialog_job *job, const std::string &result) {
+  g_dialog_busy = false;
+  dialog_reply(g_dialog_view, job->id, result);
+  delete job;
+}
+
+static LRESULT CALLBACK dialog_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (g_dialog_message != 0 && msg == g_dialog_message) {
+    dialog_job *job = reinterpret_cast<dialog_job *>(lp);
+    if (g_fake_dialog) {
+      g_fake_job = job;
+      SetTimer(hwnd, kFakeDialogTimer, 3000, nullptr);
+    } else {
+      finish_dialog_job(job, show_file_dialog(hwnd, job->request));
+    }
+    return 0;
+  }
+  if (msg == WM_TIMER && wp == kFakeDialogTimer) {
+    KillTimer(hwnd, kFakeDialogTimer);
+    if (g_fake_job != nullptr) {
+      dialog_job *job = g_fake_job;
+      g_fake_job = nullptr;
+      finish_dialog_job(job, "{\"path\":\"fake-path\"}");
+    }
+    return 0;
+  }
+  return CallWindowProcW(g_dialog_previous_proc, hwnd, msg, wp, lp);
+}
+#endif
+
+#if defined(__APPLE__)
+// --- the dialogs on macOS (#1423) -----------------------------------------------------------
+//
+// NSOpenPanel for open, open-many and folder, and NSSavePanel for save, each shown as a sheet on
+// this window with beginSheetModalForWindow:completionHandler:. webview.h calls the binding on the
+// main thread, from WKScriptMessageHandler, and AppKit calls the completion handler on the main
+// thread too, so the answer is sent from there with DIALOG_REPLY, like every other answer.
+//
+// What a request's fields do here:
+// - title: the panel's message, the line of text at its top. A sheet has no title bar, so
+//   setTitle: alone would show nothing.
+// - folder: the directory it opens in, once RESOLVE-DIALOG-FOLDER has followed its links; when
+//   the folder cannot be resolved or is refused there, the panel opens where it last was.
+// - name: the save panel's file name.
+// - filters: macOS has no list of filters to choose from in these panels. An open panel accepts
+//   the files any filter accepts, and any file at all when a filter is "*". For a save panel the
+//   first filter's first extension counts. When it is the usual extension of its type ("html" for
+//   web pages), the panel adds it to a name typed without one, as Windows does, and still lets the
+//   user type another (setAllowsOtherFileTypes:). A panel restricted to a type adds that type's
+//   usual extension, so for any other spelling ("htm") the panel is not restricted, and
+//   hyperion-view adds the extension to the request's name when that has none
+//   (SAVE-EXTENSION-IS-THE-TYPES).
+
+static id ns_class(const char *name) { return reinterpret_cast<id>(objc_getClass(name)); }
+
+static id ns_send(id target, const char *selector) {
+  return reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(target, sel_registerName(selector));
+}
+
+static void ns_send_bool(id target, const char *selector, bool value) {
+  reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(target, sel_registerName(selector),
+                                                         value ? YES : NO);
+}
+
+static void ns_send_id(id target, const char *selector, id value) {
+  reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(target, sel_registerName(selector), value);
+}
+
+// The file-system path of the NSURL URL, or "" when it has none.
+static std::string ns_url_path(id url) {
+  if (url == nullptr) return "";
+  id path = ns_send(url, "path");
+  if (path == nullptr) return "";
+  const char *utf8 = reinterpret_cast<const char *(*)(id, SEL)>(objc_msgSend)(
+      path, sel_registerName("UTF8String"));
+  return utf8 != nullptr ? std::string(utf8) : std::string();
+}
+
+// The directory FOLDER names, with every symbolic link in it followed, or "" when it is refused,
+// does not exist, is not a directory, or has more than 32 links in it. Each step is checked with
+// DIALOG_FOLDER_OK before it is looked up, so a link to /net/host is refused without /net/host
+// being looked up, which is what would mount it. "." and ".." in a link's target are applied as
+// written, as the kernel applies them.
+static std::string resolve_dialog_folder(const std::string &folder) {
+  if (!dialog_folder_ok(folder)) return "";
+  std::vector<std::string> pending;  // the components still to walk, the next one last
+  auto push_path = [&pending](const std::string &path) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= path.size()) {
+      size_t end = path.find('/', start);
+      if (end == std::string::npos) end = path.size();
+      parts.push_back(path.substr(start, end - start));
+      start = end + 1;
+    }
+    for (size_t i = parts.size(); i > 0; i--) pending.push_back(parts[i - 1]);
+  };
+  push_path(folder);
+  std::string done;  // the resolved path so far, "" for "/"
+  int links = 0;
+  while (!pending.empty()) {
+    std::string part = pending.back();
+    pending.pop_back();
+    if (part.empty() || part == ".") continue;
+    if (part == "..") {
+      size_t slash = done.rfind('/');
+      done = slash == std::string::npos ? "" : done.substr(0, slash);
+      continue;
+    }
+    std::string next = done + "/" + part;
+    if (!dialog_folder_ok(next)) return "";
+    struct stat st;
+    if (lstat(next.c_str(), &st) != 0) return "";
+    if (S_ISLNK(st.st_mode)) {
+      if (++links > 32) return "";
+      char target[PATH_MAX];
+      ssize_t n = readlink(next.c_str(), target, sizeof target - 1);
+      if (n <= 0) return "";
+      target[n] = '\0';
+      if (target[0] == '/') done = "";
+      push_path(target);
+      continue;
+    }
+    if (!S_ISDIR(st.st_mode)) return "";
+    done = next;
+  }
+  return done.empty() ? "/" : done;
+}
+
+// The extension of PATTERN, "*.EXT", or "" for "*".
+static std::string pattern_extension(const std::string &pattern) {
+  return pattern.size() > 2 ? pattern.substr(2) : "";
+}
+
+static bool ascii_iequal(const std::string &a, const std::string &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+    if (x != y) return false;
+  }
+  return true;
+}
+
+// The UTType for the file extension EXT, or nullptr before macOS 11, where UTType does not exist.
+static id dialog_content_type(const std::string &ext) {
+  id ut_type = ns_class("UTType");  // UniformTypeIdentifiers, which AppKit loads, macOS 11 on
+  if (ut_type == nullptr) return nullptr;
+  return reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
+      ut_type, sel_registerName("typeWithFilenameExtension:"), ns_string(ext.c_str()));
+}
+
+// Whether a save panel restricted to EXT's type adds EXT itself, spelled as EXT is: true when EXT
+// is the type's preferred extension. A save panel adds the preferred one, so "htm" would become
+// "html".
+static bool save_extension_is_the_types(const std::string &ext) {
+  id type = dialog_content_type(ext);
+  if (type == nullptr) return false;
+  std::string preferred;
+  id pref = ns_send(type, "preferredFilenameExtension");
+  if (pref != nullptr) {
+    const char *utf8 = reinterpret_cast<const char *(*)(id, SEL)>(objc_msgSend)(
+        pref, sel_registerName("UTF8String"));
+    if (utf8 != nullptr) preferred = utf8;
+  }
+  return ascii_iequal(preferred, ext);
+}
+
+// Restrict PANEL to the files R's filters accept (see the notes above).
+static void set_dialog_filters(id panel, const dialog_request &r, bool save) {
+  bool have_types = ns_class("UTType") != nullptr;
+  id types = ns_send(ns_class("NSMutableArray"), "array");
+  if (save) {
+    std::string ext;
+    if (!r.filters.empty() && !r.filters[0].patterns.empty())
+      ext = pattern_extension(r.filters[0].patterns[0]);
+    if (ext.empty()) return;
+    if (!have_types) {
+      ns_send_id(types, "addObject:", ns_string(ext.c_str()));
+      ns_send_id(panel, "setAllowedFileTypes:", types);
+    } else if (save_extension_is_the_types(ext)) {
+      ns_send_id(types, "addObject:", dialog_content_type(ext));
+      ns_send_id(panel, "setAllowedContentTypes:", types);
+    } else {
+      if (!r.name.empty() && r.name.find('.') == std::string::npos)
+        ns_send_id(panel, "setNameFieldStringValue:", ns_string((r.name + "." + ext).c_str()));
+      return;
+    }
+    ns_send_bool(panel, "setAllowsOtherFileTypes:", true);
+    return;
+  }
+  for (const dialog_filter &f : r.filters) {
+    for (const std::string &pattern : f.patterns) {
+      std::string ext = pattern_extension(pattern);
+      if (ext.empty()) return;  // "*": any file
+      id item = have_types ? dialog_content_type(ext) : ns_string(ext.c_str());
+      if (item != nullptr) ns_send_id(types, "addObject:", item);
+    }
+  }
+  unsigned long count = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(
+      types, sel_registerName("count"));
+  if (count == 0) return;
+  ns_send_id(panel, have_types ? "setAllowedContentTypes:" : "setAllowedFileTypes:", types);
+}
+
+static webview_t g_dialog_view = nullptr;
+
+static void finish_dialog(const std::string &id, const std::string &result) {
+  g_dialog_busy = false;
+  dialog_reply(g_dialog_view, id, result);
+}
+
+// HYPERION_VIEW_FAKE_DIALOG's answer, three seconds after the call, from the main queue.
+static void fake_dialog_answer(void *context) {
+  std::string *id = static_cast<std::string *>(context);
+  finish_dialog(*id, "{\"path\":\"fake-path\"}");
+  delete id;
+}
+
+// Show the panel R asks for as a sheet on this view's window. The answer is sent when the user
+// closes it.
+static void show_file_dialog(const dialog_request &r) {
+  if (g_fake_dialog) {
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * static_cast<int64_t>(NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), new std::string(r.id), fake_dialog_answer);
+    return;
+  }
+  id window = static_cast<id>(webview_get_window(g_dialog_view));
+  bool save = r.kind == "save";
+  id panel = ns_send(ns_class(save ? "NSSavePanel" : "NSOpenPanel"), save ? "savePanel" : "openPanel");
+  if (window == nullptr || panel == nullptr) {
+    finish_dialog(r.id, "{\"error\":\"failed\"}");
+    return;
+  }
+  ns_send(panel, "retain");  // released by the completion handler
+  ns_send_bool(panel, "setCanCreateDirectories:", true);
+  if (!save) {
+    bool folder = r.kind == "folder";
+    ns_send_bool(panel, "setCanChooseFiles:", !folder);
+    ns_send_bool(panel, "setCanChooseDirectories:", folder);
+    ns_send_bool(panel, "setAllowsMultipleSelection:", r.kind == "open-many");
+    ns_send_bool(panel, "setResolvesAliases:", true);
+  }
+  if (!r.title.empty()) {
+    ns_send_id(panel, "setMessage:", ns_string(r.title.c_str()));
+    ns_send_id(panel, "setTitle:", ns_string(r.title.c_str()));
+  }
+  if (!r.folder.empty()) {
+    std::string resolved = resolve_dialog_folder(r.folder);
+    if (!resolved.empty()) {
+      id url = reinterpret_cast<id (*)(id, SEL, id, BOOL)>(objc_msgSend)(
+          ns_class("NSURL"), sel_registerName("fileURLWithPath:isDirectory:"),
+          ns_string(resolved.c_str()), YES);
+      ns_send_id(panel, "setDirectoryURL:", url);
+    }
+  }
+  if (save && !r.name.empty()) ns_send_id(panel, "setNameFieldStringValue:", ns_string(r.name.c_str()));
+  if (r.kind != "folder") set_dialog_filters(panel, r, save);
+  std::string call_id = r.id;
+  bool many = r.kind == "open-many";
+  void (^handler)(long) = ^(long response) {
+    std::string result;
+    if (response != 1) {  // NSModalResponseOK
+      result = "{\"cancelled\":true}";
+    } else if (many) {
+      id urls = ns_send(panel, "URLs");
+      unsigned long count = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(
+          urls, sel_registerName("count"));
+      result = "{\"paths\":[";
+      bool first = true;
+      for (unsigned long i = 0; i < count; i++) {
+        std::string path = ns_url_path(reinterpret_cast<id (*)(id, SEL, unsigned long)>(objc_msgSend)(
+            urls, sel_registerName("objectAtIndex:"), i));
+        if (path.empty()) continue;
+        result += (first ? "" : ",") + dialog_json_quote(path);
+        first = false;
+      }
+      result += "]}";
+    } else {
+      std::string path = ns_url_path(ns_send(panel, "URL"));
+      result = path.empty() ? "{\"error\":\"failed\"}" : "{\"path\":" + dialog_json_quote(path) + "}";
+    }
+    finish_dialog(call_id, result);
+    ns_send(panel, "release");
+  };
+  reinterpret_cast<void (*)(id, SEL, id, void (^)(long))>(objc_msgSend)(
+      panel, sel_registerName("beginSheetModalForWindow:completionHandler:"), window, handler);
+}
+#endif
+
+// The native end of the binding. Every call is checked first, on every OS: the token, then the
+// call's id and the request (PARSE-DIALOG-REQUEST). A call that fails the token or the id gets no
+// answer, since there is no id to send one to.
+static void dialog_binding(const char *seq, const char *req, void *arg) {
+  (void)seq;  // answered through DIALOG_REPLY, never webview_return; see the gate above
+  webview_t w = static_cast<webview_t>(arg);
+  dialog_request request;
+  std::string why = parse_dialog_request(req, g_dialog_token, &request);
+  if (!why.empty()) {
+    if (!request.id.empty())
+      dialog_reply(w, request.id, "{\"error\":" + dialog_json_quote(why) + "}");
+    return;
+  }
+#if defined(_WIN32)
+  if (g_dialog_busy) {
+    dialog_reply(w, request.id, "{\"error\":\"busy\"}");
+    return;
+  }
+  HWND hwnd = static_cast<HWND>(webview_get_window(w));
+  dialog_job *job = new dialog_job{request.id, request};
+  g_dialog_busy = true;
+  if (!PostMessageW(hwnd, g_dialog_message, 0, reinterpret_cast<LPARAM>(job))) {
+    delete job;
+    g_dialog_busy = false;
+    dialog_reply(w, request.id, "{\"error\":\"failed\"}");
+  }
+#elif defined(__APPLE__)
+  if (g_dialog_busy) {
+    dialog_reply(w, request.id, "{\"error\":\"busy\"}");
+    return;
+  }
+  g_dialog_busy = true;
+  show_file_dialog(request);
+#else
+  dialog_reply(w, request.id, "{\"error\":\"unavailable\"}");
+#endif
+}
+
+// Make the launch's token, the app's origin from URL and, on Windows, the window message that
+// carries a dialog job, before any window exists. False when any of them cannot be made; the
+// view then refuses to start, so a running view started with --dialogs always has them, and
+// RUN-APP's DIALOGS-AVAILABLE-P is not true of a window that has none. Without the message,
+// PostMessage would send message 0, the job would be lost and "busy" would stay set.
+//
+// HYPERION_VIEW_FAKE_DIALOG=1 is honoured only when GITHUB_ACTIONS is also set, so a stray
+// variable on a user's machine cannot put a shipped app into fake mode.
+static bool prepare_dialogs(const char *url) {
+  g_dialog_token = random_token();
+  g_app_origin = url_origin(url);
+  const char *fake = std::getenv("HYPERION_VIEW_FAKE_DIALOG");
+  const char *ci = std::getenv("GITHUB_ACTIONS");
+  g_fake_dialog = fake != nullptr && std::strcmp(fake, "1") == 0 && ci != nullptr && ci[0] != '\0';
+  if (g_fake_dialog)
+    std::fprintf(stderr, "hyperion-view: HYPERION_VIEW_FAKE_DIALOG=1: no dialog is shown; calls get fake-path and need no user action\n");
+#if defined(_WIN32)
+  g_dialog_message = RegisterWindowMessageW(L"hyperion-view-dialog-job");
+  if (g_dialog_message == 0) return false;
+#endif
+  return !g_dialog_token.empty() && !g_app_origin.empty();
+}
+
+// Install the binding and its guard on W. After PREPARE_DIALOGS, before the first navigation.
+static void install_dialogs(webview_t w) {
+#if defined(_WIN32)
+  g_dialog_view = w;
+  HWND hwnd = static_cast<HWND>(webview_get_window(w));
+  g_dialog_previous_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+      hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(dialog_window_proc)));
+#elif defined(__APPLE__)
+  g_dialog_view = w;
+#endif
+  webview_bind(w, "__hyperion_dialog_raw", dialog_binding, w);
+  webview_init(w, dialog_guard_script().c_str());
+}
+
 // HYPERION_VIEW_NO_WINDOW=1 stops hyperion-view just before it would create a window, with exit
 // code 3 and a line on stderr. The view tests set it for every run they make on a developer's
 // machine, so a test that reaches webview_create by mistake fails there instead of opening a
@@ -1037,7 +2020,7 @@ static bool parse_positive_int(const char *text, int *out) {
 static void print_usage(std::FILE *out) {
   std::fprintf(out,
                "usage: hyperion-view URL [TITLE] [WIDTH] [HEIGHT] [--icon PATH]\n"
-               "                     [--placement-file PATH]\n"
+               "                     [--placement-file PATH] [--dialogs] [--exit-after SECONDS]\n"
                "\n"
                "  URL      the address to open      (default http://127.0.0.1:8080/)\n"
                "  TITLE    the window title         (default \"App\")\n"
@@ -1045,10 +2028,29 @@ static void print_usage(std::FILE *out) {
                "  HEIGHT   window height in pixels  (default 800)\n"
                "  --icon   path to a window icon    (optional, may appear anywhere)\n"
                "  --placement-file PATH\n"
-               "           Windows and macOS: open the window where it was last time, and keep\n"
-               "           PATH up to date (optional, may appear anywhere). Windows uses it only\n"
-               "           if it still fits a monitor; macOS moves it onto the screen it overlaps\n"
-               "           most\n"
+               "           open the window where it was last time, and keep PATH up to date\n"
+               "           (optional, may appear anywhere). Windows uses it only if it still\n"
+               "           fits a monitor; macOS and Linux move it onto the screen it overlaps\n"
+               "           most. Under Wayland the compositor chooses the position, and only the\n"
+               "           size and maximised state are restored\n"
+               "  --dialogs\n"
+               "           give the page at URL's origin window.hyperionDialog, which shows a\n"
+               "           native open, save-as or folder dialog owned by this window (#986).\n"
+               "           Windows and macOS; on Linux it answers {\"error\":\"unavailable\"}\n"
+               "  --exit-after SECONDS\n"
+               "           close the window after SECONDS, for tests\n"
+               "\n"
+               "  --dialog-request TOKEN PARAMS\n"
+               "           print what a dialog call's PARAMS parse to, or why it is refused, with\n"
+               "           no window\n"
+               "  --dialog-folder FOLDER\n"
+               "           macOS: print the directory a dialog asked to open in FOLDER opens in,\n"
+               "           with its links followed, or refuse, with no window\n"
+               "  --dialog-save-extension EXT\n"
+               "           macOS: print panel when a save panel adds the extension EXT itself, or\n"
+               "           name when hyperion-view adds it to the request's name, with no window\n"
+               "  --dialog-origin URL\n"
+               "           print the origin --dialogs offers the dialog to, with no window\n"
                "\n"
                "  --help, -h   print this and exit\n"
                "\n"
@@ -1060,10 +2062,12 @@ static void print_usage(std::FILE *out) {
                "               CW x CH logical pixels, at DPI, with a frame adding FW x FH, is\n"
                "               put in the work area WL,WT-WR,WB; then exit (#485)\n"
                "  --report-placement WIDTH HEIGHT [PLACEMENT-FILE]\n"
-               "               Windows and macOS: create the window, size and place it as a\n"
-               "               launch does, print the work area, DPI, frame, placement and the\n"
-               "               window's rectangle, then exit without running it. On Windows,\n"
-               "               start it hidden; on macOS the window is shown. With\n"
+               "               create the window, size and place it as a launch does, print the\n"
+               "               work area, DPI, frame, placement and the window's rectangle, then\n"
+               "               exit without running it. On Windows, start it hidden; on macOS\n"
+               "               and Linux the window is shown. On Linux the line starts with the\n"
+               "               backend (x11 or wayland) and ends with \"position applied\" or\n"
+               "               \"position compositor\". With\n"
                "               PLACEMENT-FILE, restore from it first and save to it after.\n"
                "  --saved-placement PATH WL WT WR WB [BL BT BR BB [FROM TO]]\n"
                "               print \"use L T R B MAXIMIZED\" if the placement saved at PATH would\n"
@@ -1077,7 +2081,7 @@ static void print_usage(std::FILE *out) {
                "               placement saved at PATH, given the visible frames of up to 16\n"
                "               screens, each as left, bottom, right, top; else \"ignore REASON\"\n"
                "  --exercise-placement PATH\n"
-               "               Windows and macOS, for CI: open the window as a launch with\n"
+               "               for CI: open the window as a launch with\n"
                "               --placement-file PATH does, then move, maximise, restore and\n"
                "               close it (on Windows, minimise it first), printing the file after\n"
                "               each step\n"
@@ -1135,6 +2139,8 @@ int main(int argc, char **argv) {
 #endif
   const char *icon = nullptr;
   const char *placement_file = nullptr;
+  bool dialogs = false;
+  long exit_after = 0;
   const char *positional[4] = {nullptr, nullptr, nullptr, nullptr};
   int n = 0;
 
@@ -1182,15 +2188,17 @@ int main(int argc, char **argv) {
       webview_set_size(rv, rw, rh, WEBVIEW_HINT_NONE);
       const char *file = argc == 5 ? argv[4] : nullptr;
       bool ok = true;
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(HV_GTK3_PLACEMENT)
       if (file == nullptr || !restore_placement(rv, file, stdout, false))
         ok = place_window(rv, rw, rh, stdout);
       if (ok && file != nullptr) {
         set_placement_path(file);
 #if defined(_WIN32)
         bool saved = save_placement(static_cast<HWND>(webview_get_window(rv)));
-#else
+#elif defined(__APPLE__)
         bool saved = save_placement(static_cast<id>(webview_get_window(rv)));
+#else
+        bool saved = save_placement(static_cast<GtkWidget *>(webview_get_window(rv)));
 #endif
         std::printf(saved ? "saved\n" : "save-failed\n");
         ok = saved;
@@ -1209,7 +2217,7 @@ int main(int argc, char **argv) {
         print_usage(stderr);
         return 2;
       }
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(HV_GTK3_PLACEMENT)
       if (window_forbidden()) return 3;
       webview_t ev = webview_create(0, nullptr);
       if (ev == nullptr) {
@@ -1332,6 +2340,88 @@ int main(int argc, char **argv) {
         return 2;
       }
       icon = argv[++i];
+    } else if (std::strcmp(argv[i], "--dialogs") == 0) {
+      dialogs = true;
+    } else if (std::strcmp(argv[i], "--exit-after") == 0) {
+      // For the CI-only window tests (#986): close the window after SECONDS, so a test that
+      // starts the view and waits for it to exit does not wait forever.
+      long seconds = 0;
+      if (i + 1 >= argc || !parse_long(argv[i + 1], &seconds) || seconds < 1 || seconds > 3600) {
+        std::fprintf(stderr, "hyperion-view: --exit-after needs SECONDS from 1 to 3600\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+      exit_after = seconds;
+      i++;
+    } else if (std::strcmp(argv[i], "--dialog-request") == 0) {
+      // The checks a page's dialog call passes before any dialog is shown, on their own, with no
+      // window: for the tests, which run them on every OS (#986). TOKEN stands for the launch's
+      // token; PARAMS is the JSON array the binding receives, [TOKEN, ID, REQUEST].
+      if (i != 1 || argc != 4) {
+        std::fprintf(stderr, "hyperion-view: --dialog-request takes TOKEN and PARAMS and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+      dialog_request r;
+      std::string why = parse_dialog_request(argv[3], argv[2], &r);
+      if (!why.empty()) {
+        std::printf("refuse %s\n", why.c_str());
+        return 0;
+      }
+      std::printf("ok %s", r.kind.c_str());
+      if (!r.title.empty()) std::printf(" title=%s", dialog_json_quote(r.title).c_str());
+      if (!r.folder.empty()) std::printf(" folder=%s", dialog_json_quote(r.folder).c_str());
+      if (!r.name.empty()) std::printf(" name=%s", dialog_json_quote(r.name).c_str());
+      for (const dialog_filter &f : r.filters) {
+        std::printf(" filter=%s:", dialog_json_quote(f.label).c_str());
+        for (size_t k = 0; k < f.patterns.size(); k++)
+          std::printf("%s%s", k ? ";" : "", f.patterns[k].c_str());
+      }
+      std::printf("\n");
+      return 0;
+    } else if (std::strcmp(argv[i], "--dialog-folder") == 0) {
+      // The directory a dialog asked to open in FOLDER would open in, with no window (#1423).
+      if (i != 1 || argc != 3) {
+        std::fprintf(stderr, "hyperion-view: --dialog-folder takes FOLDER and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+#if defined(__APPLE__)
+      std::string resolved = resolve_dialog_folder(argv[2]);
+      if (resolved.empty()) {
+        std::printf("refuse\n");
+      } else {
+        std::printf("ok %s\n", resolved.c_str());
+      }
+      return 0;
+#else
+      std::fprintf(stderr, "hyperion-view: --dialog-folder is for macOS only\n");
+      return 2;
+#endif
+    } else if (std::strcmp(argv[i], "--dialog-save-extension") == 0) {
+      // Who adds a save filter's extension EXT to a bare name, with no window (#1423).
+      if (i != 1 || argc != 3) {
+        std::fprintf(stderr,
+                     "hyperion-view: --dialog-save-extension takes EXT and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+#if defined(__APPLE__)
+      std::printf("%s\n", save_extension_is_the_types(argv[2]) ? "panel" : "name");
+      return 0;
+#else
+      std::fprintf(stderr, "hyperion-view: --dialog-save-extension is for macOS only\n");
+      return 2;
+#endif
+    } else if (std::strcmp(argv[i], "--dialog-origin") == 0) {
+      // The origin the binding is offered to for URL, with no window (#986).
+      if (i != 1 || argc != 3) {
+        std::fprintf(stderr, "hyperion-view: --dialog-origin takes URL and nothing else\n\n");
+        print_usage(stderr);
+        return 2;
+      }
+      std::printf("%s\n", url_origin(argv[2]).c_str());
+      return 0;
     } else if (std::strcmp(argv[i], "--placement-file") == 0) {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "hyperion-view: --placement-file needs a path\n\n");
@@ -1361,11 +2451,15 @@ int main(int argc, char **argv) {
   // the application name once, early.
   set_app_name(title);
 
+  if (dialogs && !prepare_dialogs(url)) {
+    std::fprintf(stderr, "hyperion-view: --dialogs: no random token, no origin in %s, or no window message for a dialog job\n", url);
+    return 2;
+  }
   if (window_forbidden()) return 3;
   webview_t w = webview_create(0, nullptr);
   webview_set_title(w, title);
   webview_set_size(w, width, height, WEBVIEW_HINT_NONE);
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(HV_GTK3_PLACEMENT)
   if (placement_file == nullptr || !restore_placement(w, placement_file, nullptr, true))
     place_window(w, width, height);
   if (placement_file != nullptr) watch_placement(w, placement_file);
@@ -1376,6 +2470,15 @@ int main(int argc, char **argv) {
   set_window_icon(w, icon);
   // After webview_create (NSApp exists), before webview_run ([NSApp run]).
   install_main_menu(title);
+  // Before the first navigation, so the guard runs at the start of the app's first page.
+  if (dialogs) install_dialogs(w);
+  if (exit_after > 0) {
+    // webview_dispatch is the one webview.h call that is safe from another thread.
+    std::thread([w, exit_after]() {
+      std::this_thread::sleep_for(std::chrono::seconds(exit_after));
+      webview_dispatch(w, [](webview_t view, void *) { webview_terminate(view); }, nullptr);
+    }).detach();
+  }
   webview_navigate(w, url);
   webview_run(w);
   webview_destroy(w);

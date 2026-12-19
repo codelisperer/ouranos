@@ -806,7 +806,9 @@ result is short, which is exact.
 
 The setting is made for a transaction this opens, or for a savepoint inside the app's own
 CONN:WITH-TRANSACTION, and put back as it was after BODY (%CALL-WITH-LOCAL-SETTINGS). On pgvector
-before 0.8 there is no iterative scan and BODY runs as it is."
+before 0.8 there is no iterative scan and BODY runs as it is. From pgvector 1.0, strict_order is
+the default (#1488), so the setting changes nothing unless the connection's default is another
+value, as after ALTER DATABASE ... SET hnsw.iterative_scan = off."
   (let ((s (gensym "STORE")))
     `(let ((,s ,store))
        (if (%iterative-scan-p ,s)

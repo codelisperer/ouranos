@@ -73,6 +73,33 @@ Three reasons this beats per-app combination files:
 `coalton.pin` becomes one line of this manifest rather than a separate file, so the two
 numbers **cannot** be updated independently.
 
+### The source of a release tag (#1468)
+
+Each release tag `v<version>` has the tagged commit's files published as a tarball, with its
+SHA-256 next to it, at:
+
+```
+https://github.com/codelisperer/ouranos/releases/download/v<version>/ouranos-<version>.tar.gz
+https://github.com/codelisperer/ouranos/releases/download/v<version>/ouranos-<version>.tar.gz.sha256
+```
+
+A build that may fetch only declared resources, each with a URL and a checksum, fetches Ouranos
+from there. `.github/workflows/release-source.yml` publishes them when a tag is pushed. A release
+tagged earlier gets them from a dispatch of that workflow with the tag and `publish` set.
+
+The tarball is built by `scripts/source-tarball.sh <tag>`, and the same tag always gives the same
+bytes. The workflow rebuilds it from a separate clone before publishing, and checks the
+published file against the rebuild. Anybody can do the same check:
+
+```sh
+scripts/source-tarball.sh v<version> /tmp/check
+```
+
+Then compare `/tmp/check/ouranos-<version>.tar.gz.sha256` with the published one. The
+compressed bytes were measured identical with GNU gzip 1.14. Another gzip, such as macOS's, can
+compress the same tar differently. A file already in a release is never replaced, so its
+published checksum does not change under its URL.
+
 ### SBCL is an axis, and it is the one already drifting
 
 Almost certainly a **floor** (`>=`) rather than an exact pin — forcing an exact SBCL is
@@ -146,7 +173,11 @@ an asset's first line (`NAME VERSION sha256 HASH`, or `sha384`) fails the check,
 whose first line is malformed is reported instead of being merged into the asset above it
 (#808). It and `scripts/check-upstream.lisp` read the same files, chosen by
 `scripts/pin-files.lisp`: everything except `.git`, the top-level build output `.gitignore`
-names (`vendor/`, `dist/`, `dist-*/`) and a checkout nested inside the tree. It is wired into
+names (`vendor/`, `dist/`, `dist-*/`) and a checkout nested inside the tree. Each asset in an
+`ASSETS.pin`-style file also names its `file`, beside the pin, and the check fails when that file
+is missing, when the block has no `file` line, or when the file's bytes do not hash to the
+sha256 or sha384 on the asset's first line (#1028; the hashing uses ironclad from the local
+Quicklisp, as `scripts/check-assets.lisp` does). It is wired into
 CI. No pin is exempt: Coalton carries them too, not because it is dangerous but because a pin
 that opts out is a pin nobody reviews, and an exemption outlives the reasoning that justified
 it.
@@ -156,6 +187,7 @@ it.
 | | checked | why |
 |---|---|---|
 | fields present | **fails the build** | deterministic, and only changes when somebody edits a pin — so the failure is attributable to the commit that caused it |
+| a vendored asset's bytes match its hash | **fails the build** | deterministic, and only changes when somebody edits the file or the pin |
 | review age | **reported, never fails** | `--report` prints the age and shouts past 180 days |
 | upstream newer than us | **not here** | needs the network |
 

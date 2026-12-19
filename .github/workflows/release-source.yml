@@ -1,0 +1,232 @@
+# release-source.yml --- publish the source tarball of each Ouranos release tag, with its SHA-256,
+# and check that the published file can be rebuilt from the tag (#1468).
+#
+# scripts/source-tarball.sh does the building, here and on any machine:
+#   ouranos-<version>.tar.gz           the tagged commit's files, under ouranos-<version>/
+#   ouranos-<version>.tar.gz.sha256    its SHA-256, in sha256sum's format
+# The publish job attaches both to the tag's GitHub release, so each has a stable URL:
+#   https://github.com/codelisperer/ouranos/releases/download/v<version>/ouranos-<version>.tar.gz
+# A registry that builds only from declared resources (#1466) fetches Ouranos from there.
+#
+# Jobs:
+#   build      builds the tarball from the tag.
+#   rebuild    builds it again from a separate fresh clone, on a second runner, and fails unless
+#              the bytes are the same. A file nobody can rebuild cannot be checked.
+#   publish    creates the release if it does not exist and uploads each of the two files it
+#              does not have. A file the release already has is never replaced, so a published
+#              checksum never changes under its URL; one that differs from this build fails
+#              the job.
+#   published  downloads the two files from their URLs, checks the tarball against the
+#              published .sha256, and checks that it is the file this run rebuilt from the tag.
+#
+# Triggers:
+#   - a pushed tag v<version>: everything, publishing to that tag's release.
+#   - workflow_dispatch with a tag: build and rebuild; with publish=true, also publish and
+#     check, which is how a release tagged before this workflow existed gets its files. Such a
+#     release is created with --latest=false.
+#   - a pull request that changes this file or scripts/source-tarball.sh: build and rebuild for
+#     the newest v<version> tag, publishing nothing.
+# Other tags do not match v*: desktop releases are coalton-repl-v*, libuv builds libuv-v*.
+
+name: release source
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag, v<version>"
+        required: true
+        type: string
+      publish:
+        description: "Create the release if needed and upload the files"
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/release-source.yml"
+      - "scripts/source-tarball.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide the tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push) tag=$GITHUB_REF_NAME;;
+            workflow_dispatch) tag=$INPUT_TAG;;
+            # A pull request publishes nothing; it checks the newest release tag.
+            *) tag=$(git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1);;
+          esac
+          [ -n "$tag" ] || { echo "::error::no release tag to build"; exit 1; }
+          # Checked here, before the tag reaches any other step: v, a digit, then letters,
+          # digits, dots, + and -. Each later step also receives it in an environment
+          # variable, never in the text of its script.
+          if ! printf '%s\n' "$tag" | grep -qxE 'v[0-9][0-9A-Za-z.+-]*'; then
+            echo "::error::$tag is not a release tag (v<version>)"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "building $tag"
+
+      # The script at the commit this run checked out builds the tag's files, so a release
+      # tagged before the script existed can still be built.
+      - name: Build the tarball
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: scripts/source-tarball.sh "$TAG" dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source-tarball
+          path: dist/
+          if-no-files-found: error
+
+  rebuild:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          path: fresh
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-tarball
+          path: built
+
+      - name: Rebuild from the tag and compare
+        shell: bash
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd fresh && scripts/source-tarball.sh "$TAG" ../rebuilt)
+          if cmp "built/ouranos-$VERSION.tar.gz" "rebuilt/ouranos-$VERSION.tar.gz"; then
+            echo "the rebuilt tarball is byte-identical: $(cat "rebuilt/ouranos-$VERSION.tar.gz.sha256")"
+          else
+            echo "::error::rebuilding $TAG on a second runner gave different bytes"
+            cat built/*.sha256 rebuilt/*.sha256
+            exit 1
+          fi
+
+  publish:
+    needs: [build, rebuild]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-26.04
+    # Creating a release and uploading its files needs write access to this repository's
+    # contents, granted to this job only.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-tarball
+          path: dist
+
+      - name: Create the release and upload the files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="ouranos-$VERSION.tar.gz"
+          notes=$(printf '%s\n' \
+            "The source of Ouranos $TAG: $name holds the tagged commit's files under ouranos-$VERSION/, and $name.sha256 its SHA-256." \
+            "" \
+            "Rebuild it from the tag with scripts/source-tarball.sh $TAG and compare; .github/workflows/release-source.yml does that before publishing." \
+            "" \
+            "What changed: https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md")
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # A release made for an older tag must not become the repository's latest.
+            latest=true
+            [ "$GITHUB_EVENT_NAME" = "push" ] || latest=false
+            gh release create "$TAG" --verify-tag --latest="$latest" \
+              --title "Ouranos $VERSION" --notes "$notes"
+          fi
+          # Each file separately, and never replaced. First, every file the release already
+          # has is downloaded and compared with this build: the same bytes are kept, and
+          # different bytes fail the job before anything is uploaded, so a .sha256 is never
+          # put next to a tarball it does not describe. Then each file the release does not
+          # have is uploaded, so a run interrupted after one upload is completed by the next.
+          existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          mkdir -p have
+          failed=0
+          missing=""
+          for file in "$name" "$name.sha256"; do
+            if printf '%s\n' "$existing" | grep -qxF "$file"; then
+              gh release download "$TAG" --pattern "$file" --dir have --clobber
+              if cmp -s "dist/$file" "have/$file"; then
+                echo "::notice::$TAG already has $file, the same bytes as this build; kept it"
+              else
+                echo "::error::$TAG already has $file, and it differs from what $TAG builds now; it was not replaced"
+                failed=1
+              fi
+            else
+              missing="$missing dist/$file"
+            fi
+          done
+          if [ "$failed" -eq 0 ] && [ -n "$missing" ]; then
+            # shellcheck disable=SC2086  # the list of files, split on purpose
+            gh release upload "$TAG" $missing
+          fi
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          [ "$failed" -eq 0 ]
+
+  published:
+    needs: [build, publish]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-tarball
+          path: built
+
+      - name: Download the published files and check them
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="ouranos-$VERSION.tar.gz"
+          base="https://github.com/$REPO/releases/download/$TAG"
+          mkdir published
+          for file in "$name" "$name.sha256"; do
+            curl -fsSL --retry 5 --retry-all-errors -o "published/$file" "$base/$file"
+          done
+          (cd published && sha256sum -c "$name.sha256")
+          # The published file is this run's rebuilt one, unless the release already had a file,
+          # in which case this says whether that older file is still the one the tag gives.
+          if cmp "built/$name" "published/$name"; then
+            echo "$base/$name is the tarball rebuilt from $TAG"
+          else
+            echo "::error::$base/$name is not the tarball $TAG builds today"
+            cat built/*.sha256 published/*.sha256
+            exit 1
+          fi

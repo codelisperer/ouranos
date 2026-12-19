@@ -59,7 +59,11 @@ it may have run, such as after a timeout."))
   ((status :initarg :status :initform nil :reader provider-request-failed-status)
    (error-type :initarg :error-type :initform nil :reader provider-request-failed-error-type)
    (error-code :initarg :error-code :initform nil :reader provider-request-failed-error-code)
-   (body :initarg :body :initform nil :reader provider-request-failed-body))
+   (body :initarg :body :initform nil :reader provider-request-failed-body)
+   ;; #79: the server's Retry-After, in seconds, and where the request failed, from the
+   ;; AION/HTTP-CLIENT:HTTP-ERROR it was made from, so AION/RETRY can decide about it.
+   (retry-after :initarg :retry-after :initform nil :reader provider-request-failed-retry-after)
+   (phase :initarg :phase :initform nil :reader provider-request-failed-phase))
   (:documentation "A request to a model, embedding or rerank service failed (#719).
 
 STATUS is the HTTP status, or NIL when the request failed before a response arrived.
@@ -67,10 +71,28 @@ ERROR-TYPE and ERROR-CODE are read from the service's error JSON when the body p
 and the value is 1 to 64 letters, digits, underscores, dots or hyphens, otherwise NIL (#727). BODY is the whole response body, where the service explains the failure; read
 it here.
 
+RETRY-AFTER is the seconds the service asked to wait, from its Retry-After header, or NIL. PHASE
+is AION/HTTP-CLIENT's transport phase when the request failed before a status arrived: :CONNECT
+when it was not sent, :RESPONSE when it may have been, or NIL (#79). AION/RETRY's TRANSIENCE and
+RETRY-AFTER read them, so a PRAXEON/LLM:*RETRY* policy retries a 429, 503 or 529, and a failed
+connection, and honours the wait.
+
 The report and DELIBERATION-FAILURE-DETAIL leave the body out and give its length instead,
 because praxeon/llm logs the report of a failed request at warn and a log line never carries a
 payload (docs/logging.md). A service's response body can repeat parts of the request, which
 holds the prompt."))
+
+(defmethod aion/retry:transience ((c provider-request-failed))
+  "As for the HTTP-ERROR the failure was made from (#79): AION/HTTP-CLIENT:STATUS-TRANSIENCE of
+its status and phase, so praxeon and the HTTP client cannot disagree about which failures are
+worth another attempt. A failure in the middle of a stream has neither, and is NIL: some of the
+reply may already have been delivered."
+  (aion/http-client:status-transience (provider-request-failed-status c)
+                                      (provider-request-failed-phase c)))
+
+(defmethod aion/retry:retry-after ((c provider-request-failed))
+  "The seconds the service asked to wait, from its Retry-After header, or NIL (#79)."
+  (provider-request-failed-retry-after c))
 
 (define-condition completion-cancelled (praxeon-error)
   ((input-tokens :initarg :input-tokens :initform nil :reader completion-cancelled-input-tokens)
@@ -228,6 +250,52 @@ from the connected database. The store checks pg_extension and never runs CREATE
 needs a key and none of the variables that apply to it is set. VARIABLES lists them, most
 specific first."))
 
+(define-condition missing-provider-setting (praxeon-error)
+  ((impl :initarg :impl :reader missing-provider-setting-impl)
+   (role :initarg :role :initform nil :reader missing-provider-setting-role)
+   (setting :initarg :setting :reader missing-provider-setting-setting)
+   (variables :initarg :variables :reader missing-provider-setting-variables)
+   (offline :initarg :offline :initform nil :reader missing-provider-setting-offline))
+  (:report
+   (lambda (c s)
+     (format s "The ~A backend~@[ selected for role ~A~] has no ~A setting~:[, and it has no default~;, and PRAXEON_OFFLINE is on, so no default is used~]. Set one of: ~{~A~^, ~}."
+             (missing-provider-setting-impl c) (missing-provider-setting-role c)
+             (missing-provider-setting-setting c) (missing-provider-setting-offline c)
+             (missing-provider-setting-variables c))))
+  (:documentation "Signalled when a provider is made and a setting it needs is not given (#1455):
+a model for a backend that has no default model, a base URL for the generic \"openai\" backend,
+or any model while PRAXEON_OFFLINE is on, where no default model is used. SETTING names the
+setting, such as \"model\" or \"base URL\". VARIABLES lists the variables that would supply it,
+most specific first; an initarg such as :MODEL supplies it too. OFFLINE is true when the
+setting is required only because offline mode is on."))
+
+(define-condition offline-host-refused (praxeon-error)
+  ((host :initarg :host :initform nil :reader offline-host-refused-host)
+   (url :initarg :url :reader offline-host-refused-url)
+   (reason :initarg :reason :reader offline-host-refused-reason))
+  (:report
+   (lambda (c s)
+     (let ((host (offline-host-refused-host c)))
+       (ecase (offline-host-refused-reason c)
+         (:not-allowed
+          (format s "PRAXEON_OFFLINE is on, and the host ~A is not loopback and not in PRAXEON_OFFLINE_HOSTS, so no request is sent to it. Add it to PRAXEON_OFFLINE_HOSTS if it is a service in this deployment, or correct the URL that names it."
+                  host))
+         (:proxy
+          (format s "PRAXEON_OFFLINE is on, and a proxy is configured (HTTPS_PROXY or HTTP_PROXY), so a request to ~A would go to the proxy, which is not on the list of allowed hosts. Unset the proxy for this process, or use a loopback address for this service."
+                  host))
+         (:unparseable
+          (format s "PRAXEON_OFFLINE is on, and a provider that sends over HTTP has no URL, or one that does not parse as an http or https URL with a host, so it cannot be checked against PRAXEON_OFFLINE_HOSTS and no request is sent to it. Give the provider its base URL."))))))
+  (:documentation "Signalled while PRAXEON_OFFLINE is on, when a provider is made or a request is
+about to be sent, and the URL's host is not allowed (#1459). The allowed hosts are loopback ones,
+which are always allowed, and the names in PRAXEON_OFFLINE_HOSTS. HOST is the URL's host, or NIL
+when the URL does not parse. URL is the URL, kept for a handler and not printed, because a URL
+can carry a credential. REASON is :NOT-ALLOWED, :PROXY when the host is allowed but not loopback
+and a proxy is configured, so the request would reach the proxy, or :UNPARSEABLE when a provider
+that sends over HTTP has no URL or one that does not parse.
+
+It is not a PROVIDER-REQUEST-FAILED, so code that falls back to another provider on a failed
+request does not fall back on it: the refusal means the configuration was wrong."))
+
 (defun value-shape (value)
   "What kind of value VALUE is and how long, for a message that is logged: never VALUE itself.
 PRAXEON/LLM uses it for the UNKNOWN-TOOL-CHOICE detail (#727)."
@@ -252,6 +320,41 @@ PRAXEON/LLM uses it for the UNKNOWN-TOOL-CHOICE detail (#727)."
 REQUESTED is the tool choice as given. The report says only what kind of value it was and its
 length, because COMPLETE signals this inside the handler that logs a failed request at warn,
 and a forced tool's name can come from a prompt (#727)."))
+;;; #1172: fields a provider's request body carries for one vendor only.
+
+(define-condition invalid-extra-body (praxeon-error)
+  ((source :initarg :source :reader invalid-extra-body-source)
+   (reason :initarg :reason :reader invalid-extra-body-reason))
+  (:report (lambda (c s)
+             (format s "The extra request fields from ~A cannot be used: ~A"
+                     (invalid-extra-body-source c) (invalid-extra-body-reason c))))
+  (:documentation "Signalled when extra request fields (PRAXEON/LLM's :EXTRA-BODY, *EXTRA-BODY*
+or a PRAXEON_<IMPL>_EXTRA_BODY variable) are not a JSON object with string keys, or name a field
+the provider builds itself (#1172). SOURCE says where they came from. REASON names the field and
+the problem; neither carries a field's value."))
+
+(define-condition invalid-provider-setting (praxeon-error)
+  ((setting :initarg :setting :reader invalid-provider-setting-setting)
+   (reason :initarg :reason :reader invalid-provider-setting-reason))
+  (:report (lambda (c s)
+             (format s "The provider setting ~A cannot be used: ~A"
+                     (invalid-provider-setting-setting c) (invalid-provider-setting-reason c))))
+  (:documentation "Signalled when a provider is made with a setting of the wrong kind, such as a
+:REASONING-EFFORT that is not a string (#1373). SETTING names it, as an initarg and its
+environment variable. REASON says what kind of value was given, never the value."))
+
+(define-condition extra-body-unsupported (praxeon-error)
+  ((provider :initarg :provider :reader extra-body-unsupported-provider)
+   (fields :initarg :fields :reader extra-body-unsupported-fields))
+  (:report (lambda (c s)
+             (format s "~A cannot add vendor-specific fields to its request, and ~{~A~^, ~} ~[~;was~:;were~] asked for.~%~%This is signalled rather than sending the request without them on purpose. Such a field can be a request not to store the conversation or not to train on it, and sending the request without it would do what the caller asked not to happen."
+                     (extra-body-unsupported-provider c)
+                     (extra-body-unsupported-fields c)
+                     (length (extra-body-unsupported-fields c)))))
+  (:documentation "Signalled by PRAXEON/LLM:COMPLETE when PRAXEON/LLM:*EXTRA-BODY* is set and the
+provider's PRAXEON/LLM:SUPPORTS-EXTRA-BODY-P is false (#1172). PROVIDER is the provider's class
+name; FIELDS are the names of the fields asked for."))
+
 (define-condition parallel-child-failure (praxeon-error)
   ((failures :initarg :failures :initform nil :reader parallel-child-failure-failures)
    (completed :initarg :completed :initform nil :reader parallel-child-failure-completed))

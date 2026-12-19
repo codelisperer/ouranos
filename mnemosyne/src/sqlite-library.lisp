@@ -16,12 +16,21 @@
 ;;;;
 ;;;; WHY IT DOES NOT CHOOSE THE FILE ITSELF. #129 proposes resolving a path first and loading
 ;;;; that, as aion/uv does for libuv. That needs code that runs before cl-sqlite loads, and ASDF
-;;;; loads cl-sqlite (through dbd-sqlite3) before any file of mnemosyne, so it would take a new
+;;;; loads cl-sqlite (through dbd-sqlite3) before any file of mnemosyne/sqlite, so it would take a new
 ;;;; system ordered ahead of cl-sqlite. Reporting the file actually in use answers #129's
 ;;;; question without that, and on every platform.
 ;;;;
 ;;;; macOS: the system libsqlite3 lives in the dyld shared cache, so the path reported for it
 ;;;; (/usr/lib/libsqlite3.dylib) is the name dyld records and need not exist on disk.
+
+(defpackage #:mnemosyne/sqlite-library
+  (:use #:cl)
+  (:documentation
+   "Which SQLite library this image is using: the file that contains the sqlite3_open it
+    calls, and that library's sqlite3_libversion() (#129). cl-sqlite loads SQLite by a bare
+    name and nothing in the image keeps the file the loader chose, so without this a run
+    cannot say which SQLite its checks ran against.")
+  (:export #:loaded-library #:describe-loaded-library))
 
 (in-package #:mnemosyne/sqlite-library)
 

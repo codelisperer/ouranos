@@ -100,7 +100,7 @@ benefit of the decoding having been checked.")
 
 (cl:defpackage #:aion/uv
   (:use #:cl)
-  (:local-nicknames (#:ffi #:aion/uv/ffi))
+  (:local-nicknames (#:ffi #:aion/uv/ffi) (#:path #:aion/path))
   (:documentation
    "libuv for Common Lisp: an event loop, asynchronous and synchronous filesystem
 operations, timers, and filesystem watching.
@@ -138,10 +138,10 @@ safe to call from any thread even while another thread runs a loop.")
    #:future #:await #:future-finished-p #:future-value #:future-error
    ;; synchronous fs
    #:read-file #:write-file #:file-info #:list-directory
-   #:make-directory #:delete-file* #:delete-directory #:rename-path #:real-path
+   #:make-directory #:delete-file* #:delete-directory #:rename-path #:real-path #:native-path
    ;; file-info accessors
    #:file-info-size #:file-info-kind #:file-info-mode #:file-info-mtime
-   #:file-info-atime #:file-info-ctime #:file-info-inode #:file-info-nlink
+   #:file-info-atime #:file-info-ctime #:file-info-inode #:file-info-flags #:file-info-nlink
    ;; asynchronous fs
    #:read-file-async #:write-file-async #:file-info-async
    ;; timers
