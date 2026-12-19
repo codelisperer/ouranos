@@ -281,6 +281,8 @@ state is kept, never the status's note or version."
         (when (or (%check-thread c)
                   (and (%check-at c) (<= 0 (- now (%check-at c))) (< (- now (%check-at c)) *check-seconds*)))
           (return-from %backend-check (values (%check-state c) (%check-at c))))
+        ;; THREAD-LIFETIME: independent. The check can outlive the request that started it, and
+        ;; later requests read its result, so it carries no request's context.
         (setf thread
               (sb-thread:make-thread
                (lambda ()
