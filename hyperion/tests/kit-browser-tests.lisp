@@ -825,3 +825,207 @@ the focused element is kept when it is in any picker, not only the one that sent
                        "focus did not return to picker two's button after picker one's request")))
             (ignore-errors (hyperion/server:stop handler))
             (is (ports:await-released port) "the port was still accepting after teardown"))))))
+
+;;; --- the pane that floats, docks on the right or minimizes (#1544) -----------------
+
+(defparameter *pane-seed* "
+try {
+  localStorage.removeItem('hy-pane:p1');
+  localStorage.setItem('hy-pane:p2', JSON.stringify({state: 'docked', last: 'docked', x: 1, y: 1, width: 300}));
+  localStorage.setItem('hy-pane:p3', JSON.stringify({state: 'floating', last: 'floating', x: 99999, y: 99999, width: 330}));
+} catch (e) { document.title = 'storage-refused'; }
+"
+  "Run before PANE-JS: p1 starts with nothing saved; p2 has saved a state it does not offer;
+p3 has saved a position far off any window.")
+
+(defparameter *pane-scenario* "
+var r = [];
+function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
+function byId(id) { return document.getElementById(id); }
+function act() { var a = document.activeElement; return a ? (a.id || a.tagName.toLowerCase()) : 'none'; }
+function key(el, k) { el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true})); }
+function ptr(el, type, x, y) { el.dispatchEvent(new PointerEvent(type, {clientX: x, clientY: y, button: 0, pointerId: 7, bubbles: true, cancelable: true})); }
+function to(pane, s) { return byId(pane).querySelector('[data-hy-pane-to=' + s + ']'); }
+function saved(id) { try { return JSON.parse(localStorage.getItem('hy-pane:' + id)); } catch (e) { return null; } }
+var p1, x0, y0;
+var steps = [
+  function () { p1 = byId('p1');
+    log('p1-state', p1.getAttribute('data-state')); log('p1-launcher-hidden', byId('p1-launcher').hidden);
+    x0 = p1.offsetLeft; y0 = p1.offsetTop;
+    log('p1-on-screen', x0 >= 0 && y0 >= 0 && x0 + p1.offsetWidth <= innerWidth && y0 + p1.offsetHeight <= innerHeight);
+    log('p1-loaded', !!byId('pane-body-loaded'));
+    log('p2-state', byId('p2').getAttribute('data-state'));
+    var p3 = byId('p3');
+    log('p3-width', p3.offsetWidth);
+    log('p3-on-screen', p3.offsetLeft >= 0 && p3.offsetLeft + p3.offsetWidth <= innerWidth && p3.offsetTop >= 0 && p3.offsetTop < innerHeight);
+    var h = p1.querySelector('.hy-pane-header');
+    ptr(h, 'pointerdown', x0 + 20, y0 + 10); ptr(h, 'pointermove', x0 - 80, y0 + 40); ptr(h, 'pointerup', x0 - 80, y0 + 40);
+    log('p1-moved', (p1.offsetLeft === x0 - 100) + ',' + (p1.offsetTop === y0 + 30));
+    log('p1-at', x0 + ',' + y0 + '->' + p1.offsetLeft + ',' + p1.offsetTop);
+    var s = saved('p1'); log('p1-saved', s && s.state + ',' + (s.x === x0 - 100)); },
+  function () { to('p1', 'docked').click();
+    log('docked', p1.getAttribute('data-state'));
+    log('html-class', document.documentElement.classList.contains('hy-pane-docked-right'));
+    log('html-width', document.documentElement.style.getPropertyValue('--hy-pane-docked-width'));
+    log('pressed', to('p1', 'floating').getAttribute('aria-pressed') + ',' + to('p1', 'docked').getAttribute('aria-pressed'));
+    log('docked-right', p1.getBoundingClientRect().right === innerWidth); },
+  function () { var hd = p1.querySelector('[data-hy-pane-resize]'); key(hd, 'ArrowLeft');
+    log('wider', p1.offsetWidth + ',' + hd.getAttribute('aria-valuenow') + ',' + document.documentElement.style.getPropertyValue('--hy-pane-docked-width')); },
+  function () { key(byId('outside'), 'Escape'); log('escape-outside', p1.getAttribute('data-state'));
+    byId('inner').show(); key(byId('inner-button'), 'Escape'); log('escape-in-dialog', p1.getAttribute('data-state')); byId('inner').close();
+    key(to('p1', 'docked'), 'Escape'); log('escape-inside', p1.getAttribute('data-state')); },
+  function () { log('minimized', p1.hidden + ',' + byId('p1-launcher').hidden + ',' + byId('p1-launcher').getAttribute('aria-expanded'));
+    log('minimized-focus', act());
+    log('html-class-after', document.documentElement.classList.contains('hy-pane-docked-right'));
+    byId('p1-launcher').click(); },
+  function () { log('restored', p1.getAttribute('data-state') + ',' + byId('p1-launcher').hidden); log('restored-focus', act());
+    log('still-loaded', !!byId('pane-body-loaded'));
+    to('p1', 'floating').click(); },
+  function () { log('floating-again', p1.getAttribute('data-state') + ',' + (p1.offsetLeft === x0 - 100) + ',' + (p1.offsetWidth === 380));
+    log('floating-at', p1.offsetLeft + ',' + p1.offsetWidth);
+    log('htmx', !!window.htmx); log('done', 'yes'); }
+];
+var i = 0;
+function next() {
+  if (i < steps.length) {
+    try { steps[i++](); } catch (e) { log('error-' + i, String(e.message).replace(/ /g, '_')); }
+    setTimeout(next, 300);
+  }
+}
+document.addEventListener('DOMContentLoaded', function () { setTimeout(next, 300); });
+"
+  "The steps the pane page runs, logged as key=value.")
+
+(defparameter *pane-blocked-scenario* "
+var r = [];
+function log(k, v) { r.push(k + '=' + v); document.getElementById('results').textContent = r.join(' '); }
+var steps = [
+  function () { var refused = false; try { window.localStorage.getItem('x'); } catch (e) { refused = true; }
+    log('refused', refused); var p = document.getElementById('p4'); log('state', p.getAttribute('data-state'));
+    p.querySelector('[data-hy-pane-to=minimized]').click(); log('minimized', p.getAttribute('data-state'));
+    document.getElementById('p4-launcher').click(); log('restored', p.getAttribute('data-state'));
+    log('done', 'yes'); }
+];
+document.addEventListener('DOMContentLoaded', function () {
+  setTimeout(function () { try { steps[0](); } catch (e) { log('error-1', String(e.message).replace(/ /g, '_')); } }, 300); });
+"
+  "The steps the page whose storage throws runs.")
+
+(defparameter *pane-block-storage*
+  "Object.defineProperty(window, 'localStorage', {configurable: true, get: function () { throw new Error('blocked'); }});"
+  "Run before PANE-JS: every use of storage throws, as in a private window.")
+
+(defun %pane-page (head-script panes scenario)
+  (spinneret:with-html-string
+    (:doctype)
+    (:html
+      (:head (:meta :charset "utf-8")
+             (:link :rel "stylesheet" :href (assets:url :kit))
+             (:script :src (assets:url :htmx))
+             (:script (:raw head-script))
+             (:script (:raw (hyperion/kit/pane:pane-js))))
+      (:body
+        (:button :type "button" :id "outside" "Outside")
+        (funcall panes)
+        (:pre :id "results")
+        (:script (:raw scenario))))))
+
+(defun %pane-app ()
+  (router:to-app
+   (router:router
+    (assets:mount)
+    (router:route :get "/pane"
+                  (lambda (env) (declare (ignore env))
+                    (%html (%pane-page *pane-seed*
+                                       (lambda ()
+                                         (hyperion/kit/pane:floating-pane "p1" "Assistant" "/frag/pane-body")
+                                         (hyperion/kit/pane:floating-pane "p2" "Notes" "/frag/empty"
+                                                                          :states '(:floating :minimized))
+                                         (hyperion/kit/pane:floating-pane "p3" "Preview" "/frag/empty"
+                                                                          :width 330))
+                                       *pane-scenario*))))
+    (router:route :get "/pane-blocked"
+                  (lambda (env) (declare (ignore env))
+                    (%html (%pane-page *pane-block-storage*
+                                       (lambda ()
+                                         (hyperion/kit/pane:floating-pane "p4" "Assistant" "/frag/empty"
+                                                                          :state :docked))
+                                       *pane-blocked-scenario*))))
+    (router:route :get "/frag/pane-body"
+                  (lambda (env) (declare (ignore env))
+                    (%html (concatenate 'string
+                                        "<p id=\"pane-body-loaded\">contents</p>"
+                                        "<dialog id=\"inner\"><button id=\"inner-button\" type=\"button\">x</button></dialog>"))))
+    (router:route :get "/frag/empty" (lambda (env) (declare (ignore env)) (%html "<p>empty</p>"))))))
+
+(defun %pane-browser-results (path)
+  "Serve %PANE-APP, run the browser on PATH, and return what the page logged, or :NO-BROWSER."
+  (let ((browser (aion/cdp:find-browser)))
+    (if (null browser)
+        :no-browser
+        (let* ((port nil)
+               (handler (ports:call-with-port
+                         (lambda (p)
+                           (prog1 (hyperion/server:start (%pane-app) :port p :host "127.0.0.1" :log nil)
+                             (setf port p))))))
+          (unwind-protect
+               (%kit-results (%run-browser browser (format nil "http://127.0.0.1:~D~A" port path)))
+            (ignore-errors (hyperion/server:stop handler))
+            (is (ports:await-released port) "the port was still accepting after teardown"))))))
+
+(test the-pane-in-a-real-browser
+  "The pane starts on screen where nothing was saved; a saved state the app does not offer is
+ignored and a saved position off the window is brought back onto it; dragging the header moves
+it and saves the position; docking fixes it to the right edge, marks <html> and sets the width
+variable; the arrow keys widen it; Escape minimizes it only from inside it and not from a
+dialog in it, and focus goes to the launcher; the launcher restores the last state and focuses
+the title; its contents stay loaded throughout; and the page's htmx is untouched."
+  (let ((results (%pane-browser-results "/pane")))
+    (if (eq results :no-browser)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the pane page")
+        (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+          (is (equal "yes" (saw "done")) "the page ran every step: ~S" results)
+          (is (null (remove-if-not (lambda (p) (search "error" (car p))) results))
+              "a step threw: ~S" results)
+          (is (equal "floating" (saw "p1-state")))
+          (is (equal "true" (saw "p1-launcher-hidden")))
+          (is (equal "true" (saw "p1-on-screen")))
+          (is (equal "true" (saw "p1-loaded")) "the contents did not load")
+          (is (equal "floating" (saw "p2-state")) "a saved state the pane does not offer was used")
+          (is (equal "330" (saw "p3-width")))
+          (is (equal "true" (saw "p3-on-screen")) "a saved position off the window was used as it was")
+          (is (equal "true,true" (saw "p1-moved")) "dragging the header did not move the pane: ~S" (saw "p1-at"))
+          (is (equal "floating,true" (saw "p1-saved")) "the new position was not saved")
+          (is (equal "docked" (saw "docked")))
+          (is (equal "true" (saw "html-class")))
+          (is (equal "380px" (saw "html-width")))
+          (is (equal "false,true" (saw "pressed")))
+          (is (equal "true" (saw "docked-right")) "the docked pane is not at the right edge")
+          (is (equal "396,396,396px" (saw "wider")) "ArrowLeft on the handle did not widen it")
+          (is (equal "docked" (saw "escape-outside")) "Escape outside the pane minimized it")
+          (is (equal "docked" (saw "escape-in-dialog")) "Escape in a dialog inside the pane minimized it")
+          (is (equal "minimized" (saw "escape-inside")))
+          (is (equal "true,false,false" (saw "minimized")))
+          (is (equal "p1-launcher" (saw "minimized-focus")))
+          (is (equal "false" (saw "html-class-after")) "a minimized pane still marks the page as docked")
+          (is (equal "docked,true" (saw "restored")) "the launcher did not restore the last state")
+          (is (equal "p1-title" (saw "restored-focus")))
+          (is (equal "true" (saw "still-loaded")) "the contents were lost")
+          (is (equal "floating,true,true" (saw "floating-again"))
+              "floating again should return to the saved position and its own width, not the docked one: ~S" (saw "floating-at"))
+          (is (equal "true" (saw "htmx")))))))
+
+(test the-pane-works-where-storage-is-refused
+  "In a page where every use of localStorage throws, as in a private window, the pane starts in
+the app's state and switches states, and nothing it does throws."
+  (let ((results (%pane-browser-results "/pane-blocked")))
+    (if (eq results :no-browser)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the pane page")
+        (flet ((saw (key) (cdr (assoc key results :test #'string=))))
+          (is (equal "yes" (saw "done")) "the page ran every step: ~S" results)
+          (is (null (remove-if-not (lambda (p) (search "error" (car p))) results))
+              "a step threw: ~S" results)
+          (is (equal "true" (saw "refused")) "the page's storage did not throw, so this tested nothing")
+          (is (equal "docked" (saw "state")))
+          (is (equal "minimized" (saw "minimized")))
+          (is (equal "docked" (saw "restored")))))))

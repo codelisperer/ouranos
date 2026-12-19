@@ -1,5 +1,6 @@
 /* kit.css --- styles for hyperion/kit: the page header, breadcrumbs, empty state, segmented
-   control, toggle group, dialogs, undo notices, list toolbar and properties panel (#981).
+   control, toggle group, dialogs, undo notices, list toolbar and properties panel (#981), the
+   dock panel (#67), and the pane that floats, docks on the right or minimizes (#1544).
    Coloured with the --hy-* tokens of hyperion/appearance (serve appearance-css). Each token
    falls back to a Bulma custom property, so the components still read on a page that does
    not serve the tokens. Backgrounds use `background`, because in the gradient look a token
@@ -357,4 +358,143 @@
 .hy-confirm-actions .is-danger:focus-visible {
   outline: 2px solid var(--hy-focus-ring, var(--bulma-focus-color, var(--bulma-link)));
   outline-offset: 2px;
+}
+
+/* The pane that floats, docks on the right or minimizes (#1544). These rules are in the cascade
+   layer hy-pane, and every colour and size is a --hy-pane-* custom property, so an app restyles
+   the pane from its own stylesheet, layered or not, without a more specific selector. The pane
+   never moves the page's content: docking sets html.hy-pane-docked-right and
+   --hy-pane-docked-width, for the app's layout to use. */
+@layer hy-pane {
+  .hy-pane {
+    position: fixed;
+    z-index: var(--hy-pane-z, 40);
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    max-width: 100vw;
+    max-height: 100vh;
+    overflow: hidden;
+    background: var(--hy-pane-background, var(--hy-surface, var(--bulma-scheme-main)));
+    color: var(--hy-pane-text, var(--hy-surface-text, var(--bulma-text)));
+    border: 1px solid var(--hy-pane-border, var(--bulma-border));
+    border-radius: var(--hy-pane-radius, 8px);
+    box-shadow: var(--hy-pane-shadow, 0 8px 28px rgba(0, 0, 0, 0.18));
+  }
+
+  .hy-pane[hidden] {
+    display: none;
+  }
+
+  .hy-pane[data-state="docked"] {
+    top: 0;
+    right: 0;
+    bottom: 0;
+    height: 100vh;
+    border-radius: 0;
+    border-width: 0 0 0 1px;
+    box-shadow: var(--hy-pane-docked-shadow, none);
+  }
+
+  .hy-pane-header {
+    display: flex;
+    align-items: center;
+    gap: var(--hy-space-2, 8px);
+    padding: var(--hy-space-2, 8px) var(--hy-space-3, 12px);
+    background: var(--hy-pane-header-background, var(--hy-header, var(--bulma-scheme-main-bis)));
+    color: var(--hy-pane-header-text, var(--hy-header-text, var(--bulma-text-strong)));
+    border-bottom: 1px solid var(--hy-pane-border, var(--bulma-border));
+    user-select: none;
+    touch-action: none;
+  }
+
+  .hy-pane[data-state="floating"] .hy-pane-header {
+    cursor: move;
+  }
+
+  .hy-pane-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: var(--hy-text-heading, 1rem);
+    font-weight: 600;
+    color: inherit;
+  }
+
+  .hy-pane-slot {
+    display: flex;
+    align-items: center;
+    gap: var(--hy-space-2, 8px);
+    min-width: 0;
+  }
+
+  .hy-pane-controls {
+    display: flex;
+    gap: var(--hy-space-1, 4px);
+  }
+
+  .hy-pane-control {
+    min-width: 2rem;
+    padding: 0 var(--hy-space-2, 8px);
+    border: 1px solid transparent;
+    border-radius: var(--hy-pane-control-radius, 4px);
+    background: transparent;
+    color: inherit;
+    font-size: var(--hy-text-body, 0.875rem);
+    line-height: 2rem;
+    cursor: pointer;
+  }
+
+  .hy-pane-control[aria-pressed="true"] {
+    border-color: currentColor;
+  }
+
+  .hy-pane-control:focus-visible,
+  .hy-pane-resize:focus-visible,
+  .hy-pane-title:focus-visible {
+    outline: 2px solid var(--hy-pane-focus, var(--hy-focus-ring, currentColor));
+    outline-offset: 2px;
+  }
+
+  .hy-pane-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .hy-pane-loading {
+    padding: var(--hy-space-4, 16px);
+    color: var(--hy-muted-text, var(--bulma-text-weak));
+  }
+
+  .hy-pane-resize {
+    display: none;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -3px;
+    width: 6px;
+    cursor: ew-resize;
+  }
+
+  .hy-pane[data-state="docked"] .hy-pane-resize {
+    display: block;
+  }
+
+  .hy-pane-launcher {
+    position: fixed;
+    right: var(--hy-pane-launcher-right, 16px);
+    bottom: var(--hy-pane-launcher-bottom, 16px);
+    z-index: var(--hy-pane-z, 40);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--hy-space-2, 8px);
+  }
+
+  .hy-pane-launcher[hidden] {
+    display: none;
+  }
 }

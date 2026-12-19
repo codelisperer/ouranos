@@ -2482,6 +2482,29 @@ its tag.
 
 ### Added
 
+- **`hyperion/kit/pane`: a pane that floats over the page, docks on the right, or minimizes to a
+  launcher button** (#1544). `floating-pane` writes the pane and its launcher; `pane-js`,
+  included once per page, makes them work, and `window.hyPaneStart` starts a pane added later.
+  - **The pane.** Its contents load from a route (`content-href`), as a dock panel's do, so it
+    holds whatever the app serves there. The user switches state from buttons in its header:
+    floating, dragged by the header; docked, fixed to the right edge with a width the user
+    drags, or changes with the arrow keys on the resize handle; or minimized. The app chooses
+    `:state`, the states it offers (`:states`), `:width`, `:min-width`, `:max-width` and
+    `:height`, the launcher's `:launcher-label` and `:launcher-icon`, a `:header` slot, and any
+    of the pane's words (`:texts`, defaults in `*pane-texts*`). `:dock` is `:right`, the only
+    side for now. `:load :on-open` loads the contents the first time the pane is not minimized.
+  - **Remembered per browser.** The state, the floating position and the docked width are kept
+    in `localStorage` under `hy-pane:` and the pane's id, and read back only where valid: a
+    state the app does not offer is ignored, and a position or width is brought back onto the
+    window. Where storage is refused, as in a private window, the pane uses the app's defaults.
+  - **The page makes room.** Docking sets the class `hy-pane-docked-right` on `<html>` and
+    `--hy-pane-docked-width` to the docked width; the pane never moves the page's content.
+  - **The keyboard.** Every control is a labelled button. Escape minimizes the pane only when
+    focus is inside it, and not from an open dialog inside it. Minimizing moves focus to the
+    launcher, and restoring moves it to the pane's title. The pane does not trap focus.
+  - **Styling.** The rules are in `kit.css`, in the cascade layer `hy-pane`, and every colour
+    and size is a `--hy-pane-*` custom property, so an app's own rules win over them.
+
 - **`deploy/llama-server/` builds llama.cpp's `llama-server` for CPU from the release in the new
   `llama-cpp.pin`, as an image for Praxeon's offline deployment, with an Iron Bank
   `hardening_manifest.yaml`** (#1462). Its README says how to build and run it.

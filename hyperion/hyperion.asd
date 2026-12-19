@@ -377,7 +377,7 @@
   :perform (test-op (o c) (uiop:symbol-call :hyperion/desktop-ui/tests :run-tests)))
 
 (defsystem "hyperion/kit"
-  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), and the dock panel (#67)."
+  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), the dock panel (#67), and the pane that floats, docks on the right or minimizes (#1544)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
@@ -395,6 +395,7 @@
                              (:file "toolbar")
                              (:file "panel")
                              (:file "dock")
+                             (:file "pane")
                              (:file "appearance"))))
   :in-order-to ((test-op (test-op "hyperion/kit/tests"))))
 

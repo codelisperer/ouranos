@@ -12,6 +12,7 @@
                     (#:tb #:hyperion/kit/toolbar)
                     (#:panel #:hyperion/kit/panel)
                     (#:dock #:hyperion/kit/dock)
+                    (#:pane #:hyperion/kit/pane)
                     (#:picker #:hyperion/kit/appearance)
                     (#:app #:hyperion/appearance)
                     (#:http #:hyperion/http)
@@ -766,6 +767,155 @@ panel on a click that did not come from a control inside it."
   "A check of the script's text only. That a host page keeps its window.htmx is shown by
 the-dock-panel-in-a-real-browser."
   (let ((js (remove #\Space (dock:dock-js))))
+    (is (null (search "window.htmx=" js)))
+    (is (null (search "define" js)))
+    (is (null (search "<script" js)))))
+
+;;; --- the pane that floats, docks on the right or minimizes (#1544) -----------------
+
+(defun %pane (&rest args)
+  "The Plump document for a pane with ARGS after its id, title and contents' route."
+  (%dom (lambda () (apply #'pane:floating-pane "helper" "Helper" "/helper/body" args))))
+
+(defun %pane-section (dom)
+  (find-if (lambda (s) (equal "hy-pane" (%attr s "class"))) (%all dom "section")))
+
+(defun %pane-controls (dom)
+  "The header's state buttons, as an alist of data-hy-pane-to to the button."
+  (loop for b in (%all dom "button")
+        for to = (%attr b "data-hy-pane-to")
+        when to collect (cons to b)))
+
+(test a-pane-renders-from-its-id-title-and-route-alone
+  "The generic pane needs nothing but an id, a title and the route of its contents. It has no
+notion of personas or agents; praxeon/assistant-pane adds those inside it."
+  (let* ((dom (%pane))
+         (section (%pane-section dom))
+         (title (%one dom "h2"))
+         (body (find-if (lambda (d) (equal "hy-pane-body" (%attr d "class"))) (%all dom "div"))))
+    (is (equal "helper" (%attr section "id")))
+    (is (equal "helper-title" (%attr section "aria-labelledby")) "named by its title")
+    (is (equal "helper-title" (%attr title "id")))
+    (is (equal "Helper" (%text title)))
+    (is (equal "-1" (%attr title "tabindex")) "focusable from script, for restoring")
+    (is (equal "floating" (%attr section "data-state")))
+    (is (equal "floating docked minimized" (%attr section "data-states")))
+    (is (equal "right" (%attr section "data-dock")))
+    (is (null (%attr section "hidden")))
+    (is (equal "/helper/body" (%attr body "hx-get")))
+    (is (equal "load" (%attr body "hx-trigger")))
+    (is (equal "status" (%attr (%one body "p") "role")) "the loading text is announced")))
+
+(test the-pane-header-has-a-labelled-button-for-each-state-and-says-which-is-current
+  (let* ((dom (%pane :state :docked))
+         (controls (%pane-controls dom))
+         (group (find-if (lambda (d) (equal "group" (%attr d "role"))) (%all dom "div"))))
+    (is (equal '("floating" "docked" "minimized") (mapcar #'car controls)))
+    (is (equal "Helper" (%attr group "aria-label")))
+    (dolist (c controls)
+      (is (equal "button" (%attr (cdr c) "type")))
+      (is-true (%attr (cdr c) "aria-label") "~A has no label" (car c)))
+    (is (equal "Float" (%attr (cdr (assoc "floating" controls :test #'string=)) "aria-label")))
+    (is (equal "Dock to the right" (%attr (cdr (assoc "docked" controls :test #'string=)) "aria-label")))
+    (is (equal "Minimize" (%attr (cdr (assoc "minimized" controls :test #'string=)) "aria-label")))
+    (is (equal "false" (%attr (cdr (assoc "floating" controls :test #'string=)) "aria-pressed")))
+    (is (equal "true" (%attr (cdr (assoc "docked" controls :test #'string=)) "aria-pressed")))
+    (is (null (%attr (cdr (assoc "minimized" controls :test #'string=)) "aria-pressed"))
+        "minimizing is an action, not a state the button shows")))
+
+(test the-docked-width-has-a-labelled-handle-the-keyboard-can-reach
+  (let* ((dom (%pane :width 400 :min-width 300 :max-width 640))
+         (handle (find-if (lambda (d) (%attr d "data-hy-pane-resize")) (%all dom "div"))))
+    (is (equal "separator" (%attr handle "role")))
+    (is (equal "0" (%attr handle "tabindex")))
+    (is (equal "vertical" (%attr handle "aria-orientation")))
+    (is (equal "Resize the pane" (%attr handle "aria-label")))
+    (is (equal "300" (%attr handle "aria-valuemin")))
+    (is (equal "640" (%attr handle "aria-valuemax")))
+    (is (equal "400" (%attr handle "aria-valuenow")))))
+
+(test the-launcher-controls-the-pane-and-shows-only-while-it-is-minimized
+  (let* ((open (%pane))
+         (closed (%pane :state :minimized :launcher-label "Ask"
+                        :launcher-icon (lambda () (spin:with-html (:svg :class "icon")))))
+         (launcher (lambda (dom) (find-if (lambda (b) (%attr b "data-hy-pane-restore"))
+                                          (%all dom "button")))))
+    (let ((b (funcall launcher open)))
+      (is (equal "helper-launcher" (%attr b "id")))
+      (is (equal "helper" (%attr b "aria-controls")))
+      (is (equal "true" (%attr b "aria-expanded")))
+      (is-true (%attr b "hidden"))
+      (is (equal "Helper" (%text b)) "the title, when no label is given"))
+    (let ((b (funcall launcher closed)))
+      (is (equal "false" (%attr b "aria-expanded")))
+      (is (null (%attr b "hidden")))
+      (is (equal "Ask" (%text b)))
+      (is-true (%one b "svg") "the app's icon")
+      (is (equal "true" (%attr (find-if (lambda (s) (equal "hy-pane-launcher-icon" (%attr s "class")))
+                                        (%all b "span"))
+                               "aria-hidden"))
+          "the icon is not read out"))
+    (is-true (%attr (%pane-section closed) "hidden"))))
+
+(test an-app-offers-only-the-states-it-wants
+  (let ((no-dock (%pane :states '(:floating :minimized)))
+        (one (%pane :states '(:docked) :state :docked)))
+    (is (equal '("floating" "minimized") (mapcar #'car (%pane-controls no-dock))))
+    (is (null (find-if (lambda (d) (%attr d "data-hy-pane-resize")) (%all no-dock "div")))
+        "no resize handle without docking")
+    (is (null (%pane-controls one)) "one state needs no buttons")
+    (is (null (find-if (lambda (b) (%attr b "data-hy-pane-restore")) (%all one "button")))
+        "no launcher without minimizing")))
+
+(test an-app-supplies-the-header-the-words-and-when-the-contents-load
+  (let* ((dom (%pane :load :on-open
+                     :header (lambda () (spin:with-html (:span :id "app-slot" "slot")))
+                     :texts '(:minimize "Hide" :loading "One moment")))
+         (body (find-if (lambda (d) (equal "hy-pane-body" (%attr d "class"))) (%all dom "div"))))
+    (is (equal "hy-pane-open once" (%attr body "hx-trigger")))
+    (is (equal "One moment" (%text (%one body "p"))))
+    (is (equal "Hide" (%attr (cdr (assoc "minimized" (%pane-controls dom) :test #'string=))
+                             "aria-label")))
+    (is (equal "Float" (%attr (cdr (assoc "floating" (%pane-controls dom) :test #'string=))
+                              "aria-label"))
+        "a text the app did not replace keeps its default")
+    (is (equal "slot" (%text (find-if (lambda (s) (equal "app-slot" (%attr s "id")))
+                                      (%all dom "span")))))))
+
+(test the-pane-refuses-what-it-cannot-write
+  (flet ((refused (&rest args)
+           (signals error (%dom (lambda () (apply #'pane:floating-pane args))))))
+    (refused "1pane" "Helper" "/b")
+    (refused "has space" "Helper" "/b")
+    (refused "helper" "Helper" "javascript:alert(1)")
+    (refused "helper" "Helper" "data:text/html,x")
+    (refused "helper" nil "/b")
+    (refused "helper" "Helper" "/b" :state :docked :states '(:floating :minimized))
+    (refused "helper" "Helper" "/b" :states '())
+    (refused "helper" "Helper" "/b" :states '(:floating :floating))
+    (refused "helper" "Helper" "/b" :states '(:floating :sideways))
+    (refused "helper" "Helper" "/b" :dock :left)
+    (refused "helper" "Helper" "/b" :width 100)
+    (refused "helper" "Helper" "/b" :width 800 :max-width 720)
+    (refused "helper" "Helper" "/b" :min-width 60 :width 100)
+    (refused "helper" "Helper" "/b" :height 50)
+    (refused "helper" "Helper" "/b" :load :later)
+    (refused "helper" "Helper" "/b" :texts '(:close "Close"))
+    (refused "helper" "Helper" "/b" :texts '(:minimize nil)))
+  (finishes (%dom (lambda () (pane:floating-pane "helper_2-x" "Helper" "https://example.com/b")))))
+
+(defun %occurrences (needle text)
+  (loop with start = 0 for at = (search needle text :start2 start)
+        while at count t do (setf start (1+ at))))
+
+(test the-compiled-pane-script-is-guarded-keeps-storage-in-a-try-and-leaves-htmx-alone
+  "A check of the script's text only. What it does is checked in a browser by
+the-pane-in-a-real-browser."
+  (let ((js (remove-if (lambda (c) (member c '(#\Space #\Newline #\Return #\Tab))) (pane:pane-js))))
+    (is (search "window.hyPaneStart=" js) "the guard, and the entry for a pane added later")
+    (is (= 2 (%occurrences "localStorage" js)) "storage is read in one place and written in one")
+    (is (search "try{varraw=window.localStorage.getItem(" js) "the read is inside a try")
+    (is (search "try{returnwindow.localStorage.setItem(" js) "the write is inside a try")
     (is (null (search "window.htmx=" js)))
     (is (null (search "define" js)))
     (is (null (search "<script" js)))))
