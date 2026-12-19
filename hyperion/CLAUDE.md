@@ -15,8 +15,9 @@ job. Its initial code was extracted from `praxeon/src/web.lisp`.
 - **Coalton** owns the typed HTMX vocabulary (`Swap`, `Trigger`, `Target`, `Verb`,
   `Duration`, OOB, SSE) and the HTTP/1.1 encoder — values that can't express a bad combo.
 - **CLOS + Spinneret** own rendering: a `render` generic apps specialise.
-- **Parenscript** owns client JS. **`hyperion/assets`** (opt-in) vendors htmx, htmx's SSE
-  extension, Alpine and Bulma 1.x into the image — never a CDN, so desktop works offline. Pinned in
+- **Parenscript** owns client JS. **`hyperion/assets`** (opt-in) vendors htmx, htmx's SSE and
+  WebSocket extensions, Alpine and Bulma 1.x into the image — never a CDN, so desktop works
+  offline. Pinned in
   `assets/vendor/ASSETS.pin`; `scripts/check-assets.lisp` verifies.
 
 ## Design facts
