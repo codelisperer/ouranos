@@ -5,12 +5,18 @@
 ;;;; message. Writing the next message only after that result keeps each message its own turn:
 ;;;; two written together are taken as one turn (measured on Claude Code 2.1.349, #1534).
 ;;;;
-;;;; The process runs with the app's Anthropic API key in ANTHROPIC_API_KEY, and with every
-;;;; other ANTHROPIC_* and CLAUDE_CODE_* variable of this process removed from its environment.
-;;;; The first message it writes in a turn, `system'/`init', names the credential it is about
-;;;; to use in apiKeySource. Anything other than ANTHROPIC_API_KEY, such as the user's
-;;;; subscription login, ends the session with BACKEND-AUTH-MISMATCH. Running on the user's
-;;;; subscription is not available yet; the maintainer decides it on #1534.
+;;;; WHICH CREDENTIAL. The app chooses with :AUTH (the maintainer's ruling on #1534, 2026-12-18):
+;;;;   :SUBSCRIPTION  the user's own Claude login, made in the CLI's own sign-in flow. The CLI
+;;;;                  gets no ANTHROPIC_API_KEY. This code never reads, copies or stores the
+;;;;                  login: the unmodified CLI uses it.
+;;;;   :API-KEY       an Anthropic API key the app supplies, given to the CLI in
+;;;;                  ANTHROPIC_API_KEY.
+;;;; In both, every ANTHROPIC_* and CLAUDE_CODE_* variable of this process is removed from the
+;;;; CLI's environment, so a key or a base URL set for something else is not used. The first
+;;;; message the CLI writes, `system'/`init', names the credential it is about to use in
+;;;; apiKeySource: "none" for a login, "ANTHROPIC_API_KEY" for the key. When that is not the one
+;;;; the app asked for, the session ends with BACKEND-AUTH-MISMATCH before the model is called.
+;;;; Every `result' is read for is_error, and an error becomes a condition.
 ;;;;
 ;;;; User settings, hooks and MCP servers configured outside the session are not loaded:
 ;;;; --setting-sources "" with hooks disabled, and --strict-mcp-config. Built-in tools are off
@@ -20,10 +26,11 @@
 ;;;; No thread is started: SEND-TURN reads the process's output on the caller's thread. The
 ;;;; process's stderr is discarded.
 
-(cl:in-package #:praxeon/agent-backend)
+(cl:in-package #:praxeon/agent-backend/claude)
 
 (defclass claude-backend (agent-backend)
   ((command :initarg :command :reader claude-command)
+   (auth :initarg :auth :reader claude-backend-auth)
    (api-key :initarg :api-key :reader claude-api-key))
   (:documentation "The Claude Code CLI as an agent backend. Make one with MAKE-CLAUDE-BACKEND."))
 
@@ -31,13 +38,25 @@
   "A backend that runs the Claude Code CLI (#1534).
 
 COMMAND is the program and any leading arguments, found on PATH when the program has no
-directory. API-KEY is the Anthropic API key the CLI runs on: a string, an AION/SECRET:SECRET,
-or a function of no arguments returning either, called each time a session starts. AUTH must
-be :API-KEY. Running on the user's own subscription (:SUBSCRIPTION) is not available yet, and
-asking for it signals an error."
-  (unless (eq auth :api-key)
-    (error "make-claude-backend: :auth ~S is not available; only :api-key is (#1534)" auth))
-  (make-instance 'claude-backend :command command :api-key api-key :name name))
+directory. AUTH says which credential the CLI runs on:
+
+  :API-KEY       API-KEY, an Anthropic API key: a string, an AION/SECRET:SECRET, or a function of
+                 no arguments returning either, called each time a session starts.
+  :SUBSCRIPTION  the user's own Claude login, which the user makes by running the CLI and
+                 signing in. API-KEY must not be given.
+
+See this file's header for how the CLI is held to the credential AUTH names."
+  (unless (member auth '(:api-key :subscription))
+    (error "make-claude-backend: :auth must be :api-key or :subscription, not ~S" auth))
+  (when (and (eq auth :subscription) api-key)
+    (error "make-claude-backend: :auth :subscription runs on the user's login; do not give :api-key"))
+  (make-instance 'claude-backend :command command :auth auth :api-key api-key :name name))
+
+(defun %expected-key-source (backend)
+  "The apiKeySource the CLI must report for BACKEND's AUTH."
+  (ecase (claude-backend-auth backend)
+    (:api-key "ANTHROPIC_API_KEY")
+    (:subscription "none")))
 
 (defun %api-key (backend)
   "BACKEND's API key as a string, or NIL when it has none."
@@ -46,10 +65,30 @@ asking for it signals an error."
     (when (secret:secretp key) (setf key (secret:reveal key)))
     (and (stringp key) (plusp (length key)) key)))
 
+(defun %logged-in-p (backend)
+  "Ask the CLI whether the user is signed in: `auth status --json', run with the environment a
+session gets. Returns T or NIL, or :UNKNOWN when the answer cannot be read. Only the loggedIn
+member is read. The rest of the answer, which can name the account, is discarded and never
+logged."
+  (let ((command (claude-command backend)))
+    (handler-case
+        (let* ((output (uiop:run-program (append command '("auth" "status" "--json"))
+                                         :output :string :error-output nil
+                                         :ignore-error-status t
+                                         :environment (%child-environment nil)))
+               (answer (jzon:parse output)))
+          (multiple-value-bind (value present) (and (hash-table-p answer)
+                                                    (gethash "loggedIn" answer))
+            (cond ((not present) :unknown)
+                  ((eq value t) t)
+                  (t nil))))
+      (error () :unknown))))
+
 (defmethod backend-status ((backend claude-backend))
-  "Run COMMAND --version. :NOT-INSTALLED when it cannot be started, :UNKNOWN when it fails,
-:LOGGED-OUT when BACKEND has no API key, and :READY otherwise. It does not ask the CLI about the
-user's login, whose answer names the account."
+  "Run COMMAND --version: :NOT-INSTALLED when it cannot be started, :UNKNOWN when it fails. Then,
+for :AUTH :API-KEY, :LOGGED-OUT when BACKEND has no key; for :AUTH :SUBSCRIPTION, ask the CLI
+whether the user is signed in (%LOGGED-IN-P), :LOGGED-OUT when not and :UNKNOWN when it cannot
+tell. :READY otherwise."
   (let ((command (claude-command backend)))
     (multiple-value-bind (output error-output code)
         (handler-case (uiop:run-program (append command '("--version"))
@@ -63,6 +102,13 @@ user's login, whose answer names the account."
                                                :separator '(#\Space)))))
         (cond ((not (eql code 0))
                (make-status :unknown :note "The Claude Code CLI did not report its version."))
+              ((eq (claude-backend-auth backend) :subscription)
+               (case (%logged-in-p backend)
+                 ((t) (make-status :ready :version version))
+                 ((nil) (make-status :logged-out :version version
+                                     :note "Not signed in to Claude. Run claude and sign in with /login."))
+                 (t (make-status :unknown :version version
+                                 :note "The Claude Code CLI did not say whether it is signed in."))))
               ((null (%api-key backend))
                (make-status :logged-out :version version :note "No Anthropic API key has been given."))
               (t (make-status :ready :version version)))))))
@@ -89,12 +135,13 @@ URL, and settings that would change which account or service the CLI uses.")
 
 (defun %child-environment (key)
   "This process's environment without the variables +REMOVED-VARIABLES-PREFIXES+ names, plus
-ANTHROPIC_API_KEY set to KEY."
-  (cons (format nil "ANTHROPIC_API_KEY=~A" key)
-        (remove-if (lambda (entry)
-                     (some (lambda (prefix) (uiop:string-prefix-p prefix entry))
-                           +removed-variables-prefixes+))
-                   (sb-ext:posix-environ))))
+ANTHROPIC_API_KEY set to KEY when KEY is a string. With KEY NIL, as for :AUTH :SUBSCRIPTION, the
+CLI gets no ANTHROPIC_API_KEY at all."
+  (let ((kept (remove-if (lambda (entry)
+                           (some (lambda (prefix) (uiop:string-prefix-p prefix entry))
+                                 +removed-variables-prefixes+))
+                         (sb-ext:posix-environ))))
+    (if key (cons (format nil "ANTHROPIC_API_KEY=~A" key) kept) kept)))
 
 (defun %object (&rest keys-and-values)
   (let ((table (make-hash-table :test #'equal)))
@@ -147,8 +194,8 @@ ANTHROPIC_API_KEY set to KEY."
                                        :detail "give :system-prompt or :append-system-prompt, not both"))
   (unless (and (listp allowed-tools) (every #'stringp allowed-tools))
     (error "open-session: :allowed-tools must be a list of tool names"))
-  (let ((key (%api-key backend)))
-    (unless key
+  (let ((key (and (eq (claude-backend-auth backend) :api-key) (%api-key backend))))
+    (when (and (eq (claude-backend-auth backend) :api-key) (null key))
       (error 'backend-not-logged-in :backend (backend-name backend)
                                     :detail "no Anthropic API key has been given"))
     (let* ((made (null directory))
@@ -218,7 +265,13 @@ rate-limit information the turn reported, or NIL."
         (type (%get result "api_error_type"))
         (subtype (%get result "subtype")))
     (cond ((or (eql status 401) (equal type "authentication_error"))
-           (%fail session nil "Anthropic refused the API key" 'backend-not-logged-in))
+           (%fail session nil "Anthropic refused the credential" 'backend-not-logged-in))
+          ;; Not signed in, or the login expired: the CLI answers without calling the API, with
+          ;; no status, and tells the user to run /login (measured on 2.1.349, #1534).
+          ((and (null status) (stringp (%get result "result"))
+                (search "/login" (%get result "result")))
+           (%fail session nil "the Claude Code CLI is not signed in; run claude and sign in with /login"
+                  'backend-not-logged-in))
           ((or (eql status 429) (equal type "rate_limit_error")
                (equal (%get limit "status") "rejected"))
            (%fail session nil "a usage limit was reached" 'backend-usage-limit
@@ -285,12 +338,13 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
             (cond
               ((and (equal type "system") (equal (%get message "subtype") "init"))
                (setf (%session-id session) (%get message "session_id"))
-               (let ((source (%get message "apiKeySource")))
-                 (unless (equal source "ANTHROPIC_API_KEY")
+               (let ((source (%get message "apiKeySource"))
+                     (expected (%expected-key-source (%session-backend session))))
+                 (unless (equal source expected)
                    (%end-session session)
-                   (error 'backend-auth-mismatch :backend backend :expected "ANTHROPIC_API_KEY"
+                   (error 'backend-auth-mismatch :backend backend :expected expected
                                                  :actual source
-                                                 :detail "the Claude Code CLI was about to use credentials other than the API key")))
+                                                 :detail "the Claude Code CLI was about to use another credential than the one the app asked for")))
                (evt:emit :backend-session :backend backend :session-id (%session-id session)
                                           :model (%get message "model")))
               ((equal type "stream_event")

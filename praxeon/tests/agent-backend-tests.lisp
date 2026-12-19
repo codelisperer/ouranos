@@ -8,6 +8,7 @@
 (cl:defpackage #:praxeon/agent-backend/tests
   (:use #:cl #:fiveam)
   (:local-nicknames (#:ab #:praxeon/agent-backend)
+                    (#:cb #:praxeon/agent-backend/claude)
                     (#:evt #:praxeon/event)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
@@ -43,12 +44,25 @@
                            (random (expt 36 10) (make-random-state t)))
                    (uiop:temporary-directory)))
 
-(defun %backend (mode record &key (api-key "sk-test-key"))
-  (ab:make-claude-backend :command (list (namestring sb-ext:*runtime-pathname*)
-                                         "--core" (namestring sb-ext:*core-pathname*)
-                                         "--script" (namestring *fake*)
-                                         (%quicklisp-setup) mode (namestring record))
-                          :api-key api-key))
+(defun %backend (mode record &key (api-key "sk-test-key") (auth :api-key))
+  (apply #'cb:make-claude-backend
+         :command (list (namestring sb-ext:*runtime-pathname*)
+                        "--core" (namestring sb-ext:*core-pathname*)
+                        "--script" (namestring *fake*)
+                        (%quicklisp-setup) mode (namestring record))
+         :auth auth
+         (if (eq auth :api-key) (list :api-key api-key) '())))
+
+(defmacro with-parent-variable ((name value) &body body)
+  "Run BODY with the environment variable NAME set to VALUE in this process, on Unix, and put it
+back after. On Windows BODY runs with the environment as it is."
+  #-win32
+  `(let ((before (uiop:getenv ,name)))
+     (sb-posix:setenv ,name ,value 1)
+     (unwind-protect (progn ,@body)
+       (if before (sb-posix:setenv ,name before 1) (sb-posix:unsetenv ,name))))
+  #+win32
+  `(progn ,value ,@body))
 
 (defun %record-lines (record)
   (and (probe-file record) (uiop:read-file-lines record)))
@@ -68,15 +82,18 @@
 
 ;;; --- making a backend and asking its status ------------------------------------------------
 
-(test the-claude-backend-runs-only-on-an-api-key-for-now
-  (signals error (ab:make-claude-backend :auth :subscription))
-  (is (typep (ab:make-claude-backend :auth :api-key) 'ab:claude-backend)))
+(test the-claude-backend-runs-on-a-login-or-an-api-key-and-nothing-else
+  (is (eq :subscription (cb:claude-backend-auth (cb:make-claude-backend :auth :subscription))))
+  (is (eq :api-key (cb:claude-backend-auth (cb:make-claude-backend :auth :api-key))))
+  (signals error (cb:make-claude-backend :auth :something-else))
+  ;; A login and a key at once would leave which one the CLI uses to the CLI.
+  (signals error (cb:make-claude-backend :auth :subscription :api-key "k")))
 
 (test backend-status-reports-each-state
   (let ((record (%fresh-record)))
     (is (eq :not-installed
             (ab:status-state (ab:backend-status
-                              (ab:make-claude-backend :command '("/no/such/claude-program")
+                              (cb:make-claude-backend :command '("/no/such/claude-program")
                                                       :api-key "k")))))
     (is (eq :unknown (ab:status-state (ab:backend-status (%backend "no-version" record)))))
     (let ((logged-out (ab:backend-status (%backend "ok" record :api-key nil))))
@@ -92,7 +109,7 @@
 
 (test first-ready-backend-keeps-the-apps-order-and-signals-when-none-is-ready
   (let* ((record (%fresh-record))
-         (missing (ab:make-claude-backend :command '("/no/such/claude-program") :api-key "k"
+         (missing (cb:make-claude-backend :command '("/no/such/claude-program") :api-key "k"
                                           :name "missing"))
          (keyless (%backend "ok" record :api-key nil))
          (first (%backend "ok" record))
@@ -262,3 +279,60 @@
       (is (search "praxeon/agent-backend: turn" text))
       (is (not (search "text-5c1d" text)))
       (is (not (search "sk-test-key" text))))))
+
+;;; --- the user's own login (:auth :subscription), the maintainer's ruling on #1534 ---------
+
+(test a-subscription-session-runs-on-the-login-and-the-cli-gets-no-api-key
+  (with-parent-variable ("ANTHROPIC_API_KEY" "sk-from-the-parent")
+    (let* ((record (%fresh-record))
+           (session (ab:open-session (%backend "subscription" record :auth :subscription))))
+      (unwind-protect
+           (progn
+             (is (equal "on the subscription" (ab:turn-result-text (ab:send-turn session "hello"))))
+             (let ((lines (%record-lines record)))
+               (is (member "env ANTHROPIC_API_KEY=none" lines :test #'equal))
+               (is (member "would-call-api" lines :test #'equal))))
+        (ab:close-session session)
+        (ignore-errors (delete-file record))))))
+
+(test a-subscription-session-ends-when-the-cli-is-about-to-use-an-api-key
+  ;; The other direction of A-CLI-ABOUT-TO-USE-OTHER-CREDENTIALS-ENDS-THE-SESSION: here the app
+  ;; asked for the login, and the CLI reports a key.
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%backend "ok" record :auth :subscription))))
+    (unwind-protect
+         (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                          (ab:backend-auth-mismatch (e) e))))
+           (is (typep failure 'ab:backend-auth-mismatch))
+           (is (equal "none" (and failure (ab:backend-auth-mismatch-expected failure))))
+           (is (equal "ANTHROPIC_API_KEY" (and failure (ab:backend-auth-mismatch-actual failure))))
+           (signals ab:backend-turn-failed (ab:send-turn session "again"))
+           (is (not (member "turn 2" (%record-lines record) :test #'equal))))
+      (ab:close-session session)
+      (ignore-errors (delete-file record)))))
+
+(test subscription-status-asks-the-cli-whether-it-is-signed-in
+  (with-parent-variable ("ANTHROPIC_API_KEY" "sk-from-the-parent")
+    (let ((record (%fresh-record)))
+      (unwind-protect
+           (progn
+             (is (eq :ready (ab:status-state (ab:backend-status (%backend "ok" record :auth :subscription)))))
+             (is (eq :logged-out
+                     (ab:status-state (ab:backend-status (%backend "logged-out" record :auth :subscription)))))
+             (is (eq :unknown
+                     (ab:status-state (ab:backend-status (%backend "status-junk" record :auth :subscription)))))
+             ;; The CLI is asked without the parent's key, so it answers about the login.
+             (is (equal '("auth-status ANTHROPIC_API_KEY=none")
+                        (remove-duplicates (%record-lines record) :test #'equal)))
+             ;; Nothing the answer carried besides loggedIn reaches the status.
+             (let ((ready (ab:backend-status (%backend "ok" record :auth :subscription))))
+               (is (null (ab:status-note ready)))))
+        (ignore-errors (delete-file record))))))
+
+(test a-cli-that-is-not-signed-in-signals-backend-not-logged-in
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%backend "logged-out" record :auth :subscription))))
+    (unwind-protect
+         (signals ab:backend-not-logged-in (ab:send-turn session "hello"))
+      (ab:close-session session)
+      (ignore-errors (delete-file record)))))

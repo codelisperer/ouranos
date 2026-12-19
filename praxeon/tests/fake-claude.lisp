@@ -19,6 +19,12 @@
 ;;;;   schema        the result carries structured_output {"answer": 42}
 ;;;;   hang          reads the first message and then writes nothing for 60 seconds
 ;;;;   no-version    --version exits with status 1
+;;;;   logged-out    `auth status' says loggedIn false, and a turn gets the result the CLI gives
+;;;;                 when it is not signed in: no init, is_error, no status, and "/login" in the text
+;;;;   status-junk   `auth status' writes something that is not JSON
+;;;;
+;;;; `auth status --json' answers loggedIn true in every other mode, and appends
+;;;; "auth-status ANTHROPIC_API_KEY=<value or none>" to RECORD-FILE.
 
 (defvar *mode* (third sb-ext:*posix-argv*))
 (defvar *record* (fourth sb-ext:*posix-argv*))
@@ -28,6 +34,14 @@
   (with-open-file (s *record* :direction :output :if-exists :append :if-does-not-exist :create
                               :external-format :utf-8)
     (format s "~?~%" control arguments)))
+
+(when (equal *cli-arguments* '("auth" "status" "--json"))
+  (record "auth-status ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
+  (write-line (cond ((equal *mode* "logged-out") "{\"loggedIn\": false, \"authMethod\": \"none\"}")
+                    ((equal *mode* "status-junk") "Error: something went wrong")
+                    (t "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"someone@example.invalid\"}")))
+  (finish-output)
+  (sb-ext:exit :code 0))
 
 (when (equal *cli-arguments* '("--version"))
   (if (equal *mode* "no-version")
@@ -71,6 +85,11 @@
       do (let* ((message (parse line))
                 (text (gethash "content" (gethash "message" message))))
            (record "turn ~D" n)
+           (when (equal *mode* "logged-out")
+             (result n "is_error" t "result" "Not logged in - Please run /login"
+                     "terminal_reason" "api_error")
+             (record "logged-out")
+             (sb-ext:exit :code 1))
            (when (= n 1)
              (send (obj "type" "system" "subtype" "init" "session_id" "sess-1"
                         "apiKeySource" (if (equal *mode* "subscription") "none" "ANTHROPIC_API_KEY")

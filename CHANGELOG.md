@@ -2464,29 +2464,37 @@ its tag.
 ### Added
 
 - **`praxeon/agent-backend`: a protocol for agents whose loop runs in another process, and the
-  Claude Code CLI as its first backend, on an API key the app supplies** (part of #1534). New
-  opt-in system; nothing changes for an app that does not load it.
-  - The protocol: `backend-status`, which returns a `status` with `status-state` (`:not-installed`,
-    `:logged-out`, `:ready` or `:unknown`) and `status-version`; `open-session`, `send-turn`,
-    which returns a `turn-result` with the answer, the structured record, the session id, the
-    turn's own token counts and its cost at list price; `cancel-session-turn`, `session-id` and
-    `close-session`. `first-ready-backend` takes backends in the app's order and signals
-    `no-backend-ready` when none is ready.
+  Claude Code CLI as its first backend, on the user's own Claude login or on an API key**
+  (part of #1534). New opt-in system; nothing changes for an app that does not load it.
+  - The protocol names no vendor:
+    - `backend-status` returns a `status`, with `status-state` (`:not-installed`,
+      `:logged-out`, `:ready` or `:unknown`) and `status-version`.
+    - `open-session`, and `send-turn`, which returns a `turn-result`. The result holds the
+      answer, the structured record, the session id, the turn's own token counts and its cost
+      at list price.
+    - `cancel-session-turn`, `session-id` and `close-session`.
+    - `make-status` and `make-turn-result`, for a backend's own code.
+    - `first-ready-backend`, which takes backends in the app's order and signals
+      `no-backend-ready` when none is ready.
   - Failures are conditions under `backend-error`: `backend-not-installed`,
     `backend-not-logged-in`, `backend-usage-limit` (with `backend-usage-limit-resets-at`),
     `backend-auth-mismatch`, `backend-option-unsupported` and `backend-turn-failed` (with
     `backend-turn-failed-reason`).
-  - `make-claude-backend :api-key key` runs `claude -p` with stream-json input and output, one
-    process per session. The CLI gets the key in `ANTHROPIC_API_KEY`, and none of this
-    process's other `ANTHROPIC_*` or `CLAUDE_CODE_*` variables. It gets no built-in tools,
-    no user settings or hooks, and no MCP servers but the session's `:mcp-servers`, and it may
-    call only `:allowed-tools`. When the CLI reports that it is about to use another
-    credential, such as a subscription login, the session ends with `backend-auth-mismatch`.
-    `:auth :subscription` is refused: running on the user's own subscription is not available
-    yet.
+  - `praxeon/agent-backend/claude:make-claude-backend` runs `claude -p` with stream-json input
+    and output, one process per session. `:auth` chooses the credential:
+    - `:subscription` uses the login the user made in the CLI's own sign-in flow. The CLI gets
+      no `ANTHROPIC_API_KEY`, and praxeon never reads or stores the login.
+      `backend-status` asks `claude auth status --json` and reads only `loggedIn`.
+    - `:api-key` uses an Anthropic key the app supplies, passed in `ANTHROPIC_API_KEY`.
+  - Either way, none of this process's other `ANTHROPIC_*` or `CLAUDE_CODE_*` variables reach
+    the CLI. When the CLI reports that it is about to use a credential other than the one
+    `:auth` names, the session ends with `backend-auth-mismatch` before the model is called.
+  - The CLI gets no built-in tools, no user settings or hooks, and no MCP servers except the
+    session's `:mcp-servers`, and it may call only `:allowed-tools`.
+  - A CLI that is not signed in signals `backend-not-logged-in`.
   - A turn's tool calls, tool results, text pieces, rate-limit reports and token counts are
-    emitted as `praxeon/event` events (`:tool-call`, `:tool-result`, `:text-delta`,
-    `:rate-limit`, `:usage`, and `:backend-session` when the CLI starts). The log records a
+    emitted as `praxeon/event` events: `:tool-call`, `:tool-result`, `:text-delta`,
+    `:rate-limit`, `:usage`, and `:backend-session` when the CLI starts. The log records a
     turn's duration and step count, never its text.
 
 - **An offline build on Linux: `OURANOS_SOURCES_DIR` makes `scripts/setup.sh`, the native build
