@@ -2243,6 +2243,18 @@ gets an id of the form `p-` and 32 hex digits, which no shipped definition can h
 removed with `delete-persona`. The store is a protocol, `persona-get`, `persona-put`,
 `persona-list` and `persona-delete`, so an app can keep definitions in its own storage.
 
+To keep them in a database, load `praxeon/persona-db` and pass its store, over a mnemosyne
+connection or pool, on Postgres or SQLite:
+
+```lisp
+(asdf:load-system "praxeon/persona-db")
+(praxeon/persona-db:make-db-persona-store pool :ensure t)   ; table praxeon_personas
+```
+
+Each row holds the definition's canonical text and is read back with `parse-persona`, so a
+stored persona keeps its version. `personas-ddl` returns the `CREATE TABLE` statement for an app
+that puts it in its own migrations instead of passing `:ensure t`.
+
 ### Choosing one
 
 `select-persona` takes the ids an app would try in order, for example the call's own choice, the

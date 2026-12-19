@@ -409,6 +409,23 @@
   :components ((:file "tests/persona-tests"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/persona/tests :run-tests)))
 
+;;; Local persona definitions in a database (#1547 step 1b). An aux system, like
+;;; praxeon/results-db: praxeon's core keeps no datastore of its own.
+(defsystem "praxeon/persona-db"
+  :description "Local persona definitions kept in a database through mnemosyne (#1547)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon/persona" "mnemosyne" "bordeaux-threads")
+  :components ((:file "src/persona-db"))
+  :in-order-to ((test-op (test-op "praxeon/persona-db/tests"))))
+
+(defsystem "praxeon/persona-db/tests"
+  :description "praxeon/persona-db on SQLite, and on Postgres when MNEMOSYNE_TEST_PG_URL is set (#1547)."
+  :depends-on ("praxeon/persona-db" "praxeon/persona" "mnemosyne" "mnemosyne/sqlite" "mnemosyne/postgres" "fiveam")
+  :components ((:module "tests" :components ((:file "persona-db-tests"))))
+  :perform (test-op (o c) (symbol-call :praxeon/persona-db/tests '#:run-tests)))
+
 (defsystem "praxeon/eval"
   :description "Run agents against fixed cases, grade them, and fail a build when results get worse (#1224)."
   :author "Bob <eternal.recursion@proton.me>"
