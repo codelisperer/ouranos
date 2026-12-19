@@ -391,8 +391,7 @@
                "aion/boundary"     ; the lists core.lisp takes are checked before the call (#110)
                "aion/random"       ; an authored persona's id
                "ironclad"          ; the version is a SHA-256 of the canonical text
-               "bordeaux-threads"  ; the memory store's lock
-               "uiop")
+               "bordeaux-threads") ; the memory store's lock
   :serial t
   :components ((:module "src/persona"
                 :serial t
@@ -405,7 +404,7 @@
   :description "Tests for praxeon/persona: the file, the canonical text and version, validation, the store and the library (#1547)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("praxeon/persona" "fiveam" "uiop")
+  :depends-on ("praxeon/persona" "fiveam")
   :serial t
   :components ((:file "tests/persona-tests"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/persona/tests :run-tests)))
