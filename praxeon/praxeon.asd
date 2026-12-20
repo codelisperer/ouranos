@@ -659,6 +659,7 @@
                "praxeon/chat-ui" "hyperion/assets"  ; the bubble and embed tests (#67)
                "hyperion/assets/tests" "hyperion/test-ports"  ; the embed test's headless browser
                "aion/cdp"                    ; FIND-BROWSER names that browser (#1028)
+               "aion/uv"                     ; %BROWSER-OR-SKIP asks whether libuv loads (#1544)
                "hyperion/server-uv" "fiveam" "aion/test-threads" "aion/log"
                "aion/signature" "com.inuoe.jzon"  ; the #67 tests mint grants and read JSON
                "aion/test-http" "aion/http-client")  ; the #1339 tests: a stub provider, a request
