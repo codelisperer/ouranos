@@ -67,9 +67,18 @@ GitHub's standard runners have no GPU. The `llama-server-cuda` job in
 - with a read-only root filesystem and no network, it starts with `--offline`, loads llama.cpp's
   tiny test model on the CPU, because there is no GPU, and answers a completion request.
 
-**Inference on a GPU has not been tested.** Nothing has run this image on a GPU. Until a run on a
-GPU host is recorded here, with the host's GPU and driver version, the image is known to build and
-start, not to use the GPU.
+CI does not check inference on a GPU. That was tested once, by hand, and is recorded on #1542
+(2026-12-19, the image built from CUDA 13.4.2):
+- GPU: NVIDIA GeForce RTX 4080 Laptop GPU, compute capability 8.9.
+- Driver: 621.47, reporting CUDA 13.5. The container ran in WSL 2 with Docker Desktop's NVIDIA
+  runtime.
+- With `--gpus all --n-gpu-layers 99`, llama-server found the GPU as `CUDA0`, logged
+  `offloaded 7/7 layers to GPU`, and answered a completion. Without `--gpus`, the control, it
+  named no CUDA device and ran on the CPU.
+
+That run used CI's 15-million-parameter test model, so it shows that the image uses the GPU, not
+how fast. It covers one GPU generation (Ada) and one driver. A change to the CUDA version in
+`cuda.pin` is not covered by it until it is run again.
 
 ## Running it
 

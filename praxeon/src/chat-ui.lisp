@@ -349,9 +349,9 @@ starts the stream client if the page streams (window.pxStartEvents), and enables
   "The loader's styles in the host page. Every class starts with praxeon-embed-, so none can
 match the host's own elements. On a screen 600px wide or less the open panel fills it.")
 
-(defun embed-loader-js ()
-  "The script served at /embed.js, which a host page on another origin includes with one
-<script src> tag. It reads the tag's data attributes:
+(defun embed-loader-js (&key (prefix ""))
+  "The script served at /embed.js, or at PREFIX/embed.js for an app served under PREFIX, which a
+host page on another origin includes with one <script src> tag. It reads the tag's data attributes:
   data-grant-url  required: a URL on the host's own origin that answers a POST with
                   {\"grant\": TOKEN}, a grant for the signed-in viewer minted for this service
                   (`praxeon/ceiling:grant-token'). The request carries the host's cookies.
@@ -360,8 +360,8 @@ match the host's own elements. On a screen 600px wide or less the open panel fil
   data-position   without data-container, `left' or `right' (the default): the side of the
                   window where a launcher button and the panel it opens are docked.
   data-label      the launcher's text and the iframe's title, `Chat' by default.
-The iframe shows /embed/panel from the origin the script was loaded from, and the script answers
-its requests for a grant: see the hand-off in this file's header."
+The iframe shows /embed/panel, under PREFIX, from the origin the script was loaded from, and the
+script answers its requests for a grant: see the hand-off in this file's header."
   (out:js-string
    `(funcall
      (lambda ()
@@ -376,7 +376,7 @@ its requests for a grant: see the hand-off in this file's header."
                   (make-frame
                     (lambda ()
                       (setf frame (chain document (create-element "iframe")))
-                      (setf (@ frame src) (+ origin "/embed/panel"))
+                      (setf (@ frame src) (+ origin ,(concatenate 'string prefix "/embed/panel")))
                       (setf (@ frame title) label)
                       (setf (@ frame class-name) "praxeon-embed-frame")
                       frame))

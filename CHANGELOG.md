@@ -138,8 +138,8 @@ its tag.
     Turing or newer GPU and a driver that supports CUDA 13.4 (the README lists the driver
     branches).
   - `.github/workflows/praxeon-image.yml` gains a `llama-server-cuda` job. Its runners have no GPU,
-    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU has
-    not been tested.
+    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU was
+    tested once by hand, on an RTX 4080 Laptop GPU with driver 621.47; #1542 has the log.
 
 - **`praxeon/persona` reads persona definitions from files, versions them, and keeps local edits
   and new personas in a store** (part of #1547). A definition file has a `key: value` header and
@@ -157,6 +157,48 @@ its tag.
   creates the table `praxeon_personas`, and `personas-ddl` returns its `CREATE TABLE` statement
   for an app's own migrations. A row holds the definition's canonical text, so a stored persona
   reads back with the same `persona-version`.
+
+- **`praxeon/web:make-app` takes `:prefix`, and the app then answers only under that path**
+  (#1544). With `:prefix "/assistant/helper"`, the chat page is at `/assistant/helper`, its routes
+  are `/assistant/helper/api/message` and the rest, and its vendored assets are under the prefix
+  too. A request outside the prefix gets 404, and every URL the page, its polls, its stream and
+  the embed loader (`praxeon/chat-ui:embed-loader-js`, which now takes `:prefix`) write starts with
+  it. Each app keeps its own conversations, sessions and stream tickets, so several apps under
+  several prefixes on one origin share none of them, and Stop in one stops only its own turn. The
+  default, `""`, serves the app at the root as before. `:dev` is refused with a prefix, and so is
+  a prefix that ends with `/` or has characters other than letters, digits, `-`, `_` and `.`.
+  With a `:dictionary`, the `lang` cookie a `?lang=` link sets has the prefix as its `Path`, so a
+  language chosen in one app does not change the host's or another app's. An app under a prefix
+  answers with `X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self';
+  base-uri 'self'; object-src 'none'` unless a response sets either itself, so the host's own pages
+  can show it in an iframe behind `hyperion/server`'s default headers, which forbid framing, and
+  no other site's can. With no prefix, the headers are left as they were.
+
+- **`praxeon/assistant`, a new opt-in system: an assistant with personas, served as a JSON API for
+  an app's own chat panel** (#1544). `make-assistant` takes `:personas` (a list in the shape of
+  `praxeon/persona:persona-choices`, or a function of the request that returns one),
+  `:agent-for`, `:conversation-key` and optionally `:backend`; `assistant-app` serves it and
+  `wrap-assistant` puts it in front of the host app. Under its prefix, `GET personas` lists the
+  personas the request may see, `GET status` answers `{"state", "resets_at"}` from the
+  `praxeon/agent-backend` conditions that ended the user's turns (and with `?check=1` from
+  `backend-status`, at most once in 30 seconds per backend and one at a time, `*check-seconds*`,
+  with a request waiting at most `*check-deadline-seconds*` for it), a request with no user gets
+  403 from both, and `p/ID/` is
+  each persona's `praxeon/web` service surface, Stop (`api/cancel`) included.
+  `clear-backend-state` forgets a user's recorded state. Stop does not yet interrupt a turn run by
+  an agent-backend session (#1562).
+
+### Changed
+
+- **`praxeon/web` refuses, with 403, a write from a page of another origin that carries only the
+  app's cookies** (#1544). A request other than GET, HEAD or OPTIONS is refused when its
+  `Sec-Fetch-Site` is not `same-origin` or, without that header, when its `Origin` does not name
+  the request's `Host`, unless it carries an `Authorization: Grant` or `Authorization: Session`
+  credential, as the embed surface's loader does. Before, any site could post a form to
+  `/api/message` or `/api/cancel` and start or stop a turn in the user's conversation, because the
+  browser sends the app's cookies with it. A program that sends neither header is answered as
+  before. An app that posts to its chat from a page on another origin without a credential has to
+  use the embed surface's grant and session instead.
 
 ### Fixed
 

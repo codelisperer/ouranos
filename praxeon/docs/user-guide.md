@@ -372,6 +372,91 @@ the surface from the command line unless it is given one: `--service` selects `:
 `--server` `:ui`, and both together `:both`; with neither, it is `:ui`. An app whose own command
 line already uses `--service` or `--server` for something else passes `:surface` explicitly.
 
+### Several chats on one origin, each under its own path (`:prefix`)
+
+`make-app` takes `:prefix`, a path such as `"/assistant/helper"`, and the app then answers only
+under it: the page at the prefix, `POST /assistant/helper/api/message`, the vendored assets at the
+prefix followed by their usual path, and so on. A request outside the prefix gets 404, and every
+URL the page, its polls and streams, and the embed loader write starts with the prefix (#1544).
+The default, `""`, is the app as before. The host app sends each prefix's requests to the app made
+for it, so several chats, one per persona for example, can share the host's origin.
+
+Each app keeps its own conversations, sessions and stream tickets, so a session or ticket from one
+is refused by the others, and Stop in one stops only its own turn. A prefix starts with `/`, does
+not end with one, and its segments are letters, digits, `-`, `_` and `.`. `:dev` is refused with a
+prefix, because the hot-reload poller reads `/api/reload-epoch` and `/api/dev-error`, outside it.
+`start` and `serve-forever` do not take `:prefix`: they serve one app on its own server. With a
+`:dictionary`, the `lang` cookie a `?lang=` link sets has the prefix as its `Path`, so a language
+chosen in one app does not change the host's or another app's.
+
+An app under a prefix is usually shown in an iframe on the host's pages, and `hyperion/server`
+forbids framing by default. So its responses tell the browser that pages of the same origin may
+frame it and no other site's (`X-Frame-Options: SAMEORIGIN`, `frame-ancestors 'self'`), unless a
+response sets either header itself. A host that sets its own `Content-Security-Policy` or
+`X-Frame-Options` on every response must allow `frame-ancestors 'self'` under the prefix.
+
+With a prefix or without, a request that writes (not GET, HEAD or OPTIONS) from a page of another
+origin is refused with 403, unless it carries an `Authorization: Grant` or `Authorization: Session`
+credential, as the embed surface sends. The browser sends the app's cookies with a form any site
+posts, so without this another site could start or stop a turn in the user's conversation.
+
+### An assistant with personas, for an app's own chat panel (`praxeon/assistant`)
+
+The opt-in system `praxeon/assistant` serves several personas, each with its own conversation per
+user, as a small JSON API under one prefix of the host app's (#1544). There is no page and no
+iframe: the app's own chat panel calls these routes from its own page and draws the chat itself.
+
+```lisp
+(defvar *assistant*
+  (praxeon/assistant:make-assistant
+   :prefix "/assistant"
+   ;; The list a request may see, in the shape of praxeon/persona:persona-choices (#1547).
+   ;; An operator's persona is listed, and reachable, only for an operator.
+   :personas (lambda (env)
+               (praxeon/persona:persona-choices *library*
+                                                :caller (if (operator-p env) :operator :user)))
+   :agent-for (lambda (persona-id) (make-agent-for persona-id)) ; a NEW agent each call
+   :conversation-key (lambda (env) (user-id-from-session env))  ; NIL refuses the request
+   :backend *backend*))                                         ; optional
+
+(praxeon/assistant:wrap-assistant *assistant* #'my-app)  ; the prefix to the assistant, the rest to MY-APP
+```
+
+The routes, all under the prefix:
+
+- `GET /assistant/personas` answers `{"personas": [...], "default": ID}`: the personas this
+  request may see, in order, each with `id`, `name`, `title`, `summary`, `accent`, `version` and
+  exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
+  it, and otherwise the first persona.
+- `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
+  `"not-installed"`, `"logged-out"`, `"usage-limit"` or `"unknown"`, and `resets_at`, for a usage
+  limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
+  command output, version, account name or address. The state comes from the conditions that
+  ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
+  and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
+  is forgotten at its reset time, a sign-out after the conversations' idle time
+  (`:conversation-idle-seconds`, 1800 by default), and `clear-backend-state` forgets a user's
+  state at once. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
+  check can start a process, so it runs at most once in 30 seconds per backend
+  (`*check-seconds*`) and never while a check of that backend is still running; a request in
+  between gets the state the last check found. A request waits for a check at most 10 seconds
+  (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
+  sign-out was recorded and finds the backend ready forgets the sign-out.
+- A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
+  and starts no check.
+- Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with
+  `:surface :service` and that prefix, so its routes are the ones in "The chat as a JSON
+  service" above: `POST /assistant/p/ID/api/conversations`,
+  `POST /assistant/p/ID/api/conversations/CID/messages`,
+  `GET /assistant/p/ID/api/conversations/CID/events`, and `POST /assistant/p/ID/api/cancel`, which
+  stops the running turn and, with `Accept: application/json`, answers `{"cancelled": true}`. An
+  `ID` the request may not see answers 404, and nothing is made for it. The first request for a
+  persona makes its app; each user's first conversation with it calls `:agent-for`.
+
+Stop interrupts a turn that praxeon's own agent loop runs. It does not yet interrupt a turn run by
+a `praxeon/agent-backend` session, such as the Claude Code CLI's: the turn is shown as stopped,
+and the backend runs it to its end (#1562).
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —

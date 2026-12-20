@@ -197,6 +197,9 @@
     ;; loads here on its own, so a dependency it uses but does not declare is not hidden by
     ;; praxeon/web loading it first. Its tests are in praxeon/web/tests.
     :praxeon/chat-ui
+    ;; The assistant's JSON API (#1544): personas, each a praxeon/web service app under its own
+    ;; prefix, and the backend's state.
+    :praxeon/assistant
     ;; The MCP client and its OAuth sign-in (#527).
     :praxeon/mcp :aion/oauth :hyperion/oauth
     ;; OpenTelemetry spans from the event stream (#1225).
@@ -284,6 +287,9 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; Agent backends (#1534), registered in the commit that adds them. The Claude Code CLI is
     ;; a stand-in script run with this image's SBCL, so it runs on every leg with no network.
     :praxeon/agent-backend/tests
+    ;; The assistant's JSON API (#1544), registered in the commit that adds it. Its tests call the
+    ;; app directly and its agents call no model, so it runs on every leg with no network.
+    :praxeon/assistant/tests
     ;; OpenTelemetry spans (#1225), registered in the commit that adds them. Its collector runs
     ;; on 127.0.0.1 in the test image, so it runs on every leg with no network.
     :praxeon/trace/tests
