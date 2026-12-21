@@ -9,6 +9,7 @@
   (:local-nicknames (#:as #:praxeon/assistant)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
+                    (#:pe #:praxeon/persona)
                     (#:http #:hyperion/http)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
@@ -190,6 +191,65 @@ as a parsed object, with the conversation's id as a second value."
     (is (eql 404 (%call app :post "/assistant/p/ops/api/conversations" :user "u1")))
     (is (eql 404 (%call app :post "/assistant/p/ops/api/cancel" :user "u1")))
     (is (eql 1 (car made)) "a user's request reached the operator's persona's app: ~S" made)))
+
+;;; The same rule through a real persona library: PERSONAS calls persona-choices with the
+;;; request's caller, so what a user is offered is what praxeon/persona says a user may see.
+
+(defparameter +library-persona+
+  "format: 1
+id: writer
+locale: en
+name: Vera Lind
+title: Writer
+summary: Writes the first draft.
+accent: #3366cc
+visibility: user
+owner: system
+
+--- role
+You write drafts.
+")
+
+(defun %persona (&rest changes)
+  "The writer persona, with CHANGES, alternating accessor names and values, applied."
+  (let ((p (pe:parse-persona +library-persona+)))
+    (loop for (slot value) on changes by #'cddr
+          do (funcall (fdefinition `(setf ,slot)) value p))
+    p))
+
+(test persona-choices-with-the-request-s-caller-keeps-an-operator-persona-from-a-user
+  (let* ((library (pe:make-library
+                   :shipped (list (%persona)
+                                  (%persona 'pe:persona-id "auditor" 'pe:persona-name "Ada Pell"
+                                            'pe:persona-visibility :operator))))
+         (made (cons 0 nil))
+         (app (as:assistant-app
+               (%assistant :made made
+                           :personas (lambda (env)
+                                       (pe:persona-choices
+                                        library :caller (if (equal (%key env) "operator")
+                                                            :operator
+                                                            :user)))))))
+    (flet ((ids (user)
+             (map 'list (lambda (p) (gethash "id" p))
+                  (gethash "personas" (nth-value 1 (%json-call app :get "/assistant/personas" :user user))))))
+      (is (equal '("writer") (ids "u1")))
+      (is (equal '("writer" "auditor") (ids "operator")))
+      (is (eql 404 (%call app :post "/assistant/p/auditor/api/conversations" :user "u1")))
+      (is (eql 0 (car made)) "a user's request for an operator's persona made an agent")
+      (is (equal '("hi" "echo: hi") (%texts (%say app "auditor" "operator" "hi"))))
+      (is (eql 404 (%call app :post "/assistant/p/auditor/api/conversations" :user "u1"))
+          "a user reached the operator's persona once it had an app")
+      ;; An operator's persona authored while the app runs is offered to an operator and not to a
+      ;; user, with no change to the assistant.
+      (let ((authored (pe:author-persona library (%persona 'pe:persona-name "Ida Rowe"
+                                                           'pe:persona-visibility :operator))))
+        (is (equal '("writer") (ids "u1")))
+        (is (equal (list "writer" "auditor" (pe:persona-id authored)) (ids "operator")))
+        (is (eql 404 (%call app :post (format nil "/assistant/p/~A/api/conversations"
+                                              (pe:persona-id authored))
+                            :user "u1"))))
+      (is (equal '("auditor") (cdr made)) "agents were made for ~S" (cdr made)))))
 
 ;;; --- the personas' conversations --------------------------------------------------------
 
