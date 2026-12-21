@@ -191,7 +191,9 @@ its tag.
 - **`praxeon/chat-ui:chat-fragment`, a chat an app puts in its own page with no iframe, themed by
   the app** (#1544). `chat-fragment` (`:api`, the path of a `praxeon/web` app with `:surface
   :service` on the page's own site, `:id`, `:labels`, `:csrf-token`), `chat-fragment-css` and `chat-fragment-js` give the HTML, the
-  stylesheet and the script. The fragment uses no Bulma class, and its stylesheet has no rule for
+  stylesheet and the script. `chat-fragment` refuses an `:api` that starts with `//` or `/\`, is `/`
+  alone, ends with `/` or has a control character, and the script makes no request whose full URL is
+  on another origin. The fragment uses no Bulma class, and its stylesheet has no rule for
   `html`, `body` or `:root` and no cascade layer. Its colours, font and corners are the custom
   properties `--px-chat-accent`, `--px-chat-accent-text`, `--px-chat-text`, `--px-chat-bg`,
   `--px-chat-reply-bg`, `--px-chat-border`, `--px-chat-font`, `--px-chat-font-size` and

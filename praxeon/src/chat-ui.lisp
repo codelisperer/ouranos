@@ -471,16 +471,22 @@ script answers its requests for a grant: see the hand-off in this file's header.
 to replace them, for its own wording or language.")
 
 (defun %fragment-api-p (api)
-  "True when API is a path on the page's own site: it starts with one `/', not with `//' or `/\\',
-which a browser reads as another host."
-  (and (stringp api) (plusp (length api)) (char= (char api 0) #\/)
-       (not (and (> (length api) 1) (member (char api 1) '(#\/ #\\))))))
+  "True when API is a path on the page's own site that the script can put its own paths after. It
+starts with one `/', not with `//' or `/\\', which a browser reads as another host. It is not
+`/' alone and does not end with `/', because the script adds `/api/...' and `//api/...' names a
+host called api. It has no control character, because a browser's URL parser removes a tab or a
+newline, so `/<tab>/x' is read as `//x'."
+  (and (stringp api) (> (length api) 1) (char= (char api 0) #\/)
+       (not (member (char api 1) '(#\/ #\\)))
+       (char/= (char api (1- (length api))) #\/)
+       (notany (lambda (c) (or (< (char-code c) 32) (= (char-code c) 127))) api)))
 
 (defun chat-fragment (&key api (id nil) labels (csrf-token (hyperion/csrf:current-token)))
   "A chat for a host app's own page: HTML for a transcript, a status line and a composer, which
 CHAT-FRAGMENT-JS connects to API, the path of a praxeon/web app served with :SURFACE :SERVICE,
 such as \"/assistant/p/lead\", with no `/' at the end. API must be a path on the page's own site,
-so it starts with `/' and not with `//'. The script sends the requests from the host's page, so
+so it starts with `/' and not with `//', it is not `/' alone, and it has no control
+character. The script sends the requests from the host's page, so
 they carry its cookies, and the app's :CONVERSATION-KEY picks the user's conversation. ID, if given,
 is the root element's id. LABELS replaces any of +FRAGMENT-LABELS+.
 
@@ -492,7 +498,7 @@ otherwise, in which case no token is sent.
 The page also needs CHAT-FRAGMENT-CSS and CHAT-FRAGMENT-JS. The fragment fills the height of the
 element it is put in, so the host sizes that element."
   (unless (%fragment-api-p api)
-    (error "praxeon/chat-ui:chat-fragment: :API must be a path on the page's own site, starting with / and not with // or /\\, not ~S." api))
+    (error "praxeon/chat-ui:chat-fragment: :API must be a path on the page's own site, starting with / and not with // or /\\, not / alone, not ending with /, and with no control character, not ~S." api))
   (check-type id (or null string))
   (check-type csrf-token (or null string))
   (unless (and (listp labels) (evenp (length labels))
@@ -561,7 +567,9 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
 (defun chat-fragment-js ()
   "The fragment's script. At load it connects every .px-chat element with data-px-chat-api in the
 page; window.pxChatStart(ELEMENT) connects one put in the page later. Connecting is done once per
-element, and not at all when data-px-chat-api is not a path on the page's own origin.
+element, and not at all when data-px-chat-api is not a path on the page's own origin. Before each
+request the script checks that API followed by the request's path is a URL on the page's own
+origin, and makes no request when it is not.
 
 For a fragment it: posts API/api/conversations for the user's conversation and shows its
 transcript; posts each message to API/api/conversations/ID/messages, as JSON; polls
@@ -571,10 +579,12 @@ shows the reply as the model writes it, at the end of the transcript. Every POST
 data-px-chat-csrf, when the element has it, as the X-CSRF-Token header. Enter sends and
 Shift+Enter starts a new line.
 
-When the conversation could not be opened, the next message opens it first. A conversation the
-app no longer has (404) is created again. A poll that fails is tried again after 2, 4, 8, 16 and
-then 30 seconds, six times at most; it is not tried again after a 4xx answer other than 404, or
-once the fragment is no longer in the page. Sending a message starts the polls again. Messages
+When the conversation could not be opened, the next message opens it first. A poll that fails
+is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most; it is not tried again
+after a 4xx answer other than 404, or once the fragment is no longer in the page. A poll answered
+with 404 means the app no longer has the conversation, and the fragment opens a new one after the
+same waits, counted with the failures: a successful poll resets the count, and opening a
+conversation does not. Sending a message starts the polls again. Messages
 are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the
 error's text."
   (out:js-string
@@ -619,15 +629,19 @@ error's text."
                                         (@ status hidden) (not text)))
                                 (to-end () (setf (@ log scroll-top) (@ log scroll-height)))
                                 (request (method path body)
-                                  (let ((headers (create "Accept" "application/json"
+                                  (let ((url (+ api path))
+                                        (headers (create "Accept" "application/json"
                                                          "Content-Type" "application/json")))
                                     (when (and token (not (= method "GET")))
                                       (setf (aref headers "X-CSRF-Token") token))
-                                    (fetch (+ api path)
-                                           (create method method
-                                                   credentials "same-origin"
-                                                   headers headers
-                                                   body (if body (chain *json* (stringify body)) undefined)))))
+                                    (if (funcall same-origin-p url)
+                                        (fetch url
+                                               (create method method
+                                                       credentials "same-origin"
+                                                       headers headers
+                                                       body (if body (chain *json* (stringify body)) undefined)))
+                                        (progn (setf halted t)
+                                               (chain *promise (reject nil))))))
                                 (add (kind text)
                                   (let ((el (chain document (create-element "div"))))
                                     (setf (@ el class-name) (+ "px-chat-msg px-chat-" kind)
@@ -647,11 +661,13 @@ error's text."
                                         (@ draft text-content) (or text "")
                                         (@ draft hidden) (not text))
                                   (when text (to-end)))
-                                (retry ()
+                                (retry (next)
                                   (setf failures (+ failures 1))
                                   (if (> failures 6)
-                                      (setf halted t)
-                                      (set-timeout poll (min 30000 (* 1000 (expt 2 failures))))))
+                                      (progn (setf halted t)
+                                             (say (label "unavailable")))
+                                      (set-timeout (lambda () (when (alive) (funcall next)))
+                                                   (min 30000 (* 1000 (expt 2 failures))))))
                                 (poll ()
                                   (cond (busy (setf again t))
                                         ((and conv (alive))
@@ -676,13 +692,13 @@ error's text."
                                                                          (or again (@ j running) (<= cursor awaiting)))
                                                                 (setf again nil)
                                                                 (set-timeout poll 500)))
-                                                            (open))))
+                                                            (retry open))))
                                                 (catch (lambda (r)
                                                          (setf busy nil)
                                                          (say (label "unavailable"))
                                                          (if (and r (>= (@ r status) 400) (< (@ r status) 500))
                                                              (setf halted t)
-                                                             (retry))))))))
+                                                             (retry poll))))))))
                                 (open ()
                                   (chain (request "POST" "/api/conversations" (create))
                                          (then ok-json)
@@ -690,7 +706,6 @@ error's text."
                                                  (setf conv (@ j id)
                                                        cursor 0
                                                        awaiting -1
-                                                       failures 0
                                                        halted nil
                                                        (@ log text-content) "")
                                                  (chain log (append-child draft))

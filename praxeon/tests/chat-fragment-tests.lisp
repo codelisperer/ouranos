@@ -82,8 +82,13 @@ element it matches is the fragment or inside it."
   (is (search "data-px-chat-csrf=tok" (praxeon/chat-ui:chat-fragment :api "/a" :csrf-token "tok")))
   (signals error (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:nope "x")))
   (signals error (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:send 1)))
-  (dolist (api '(nil "" "a" "//example.invalid/a" "/\\example.invalid/a" "https://example.invalid/a"))
-    (signals error (praxeon/chat-ui:chat-fragment :api api))))
+  (dolist (api (list nil "" "a" "//example.invalid/a" "/\\example.invalid/a" "https://example.invalid/a"
+                    "/" "/a/" (format nil "/~C/example.invalid" #\Tab) (format nil "/a~Cb" #\Newline)
+                    (format nil "/a~Cb" (code-char 127))))
+    (signals error (praxeon/chat-ui:chat-fragment :api api)))
+  ;; The control for the refusals above: the same shapes made valid are accepted.
+  (dolist (api '("/a" "/a/b" "/a.b"))
+    (is (stringp (praxeon/chat-ui:chat-fragment :api api)))))
 
 (test the-fragment-s-class-reader-sees-quoted-and-bare-lists
   (is (equal '("a" "b c" "d") (%class-values "<p class=a><i class=\"b c\"></i><b class=d>"))))
@@ -137,10 +142,28 @@ cancelled, or for 20 seconds, as a turn blocked on a model call would."
           (praxeon/chat-ui:chat-fragment :api "/b" :id "plain")
           (praxeon/chat-ui:chat-fragment-js)))
 
+(defun %timer-page ()
+  "A page with one fragment on /a, whose setTimeout records every wait of a second or more in
+window.pxDelays and then runs the function at once, so the retries can be counted without
+waiting for them."
+  (format nil "<!doctype html>
+<html><head><meta charset=\"utf-8\">
+<style>~A
+#timed-box{height:300px}</style>
+</head><body>
+<div id=\"timed-box\">~A</div>
+<script>window.pxDelays = []; const later = window.setTimeout; window.setTimeout = (f, ms, ...rest) => { if (ms >= 1000) { window.pxDelays.push(ms); ms = 0; } return later(f, ms, ...rest); };</script>
+<script>~A</script>
+</body></html>"
+          (praxeon/chat-ui:chat-fragment-css)
+          (praxeon/chat-ui:chat-fragment :api "/a" :id "timed")
+          (praxeon/chat-ui:chat-fragment-js)))
+
 (defstruct (%fragment-host (:conc-name %fh-))
   "What the test changes in the host while the page runs, and what it counts."
   (lock (sb-thread:make-mutex :name "fragment-host"))
   (polls (list 0 0))      ; the event GETs that reached /a and /b
+  (opens (list 0 0))      ; the POSTs to /a/api/conversations and /b/api/conversations
   (open-failures 1)       ; the POSTs to /b/api/conversations still to answer with 502
   (poll-status (list nil nil)) ; a status that every event GET to /a, or /b, answers with
   (key-a "viewer"))       ; /a's conversation key
@@ -157,11 +180,16 @@ cancelled, or for 20 seconds, as a turn blocked on a model call would."
                     (events (and which (search "/events" path))))
                (cond ((string= path "/page")
                       (list 200 '(:content-type "text/html; charset=utf-8") (list (%fragment-page))))
+                     ((string= path "/timers")
+                      (list 200 '(:content-type "text/html; charset=utf-8") (list (%timer-page))))
                      ((null which) (funcall assets env))
                      (t
                       (let ((status
                               (sb-thread:with-mutex ((%fh-lock host))
                                 (when events (incf (nth which (%fh-polls host))))
+                                (when (and (eq :post (getf env :request-method))
+                                           (string= path (if (= which 0) "/a/api/conversations" "/b/api/conversations")))
+                                  (incf (nth which (%fh-opens host))))
                                 (cond (events (nth which (%fh-poll-status host)))
                                       ((and (string= path "/b/api/conversations")
                                             (plusp (%fh-open-failures host)))
@@ -175,6 +203,9 @@ cancelled, or for 20 seconds, as a turn blocked on a model call would."
 
 (defun %polls (host which)
   (sb-thread:with-mutex ((%fh-lock host)) (nth which (%fh-polls host))))
+
+(defun %opens (host which)
+  (sb-thread:with-mutex ((%fh-lock host)) (nth which (%fh-opens host))))
 
 (defun %js-in (page expression)
   (aion/cdp:evaluate page expression))
@@ -340,5 +371,53 @@ cancelled, or for 20 seconds, as a turn blocked on a model call would."
                  (let ((started (%js-in page "['https://example.invalid/a', '//example.invalid/a', '/\\\\example.invalid/a', '/b'].map(api => { const d = document.createElement('div'); d.className = 'px-chat'; d.setAttribute('data-px-chat-api', api); d.innerHTML = document.querySelector('#themed').innerHTML; document.body.appendChild(d); window.pxChatStart(d); const started = d.pxChatStarted === true; d.remove(); return started; })")))
                    (is (equalp #(nil nil nil t) started)
                        "the fragments for another origin, and for /b, were connected or not as ~S"
-                       started))))
+                       started))
+                 ;; An api of "/" passes the check above, and so does one with a tab, which the
+                 ;; URL parser removes; followed by /api/... each names another host. The script
+                 ;; makes no request for either. The fetches are recorded, so the "/b" fragment
+                 ;; shows that the recording sees a request the script does make.
+                 (let ((urls (%js-in page "(() => { const urls = []; const f = window.fetch; window.fetch = (u, o) => { urls.push(String(u)); return Promise.reject(new Error('recorded')); }; for (const api of ['/', '/\\t', '/b']) { const d = document.createElement('div'); d.className = 'px-chat'; d.setAttribute('data-px-chat-api', api); d.innerHTML = document.querySelector('#themed').innerHTML; document.body.appendChild(d); window.pxChatStart(d); d.remove(); } window.fetch = f; return urls; })()")))
+                   (is (equalp #("/b/api/conversations") urls)
+                       "the script made these requests for the fragments on /, /<tab> and /b: ~S" urls))))
+          (ignore-errors (hyperion/server:stop handler)))))))
+
+(test the-fragment-waits-longer-between-tries-and-stops-after-six
+  (let ((browser-path (%browser-or-skip "the chat fragment's retry page")))
+    (when browser-path
+      (let* ((host (make-%fragment-host :poll-status (list 503 nil) :open-failures 0))
+             (port nil)
+             (handler (hyperion/test-ports:call-with-port
+                       (lambda (p)
+                         (prog1 (hyperion/server:start (%fragment-host-app host)
+                                                       :port p :host "127.0.0.1" :log nil
+                                                       :workers 4)
+                           (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 ;; Every poll fails: it is tried again after 2, 4, 8, 16, 30 and 30 seconds, and
+                 ;; then not again.
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/timers" port))
+                 (is-true (%within page "window.pxDelays.length >= 6 && document.querySelector('#timed .px-chat-status').textContent === 'The assistant could not be reached.'")
+                          "the failing polls were not tried six times: ~S" (%js-in page "window.pxDelays"))
+                 (sleep 1)
+                 (is (equalp #(2000 4000 8000 16000 30000 30000) (%js-in page "window.pxDelays")))
+                 (is (eql 7 (%polls host 0)) "~D polls, not the first and six more" (%polls host 0))
+                 (is (eql 1 (%opens host 0)))
+                 ;; Every poll answers 404, as when the service no longer has the conversation:
+                 ;; the fragment opens a new one after the same waits, six times, and stops.
+                 (sb-thread:with-mutex ((%fh-lock host))
+                   (setf (first (%fh-poll-status host)) 404))
+                 (%js-in page "window.pxDelays = [], true")
+                 (let ((polls (%polls host 0))
+                       (opens (%opens host 0)))
+                   (%send-in page "#timed" "z")
+                   (is-true (%within page "window.pxDelays.length >= 6 && document.querySelector('#timed .px-chat-status').textContent === 'The assistant could not be reached.'")
+                            "the conversation was not opened again six times: ~S" (%js-in page "window.pxDelays"))
+                   (sleep 1)
+                   (is (equalp #(2000 4000 8000 16000 30000 30000) (%js-in page "window.pxDelays")))
+                   (is (eql 6 (- (%opens host 0) opens))
+                       "the conversation was opened ~D times" (- (%opens host 0) opens))
+                   (is (eql 7 (- (%polls host 0) polls))
+                       "~D polls answered 404" (- (%polls host 0) polls)))))
           (ignore-errors (hyperion/server:stop handler)))))))
