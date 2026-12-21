@@ -297,15 +297,157 @@ a certificate's serial, as CERTIFICATE-SERIAL returns them) as revoked."
     (signals error (tls:make-client-config trusted :own-chain client-chain))
     (signals error (tls:make-client-config trusted :own-key (getf (client-pki) :key)))
     (signals error (tls:make-client-config trusted :own-chain client-chain :own-key key))
-    ;; A verifying client cannot present a certificate at all, even a matching one: its verifier
-    ;; runs only after the certificate would have been sent.
-    (signals error (tls:make-verifying-client-config (constantly t) :own-chain client-chain
-                                                     :own-key (getf (client-pki) :key)))
+    (signals error (tls:make-verifying-client-config (constantly t) :own-chain client-chain))
+    (signals error (tls:make-verifying-client-config (constantly t) :own-key (getf (client-pki) :key)))
+    (signals error (tls:make-verifying-client-config (constantly t) :own-chain client-chain :own-key key))
     ;; Controls: the same arguments, complete and matching, are accepted.
     (is (typep (tls:make-client-config trusted :own-chain client-chain :own-key (getf (client-pki) :key))
                'tls:config))
+    (is (typep (tls:make-verifying-client-config (constantly t) :own-chain client-chain
+                                                 :own-key (getf (client-pki) :key))
+               'tls:config))
     (is (typep (tls:make-server-config chain key :client-ca trusted :verify-client (constantly t))
                'tls:config))))
+
+;;; --- a verifying client that presents a certificate (#1530) -----------------------------
+;;;
+;;; The verifier runs while the server's Certificate message is processed, before the client
+;;; writes its own. These tests check what reached the server, not only how the handshake ended.
+;;; Under TLS 1.2 the client's Certificate message is not encrypted, so the client certificate's
+;;; DER either is in the octets the client sent or is not. Under TLS 1.3 it is encrypted, so the
+;;; test compares how many octets the client sent after its ClientHello with the length of that
+;;; DER. Each refusal has a run beside it in which the verifier accepts and nothing else differs.
+
+(defun verifying-client-with-certificate (verify &key tls-1.2)
+  "A verifying client config with VERIFY that presents the client certificate of CLIENT-PKI. With
+TLS-1.2 true it offers only TLS 1.2."
+  (let ((config (tls:make-verifying-client-config
+                 verify
+                 :own-chain (tls:make-certificate-chain (getf (client-pki) :cert-pem))
+                 :own-key (getf (client-pki) :key))))
+    (when tls-1.2
+      (tls::%conf-version-range (tls::%pointer config) tls::+tls-1.2+ tls::+tls-1.2+))
+    config))
+
+(defun handshake-keeping-client-output (client server)
+  "Run CLIENT's and SERVER's handshakes against each other until both are done or either fails.
+Returns three values: the condition CLIENT's ENGINE-HANDSHAKE signalled, or NIL; the one
+SERVER's signalled, or NIL; and the list of what CLIENT sent in each round, oldest first, as
+octet vectors."
+  (let ((rounds '()) (client-error nil) (server-error nil))
+    (loop repeat 50
+          do (let ((c (handler-case (tls:engine-handshake client)
+                        (error (e) (setf client-error e) nil)))
+                   (sent (tls:engine-take-output client)))
+               (push sent rounds)
+               (when (plusp (length sent)) (tls:engine-feed server sent))
+               (let ((s (handler-case (tls:engine-handshake server)
+                          (error (e) (setf server-error e) nil))))
+                 (move server client)
+                 (when (or client-error server-error (and (eq c :done) (eq s :done)))
+                   (return))))
+          finally (error "the handshake did not finish in 50 rounds"))
+    (values client-error server-error (remove-if (lambda (v) (zerop (length v))) (nreverse rounds)))))
+
+(defun recording-server-config (seen)
+  "A mutual server config whose :VERIFY-CLIENT pushes the client's leaf subject onto (CAR SEEN)
+and accepts."
+  (mutual-server-config :verify-client (lambda (chain)
+                                         (push (tls:certificate-subject (first chain)) (car seen))
+                                         t)))
+
+(test a-verifying-client-with-its-own-certificate-connects-and-the-server-sees-who-it-is
+  (let ((seen (list '())) (verified (list '())))
+    (with-mutual-engines (c s (verifying-client-with-certificate
+                               (lambda (chain hostname)
+                                 (push (list (tls:certificate-subject (first chain)) hostname)
+                                       (car verified))
+                                 t))
+                          (recording-server-config seen))
+      (is (eq t (handshake c s)))
+      (tls:engine-write c (octets "hello"))
+      (move c s)
+      (is (equal "hello" (text (tls:engine-read s))) "application data flows")
+      (is (equalp (list (der-of (getf (client-pki) :cert-pem))) (tls:engine-peer-certificate-chain-der s))
+          "the server engine reports the client's certificate, octet for octet")
+      (is (equal '("CN=client one, O=aion tests") (car seen))
+          "the server's function was called once, with the client's subject: ~S" (car seen))
+      (is (= 1 (length (car verified))) "the client's verifier ran ~D times" (length (car verified)))
+      (is (equal "localhost" (second (first (car verified))))))))
+
+(defun check-what-the-server-received (tls-1.2)
+  "The two runs that differ only in whether the client's verifier accepts. Under TLS 1.2 (TLS-1.2
+true) search the client's octets for its certificate; under TLS 1.3 compare what it sent after its
+ClientHello with the certificate's length."
+  (let ((client-der (der-of (getf (client-pki) :cert-pem))))
+    (flet ((one-run (answer)
+             (let ((seen (list '())))
+               (with-mutual-engines (c s (verifying-client-with-certificate
+                                          (lambda (chain hostname) (declare (ignore chain hostname)) answer)
+                                          :tls-1.2 tls-1.2)
+                                     (recording-server-config seen))
+                 (multiple-value-bind (client-error server-error rounds)
+                     (handshake-keeping-client-output c s)
+                   (list :client-error client-error :server-error server-error
+                         :seen (car seen)
+                         :found (search client-der (apply #'concatenate '(vector (unsigned-byte 8)) rounds))
+                         :after-hello (reduce #'+ (rest rounds) :key #'length)
+                         :last (let ((v (car (last rounds)))) (subseq v (max 0 (- (length v) 7))))))))))
+      (let ((accepted (one-run t))
+            (refused (one-run nil))
+            (what (if tls-1.2 "TLS 1.2" "TLS 1.3")))
+        ;; The control: the verifier accepts, and the server receives and checks the certificate.
+        (is (null (getf accepted :client-error)) "~A control: the client failed: ~S" what (getf accepted :client-error))
+        (is (null (getf accepted :server-error)) "~A control: the server failed: ~S" what (getf accepted :server-error))
+        (is (equal '("CN=client one, O=aion tests") (getf accepted :seen))
+            "~A control: the server's function saw ~S" what (getf accepted :seen))
+        (if tls-1.2
+            (is-true (getf accepted :found) "TLS 1.2 control: the client's certificate is in what it sent")
+            (is (<= (length client-der) (getf accepted :after-hello))
+                "TLS 1.3 control: the client sent ~D octets after its ClientHello, its certificate is ~D"
+                (getf accepted :after-hello) (length client-der)))
+        ;; The refusal: the client fails with the verifier's refusal, the server is told, and the
+        ;; certificate never left the client.
+        (is (typep (getf refused :client-error) 'tls:tls-verify-error)
+            "~A: the client got ~S" what (getf refused :client-error))
+        (is (typep (getf refused :server-error) 'tls:tls-error)
+            "~A: the server got ~S" what (getf refused :server-error))
+        (is (null (getf refused :seen)) "~A: the server's function was called with ~S" what (getf refused :seen))
+        (if tls-1.2
+            (progn
+              (is (null (getf refused :found)) "TLS 1.2: the client's certificate is in what it sent")
+              ;; Before ChangeCipherSpec the alert is not encrypted: a fatal (2) access_denied
+              ;; (49) alert record, which mbedTLS sends for a refusal by the verify callback.
+              (is (equalp #(21 3 3 0 2 2 49) (getf refused :last))
+                  "TLS 1.2: the client's last record was ~S" (getf refused :last)))
+            (is (< (getf refused :after-hello) (length client-der))
+                "TLS 1.3: the client sent ~D octets after its ClientHello, its certificate is ~D"
+                (getf refused :after-hello) (length client-der)))))))
+
+(test a-server-the-verifier-refuses-never-receives-the-client-certificate-under-tls-1.2
+  (check-what-the-server-received t))
+
+(test a-server-the-verifier-refuses-never-receives-the-client-certificate-under-tls-1.3
+  (check-what-the-server-received nil))
+
+(define-condition not-this-server (error) ()
+  (:documentation "What the client's verifier signals in A-VERIFYING-CLIENT-WHOSE-VERIFIER-SIGNALS-PRESENTS-NO-CERTIFICATE."))
+
+(test a-verifying-client-whose-verifier-signals-presents-no-certificate
+  "A condition the verifier signals reaches the caller as itself, and it too ends the handshake
+before the client's certificate is sent."
+  (let ((seen (list '())))
+    (with-mutual-engines (c s (verifying-client-with-certificate
+                               (lambda (chain hostname) (declare (ignore chain hostname))
+                                 (error 'not-this-server))
+                               :tls-1.2 t)
+                          (recording-server-config seen))
+      (multiple-value-bind (client-error server-error rounds) (handshake-keeping-client-output c s)
+        (is (typep client-error 'not-this-server) "the client got ~S" client-error)
+        (is (typep server-error 'tls:tls-error) "the server got ~S" server-error)
+        (is (null (car seen)))
+        (is (null (search (der-of (getf (client-pki) :cert-pem))
+                          (apply #'concatenate '(vector (unsigned-byte 8)) rounds))))))))
 
 (test issue-certificate-writes-extended-key-usage-only-when-asked
   (let ((key (tls:generate-private-key)))

@@ -3,7 +3,7 @@
 ;;;;   sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp OUTPUT
 ;;;;
 ;;;; Run from the root of an Ouranos tree after scripts/setup.sh and bootstrap.lisp, as the
-;;;; image's builder stage does. Loads praxeon/models and service.lisp, and dumps an executable
+;;;; image's builder stage does. Loads praxeon/models, aion/random/openssl and service.lisp, and dumps an executable
 ;;;; at OUTPUT through scripts/dump-image.lisp, so it takes its temporary directory and caches from
 ;;;; the environment it runs in. The executable's entry point is PRAXEON-SERVICE:MAIN.
 
@@ -19,7 +19,7 @@
   (unless output
     (format *error-output* "~&usage: sbcl --script deploy/praxeon-service/build.lisp OUTPUT~%")
     (uiop:quit 2))
-  (funcall (read-from-string "ql:quickload") "praxeon/models" :silent t)
+  (funcall (read-from-string "ql:quickload") '("praxeon/models" "aion/random/openssl") :silent t)
   (load (merge-pathnames "deploy/praxeon-service/service.lisp" *root*))
   (load (merge-pathnames "scripts/dump-image.lisp" *root*))
   (format t "~&build.lisp: dumping ~A~%" output)

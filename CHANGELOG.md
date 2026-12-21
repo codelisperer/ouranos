@@ -12,7 +12,151 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
+  not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
+  nothing else changes for one that does not.
+  - With it on, `deploy/praxeon-service/service.lisp` calls
+    `(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
+    makes any secret. It exits 6 when that signals. From then on `aion/random` draws from OpenSSL's
+    `RAND_bytes`.
+  - A value of `PRAXEON_FIPS` that is neither on (1, true, yes, on) nor off (0, false, no, off, or
+    unset) also exits 6.
+  - At start it prints the libcrypto it loaded (`aion/evp:load-libcrypto`), its version
+    (`aion/evp:libcrypto-version`) and whether OpenSSL is in FIPS mode (`aion/evp:fips-enabled-p`).
+  - The image's CI job checks that it refuses under the image's own OpenSSL configuration and
+    starts under one that activates the RHEL 9 FIPS provider with `fips=yes` as the default. That
+    shows the service accepts a process where OpenSSL's FIPS provider is active and `fips=yes` is
+    the default; it does not show a FIPS-validated host (kernel `fips=1`, the RHEL crypto policy).
+  - `praxeon/docs/fips.md` no longer tells a deployment to run `(aion/evp:fips-enabled-p)` itself
+    before starting the service.
+
 ### Added
+
+- **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
+  `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to
+  download a file outside the build context now fails instead of downloading it (#1469).
+
+- **aion/pdfium: render a PDF page to a PNG, through the native pdfium** (#997). It is a new
+  optional system, and core aion never loads it.
+  - **The API.** `open-pdf` takes octets or a pathname, with `:password`; `with-pdf` and
+    `close-pdf` close it; `page-count` counts its pages; `render-page` renders a page at a whole
+    number of DPI, in grey by default, with `:color t` for colour. `render-page` returns the PNG's
+    octets, then the width and the height. A PDF's JavaScript and XFA forms never run.
+  - **Limits.** Each is checked before pdfium is asked: `*max-pdf-bytes*` (64 MiB),
+    `*max-pdf-pages*` (1000) and `*max-render-pixels*` (25 million). A refusal is `pdf-refused`,
+    with a reason keyword, such as `:too-large` or `:format`, and a sentence naming the limit.
+  - **The PNG** is uncompressed, which keeps it free of a new dependency. A grey index card at
+    200 DPI is about 600 KB.
+  - **The library.** The binaries are built by bblanchon/pdfium-binaries, not by this
+    repository, and hosted by this repository: its release `pdfium-chromium-8100` holds
+    byte-identical copies of that project's `chromium/8100` archives. `scripts/fetch-pdfium.lisp`
+    downloads from there, checks the archive against its sha256 in the root `pdfium.pin`, and
+    unpacks it into `vendor/pdfium/`. It is loaded from `AION_PDFIUM_LIBRARY`, from beside the
+    image, or from there. A desktop bundle carries it, with the licences in its `licenses/`
+    directory. If no copy is found, `pdfium-not-found` says to run the fetch script. With
+    `OURANOS_SOURCES_DIR` set (#1469), the fetch script takes the archive from that directory,
+    still checked against the pin, and downloads nothing.
+  - **The gate.** The verify-tree axis is `OURANOS_WITH_PDFIUM=1`.
+
+- **`aion/tls:make-verifying-client-config` takes `:own-chain` and `:own-key`, so a client whose
+  server check is made by a function, such as crypt32 on Windows, can present a client
+  certificate** (#1530).
+  - The two are given together, and a key that is not the certificate's is refused, as with
+    `make-client-config`.
+  - The function now runs during the handshake, when the server's Certificate message is
+    processed, rather than after the handshake has finished. In TLS 1.2 and TLS 1.3 that is
+    before the client sends its own certificate, so a server the function refuses never
+    receives it. The function's arguments and what it returns are unchanged, and
+    `engine-handshake` still signals the condition it signals, or `tls-verify-error` when it
+    returns NIL.
+  - When the function refuses, the alert the server receives is now access_denied, which
+    mbedTLS sends, instead of bad_certificate.
+  - `aion/http-client` does not pass the new arguments, so the config it makes with
+    `make-verifying-client-config`, for pinned requests on Windows and for https on macOS,
+    still presents no client certificate.
+
+- **praxeon/llm: an image content part, so an agent can be shown a picture** (#995).
+  - **The part.** `llm:image-part` takes the image's bytes, or an https URL for a provider that
+    fetches it. The media type is read from the bytes (PNG, JPEG, GIF or WebP); a `:media-type`
+    given with them must agree. The limit is `llm:*max-image-part-bytes*`, 3932160 bytes before
+    encoding by default, so the base64 a provider is sent stays within Anthropic's 5 MB. The part
+    keeps its own copy of the bytes. A refused part signals
+    `praxeon/conditions:image-part-invalid`, which names the limit.
+  - **How it is sent.** Anthropic sends it as an image block with a base64 or url source. The
+    OpenAI-compatible provider sends it as an `image_url` part, in a content array that only
+    messages with an image use; messages without one are sent exactly as before.
+  - **Providers without vision input refuse it.** `llm:supports-image-input-p` says whether a
+    provider takes images. It is true for Anthropic. For the OpenAI-compatible provider it is the
+    new `:image-input` initarg, which defaults to true for openai and openrouter and false for
+    the other backends (ollama, llama-cpp and meta). `openai-responses`, the Responses API
+    provider (#1373), has no vision input here yet, so it refuses an image. A request with an image that the provider cannot take signals
+    `praxeon/conditions:image-input-unsupported` before anything is sent, from `complete`'s
+    `:around` method, so every provider is covered. So does an image in the system prompt, in an
+    assistant message, or, on the OpenAI-compatible path, beside tool results. An image is never
+    dropped.
+  - **History and observation.** An image part stays in the message, so an agent's history sends
+    it again each turn, as it does the conversation. Everything that turns parts into text sees
+    `llm:image-part-description`, which gives the media type and size only. That covers the
+    observer's distillation and its support check (`praxeon/observe:supported-proposals`), the
+    replay of observed messages and the studio, so no image reaches memory or the provider used
+    for distillation or for the check. Both send their window through the new export
+    `praxeon/distil:without-images`, which an app can use on a window of its own.
+  - **Tokens.** `prompt:part-tokens` estimates an image at `llm:*image-part-tokens*`, 1600. The
+    provider's own count comes back in the input tokens it reports, as before.
+
+- **htmx's WebSocket extension is vendored as `:htmx-ws`, and `hyperion/htmx-ws` serves a page
+  that uses it (#1551).** `(hyperion/assets:url :htmx-ws)` gives `htmx-ext-ws` 2.0.4, pinned in
+  `ASSETS.pin` and checked by `scripts/check-assets.lisp`. `hyperion/htmx-ws:ws-response`, in the
+  new opt-in system `hyperion/htmx-ws`, answers `ws-connect` on `:uv`:
+  - it sends each item of a `hyperion/feed` subscription or `hyperion/channel` cursor (`:source`)
+    as HTML from `:render`, which the extension swaps into the page by id;
+  - it calls `:on-send` with a `sent` for each message a `ws-send` form sends, read with
+    `sent-value`, `sent-all`, `sent-header`, `sent-session` and `sent-websocket`, and answered
+    with `send-fragment`.
+
+  The handshake is refused with 403 from another origin, by
+  `hyperion/server-uv/websocket:same-origin-p`. A message is handled under the session
+  `wrap-session` put on the handshake. With `:store`, a message after its session has ended
+  closes the socket with 1008, and a message that is not a JSON object of form values closes it
+  with 1007. One thread shared by every socket does the sending, so an idle socket holds no
+  worker. The hyperion user guide has a section on when to choose this over SSE.
+
+- **`deploy/llama-server-cuda/` builds llama-server with llama.cpp's CUDA backend, as a second
+  image next to the CPU one, for hosts with an NVIDIA GPU** (part of #1542). The CPU image in
+  `deploy/llama-server/` stays the default and does not change.
+  - It uses the same llama.cpp release and build options as the CPU image, plus `GGML_CUDA=ON`.
+    It runs as user 1001 with a read-only root filesystem and starts llama-server with
+    `--offline --no-ui --no-slots`. Give it the GPU and `--n-gpu-layers`.
+  - Both stages build on NVIDIA's CUDA 13.4.2 base image for UBI 9: Iron Bank's
+    `opensource/nvidia/cuda:13.4.2`, or outside Iron Bank `nvidia/cuda:13.4.2-base-ubi9` pinned by
+    digest. NVIDIA's compiler and cuBLAS come from eleven RPMs that the new
+    `deploy/llama-server-cuda/cuda.pin` lists with their SHA-256, and that are resources in its
+    `hardening_manifest.yaml`.
+  - NVIDIA's image and RPMs are under NVIDIA's licence, not an open-source one. The host needs a
+    Turing or newer GPU and a driver that supports CUDA 13.4 (the README lists the driver
+    branches).
+  - `.github/workflows/praxeon-image.yml` gains a `llama-server-cuda` job. Its runners have no GPU,
+    so it checks that the image builds and starts and answers on the CPU. Inference on a GPU was
+    tested once by hand, on an RTX 4080 Laptop GPU with driver 621.47; #1542 has the log.
+
+- **`praxeon/persona` reads persona definitions from files, versions them, and keeps local edits
+  and new personas in a store** (part of #1547). A definition file has a `key: value` header and
+  `--- section` bodies, and is never given to the Lisp reader. `persona-version` is the SHA-256 of
+  `persona-text`, the definition's canonical text. A `library` (`make-library`) resolves an id to
+  the local edit, the shipped definition, or an authored persona, with `edit-persona`,
+  `author-persona`, `persona-diff`, `persona-revert` and `delete-persona`. `persona-choices`
+  returns one plist per persona for a picker, and `select-persona` picks the first of several ids
+  that exists. A persona with `visibility: operator` is never returned to `:caller :user`. Local
+  definitions go through the `persona-store` protocol; `make-memory-persona-store` is the one in
+  this release.
+
+- **`praxeon/persona-db` keeps local persona definitions in a database, on Postgres or SQLite**
+  (part of #1547). `make-db-persona-store` takes a mnemosyne connection or pool; `:ensure t`
+  creates the table `praxeon_personas`, and `personas-ddl` returns its `CREATE TABLE` statement
+  for an app's own migrations. A row holds the definition's canonical text, so a stored persona
+  reads back with the same `persona-version`.
 
 - **`praxeon/web:make-app` takes `:prefix`, and the app then answers only under that path**
   (#1544). With `:prefix "/assistant/helper"`, the chat page is at `/assistant/helper`, its routes
@@ -68,6 +212,17 @@ its tag.
   browser sends the app's cookies with it. A program that sends neither header is answered as
   before. An app that posts to its chat from a page on another origin without a credential has to
   use the embed surface's grant and session instead.
+
+### Fixed
+
+- **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
+  (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
+  checking its signature. Twice, the kernel killed a test's browser with `load code signature
+  error 4` for the installed Chrome, and dokimasia's single retry was killed the same way. The
+  likely cause is Chrome's updater replacing the installed bundle during the job, which cannot
+  reach the copy. `scripts/ci-browser-kill-log.sh` now also says whether the installed Chrome's
+  version changed during the job and prints the updater's log lines. An app's own CI on macOS
+  can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
 
 ## v0.1.8 — 2026-12-19
 

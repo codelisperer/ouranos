@@ -340,8 +340,10 @@ runner without a browser fails instead of passing on skips. GitHub's hosted runn
 macOS and Windows have Chrome. The browser always runs headless, with a new profile that is
 deleted afterwards.
 
-A browser killed by a signal before it is ready is started once more, because on a macOS runner
-the system has killed two browsers starting at the same moment (#1353). `report.txt` then says
+A browser killed by a signal before it is ready is started once more (#1353). On a macOS runner,
+the kernel killed browsers starting while the installed Chrome's code signature could not be
+checked, which happens while something, most likely Chrome's updater, rewrites the app bundle.
+The CI leg now runs its tests against a copy of Chrome for that reason. `report.txt` then says
 so, with the signal and the first process's id, and `report.json`'s `browser-retry` has the same
 text; otherwise `browser-retry` is `null`. A browser that exits by itself, or a second failure
 of any kind, fails the run, and when both starts fail the reason names both.

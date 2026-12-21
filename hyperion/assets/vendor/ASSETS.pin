@@ -53,6 +53,13 @@ htmx-ext-sse 2.2.4   sha256 98a46496de0c3605fbffdce9167ba427bdd9553184f83f149c26
             advisories https://github.com/bigskysoftware/htmx-extensions/security/advisories
             reviewed   2026-12-16
 
+htmx-ext-ws 2.0.4   sha256 896afc2936ded7a56373edf16ce75b0fe9bf49c03d1f55aee9baa94cb87c8d3e
+            file     htmx-ws.min.js
+            url      https://unpkg.com/htmx-ext-ws@2.0.4/dist/ws.min.js
+            licence  Zero-Clause BSD (htmx-ws.LICENSE)
+            advisories https://github.com/bigskysoftware/htmx-extensions/security/advisories
+            reviewed   2026-12-19
+
 # BULMA WAS UPGRADED 0.9.4 → 1.0.4, and the reason is theming, not currency.
 #
 # The requirement is to recolour a generated project easily. On 0.9.4 that is not

@@ -327,21 +327,36 @@ backslash in a Lisp namestring as an escape, so %WRITE would make draftfinal.txt
   "Copilot's review of #1074, as the hub read it: a listing that failed for any reason but the
 folder having gone was taken for an empty folder, so REPORT-EXISTING could leave files out
 without a word. The folder is now kept pending and tried again; its files are reported once it
-can be listed, and WATCH-FOLDER itself does not fail. The listing of locked/ fails for 1.5 s."
+can be listed, and WATCH-FOLDER itself does not fail. The listing of locked/ fails for 1.5 s from
+the first attempt to list it.
+
+#1524: the test used to wait only until locked/a.txt settled and then expect open.txt to have
+settled already, which failed once on macOS with only locked/a.txt seen. It also started the
+1.5 s before the watch was set up, so on a slow machine the window could close before the first
+scan and the retry would not be exercised at all. Now it waits for both files, starts the window
+at the first listing of locked/, and checks that the listing was refused at least once."
   (let ((original fw::*%list-directory*)
-        (until (+ (get-internal-real-time) (* 1.5 internal-time-units-per-second))))
+        (until nil)
+        (refused 0))
     (unwind-protect
          (progn
            (setf fw::*%list-directory*
                  (lambda (path)
-                   (if (and (search "locked" path) (< (get-internal-real-time) until))
-                       (error 'uv:permission-denied :code -13 :name "EACCES" :message "denied"
-                                                    :operation :list-directory :path path)
-                       (funcall original path))))
+                   (cond ((not (search "locked" path)) (funcall original path))
+                         ((< (get-internal-real-time)
+                             (or until (setf until (+ (get-internal-real-time)
+                                                      (* 1.5 internal-time-units-per-second)))))
+                          (incf refused)
+                          (error 'uv:permission-denied :code -13 :name "EACCES" :message "denied"
+                                                       :operation :list-directory :path path))
+                         (t (funcall original path)))))
            (with-watched-folder (dir events :report-existing t
                                             :setup (lambda (d) (%write d "locked/a.txt" "a")
                                                      (%write d "open.txt" "o")))
-             (let ((seen (%wait events (lambda (e) (%settled e "locked/a.txt")) :timeout 10)))
+             (let ((seen (%wait events (lambda (e) (and (%settled e "open.txt")
+                                                        (%settled e "locked/a.txt")))
+                                :timeout 10)))
+               (is (plusp refused) "the listing of locked/ was refused at least once")
                (is (%settled seen "open.txt") "the readable file: ~S" seen)
                (is (%settled seen "locked/a.txt") "and the folder's file, once listed: ~S" seen))))
       (setf fw::*%list-directory* original))))

@@ -1,0 +1,45 @@
+# The CUDA version and NVIDIA's files the CUDA llama-server image builds on (#1542).
+#
+# deploy/llama-server-cuda/ builds llama-server with its CUDA backend. Its two stages start from
+# NVIDIA's CUDA "base" image for UBI 9, which holds the CUDA runtime library and nothing to compile
+# with. In Iron Bank that image is opensource/nvidia/cuda, whose tag is `version': Iron Bank's
+# hardening manifest for it (repo1.dso.mil, dsop/opensource/nvidia/cuda, read 2026-12-19) names
+# `image' at `digest' as its one resource. Outside Iron Bank the build uses that image itself,
+# pinned by `digest', the manifest of its linux/amd64 image.
+#
+# Neither has the compiler or cuBLAS, which llama.cpp's CUDA backend always links, or the NVML
+# header it includes (it opens NVML itself from the host's driver when it runs). Those come from
+# NVIDIA's RPMs, each an `rpm FILE SHA256' line below, downloaded from `repo' and listed as
+# resources in hardening_manifest.yaml. The builder installs all of them; the runtime installs
+# libcublas only. The set is what the RPMs require of each other, beyond what the base image
+# already has (cuda-cudart and the cuda-toolkit config packages, 13.4.92), read from `repo''s
+# repodata on 2026-12-19. The versions are the ones NVIDIA's own 13.4.2-devel-ubi9 image installs
+# (its NV_CUDA_CUDART_VERSION and NV_LIBCUBLAS_VERSION). They are NVIDIA Proprietary, as each
+# RPM's header says, and the base image carries NVIDIA's container licence,
+# /NGC-DL-CONTAINER-LICENSE.
+#
+# `require' is the image's own NVIDIA_REQUIRE_CUDA: the host's driver must support CUDA 13.4, or be
+# one of the driver branches it lists. CUDA 13 does not support GPUs older than Turing.
+#
+# To move to a new CUDA release: read Iron Bank's opensource/nvidia/cuda manifest for its tag and
+# resource digest, take the RPMs of that release from `repo' (deploy/llama-server-cuda/README.md),
+# update this file, the Dockerfile's and the manifest's tags, and the README's driver line.
+version  13.4.2
+image    docker.io/nvidia/cuda:13.4.2-base-ubi9
+digest   sha256:57ee110f69279230e116d03f3ae7431c3d7ccd250a27d4fbd36a376407890d7f
+ironbank opensource/nvidia/cuda:13.4.2
+repo     https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64
+require  cuda>=13.4, or a driver in branch 535, 570, 580, 590, 595 or 610
+advisories https://www.nvidia.com/en-us/security/
+reviewed   2026-12-19
+rpm cccl-13-4-13.3.4.3.1-1.x86_64.rpm deca9dbb6ff6f9487e89c31e199a12505c8a264bae3439fa5e7b5a86c6c2a2cd
+rpm cuda-crt-13-4-13.4.92-1.x86_64.rpm 3a3eea008acb21f689eb58700645a6dc4ea5c9d0b952c8393258de3bc3160207
+rpm cuda-cudart-devel-13-4-13.4.92-1.x86_64.rpm 2da4182e688b5d60b8b5afe200171f0fe1d437dd7579206cf39b049dd4ca73d0
+rpm cuda-culibos-devel-13-4-13.4.92-1.x86_64.rpm 16615d5611c33eb083e5381d876c85b18c1473adfcab1cffe3b65d27d1f90234
+rpm cuda-driver-devel-13-4-13.4.92-1.x86_64.rpm b7d56d951ccf7b6a0033dc4a6fe2ea0cc3b921d0af3fe2835dc593f21ee88ea4
+rpm cuda-nvml-devel-13-4-13.4.92-1.x86_64.rpm 2a88646890565d7fbaf25ad4fe124f9b95f22370ccbc6be7f6bd62782df30017
+rpm cuda-nvcc-13-4-13.4.92-1.x86_64.rpm ce6e0406095112b0fea0befab1cddfd93edbe00b675d0595b3f5858331093fc3
+rpm libcublas-13-4-13.8.0.4-1.x86_64.rpm 7011c947e730739dc15024802eabbe5e9143427cfd3666d39537ac4c627adab9
+rpm libcublas-devel-13-4-13.8.0.4-1.x86_64.rpm 7f7599636ff39acf3f3c11e7b1da83177bbaed77390f7912129822e6acd39e53
+rpm libnvptxcompiler-13-4-13.4.92-1.x86_64.rpm f7bca7eb3ade0dfaeb5e0eb8153ce5cae05a9f210414748352eba30528cd40c6
+rpm libnvvm-13-4-13.4.92-1.x86_64.rpm d1354b733912be25e74c8c63a12011884c4c90ab7b4fe56a15d930eaa48fd285
