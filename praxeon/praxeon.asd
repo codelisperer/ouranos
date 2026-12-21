@@ -744,6 +744,7 @@
 (defsystem "praxeon/assistant/tests"
   :description "Test suite for praxeon/assistant, driving its HTTP API directly."
   :depends-on ("praxeon/assistant" "praxeon" "praxeon/web" "praxeon/agent-backend"
+               "praxeon/persona"            ; persona-choices with the request's caller (#1544)
                "hyperion" "com.inuoe.jzon" "fiveam")
   :components ((:module "tests" :components ((:file "assistant-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/assistant/tests :run-tests)))
