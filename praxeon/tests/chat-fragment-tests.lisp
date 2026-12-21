@@ -1,0 +1,423 @@
+;;;; chat-fragment-tests.lisp --- the chat fragment for a host app's own page (#1544)
+;;;;
+;;;; praxeon/chat-ui's CHAT-FRAGMENT is a chat a host app puts in its own page, styled only through
+;;;; custom properties and driven by CHAT-FRAGMENT-JS against praxeon/web's service routes. The
+;;;; static tests read the HTML and the stylesheet. The browser test serves a page that loads the
+;;;; vendored Bulma, as a host app's page does, with two fragments: #themed, inside an element
+;;;; that sets --px-chat-accent and --px-chat-radius, and #plain, inside an element that sets only
+;;;; Bulma's own --bulma-radius, as a host that customises Bulma does. Each talks to its own
+;;;; praxeon/web app with :SURFACE :SERVICE under a prefix. The whole host, page and services, is
+;;;; wrapped in hyperion's WRAP-SESSION and WRAP-CSRF, so every POST the fragment makes has to
+;;;; carry the token. The page also has a host rule that gives every button display:inline-flex,
+;;;; as Bulma's .button does, to check that the hidden attribute still hides the Stop button. The
+;;;; browser test SKIPS when no browser is found, and FAILS instead when OURANOS_REQUIRE_BROWSER=1.
+
+(cl:in-package #:praxeon/web/tests)
+
+(in-suite praxeon-web)
+
+;;; --- the HTML and the stylesheet ---------------------------------------------------------
+
+(defun %css-selectors (css)
+  "Each selector in CSS, a stylesheet with no nested blocks and no comments."
+  (loop for rule in (uiop:split-string css :separator "}")
+        for brace = (position #\{ rule)
+        when brace
+          append (mapcar (lambda (s) (string-trim " " s))
+                         (uiop:split-string (subseq rule 0 brace) :separator ","))))
+
+(defun %inside-fragment-p (selector)
+  "True when SELECTOR starts with the compound .px-chat and has no sibling combinator, so that every
+element it matches is the fragment or inside it."
+  (let ((n (length ".px-chat")))
+    (and (eql 0 (search ".px-chat" selector))
+         (or (= (length selector) n)
+             (member (char selector n) '(#\Space #\. #\[ #\: #\>)))
+         (not (find #\~ selector))
+         (not (find #\+ selector)))))
+
+(test the-fragment-s-stylesheet-styles-only-the-fragment
+  (let ((css (praxeon/chat-ui:chat-fragment-css)))
+    (is (plusp (length (%css-selectors css))))
+    (dolist (s (%css-selectors css))
+      (is (%inside-fragment-p s) "a selector that reaches outside the fragment: ~S" s))
+    ;; The check itself refuses what leaves the fragment.
+    (dolist (s '(".px-chat ~ p" ".px-chat + p" ".px-chatter" "body .px-chat" ":root" "html"))
+      (is (not (%inside-fragment-p s)) "the scoping check accepted ~S" s))
+    (is (null (search "@layer" css))
+        "a layered rule loses to every unlayered Bulma rule, whatever its specificity")
+    (is (null (search "@import" css)))
+    (dolist (property '("--px-chat-accent" "--px-chat-radius" "--px-chat-font" "--px-chat-text"
+                        "--px-chat-bg" "--px-chat-reply-bg" "--px-chat-border"
+                        "--bulma-link" "--bulma-radius" "--bulma-text" "--bulma-border"))
+      (is (search (format nil "var(~A" property) css) "the stylesheet does not read ~A" property))))
+
+(defun %class-values (html)
+  "The value of every class attribute in HTML, quoted or bare, as Spinneret writes them."
+  (loop with start = 0
+        for at = (search "class=" html :start2 start)
+        while at
+        collect (let ((v (+ at (length "class="))))
+                  (if (char= (char html v) #\")
+                      (subseq html (1+ v) (position #\" html :start (1+ v)))
+                      (subseq html v (position-if (lambda (c) (member c '(#\Space #\> #\Newline)))
+                                                  html :start v))))
+        do (setf start (1+ at))))
+
+(test the-fragment-s-html-has-its-own-classes-and-the-host-s-words
+  (let ((html (praxeon/chat-ui:chat-fragment :api "/assistant/p/lead" :id "chat-1"
+                                             :labels '(:send "Ask" :stopped "Halted \"now\""))))
+    (dolist (part '("class=px-chat " "id=chat-1" "data-px-chat-api=\"/assistant/p/lead\""
+                    "class=px-chat-log" "class=px-chat-input" "class=px-chat-send"
+                    "class=px-chat-stop" ">Ask</button>" ">Stop</button>"))
+      (is (search part html) "~S is not in ~A" part html))
+    (is (search "Halted &quot;now&quot;" html) "a label is escaped in its attribute: ~A" html)
+    (let ((classes (loop for value in (%class-values html)
+                         append (remove "" (uiop:split-string value :separator " ")
+                                        :test #'string=))))
+      (is (member "px-chat-draft" classes :test #'string=) "the class lists were not read: ~S" classes)
+      (dolist (class classes)
+        (is (eql 0 (search "px-chat" class)) "the fragment uses a class of its host's, ~S" class)))
+    (is (null (search "data-px-chat-csrf" html)) "a token was put in a page rendered with none"))
+  (is (search "data-px-chat-csrf=tok" (praxeon/chat-ui:chat-fragment :api "/a" :csrf-token "tok")))
+  (signals error (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:nope "x")))
+  (signals error (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:send 1)))
+  (dolist (api (list nil "" "a" "//example.invalid/a" "/\\example.invalid/a" "https://example.invalid/a"
+                    "/" "/a/" (format nil "/~C/example.invalid" #\Tab) (format nil "/a~Cb" #\Newline)
+                    (format nil "/a~Cb" (code-char 127))))
+    (signals error (praxeon/chat-ui:chat-fragment :api api)))
+  ;; The control for the refusals above: the same shapes made valid are accepted.
+  (dolist (api '("/a" "/a/b" "/a.b"))
+    (is (stringp (praxeon/chat-ui:chat-fragment :api api)))))
+
+(test the-fragment-s-class-reader-sees-quoted-and-bare-lists
+  (is (equal '("a" "b c" "d") (%class-values "<p class=a><i class=\"b c\"></i><b class=d>"))))
+
+
+;;; --- in a browser, on a page with Bulma ---------------------------------------------------
+
+(defparameter +fragment-long-draft+
+  (with-output-to-string (s) (loop repeat 400 do (write-string "word " s)))
+  "The draft the \"wait\" turn writes: long enough to overflow a 420-pixel fragment many times.")
+
+(defun %fragment-responder (agent message locale)
+  "Answers \"echo: MESSAGE\". For \"fail\" it signals an error whose text must not reach the page.
+For \"wait\" it writes +FRAGMENT-LONG-DRAFT+ as the reply so far, and runs until the turn is
+cancelled, or for 20 seconds, as a turn blocked on a model call would."
+  (declare (ignore agent locale))
+  (cond ((string= message "fail") (error "secret detail 42"))
+        ((string= message "wait")
+         (praxeon/event:emit :text-delta :text +fragment-long-draft+)
+         (let ((deadline (+ (get-internal-real-time) (* 20 internal-time-units-per-second))))
+           (loop until (or (actor:turn-cancelled-p actor:*turn-cancel*)
+                           (> (get-internal-real-time) deadline))
+                 do (sleep 0.02)))
+         nil)
+        (t (format nil "echo: ~A" message))))
+
+(defun %fragment-service (prefix key)
+  "A praxeon/web service app under PREFIX whose conversation key is the value of calling KEY."
+  (web:make-app :prefix prefix :surface :service :agent-name "Echo" :stream-text t
+                :conversation-key (lambda (env) (declare (ignore env)) (funcall key))
+                :make-agent (lambda (key) (declare (ignore key)) (quiet-agent))
+                :responder #'%fragment-responder))
+
+(defun %fragment-page ()
+  "The host page. It is rendered inside WRAP-CSRF, so each fragment gets the request's token."
+  (format nil "<!doctype html>
+<html><head><meta charset=\"utf-8\">
+<link rel=\"stylesheet\" href=\"~A\">
+<style>~A
+#themed-box{--px-chat-accent:rgb(1, 2, 3);--px-chat-radius:7px;height:420px}
+#plain-box{--bulma-radius:5px;height:300px}
+#themed-box button,#plain-box button{display:inline-flex}</style>
+</head><body>
+<div id=\"themed-box\">~A</div>
+<div id=\"plain-box\">~A</div>
+<script>~A</script>
+</body></html>"
+          (hyperion/assets:url :bulma)
+          (praxeon/chat-ui:chat-fragment-css)
+          (praxeon/chat-ui:chat-fragment :api "/a" :id "themed")
+          (praxeon/chat-ui:chat-fragment :api "/b" :id "plain")
+          (praxeon/chat-ui:chat-fragment-js)))
+
+(defun %timer-page ()
+  "A page with one fragment on /a, whose setTimeout records every wait of a second or more in
+window.pxDelays and then runs the function at once, so the retries can be counted without
+waiting for them."
+  (format nil "<!doctype html>
+<html><head><meta charset=\"utf-8\">
+<style>~A
+#timed-box{height:300px}</style>
+</head><body>
+<div id=\"timed-box\">~A</div>
+<script>window.pxDelays = []; const later = window.setTimeout; window.setTimeout = (f, ms, ...rest) => { if (ms >= 1000) { window.pxDelays.push(ms); ms = 0; } return later(f, ms, ...rest); };</script>
+<script>~A</script>
+</body></html>"
+          (praxeon/chat-ui:chat-fragment-css)
+          (praxeon/chat-ui:chat-fragment :api "/a" :id "timed")
+          (praxeon/chat-ui:chat-fragment-js)))
+
+(defstruct (%fragment-host (:conc-name %fh-))
+  "What the test changes in the host while the page runs, and what it counts."
+  (lock (sb-thread:make-mutex :name "fragment-host"))
+  (polls (list 0 0))      ; the event GETs that reached /a and /b
+  (opens (list 0 0))      ; the POSTs to /a/api/conversations and /b/api/conversations
+  (open-failures 1)       ; the POSTs to /b/api/conversations still to answer with 502
+  (poll-status (list nil nil)) ; a status that every event GET to /a, or /b, answers with
+  (key-a "viewer"))       ; /a's conversation key
+
+(defun %fragment-host-app (host)
+  (let* ((a (%fragment-service "/a" (lambda () (%fh-key-a host))))
+         (b (%fragment-service "/b" (constantly "viewer")))
+         (assets (hyperion/router:to-app (hyperion/router:router (hyperion/assets:mount))))
+         (inner
+           (lambda (env)
+             (let* ((path (getf env :path-info))
+                    (which (cond ((eql 0 (search "/a/" path)) 0)
+                                 ((eql 0 (search "/b/" path)) 1)))
+                    (events (and which (search "/events" path))))
+               (cond ((string= path "/page")
+                      (list 200 '(:content-type "text/html; charset=utf-8") (list (%fragment-page))))
+                     ((string= path "/timers")
+                      (list 200 '(:content-type "text/html; charset=utf-8") (list (%timer-page))))
+                     ((null which) (funcall assets env))
+                     (t
+                      (let ((status
+                              (sb-thread:with-mutex ((%fh-lock host))
+                                (when events (incf (nth which (%fh-polls host))))
+                                (when (and (eq :post (getf env :request-method))
+                                           (string= path (if (= which 0) "/a/api/conversations" "/b/api/conversations")))
+                                  (incf (nth which (%fh-opens host))))
+                                (cond (events (nth which (%fh-poll-status host)))
+                                      ((and (string= path "/b/api/conversations")
+                                            (plusp (%fh-open-failures host)))
+                                       (decf (%fh-open-failures host))
+                                       502)))))
+                        (if status
+                            (list status '(:content-type "application/json") (list "{}"))
+                            (funcall (if (= which 0) a b) env)))))))))
+    (hyperion/session:wrap-session (hyperion/csrf:wrap-csrf inner)
+                                   (hyperion/session:make-memory-store))))
+
+(defun %polls (host which)
+  (sb-thread:with-mutex ((%fh-lock host)) (nth which (%fh-polls host))))
+
+(defun %opens (host which)
+  (sb-thread:with-mutex ((%fh-lock host)) (nth which (%fh-opens host))))
+
+(defun %js-in (page expression)
+  (aion/cdp:evaluate page expression))
+
+(defun %within (page expression &optional (seconds 10))
+  "True when EXPRESSION becomes truthy in PAGE within SECONDS."
+  (handler-case (progn (aion/cdp:wait-for page :expression expression :timeout seconds) t)
+    (aion/cdp:cdp-timeout () nil)))
+
+(defun %style (page selector property)
+  (%js-in page (format nil "getComputedStyle(document.querySelector('~A')).~A" selector property)))
+
+(defun %computed (page property value)
+  "PROPERTY's computed value on a probe element in the body whose style sets it to VALUE."
+  (%js-in page (format nil "(() => { const s = document.createElement('span'); s.style.display = 'block'; s.style.~A = '~A'; document.body.appendChild(s); const c = getComputedStyle(s).~A; s.remove(); return c; })()"
+                       property value property)))
+
+(defun %send-in (page fragment text)
+  (aion/cdp:type-text page (format nil "~A .px-chat-input" fragment) text)
+  (aion/cdp:click page (format nil "~A .px-chat-send" fragment)))
+
+(defun %shows (page fragment kind text)
+  "True when FRAGMENT's transcript gets a .px-chat-KIND element whose text is TEXT."
+  (%within page (format nil "[...document.querySelectorAll('~A .px-chat-~A')].some(e => e.textContent === ~A)"
+                        fragment kind (com.inuoe.jzon:stringify text))))
+
+(defun %inside-p (page inner outer)
+  "True when INNER's box ends inside OUTER's, to the pixel."
+  (%js-in page (format nil "document.querySelector('~A').getBoundingClientRect().bottom <= document.querySelector('~A').getBoundingClientRect().bottom + 1"
+                       inner outer)))
+
+(test the-fragment-on-a-page-with-bulma-takes-the-host-s-theme-and-runs-a-turn-and-a-stop
+  (let ((browser-path (%browser-or-skip "the chat fragment page")))
+    (when browser-path
+      (let* ((host (make-%fragment-host))
+             (port nil)
+             (handler (hyperion/test-ports:call-with-port
+                       (lambda (p)
+                         (prog1 (hyperion/server:start (%fragment-host-app host)
+                                                       :port p :host "127.0.0.1" :log nil
+                                                       :workers 8)
+                           (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/page" port))
+                 (is-true (%within page "getComputedStyle(document.body).getPropertyValue('--bulma-link') !== ''")
+                          "the page did not load Bulma")
+                 ;; The services refuse a POST with no token, so the turns below show the fragment
+                 ;; sends one.
+                 (is (eql 403 (%js-in page "fetch('/a/api/conversations', {method: 'POST', headers: {'Accept': 'application/json', 'Content-Type': 'application/json'}, body: '{}'}).then(r => r.status)"))
+                     "the host does not refuse a POST without the CSRF token")
+                 ;; The layout: the fragment fills its box and the transcript takes most of it.
+                 (is (equal "flex" (%style page "#themed" "display")))
+                 (is (eql 420 (%js-in page "Math.round(document.querySelector('#themed').getBoundingClientRect().height)")))
+                 (let ((log (%js-in page "document.querySelector('#themed .px-chat-log').getBoundingClientRect().height"))
+                       (all (%js-in page "document.querySelector('#themed').getBoundingClientRect().height")))
+                   (is (>= log (* 0.6 all)) "the transcript is ~A of the fragment's ~A pixels" log all))
+                 ;; Hidden stays hidden, even under a host rule that sets display on buttons.
+                 (is (equal "none" (%style page "#themed .px-chat-stop" "display")))
+                 ;; The font is the host's, which is Bulma's on this page.
+                 (is (equal (%style page "body" "fontFamily") (%style page "#themed" "fontFamily")))
+                 ;; The themed fragment takes the host's properties.
+                 (is (equal "rgb(1, 2, 3)" (%style page "#themed .px-chat-send" "backgroundColor")))
+                 (is (equal "7px" (%style page "#themed .px-chat-input" "borderTopLeftRadius")))
+                 ;; The plain one takes Bulma's: its link colour, and the radius its box sets.
+                 (is (equal (%computed page "color" "var(--bulma-link)")
+                            (%style page "#plain .px-chat-send" "backgroundColor"))
+                     "the plain fragment's Send button is not Bulma's link colour")
+                 (is (equal "5px" (%style page "#plain .px-chat-input" "borderTopLeftRadius"))
+                     "the plain fragment's corners are not its box's --bulma-radius")
+                 ;; #plain's first open was answered with 502. Its first message opens it.
+                 (is-true (%within page "document.querySelector('#plain .px-chat-status').textContent === 'The assistant could not be reached.'")
+                          "the failed open was not shown")
+                 (%send-in page "#plain" "plain")
+                 (is-true (%shows page "#plain" "reply" "echo: plain")
+                          "a message after a failed open was not sent: ~S"
+                          (aion/cdp:text-of page "#plain .px-chat-log"))
+                 ;; A turn: the message and its reply, as text.
+                 (%send-in page "#themed" "hello <b>there</b>")
+                 (is-true (%shows page "#themed" "reply" "echo: hello <b>there</b>")
+                          "the reply did not appear: ~S" (aion/cdp:text-of page "#themed .px-chat-log"))
+                 (is (equal "hello <b>there</b>" (aion/cdp:text-of page "#themed .px-chat-user")))
+                 (is (eql 0 (%js-in page "document.querySelectorAll('#themed .px-chat-log b').length"))
+                     "a message was put in the page as HTML")
+                 (is (equal "rgb(1, 2, 3)" (%style page "#themed .px-chat-user" "backgroundColor")))
+                 (is (equal "" (%js-in page "document.querySelector('#themed .px-chat-input').value"))
+                     "the box was not cleared after the message was sent")
+                 (is (null (search "hello" (aion/cdp:text-of page "#plain .px-chat-log")))
+                     "the other fragment's conversation shows this one's messages")
+                 (is (null (search "plain" (aion/cdp:text-of page "#themed .px-chat-log")))
+                     "this fragment's conversation shows the other one's messages")
+                 ;; A failed turn shows the label, not the error's text.
+                 (%send-in page "#themed" "fail")
+                 (is-true (%shows page "#themed" "note" "The reply could not be finished.")
+                          "the failed turn was not shown: ~S" (aion/cdp:text-of page "#themed .px-chat-log"))
+                 (is (null (search "secret detail" (%js-in page "document.querySelector('#themed').textContent")))
+                     "the error's text reached the page")
+                 ;; Stop and the reply so far: both shown while the turn runs, the long reply
+                 ;; scrolls inside the transcript, and the composer and Stop stay in the box.
+                 (%send-in page "#themed" "wait")
+                 (is-true (%within page "getComputedStyle(document.querySelector('#themed .px-chat-stop')).display !== 'none'")
+                          "the Stop button did not appear while the turn ran")
+                 (is-true (%within page "(document.querySelector('#themed .px-chat-draft').textContent || '').startsWith('word word')")
+                          "the reply was not shown as it was written")
+                 (is (eql 420 (%js-in page "Math.round(document.querySelector('#themed').getBoundingClientRect().height)"))
+                     "a long reply changed the fragment's height")
+                 (is-true (%inside-p page "#themed .px-chat-form" "#themed")
+                          "a long reply pushed the composer out of the fragment")
+                 (is-true (%inside-p page "#themed .px-chat-stop" "#themed")
+                          "a long reply pushed the Stop button out of the fragment")
+                 (aion/cdp:click page "#themed .px-chat-stop")
+                 (is-true (%shows page "#themed" "note" "Stopped.")
+                          "the stopped turn was not shown: ~S" (aion/cdp:text-of page "#themed .px-chat-log"))
+                 (is-true (%within page "getComputedStyle(document.querySelector('#themed .px-chat-stop')).display === 'none' && document.querySelector('#themed .px-chat-draft').hidden")
+                          "the Stop button or the draft stayed after the turn ended")
+                 ;; Reloaded, the fragment shows the conversation so far.
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/page" port))
+                 (is-true (%shows page "#themed" "reply" "echo: hello <b>there</b>")
+                          "the transcript was not shown again after a reload")
+                 (is-true (%shows page "#plain" "reply" "echo: plain"))
+                 ;; The conversation is gone and the new one is empty: the fragment shows it and
+                 ;; stops polling, though the message it sent before waited for a later cursor.
+                 ;; The key changes, so the old conversation's id answers 404, as it does when the
+                 ;; conversation expires.
+                 (%send-in page "#themed" "warm")
+                 (is-true (%shows page "#themed" "reply" "echo: warm"))
+                 (sb-thread:with-mutex ((%fh-lock host))
+                   (setf (%fh-key-a host) "viewer2"))
+                 (%send-in page "#themed" "again")
+                 (is-true (%within page "document.querySelectorAll('#themed .px-chat-msg:not(.px-chat-draft)').length === 0")
+                          "the new conversation was not shown: ~S" (aion/cdp:text-of page "#themed .px-chat-log"))
+                 (sleep 0.5)
+                 (let ((before (%polls host 0)))
+                   (sleep 3)
+                   (is (<= (- (%polls host 0) before) 1)
+                       "the fragment polled ~D times in 3 seconds with no turn running"
+                       (- (%polls host 0) before)))
+                 (is (equal "again" (%js-in page "document.querySelector('#themed .px-chat-input').value"))
+                     "the message that could not be sent was not put back in the box")
+                 (%js-in page "document.querySelector('#themed .px-chat-input').value = '', true")
+                 ;; A poll answered with 403 is not tried again.
+                 (sb-thread:with-mutex ((%fh-lock host))
+                   (setf (first (%fh-poll-status host)) 403))
+                 (%send-in page "#themed" "x")
+                 (is-true (%within page "document.querySelector('#themed .px-chat-status').textContent === 'The assistant could not be reached.'"))
+                 (let ((before (%polls host 0)))
+                   (sleep 4)
+                   (is (eql before (%polls host 0))
+                       "a poll answered with 403 was tried again ~D times"
+                       (- (%polls host 0) before)))
+                 ;; A failing poll is not tried again once the fragment is removed from the page.
+                 (sb-thread:with-mutex ((%fh-lock host))
+                   (setf (second (%fh-poll-status host)) 503))
+                 (%send-in page "#plain" "y")
+                 (is-true (%within page "document.querySelector('#plain .px-chat-status').textContent === 'The assistant could not be reached.'"))
+                 (%js-in page "document.getElementById('plain-box').remove(), true")
+                 (let ((before (%polls host 1)))
+                   (sleep 4)
+                   (is (eql before (%polls host 1))
+                       "the removed fragment polled ~D more times" (- (%polls host 1) before)))
+                 ;; The script does not connect a fragment whose API is not a path on this origin.
+                 (let ((started (%js-in page "['https://example.invalid/a', '//example.invalid/a', '/\\\\example.invalid/a', '/b'].map(api => { const d = document.createElement('div'); d.className = 'px-chat'; d.setAttribute('data-px-chat-api', api); d.innerHTML = document.querySelector('#themed').innerHTML; document.body.appendChild(d); window.pxChatStart(d); const started = d.pxChatStarted === true; d.remove(); return started; })")))
+                   (is (equalp #(nil nil nil t) started)
+                       "the fragments for another origin, and for /b, were connected or not as ~S"
+                       started))
+                 ;; An api of "/" passes the check above, and so does one with a tab, which the
+                 ;; URL parser removes; followed by /api/... each names another host. The script
+                 ;; makes no request for either. The fetches are recorded, so the "/b" fragment
+                 ;; shows that the recording sees a request the script does make.
+                 (let ((urls (%js-in page "(() => { const urls = []; const f = window.fetch; window.fetch = (u, o) => { urls.push(String(u)); return Promise.reject(new Error('recorded')); }; for (const api of ['/', '/\\t', '/b']) { const d = document.createElement('div'); d.className = 'px-chat'; d.setAttribute('data-px-chat-api', api); d.innerHTML = document.querySelector('#themed').innerHTML; document.body.appendChild(d); window.pxChatStart(d); d.remove(); } window.fetch = f; return urls; })()")))
+                   (is (equalp #("/b/api/conversations") urls)
+                       "the script made these requests for the fragments on /, /<tab> and /b: ~S" urls))))
+          (ignore-errors (hyperion/server:stop handler)))))))
+
+(test the-fragment-waits-longer-between-tries-and-stops-after-six
+  (let ((browser-path (%browser-or-skip "the chat fragment's retry page")))
+    (when browser-path
+      (let* ((host (make-%fragment-host :poll-status (list 503 nil) :open-failures 0))
+             (port nil)
+             (handler (hyperion/test-ports:call-with-port
+                       (lambda (p)
+                         (prog1 (hyperion/server:start (%fragment-host-app host)
+                                                       :port p :host "127.0.0.1" :log nil
+                                                       :workers 4)
+                           (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 ;; Every poll fails: it is tried again after 2, 4, 8, 16, 30 and 30 seconds, and
+                 ;; then not again.
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/timers" port))
+                 (is-true (%within page "window.pxDelays.length >= 6 && document.querySelector('#timed .px-chat-status').textContent === 'The assistant could not be reached.'")
+                          "the failing polls were not tried six times: ~S" (%js-in page "window.pxDelays"))
+                 (sleep 1)
+                 (is (equalp #(2000 4000 8000 16000 30000 30000) (%js-in page "window.pxDelays")))
+                 (is (eql 7 (%polls host 0)) "~D polls, not the first and six more" (%polls host 0))
+                 (is (eql 1 (%opens host 0)))
+                 ;; Every poll answers 404, as when the service no longer has the conversation:
+                 ;; the fragment opens a new one after the same waits, six times, and stops.
+                 (sb-thread:with-mutex ((%fh-lock host))
+                   (setf (first (%fh-poll-status host)) 404))
+                 (%js-in page "window.pxDelays = [], true")
+                 (let ((polls (%polls host 0))
+                       (opens (%opens host 0)))
+                   (%send-in page "#timed" "z")
+                   (is-true (%within page "window.pxDelays.length >= 6 && document.querySelector('#timed .px-chat-status').textContent === 'The assistant could not be reached.'")
+                            "the conversation was not opened again six times: ~S" (%js-in page "window.pxDelays"))
+                   (sleep 1)
+                   (is (equalp #(2000 4000 8000 16000 30000 30000) (%js-in page "window.pxDelays")))
+                   (is (eql 6 (- (%opens host 0) opens))
+                       "the conversation was opened ~D times" (- (%opens host 0) opens))
+                   (is (eql 7 (- (%polls host 0) polls))
+                       "~D polls answered 404" (- (%polls host 0) polls)))))
+          (ignore-errors (hyperion/server:stop handler)))))))
