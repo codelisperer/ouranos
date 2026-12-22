@@ -92,8 +92,8 @@ because the sign-in lives there.")
 (defmethod backend-status ((backend codex-backend))
   "Run COMMAND --version, then COMMAND login status. Neither calls a model. :NOT-INSTALLED when the
 program cannot be started; :LOGGED-OUT when `login status' exits 1, or reports a sign-in other
-than ChatGPT; :READY when it reports a ChatGPT sign-in; :UNKNOWN otherwise. The output of
-`login status' is read for the word ChatGPT only and then discarded."
+than ChatGPT; :READY when it reports a ChatGPT sign-in; :UNKNOWN otherwise. What `login status'
+prints, on stdout and stderr, is read for the word ChatGPT only and then discarded."
   (let ((command (codex-command backend))
         (environment (%child-environment)))
     (multiple-value-bind (output code)
@@ -111,8 +111,10 @@ than ChatGPT; :READY when it reports a ChatGPT sign-in; :UNKNOWN otherwise. The 
                                     (string-trim '(#\Space #\Newline #\Return) output)
                                     :separator '(#\Space))))))
            (multiple-value-bind (answer login-code)
+               ;; It prints its answer on stderr, with nothing on stdout (measured on 0.179.0 on
+               ;; macOS and Windows, #1546).
                (handler-case (%run-briefly (append command '("login" "status"))
-                                           :environment environment)
+                                           :environment environment :with-stderr t)
                  (%cannot-start () (values nil :timeout)))
              (cond ((and (eql login-code 0) (search "ChatGPT" answer))
                     (make-status :ready :version version))

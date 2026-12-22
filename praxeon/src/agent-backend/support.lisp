@@ -32,18 +32,19 @@
     (when (uiop:process-alive-p process) (ignore-errors (uiop:terminate-process process :urgent t)))
     (uiop:wait-process process)))
 
-(defun %run-briefly (arguments &key environment)
-  "Run ARGUMENTS, the program and its arguments, with stdin and stderr closed, for at most
-*STATUS-SECONDS*. Returns its output as a string and its exit code. When it has not ended in that
-time it is ended with the processes it started, and the values are NIL and :TIMEOUT. Signals
-%CANNOT-START when the program cannot be started."
+(defun %run-briefly (arguments &key environment with-stderr)
+  "Run ARGUMENTS, the program and its arguments, with stdin closed, for at most *STATUS-SECONDS*.
+Returns its output as a string and its exit code. Its stderr is discarded, or, with WITH-STDERR,
+written into the same output, for a program that prints its answer there, as `codex login status'
+does. When it has not ended in that time it is ended with the processes it started, and the values
+are NIL and :TIMEOUT. Signals %CANNOT-START when the program cannot be started."
   (let* ((dir (%private-directory))
          (out (merge-pathnames "output" dir)))
     (unwind-protect
          (let ((process (handler-case
                             (apply #'uiop:launch-program arguments
                                    :input nil :output out :if-output-exists :supersede
-                                   :error-output nil
+                                   :error-output (if with-stderr :output nil)
                                    (and environment (list :environment environment)))
                           (error () (error '%cannot-start))))
                (deadline (+ (get-internal-real-time)

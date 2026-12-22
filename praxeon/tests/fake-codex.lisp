@@ -55,9 +55,13 @@
 
 (when (equal *cli-arguments* '("login" "status"))
   (record "login-status OPENAI_API_KEY=~A" (or (sb-ext:posix-getenv "OPENAI_API_KEY") "none"))
-  (cond ((equal *mode* "logged-out") (write-line "Not logged in") (finish-output) (sb-ext:exit :code 1))
-        ((equal *mode* "api-key") (write-line "Logged in using an API key - sk-***") (finish-output) (sb-ext:exit :code 0))
-        (t (write-line "Logged in using ChatGPT") (finish-output) (sb-ext:exit :code 0))))
+  ;; The real CLI prints its answer on stderr and nothing on stdout (measured on 0.179.0 on macOS
+  ;; and Windows, #1546).
+  (flet ((say (line code) (write-line line *error-output*) (finish-output *error-output*)
+           (sb-ext:exit :code code)))
+    (cond ((equal *mode* "logged-out") (say "Not logged in" 1))
+          ((equal *mode* "api-key") (say "Logged in using an API key - sk-***" 0))
+          (t (say "Logged in using ChatGPT" 0)))))
 
 (let ((*standard-output* *error-output*))
   (load (second sb-ext:*posix-argv*))
