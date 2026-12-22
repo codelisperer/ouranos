@@ -364,3 +364,26 @@ neither, and ranks with the model it was started with."
                  :api-key (%rerank-env-for "tei" "API_KEY")))
 
 (register-reranker-impl "tei" #'make-tei-reranker-from-env)
+
+;;; llama.cpp's llama-server, started with --reranking (#1222), takes the same request at
+;;; POST <base>/rerank and answers it in TEI's format. A body with `texts' sets is_tei_format, and
+;;; the reply is then a bare array of objects carrying `index' and `score' (server-context.cpp and
+;;; format_response_rerank in server-common.cpp, read at the pinned v1.2.0, 7b923e60). It ignores
+;;; `truncate'. It does not truncate a rerank input either: an input longer than the physical batch
+;;; is refused with "input (N tokens) is too large to process", which a reranker reports as the
+;;; request failing. So a TEI-RERANKER serves llama-server unchanged, and this backend differs
+;;; only in its default address and in which variables it reads.
+
+(defun make-llama-cpp-reranker-from-env ()
+  "A TEI-RERANKER for a llama-server started with --reranking and a reranker model (#1222). Each
+setting is found by %RERANK-ENV-FOR: the base URL in PRAXEON_RERANK_BASE_URL or
+PRAXEON_LLAMA_CPP_BASE_URL, defaulting to llama-server's own address, http://127.0.0.1:8080. No key
+and no model are required: llama-server serves the one model it was started with, and checks a key
+only when started with --api-key. PRAXEON_LLAMA_CPP_BASE_URL is also the llama-cpp chat backend's,
+so a reranking server separate from the chat server is named in PRAXEON_RERANK_BASE_URL."
+  (make-instance 'tei-reranker
+                 :base-url (or (%rerank-env-for "llama-cpp" "BASE_URL") "http://127.0.0.1:8080")
+                 :model (%rerank-env-for "llama-cpp" "MODEL")
+                 :api-key (%rerank-env-for "llama-cpp" "API_KEY")))
+
+(register-reranker-impl "llama-cpp" #'make-llama-cpp-reranker-from-env)

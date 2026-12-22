@@ -1722,6 +1722,19 @@ Requests post `query` and `texts` to `<base>/rerank`. They send `truncate: false
 refuses a document longer than the model takes instead of scoring only its beginning, and at most
 32 documents per request, the server's default `--max-client-batch-size`.
 
+llama.cpp's `llama-server` can serve a reranker too (#1222). Start it with `--reranking` and a
+reranker model in GGUF form, and set `PRAXEON_RERANK_IMPL=llama-cpp`. The address is
+`PRAXEON_RERANK_BASE_URL`, then `PRAXEON_LLAMA_CPP_BASE_URL`, and defaults to
+`http://127.0.0.1:8080`, llama-server's own default. `PRAXEON_LLAMA_CPP_BASE_URL` is also the
+llama-cpp chat backend's setting, so when the reranker is a separate server from the chat model,
+name it in `PRAXEON_RERANK_BASE_URL`. No key or model setting is needed. A key, when the server was
+started with `--api-key`, goes in `PRAXEON_RERANK_API_KEY` or `PRAXEON_LLAMA_CPP_API_KEY`.
+llama-server answers the same request as Text Embeddings Inference, in the same format, so the
+backend is the same class, `praxeon/llm:tei-reranker`. llama-server ignores `truncate`, but it does
+not truncate a reranker's input either: an input longer than its batch size is refused. The
+offline service's reranker is Text Embeddings Inference, as the maintainer ruled on #1456; this
+backend is for an app that already runs llama-server.
+
 Whether contexts are worth their cost on an app's documents is a measurement, not a default.
 Build one corpus with a contextualizer and one without, sync the same sections into both, and
 compare `evaluate-retrieval` on each. praxeon writes no contexts unless the app gives a corpus a

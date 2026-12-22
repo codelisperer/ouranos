@@ -34,6 +34,14 @@ its tag.
 
 ### Added
 
+- **`PRAXEON_RERANK_IMPL=llama-cpp` reranks with a local llama.cpp `llama-server` started with
+  `--reranking`** (part of #1222). No key or model setting is needed. The address is
+  `PRAXEON_RERANK_BASE_URL`, then `PRAXEON_LLAMA_CPP_BASE_URL`, defaulting to
+  `http://127.0.0.1:8080`. The reranker is a `praxeon/llm:tei-reranker`, because llama-server
+  answers Text Embeddings Inference's request format at `/rerank`. A reply with an index outside
+  the request, or a score that is not a number, is refused with `deliberation-failure`, as for the
+  other rerankers.
+
 - **`praxeon/licences` checks the offline service against `praxeon/docs/licence-policy.md`**
   (#1464). `scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp` takes
   any of:
