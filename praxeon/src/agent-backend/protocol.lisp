@@ -29,9 +29,14 @@ user is not billed this amount. STEPS is how many model calls the turn made."
   (cost nil)
   (steps nil))
 
+(defparameter *status-seconds* 5
+  "How long BACKEND-STATUS waits for each program it runs, such as `claude --version', before it
+ends the program and reports :UNKNOWN. Those programs normally answer at once (#1546).")
+
 (defgeneric backend-status (backend)
   (:documentation "Whether BACKEND can run a turn now, as a STATUS. It runs no turn and spends
-nothing, opens no window and reads no credential file."))
+nothing, opens no window and reads no credential file. A program it runs that has not answered
+within *STATUS-SECONDS* is ended, and the state is :UNKNOWN."))
 
 (defgeneric open-session (backend &key directory system-prompt append-system-prompt mcp-servers
                                        allowed-tools model json-schema resume max-turns)

@@ -311,6 +311,35 @@ back after. On Windows BODY runs with the environment as it is."
       (ab:close-session session)
       (ignore-errors (delete-file record)))))
 
+(defun %recorded-pid (record)
+  "The process id the fake recorded with \"pid N\", or NIL."
+  (loop for line in (%record-lines record)
+        when (uiop:string-prefix-p "pid " line) return (parse-integer line :start 4)))
+
+(defun %process-running-p (pid)
+  "True when a process with id PID exists. On Windows, where this is not asked, NIL."
+  #-win32 (eql 0 (sb-unix:unix-kill pid 0))   ; 0 when the process exists, -1 when it does not
+  #+win32 (progn pid nil))
+
+(test a-cli-that-never-answers-is-ended-and-the-status-is-unknown
+  "#1546: BACKEND-STATUS gives each program it runs *STATUS-SECONDS*. A stand-in that never exits,
+on --version and on `auth status', is ended, and the state is :UNKNOWN within the deadline."
+  (let ((ab:*status-seconds* 2))
+    (dolist (case '(("version-hang" :api-key) ("status-hang" :subscription)))
+      (destructuring-bind (mode auth) case
+        (let* ((record (%fresh-record))
+               (start (get-internal-real-time))
+               (status (ab:backend-status (%backend mode record :auth auth)))
+               (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+               (pid (%recorded-pid record)))
+          (is (eq :unknown (ab:status-state status)) "~A: ~S" mode (ab:status-state status))
+          (is (< seconds 4) "~A took ~,1F seconds" mode seconds)
+          ;; The control for the timing: the stand-in really was waiting, not gone at once.
+          (is (>= seconds 2) "~A answered after ~,1F seconds, before the deadline" mode seconds)
+          (is (integerp pid) "~A recorded no pid" mode)
+          #-win32 (is (not (%process-running-p pid)) "~A's process ~A is still running" mode pid)
+          (ignore-errors (delete-file record)))))))
+
 (test subscription-status-asks-the-cli-whether-it-is-signed-in
   (with-parent-variable ("ANTHROPIC_API_KEY" "sk-from-the-parent")
     (let ((record (%fresh-record)))

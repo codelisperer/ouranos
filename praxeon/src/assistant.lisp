@@ -41,6 +41,15 @@
 ;;;; and status routes, and starts no check. A signed-out or not-installed state is forgotten
 ;;;; after the conversations' idle time, and a usage limit at its reset time.
 ;;;;
+;;;; WHO RUNS A TURN (#1546). With :BACKEND and no :RESPONDER, each user's conversation with a
+;;;; persona runs its turns on its own `praxeon/agent-backend' session, such as the Claude Code CLI
+;;;; on the user's own subscription. The session opens at the conversation's first turn, on the
+;;;; first backend in the app's order that is ready, with the persona agent's system prompt, and
+;;;; the text the CLI writes is shown as it comes. A session that has had no turn for the
+;;;; conversations' idle time is closed; the next turn opens a new one that resumes the same
+;;;; conversation. :TURNS :AGENT runs turns in praxeon's own agent loop instead, and a
+;;;; :RESPONDER, when given, runs them itself. CLOSE-BACKEND-SESSIONS ends every open session.
+;;;;
 ;;;; STOP. POST PREFIX/p/ID/api/cancel stops a turn that praxeon's own agent loop runs. It does
 ;;;; not yet interrupt a turn run by an agent-backend session, such as the Claude Code CLI's
 ;;;; (#1562): the turn is shown as stopped, and the backend runs it to its end.
@@ -55,7 +64,8 @@
    "An assistant with personas, each its own praxeon/web conversation, served as a JSON API
     under one prefix for an app's own chat panel (#1544).")
   (:export #:make-assistant #:assistant-app #:wrap-assistant #:clear-backend-state
-           #:backend-error-state #:persona-id-p #:*check-seconds* #:*check-deadline-seconds*))
+           #:backend-error-state #:persona-id-p #:*check-seconds* #:*check-deadline-seconds*
+           #:close-backend-sessions))
 
 (in-package #:praxeon/assistant)
 
@@ -71,6 +81,11 @@ call goes on in its own thread, and no other call for that backend starts until 
   '(:transport :gate :dictionary :conversation-idle-seconds)
   "The options of `praxeon/web:make-app' an app may pass through :WEB-OPTIONS. The rest are the
 assistant's to set: the prefix, the surface, the conversation key, the agent and the name.")
+
+(defparameter +session-option-keys+
+  '(:directory :mcp-servers :allowed-tools :model :max-turns)
+  "The options of `praxeon/agent-backend:open-session' an app may pass through :SESSION-OPTIONS.
+The system prompt is the persona agent's, and a later session's :RESUME is the assistant's.")
 
 (defconstant +unix-epoch+ 2208988800 "The universal time of 1970-01-01T00:00:00Z.")
 
@@ -135,8 +150,9 @@ only dots."
 
 (defstruct (assistant (:constructor %make-assistant) (:conc-name %a-))
   prefix personas agent-for conversation-key default-persona backends classify-error
-  responder stream-text web-options
+  responder stream-text web-options turns session-options
   (clock #'get-universal-time)
+  (sessions (make-hash-table :test 'eq))                 ; agent -> its %SESSION
   (apps (make-hash-table :test 'equal))                  ; persona id -> praxeon/web app
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> its user key
   (states (make-hash-table :test 'equal))                ; user key -> (state . recorded-at)
@@ -149,8 +165,8 @@ only dots."
 
 (defun make-assistant (&key (prefix "/assistant") personas agent-for conversation-key
                             default-persona backend (classify-error #'backend-error-state)
-                            responder (stream-text :auto) web-options
-                            (clock #'get-universal-time))
+                            responder (stream-text :auto) web-options (turns :auto)
+                            session-options (clock #'get-universal-time))
   "An assistant with personas. Serve it with ASSISTANT-APP, or put it in front of the host app
 with WRAP-ASSISTANT; the file's header lists the routes.
 
@@ -170,8 +186,14 @@ user's conversation with that persona. CONVERSATION-KEY is a function of the req
 returns the user's key, as `praxeon/web:make-app' takes it, or NIL to refuse the request.
 
 BACKEND, if given, is a `praxeon/agent-backend:agent-backend', or a list of them in the app's
-order; the status route's ?check=1 asks it for its state. CLASSIFY-ERROR is a function of a
-condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED, (:USAGE-LIMIT RESET) with
+order; the status route's ?check=1 asks it for its state. TURNS says who runs each turn:
+:BACKEND, a session of the first ready backend, one session per user's conversation with a
+persona; :AGENT, praxeon's own agent loop on the agent AGENT-FOR returns; :AUTO, the default,
+:BACKEND when BACKEND is given and RESPONDER is not, and :AGENT otherwise. SESSION-OPTIONS is a
+plist passed to each `praxeon/agent-backend:open-session', with keys from
++SESSION-OPTION-KEYS+, such as (:MODEL \"sonnet\"); the system prompt is the agent's.
+
+CLASSIFY-ERROR is a function of a condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED, (:USAGE-LIMIT RESET) with
 RESET a universal time, or NIL for any other error; the default, BACKEND-ERROR-STATE, reads the
 agent-backend conditions. RESPONDER, if given, runs each turn, as `make-app' takes it, and
 STREAM-TEXT is as `make-app' takes it. WEB-OPTIONS goes to each persona's `make-app', with keys
@@ -188,6 +210,18 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
   (let ((backends (if (listp backend) backend (list backend))))
     (unless (every (lambda (b) (typep b 'ab:agent-backend)) backends)
       (error "praxeon/assistant: :BACKEND must be a praxeon/agent-backend:agent-backend or a list of them, not ~S." backend))
+    (unless (member turns '(:auto :agent :backend))
+      (error "praxeon/assistant: :TURNS must be :AUTO, :AGENT or :BACKEND, not ~S." turns))
+    (when (eq turns :auto)
+      (setf turns (if (and backends (null responder)) :backend :agent)))
+    (when (and (eq turns :backend) (null backends))
+      (error "praxeon/assistant: :TURNS :BACKEND needs a :BACKEND."))
+    (when (and (eq turns :backend) responder)
+      (error "praxeon/assistant: :TURNS :BACKEND runs turns on the backend; do not also give a :RESPONDER."))
+    (unless (and (listp session-options) (evenp (length session-options))
+                 (loop for k in session-options by #'cddr always (member k +session-option-keys+)))
+      (error "praxeon/assistant: :SESSION-OPTIONS must be a plist with keys from ~S, not ~S."
+             +session-option-keys+ session-options))
     (unless (%function-p classify-error)
       (error "praxeon/assistant: :CLASSIFY-ERROR must be a function of a condition, not ~S." classify-error))
     (unless (and (listp web-options) (evenp (length web-options))
@@ -197,7 +231,8 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
     (%make-assistant :prefix prefix :personas personas :agent-for agent-for
                      :conversation-key conversation-key :default-persona default-persona
                      :backends backends :classify-error classify-error :responder responder
-                     :stream-text stream-text :web-options web-options :clock clock)))
+                     :stream-text stream-text :web-options web-options :clock clock
+                     :turns turns :session-options session-options)))
 
 (defun %personas (a env)
   "The personas this request may see, checked."
@@ -215,8 +250,12 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
   "What CONDITION, one that ended a turn, says about the backend: :LOGGED-OUT for
 `praxeon/agent-backend:backend-not-logged-in', :NOT-INSTALLED for `backend-not-installed',
 (:USAGE-LIMIT RESET) for `backend-usage-limit' with the universal time it resets, and NIL for
-anything else, including a usage limit with no reset time, which no later request could end."
+anything else, including a usage limit with no reset time, which no later request could end.
+For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NOT-INSTALLED."
   (typecase condition
+    (ab:no-backend-ready
+     (let ((first (cdr (first (ab:no-backend-ready-statuses condition)))))
+       (and first (find (ab:status-state first) '(:logged-out :not-installed)))))
     (ab:backend-not-logged-in :logged-out)
     (ab:backend-not-installed :not-installed)
     (ab:backend-usage-limit (let ((reset (ab:backend-usage-limit-resets-at condition)))
@@ -353,9 +392,84 @@ condition that ends a turn offered to %RECORD first."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (handler-bind ((error (lambda (c) (%record a agent c))))
-        (if inner
-            (funcall inner agent message locale)
-            (actor:run-turn agent message))))))
+        (cond (inner (funcall inner agent message locale))
+              ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+              (t (actor:run-turn agent message)))))))
+
+;;; --- turns on an agent backend (#1546) ---------------------------------------------------
+
+;;; One user's conversation with one persona: its open session, or NIL, the backend and the
+;;; backend's id of the conversation, for resuming it in a new session, when the last turn ended,
+;;; and whether a turn is running now.
+(defstruct (%session (:constructor %make-session ()))
+  (session nil) (backend nil) (id nil) (used-at 0) (busy nil))
+
+(defun %idle-sessions (a now)
+  "Remove from A's table, and return, the open sessions that are not running a turn and have had
+none for the conversations' idle time. Caller holds A's lock."
+  (let ((old '()))
+    (maphash (lambda (agent s)
+               (when (and (not (%session-busy s))
+                          (>= (- now (%session-used-at s)) (%idle-seconds a)))
+                 (push agent old)))
+             (%a-sessions a))
+    (loop for agent in old
+          for s = (gethash agent (%a-sessions a))
+          do (remhash agent (%a-sessions a))
+          when (%session-session s) collect (%session-session s))))
+
+(defun %open-session (a agent s)
+  "Open a session for AGENT on the first ready backend, resuming S's conversation when it was on
+the same backend."
+  (let* ((backend (ab:first-ready-backend (%a-backends a)))
+         (prompt (actor:agent-system-prompt agent))
+         (resume (and (eq backend (%session-backend s)) (%session-id s))))
+    (prog1 (apply #'ab:open-session backend
+                  (append (and (plusp (length prompt)) (list :system-prompt prompt))
+                          (and resume (list :resume resume))
+                          (%a-session-options a)))
+      (setf (%session-backend s) backend))))
+
+(defun %backend-turn (a agent message)
+  "Run one turn of AGENT's conversation on its backend session, opening the session first if it
+has none, and return the reply. When the turn fails the session is closed, and the next turn
+opens a new one that resumes the conversation."
+  (let ((now (funcall (%a-clock a))) s idle)
+    (sb-thread:with-mutex ((%a-lock a))
+      (setf idle (%idle-sessions a now)
+            s (or (gethash agent (%a-sessions a))
+                  (setf (gethash agent (%a-sessions a)) (%make-session)))
+            (%session-busy s) t))
+    (dolist (old idle) (ignore-errors (ab:close-session old)))
+    (unwind-protect
+         (let ((session (or (%session-session s)
+                            (setf (%session-session s) (%open-session a agent s)))))
+           (handler-bind ((error (lambda (c)
+                                   (declare (ignore c))
+                                   (setf (%session-id s) (or (ignore-errors (ab:session-id session))
+                                                             (%session-id s))
+                                         (%session-session s) nil)
+                                   (ignore-errors (ab:close-session session)))))
+             (let ((result (ab:send-turn session message)))
+               (setf (%session-id s) (or (ab:turn-result-session-id result) (%session-id s)))
+               (ab:turn-result-text result))))
+      (sb-thread:with-mutex ((%a-lock a))
+        (setf (%session-busy s) nil
+              (%session-used-at s) (funcall (%a-clock a)))))))
+
+(defun close-backend-sessions (assistant)
+  "End every agent-backend session ASSISTANT holds open, such as when the app stops. A later turn
+opens a new session that resumes its conversation."
+  (let ((open '()))
+    (sb-thread:with-mutex ((%a-lock assistant))
+      (maphash (lambda (agent s)
+                 (declare (ignore agent))
+                 (when (%session-session s)
+                   (push (%session-session s) open)
+                   (setf (%session-session s) nil)))
+               (%a-sessions assistant)))
+    (dolist (session open) (ignore-errors (ab:close-session session)))
+    (length open)))
 
 (defun %persona-app (a persona)
   "PERSONA's praxeon/web app, made the first time it is asked for."

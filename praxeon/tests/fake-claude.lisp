@@ -22,6 +22,10 @@
 ;;;;   logged-out    `auth status' says loggedIn false, and a turn gets the result the CLI gives
 ;;;;                 when it is not signed in: no init, is_error, no status, and "/login" in the text
 ;;;;   status-junk   `auth status' writes something that is not JSON
+;;;;   slow-text     on the subscription, as subscription: a text delta "Drafting", then 2 seconds
+;;;;                 with nothing written, then the answer "slow answer N: TEXT" (#1546)
+;;;;   version-hang  --version records "pid N" and then never exits (#1546)
+;;;;   status-hang   `auth status' records "pid N" and then never exits (#1546)
 ;;;;
 ;;;; `auth status --json' answers loggedIn true in every other mode, and appends
 ;;;; "auth-status ANTHROPIC_API_KEY=<value or none>" to RECORD-FILE.
@@ -34,6 +38,15 @@
   (with-open-file (s *record* :direction :output :if-exists :append :if-does-not-exist :create
                               :external-format :utf-8)
     (format s "~?~%" control arguments)))
+
+(defun hang ()
+  "Record this process's id, then wait without writing or exiting, as a CLI that hangs does."
+  (record "pid ~D" (sb-unix:unix-getpid))
+  (sleep 3600)
+  (sb-ext:exit :code 0))
+
+(when (and (equal *cli-arguments* '("--version")) (equal *mode* "version-hang")) (hang))
+(when (and (equal *cli-arguments* '("auth" "status" "--json")) (equal *mode* "status-hang")) (hang))
 
 (when (equal *cli-arguments* '("auth" "status" "--json"))
   (record "auth-status ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
@@ -92,13 +105,20 @@
              (sb-ext:exit :code 1))
            (when (= n 1)
              (send (obj "type" "system" "subtype" "init" "session_id" "sess-1"
-                        "apiKeySource" (if (equal *mode* "subscription") "none" "ANTHROPIC_API_KEY")
+                        "apiKeySource" (if (member *mode* '("subscription" "slow-text") :test #'equal)
+                                         "none" "ANTHROPIC_API_KEY")
                         "model" "claude-haiku-5-5" "tools" (vector))))
            (cond
              ((equal *mode* "subscription")
               ;; The real CLI would now call the API on the user's subscription.
               (record "would-call-api")
               (result n "result" "on the subscription"))
+             ((equal *mode* "slow-text")
+              (send (obj "type" "stream_event"
+                         "event" (obj "type" "content_block_delta"
+                                      "delta" (obj "type" "text_delta" "text" "Drafting"))))
+              (sleep 2)
+              (result n "result" (format nil "slow answer ~D: ~A" n text)))
              ((equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
              ((equal *mode* "hang") (sleep 60))
              ((equal *mode* "auth")

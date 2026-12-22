@@ -14,6 +14,25 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
+  turns on that agent backend**, such as the Claude Code CLI on the user's own subscription
+  (part of #1546). Before, `:backend` fed only the status route, and turns ran in praxeon's own
+  agent loop. An app that passes `:backend` for the status route and wants turns to stay in the
+  agent loop passes `:turns :agent`. An app that passes a `:responder` is not affected.
+  - Each user's conversation with a persona gets its own session, opened at its first turn on the
+    first backend in the app's order whose status is ready, with the persona agent's
+    `agent-system-prompt`. Later turns go to the same session.
+  - The text the CLI writes is shown on the events route as the `draft` while the turn runs.
+  - A session that has had no turn for the conversations' idle time (`:conversation-idle-seconds`
+    in `:web-options`, 1800 by default) is closed, and the next turn opens one that resumes the
+    conversation. `close-backend-sessions` ends every open session, for an app that is stopping.
+  - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`) and `:session-options`,
+    a plist for `praxeon/agent-backend:open-session` with keys `:directory`, `:mcp-servers`,
+    `:allowed-tools`, `:model` and `:max-turns`.
+  - `backend-error-state` reads `praxeon/agent-backend:no-backend-ready` as the first backend's
+    `:logged-out` or `:not-installed`, so the status route says "logged-out" when no backend can
+    open a session because the user is not signed in.
+
 - **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
   not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
   nothing else changes for one that does not.
@@ -33,6 +52,12 @@ its tag.
     before starting the service.
 
 ### Added
+
+- **`praxeon/agent-backend:backend-status` ends a program that does not answer within
+  `praxeon/agent-backend:*status-seconds*` (5 by default) and reports `:unknown`** (part of
+  #1546). For the Claude backend this covers both `claude --version` and `claude auth status
+  --json`. Before, a CLI that never exited kept the calling thread waiting and the process
+  running for good.
 
 - **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
   `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to

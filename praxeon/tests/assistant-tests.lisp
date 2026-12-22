@@ -2,13 +2,15 @@
 ;;;;
 ;;;; Each test calls the assistant's Clack app with a request env, as an app's own chat panel
 ;;;; would over HTTP, and reads the JSON back. No agent here calls a model: each turn runs the
-;;;; test's responder. The user is the X-User header (%KEY).
+;;;; test's responder, or, in the tests of turns on an agent backend (#1546), the stand-in for the
+;;;; Claude Code CLI in tests/fake-claude.lisp. The user is the X-User header (%KEY).
 
 (cl:defpackage #:praxeon/assistant/tests
   (:use #:cl #:fiveam)
   (:local-nicknames (#:as #:praxeon/assistant)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
+                    (#:cb #:praxeon/agent-backend/claude)
                     (#:pe #:praxeon/persona)
                     (#:http #:hyperion/http)
                     (#:jzon #:com.inuoe.jzon))
@@ -514,3 +516,149 @@ You write drafts.
     (is-true (refused :backend "claude"))
     (is-true (refused :web-options '(:surface :ui)))
     (is-false (refused :web-options '(:conversation-idle-seconds 60)))))
+
+;;; --- turns on an agent backend, from the setting alone (#1546) -----------------------------
+
+(defun %claude (mode record &key (auth :subscription))
+  "A Claude backend that runs tests/fake-claude.lisp in MODE in place of the CLI, recording to
+RECORD, with this image's SBCL."
+  (apply #'cb:make-claude-backend
+         :command (list (namestring sb-ext:*runtime-pathname*)
+                        "--core" (namestring sb-ext:*core-pathname*)
+                        "--script" (namestring (asdf:system-relative-pathname
+                                                :praxeon "tests/fake-claude.lisp"))
+                        (namestring (merge-pathnames "setup.lisp"
+                                                     (symbol-value (find-symbol "*QUICKLISP-HOME*" "QL"))))
+                        mode (namestring record))
+         :auth auth
+         (if (eq auth :api-key) (list :api-key "sk-test-key") '())))
+
+(defun %record-file ()
+  (merge-pathnames (format nil "praxeon-assistant-claude-~36R.log"
+                           (random (expt 36 10) (make-random-state t)))
+                   (uiop:temporary-directory)))
+
+(defun %lines (record) (and (probe-file record) (uiop:read-file-lines record)))
+
+(defun %backend-assistant (backend)
+  "An assistant whose personas' turns run on BACKEND: no responder, and nothing else to say so."
+  (as:make-assistant :personas +personas+
+                     :agent-for (lambda (id)
+                                  (actor:make-agent :name id
+                                                    :system-prompt (format nil "You are the ~A." id)))
+                     :conversation-key #'%key
+                     :backend backend))
+
+(defun %post-message (app persona user text)
+  "Create USER's conversation with PERSONA and send TEXT. Returns the events path and the cursor
+just past the message."
+  (let* ((root (format nil "/assistant/p/~A/api/conversations" persona))
+         (id (gethash "id" (nth-value 1 (%json-call app :post root :user user)))))
+    (values (format nil "~A/~A/events" root id)
+            (%send app (format nil "~A/~A/messages" root id) user text))))
+
+(defun %send (app messages-path user text)
+  (multiple-value-bind (s o)
+      (%json-call app :post messages-path :user user
+                  :json (jzon:stringify (let ((h (make-hash-table :test 'equal)))
+                                          (setf (gethash "message" h) text) h)))
+    (assert (eql 202 s) () "the message was answered ~S" s)
+    (gethash "cursor" o)))
+
+(defun %turn-end (app events user cursor &key (timeout 60))
+  "Poll EVENTS from CURSOR until the turn ends. Returns the turn-ended item and every draft seen
+while the turn was running."
+  (let ((drafts '()) (ended nil))
+    (await (lambda ()
+             (let ((u (nth-value 1 (%json-call app :get events :user user
+                                                         :query (format nil "after=~A" cursor)))))
+               (when u
+                 (let ((d (gethash "draft" u)))
+                   (when (and (stringp d) (gethash "running" u)) (pushnew d drafts :test #'equal)))
+                 (setf ended (find "turn-ended" (gethash "items" u)
+                                   :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
+           :timeout timeout :interval 0.05)
+    (values ended (reverse drafts))))
+
+(test a-persona-s-turns-run-on-the-claude-cli-from-the-backend-setting-alone
+  "#1546: with :BACKEND and no :RESPONDER, a persona's turns run on a Claude Code CLI session on
+the user's subscription. The text the CLI writes is shown as a draft on the events route while
+the turn runs, the reply is the CLI's answer, the session is given the persona's system prompt,
+and a second turn goes to the same session."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "slow-text" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (multiple-value-bind (ended drafts) (%turn-end app events "u1" cursor)
+             (is (equal "ok" (and ended (gethash "outcome" ended))) "the turn ended ~S"
+                 (and ended (gethash "outcome" ended)))
+             (is (member "Drafting" drafts :test #'equal)
+                 "the CLI's text delta was not shown while the turn ran: ~S" drafts))
+           (let ((texts (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user "u1")))))
+             (is (equal '("hello" "slow answer 1: hello") texts) "~S" texts))
+           (let ((args (loop for l in (%lines record)
+                             when (uiop:string-prefix-p "arg " l) collect (subseq l 4))))
+             (is (equal "You are the lead." (second (member "--system-prompt" args :test #'equal)))
+                 "the session's arguments: ~S" args))
+           (is (equal "ready" (gethash "state" (%status app "u1" t))))
+           ;; The second turn is the same process's second turn, not a new process's first.
+           (let ((cursor (%send app (substitute-events events) "u1" "again")))
+             (%turn-end app events "u1" cursor)
+             (is (member "turn 2" (%lines record) :test #'equal) "~S" (%lines record))
+             (is (= 1 (count "args" (%lines record) :test #'equal))
+                 "one CLI session was started, not ~D" (count "args" (%lines record) :test #'equal))))
+      (is (= 1 (as:close-backend-sessions a)))
+      (is (equal "eof" (car (last (%lines record)))) "the session's CLI was not ended")
+      (ignore-errors (delete-file record)))))
+
+(defun substitute-events (events)
+  "The messages path of the conversation whose events path is EVENTS."
+  (concatenate 'string (subseq events 0 (- (length events) (length "events"))) "messages"))
+
+(test a-signed-out-cli-makes-the-status-logged-out-for-that-user
+  "#1546: on a subscription that is not signed in, the first turn ends with an error and the status
+route says \"logged-out\" for that user only."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "logged-out" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (let ((ended (%turn-end app events "u1" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended)))))
+           (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+           (is (equal "ready" (gethash "state" (%status app "u2")))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test a-usage-limit-from-the-cli-is-reported-with-its-reset-time
+  "#1546: when the CLI reports a usage limit, the status route says \"usage-limit\" with the reset
+time the CLI gave, as Unix time."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "limit" record :auth :api-key)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "editor" "u1" "hello")
+           (%turn-end app events "u1" cursor)
+           (let ((o (%status app "u1")))
+             (is (equal "usage-limit" (gethash "state" o)) "~S" (gethash "state" o))
+             (is (eql 1800000000 (gethash "resets_at" o)) "~S" (gethash "resets_at" o))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test who-runs-a-turn-follows-turns-and-refuses-what-cannot-work
+  "#1546: :TURNS :BACKEND needs a backend and no responder, and :SESSION-OPTIONS takes only the
+open-session options an app may set."
+  (let ((backend (%claude "ok" (%record-file))))
+    (signals error (%assistant :responder nil :turns :backend))
+    (signals error (%assistant :backend backend :turns :backend))
+    (signals error (%assistant :turns :sometimes))
+    (signals error (as:make-assistant :personas +personas+ :agent-for #'actor:make-agent
+                                      :conversation-key #'%key :backend backend
+                                      :session-options '(:system-prompt "x")))
+    (finishes (as:make-assistant :personas +personas+ :agent-for #'actor:make-agent
+                                 :conversation-key #'%key :backend backend
+                                 :session-options '(:model "sonnet")))
+    ;; With a responder, turns stay the responder's, as before #1546.
+    (let ((app (as:assistant-app (%assistant :backend backend))))
+      (is (equal '("hi" "echo: hi") (%texts (%say app "lead" "u1" "hi")))))))

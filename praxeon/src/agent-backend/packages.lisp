@@ -27,6 +27,7 @@
    ;; the protocol
    #:agent-backend #:backend-name
    #:backend-status #:status #:make-status #:status-state #:status-version #:status-note
+   #:*status-seconds*
    #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
    #:first-ready-backend
    #:turn-result #:make-turn-result #:turn-result-text #:turn-result-structured #:turn-result-session-id
@@ -48,7 +49,7 @@
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
                 #:make-turn-result #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
-                #:backend-turn-failed)
+                #:backend-turn-failed #:*status-seconds*)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
                     (#:secret #:aion/secret)

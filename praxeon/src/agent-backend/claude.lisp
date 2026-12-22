@@ -65,6 +65,30 @@ See this file's header for how the CLI is held to the credential AUTH names."
     (when (secret:secretp key) (setf key (secret:reveal key)))
     (and (stringp key) (plusp (length key)) key)))
 
+;;; A program BACKEND-STATUS runs gets *STATUS-SECONDS* to answer (#1546). Its output goes to a
+;;; temporary file and this thread polls the process, so no thread is started; a program that
+;;; has not ended by then is ended, which also ends a program that writes nothing and never exits.
+
+(defun %run-briefly (arguments &key environment)
+  "Run ARGUMENTS, the program and its arguments, with stdin and stderr closed, for at most
+*STATUS-SECONDS*. Returns its output as a string and its exit code. When it has not ended in that
+time it is ended, and the values are NIL and :TIMEOUT. Signals an error when the program cannot be
+started."
+  (uiop:with-temporary-file (:pathname out)
+    (let ((process (apply #'uiop:launch-program arguments
+                          :input nil :output out :if-output-exists :supersede :error-output nil
+                          (and environment (list :environment environment))))
+          (deadline (+ (get-internal-real-time)
+                       (round (* *status-seconds* internal-time-units-per-second)))))
+      (loop while (and (uiop:process-alive-p process) (< (get-internal-real-time) deadline))
+            do (sleep 0.02))
+      (cond ((uiop:process-alive-p process)
+             (uiop:terminate-process process :urgent t)
+             (uiop:wait-process process)
+             (values nil :timeout))
+            (t (let ((code (uiop:wait-process process)))
+                 (values (uiop:read-file-string out) code)))))))
+
 (defun %logged-in-p (backend)
   "Ask the CLI whether the user is signed in: `auth status --json', run with the environment a
 session gets. Returns T or NIL, or :UNKNOWN when the answer cannot be read. Only the loggedIn
@@ -72,10 +96,9 @@ member is read. The rest of the answer, which can name the account, is discarded
 logged."
   (let ((command (claude-command backend)))
     (handler-case
-        (let* ((output (uiop:run-program (append command '("auth" "status" "--json"))
-                                         :output :string :error-output nil
-                                         :ignore-error-status t
-                                         :environment (%child-environment nil)))
+        (let* ((output (or (%run-briefly (append command '("auth" "status" "--json"))
+                                          :environment (%child-environment nil))
+                           (return-from %logged-in-p :unknown)))
                (answer (jzon:parse output)))
           (multiple-value-bind (value present) (and (hash-table-p answer)
                                                     (gethash "loggedIn" answer))
@@ -90,14 +113,14 @@ for :AUTH :API-KEY, :LOGGED-OUT when BACKEND has no key; for :AUTH :SUBSCRIPTION
 whether the user is signed in (%LOGGED-IN-P), :LOGGED-OUT when not and :UNKNOWN when it cannot
 tell. :READY otherwise."
   (let ((command (claude-command backend)))
-    (multiple-value-bind (output error-output code)
-        (handler-case (uiop:run-program (append command '("--version"))
-                                        :output :string :error-output nil
-                                        :ignore-error-status t)
+    (multiple-value-bind (output code)
+        (handler-case (%run-briefly (append command '("--version")))
           (error ()
             (return-from backend-status
               (make-status :not-installed :note "The Claude Code CLI was not found."))))
-      (declare (ignore error-output))
+      (when (eq code :timeout)
+        (return-from backend-status
+          (make-status :unknown :note "The Claude Code CLI did not answer in time.")))
       (let ((version (first (uiop:split-string (string-trim '(#\Space #\Newline #\Return) output)
                                                :separator '(#\Space)))))
         (cond ((not (eql code 0))
