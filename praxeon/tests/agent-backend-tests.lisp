@@ -65,7 +65,10 @@ back after. On Windows BODY runs with the environment as it is."
   `(progn ,value ,@body))
 
 (defun %record-lines (record)
-  (and (probe-file record) (uiop:read-file-lines record)))
+  "What the stand-in recorded, without the \"version\" line each --version adds (#1578), so a
+test that no session started can still ask for an empty record."
+  (and (probe-file record)
+       (remove "version" (uiop:read-file-lines record) :test #'equal)))
 
 (defun %arguments (record)
   "The CLI arguments the fake recorded, in order."
@@ -176,6 +179,7 @@ back after. On Windows BODY runs with the environment as it is."
         (is (equal "" (after "--setting-sources")))
         (is (equal "{\"disableAllHooks\": true}" (after "--settings")))
         (is (member "--strict-mcp-config" arguments :test #'equal))
+        (is (member "--disable-slash-commands" arguments :test #'equal))
         (is (member "--no-session-persistence" arguments :test #'equal))
         (is (equal "haiku" (after "--model")))
         (is (equal "Be brief." (after "--append-system-prompt")))
@@ -188,8 +192,11 @@ back after. On Windows BODY runs with the environment as it is."
           (is (equal "1" (gethash "A" (gethash "env" (gethash "app" (gethash "mcpServers" config)))))))))))
 
 (test resume-replaces-no-session-persistence
+  "The stand-in keeps no transcripts, so it refuses the resume as the real CLI refuses an id it
+has none for, and the turn fails (#1578)."
   (with-session (session "ok" record :resume "sess-0")
-    (ab:send-turn session "again")
+    (signals ab:backend-turn-failed (ab:send-turn session "again"))
+    (is (member "resume-refused" (%record-lines record) :test #'equal))
     (let ((arguments (%arguments record)))
       (is (equal "sess-0" (second (member "--resume" arguments :test #'equal))))
       (is (not (member "--no-session-persistence" arguments :test #'equal))))))
@@ -339,6 +346,49 @@ on --version and on `auth status', is ended, and the state is :UNKNOWN within th
           (is (integerp pid) "~A recorded no pid" mode)
           #-win32 (is (not (%process-running-p pid)) "~A's process ~A is still running" mode pid)
           (ignore-errors (delete-file record)))))))
+
+(test a-status-check-that-does-not-answer-ends-the-processes-it-started
+  "#1578: a CLI started through a wrapper, such as npx, is a child of the process BACKEND-STATUS
+starts, in its process group. At the deadline the whole group is ended, so the child does not
+outlive the check. The wrapper here is /bin/sh, whose background child stays in its group, as a
+wrapper's does; a child the SBCL stand-in started would not, because SBCL puts every child in a
+new group."
+  #+win32 (skip "process groups are a Unix measurement; taskkill /t covers Windows")
+  #-win32
+  (let* ((ab:*status-seconds* 2)
+         (record (%fresh-record))
+         (backend (cb:make-claude-backend
+                   :api-key "sk-test-key"
+                   :command (list "/bin/sh" "-c"
+                                  (format nil "sleep 3600 & echo \"child $!\" >> '~A'; wait"
+                                          (namestring record))
+                                  "wrapper"))))
+    (is (eq :unknown (ab:status-state (ab:backend-status backend))))
+    (let ((child (loop for line in (%record-lines record)
+                       when (uiop:string-prefix-p "child " line) return (parse-integer line :start 6))))
+      (is (integerp child) "the wrapper recorded no child")
+      ;; Once killed, the orphaned child is reaped by init, which can take a moment.
+      (is (loop repeat 50 never (%process-running-p child) do (sleep 0.1))
+          "the wrapper's child ~A is still running" child)
+      (when (and child (%process-running-p child)) (ignore-errors (sb-posix:kill child 9))))
+    (ignore-errors (delete-file record))))
+
+(test a-status-check-writes-its-output-where-only-this-user-can-read-it
+  "#1578: `auth status' can name the account, so its output goes to a 0700 directory, which is
+removed afterwards."
+  (let ((dir (cb::%private-directory)))
+    (unwind-protect
+         (progn
+           (is (uiop:directory-exists-p dir))
+           #-win32 (is (= #o700 (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring dir)))))))
+      (uiop:delete-empty-directory dir)))
+  (let* ((before (directory (merge-pathnames "praxeon-status-*/" (uiop:temporary-directory))))
+         (record (%fresh-record)))
+    (is (eq :ready (ab:status-state (ab:backend-status (%backend "ok" record :auth :subscription)))))
+    (is (equal (length before)
+               (length (directory (merge-pathnames "praxeon-status-*/" (uiop:temporary-directory)))))
+        "a status check left its directory behind")
+    (ignore-errors (delete-file record))))
 
 (test subscription-status-asks-the-cli-whether-it-is-signed-in
   (with-parent-variable ("ANTHROPIC_API_KEY" "sk-from-the-parent")

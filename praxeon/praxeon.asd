@@ -327,7 +327,8 @@
   :depends-on ("praxeon"
                "aion/log"          ; a turn's duration and step count, never its text
                "aion/secret"       ; an API key given as a secret
-               "com.inuoe.jzon")   ; stream-json messages
+               "com.inuoe.jzon"    ; stream-json messages
+               (:feature :unix (:require "sb-posix")))  ; a status check's 0700 directory, killpg
   :serial t
   :components ((:module "src/agent-backend"
                 :serial t
@@ -747,6 +748,7 @@
   :description "Test suite for praxeon/assistant, driving its HTTP API directly."
   :depends-on ("praxeon/assistant" "praxeon" "praxeon/web" "praxeon/agent-backend"
                "praxeon/persona"            ; persona-choices with the request's caller (#1544)
+               "aion/dynamic"               ; unblock-interrupts in the threads the tests start
                "hyperion" "com.inuoe.jzon" "fiveam")
   :components ((:module "tests" :components ((:file "assistant-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/assistant/tests :run-tests)))

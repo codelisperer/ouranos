@@ -66,28 +66,57 @@ See this file's header for how the CLI is held to the credential AUTH names."
     (and (stringp key) (plusp (length key)) key)))
 
 ;;; A program BACKEND-STATUS runs gets *STATUS-SECONDS* to answer (#1546). Its output goes to a
-;;; temporary file and this thread polls the process, so no thread is started; a program that
-;;; has not ended by then is ended, which also ends a program that writes nothing and never exits.
+;;; file in a directory only this user can read, because `auth status' can name the account, and
+;;; this thread polls the process, so no thread is started. A program that has not ended by then
+;;; is ended with the processes it started: SBCL starts each child as the leader of its own
+;;; process group (measured), so on Unix the whole group is killed, which also ends the real CLI
+;;; behind a wrapper such as npx; on Windows, taskkill /t ends the tree.
+
+(define-condition %cannot-start (error) ()
+  (:documentation "The program could not be started."))
+
+(defun %private-directory ()
+  "A new directory under the temporary directory that only this user can open."
+  (let ((dir (merge-pathnames (format nil "praxeon-status-~36R/" (random (expt 36 10) (make-random-state t)))
+                              (uiop:temporary-directory))))
+    #-win32 (sb-posix:mkdir (namestring dir) #o700)
+    #+win32 (ensure-directories-exist dir)
+    dir))
+
+(defun %end-process-tree (process)
+  "End PROCESS and the processes it started, and reap it."
+  (let ((pid (uiop:process-info-pid process)))
+    #-win32 (ignore-errors (sb-posix:killpg pid sb-posix:sigkill))
+    #+win32 (ignore-errors (uiop:run-program (list "taskkill" "/f" "/t" "/pid" (princ-to-string pid))
+                                             :output nil :error-output nil :ignore-error-status t))
+    (when (uiop:process-alive-p process) (ignore-errors (uiop:terminate-process process :urgent t)))
+    (uiop:wait-process process)))
 
 (defun %run-briefly (arguments &key environment)
   "Run ARGUMENTS, the program and its arguments, with stdin and stderr closed, for at most
 *STATUS-SECONDS*. Returns its output as a string and its exit code. When it has not ended in that
-time it is ended, and the values are NIL and :TIMEOUT. Signals an error when the program cannot be
-started."
-  (uiop:with-temporary-file (:pathname out)
-    (let ((process (apply #'uiop:launch-program arguments
-                          :input nil :output out :if-output-exists :supersede :error-output nil
-                          (and environment (list :environment environment))))
-          (deadline (+ (get-internal-real-time)
-                       (round (* *status-seconds* internal-time-units-per-second)))))
-      (loop while (and (uiop:process-alive-p process) (< (get-internal-real-time) deadline))
-            do (sleep 0.02))
-      (cond ((uiop:process-alive-p process)
-             (uiop:terminate-process process :urgent t)
-             (uiop:wait-process process)
-             (values nil :timeout))
-            (t (let ((code (uiop:wait-process process)))
-                 (values (uiop:read-file-string out) code)))))))
+time it is ended with the processes it started, and the values are NIL and :TIMEOUT. Signals
+%CANNOT-START when the program cannot be started."
+  (let* ((dir (%private-directory))
+         (out (merge-pathnames "output" dir)))
+    (unwind-protect
+         (let ((process (handler-case
+                            (apply #'uiop:launch-program arguments
+                                   :input nil :output out :if-output-exists :supersede
+                                   :error-output nil
+                                   (and environment (list :environment environment)))
+                          (error () (error '%cannot-start))))
+               (deadline (+ (get-internal-real-time)
+                            (round (* *status-seconds* internal-time-units-per-second)))))
+           (loop while (and (uiop:process-alive-p process) (< (get-internal-real-time) deadline))
+                 do (sleep 0.02))
+           (cond ((uiop:process-alive-p process)
+                  (%end-process-tree process)
+                  (values nil :timeout))
+                 (t (let ((code (uiop:wait-process process)))
+                      (values (if (probe-file out) (uiop:read-file-string out) "") code)))))
+      (ignore-errors (when (probe-file out) (delete-file out)))
+      (ignore-errors (uiop:delete-empty-directory dir)))))
 
 (defun %logged-in-p (backend)
   "Ask the CLI whether the user is signed in: `auth status --json', run with the environment a
@@ -115,7 +144,7 @@ tell. :READY otherwise."
   (let ((command (claude-command backend)))
     (multiple-value-bind (output code)
         (handler-case (%run-briefly (append command '("--version")))
-          (error ()
+          (%cannot-start ()
             (return-from backend-status
               (make-status :not-installed :note "The Claude Code CLI was not found."))))
       (when (eq code :timeout)
@@ -198,7 +227,11 @@ CLI gets no ANTHROPIC_API_KEY at all."
   "The CLI's arguments for a session with these options."
   (append (list "-p" "--input-format" "stream-json" "--output-format" "stream-json" "--verbose"
                 "--setting-sources" "" "--settings" "{\"disableAllHooks\": true}"
-                "--strict-mcp-config" "--tools" "")
+                "--strict-mcp-config" "--tools" ""
+                ;; A message such as "/cost" would otherwise run the CLI's own command rather
+                ;; than reach the model (measured on 2.1.349, #1578); with this the CLI answers
+                ;; that the command is not available.
+                "--disable-slash-commands")
           (when mcp-servers (list "--mcp-config" (%mcp-config mcp-servers)))
           (when model (list "--model" model))
           (when system-prompt (list "--system-prompt" system-prompt))
@@ -221,22 +254,24 @@ CLI gets no ANTHROPIC_API_KEY at all."
     (when (and (eq (claude-backend-auth backend) :api-key) (null key))
       (error 'backend-not-logged-in :backend (backend-name backend)
                                     :detail "no Anthropic API key has been given"))
-    (let* ((made (null directory))
+    (let* ((command (claude-command backend))
+           ;; Built before the handler below, so that only a failure to start the program reads
+           ;; as "not installed" (#1578).
+           (arguments (append (rest command)
+                              (%arguments :system-prompt system-prompt
+                                          :append-system-prompt append-system-prompt
+                                          :mcp-servers mcp-servers
+                                          :allowed-tools allowed-tools
+                                          :model model :json-schema json-schema
+                                          :resume resume :max-turns max-turns)))
+           (made (null directory))
            (directory (or directory
                           (ensure-directories-exist
                            (merge-pathnames (format nil "praxeon-claude-~36R/"
                                                     (random (expt 36 10) (make-random-state t)))
                                             (uiop:temporary-directory)))))
-           (command (claude-command backend))
            (process (handler-case
-                        (sb-ext:run-program (first command)
-                                            (append (rest command)
-                                                    (%arguments :system-prompt system-prompt
-                                                                :append-system-prompt append-system-prompt
-                                                                :mcp-servers mcp-servers
-                                                                :allowed-tools allowed-tools
-                                                                :model model :json-schema json-schema
-                                                                :resume resume :max-turns max-turns))
+                        (sb-ext:run-program (first command) arguments
                                             :search t :wait nil :directory directory
                                             :environment (%child-environment key)
                                             :input :stream :output :stream :error nil

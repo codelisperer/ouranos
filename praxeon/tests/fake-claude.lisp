@@ -24,8 +24,13 @@
 ;;;;   status-junk   `auth status' writes something that is not JSON
 ;;;;   slow-text     on the subscription, as subscription: a text delta "Drafting", then 2 seconds
 ;;;;                 with nothing written, then the answer "slow answer N: TEXT" (#1546)
+;;;;   fail-once     on the subscription: the first turn of all the processes that share
+;;;;                 RECORD-FILE ends with an API error, and every later turn answers (#1578)
 ;;;;   version-hang  --version records "pid N" and then never exits (#1546)
 ;;;;   status-hang   `auth status' records "pid N" and then never exits (#1546)
+;;;;
+;;;; Every --version appends "version" to RECORD-FILE. A --resume is refused as the real CLI
+;;;; refuses an id it has no transcript for: this stand-in keeps none (#1578).
 ;;;;
 ;;;; `auth status --json' answers loggedIn true in every other mode, and appends
 ;;;; "auth-status ANTHROPIC_API_KEY=<value or none>" to RECORD-FILE.
@@ -45,6 +50,7 @@
   (sleep 3600)
   (sb-ext:exit :code 0))
 
+(when (equal *cli-arguments* '("--version")) (record "version"))
 (when (and (equal *cli-arguments* '("--version")) (equal *mode* "version-hang")) (hang))
 (when (and (equal *cli-arguments* '("auth" "status" "--json")) (equal *mode* "status-hang")) (hang))
 
@@ -78,6 +84,10 @@
 
 (record "args")
 (dolist (argument *cli-arguments*) (record "arg ~A" argument))
+(when (member "--resume" *cli-arguments* :test #'equal)
+  (record "resume-refused")
+  (format *error-output* "No conversation found with session ID~%")
+  (sb-ext:exit :code 1 :abort t))
 (record "env ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
 (record "env ANTHROPIC_BASE_URL=~A" (or (sb-ext:posix-getenv "ANTHROPIC_BASE_URL") "none"))
 (record "env PRAXEON_AB_TEST=~A" (or (sb-ext:posix-getenv "PRAXEON_AB_TEST") "none"))
@@ -105,7 +115,8 @@
              (sb-ext:exit :code 1))
            (when (= n 1)
              (send (obj "type" "system" "subtype" "init" "session_id" "sess-1"
-                        "apiKeySource" (if (member *mode* '("subscription" "slow-text") :test #'equal)
+                        "apiKeySource" (if (member *mode* '("subscription" "slow-text" "fail-once")
+                                                   :test #'equal)
                                          "none" "ANTHROPIC_API_KEY")
                         "model" "claude-haiku-5-5" "tools" (vector))))
            (cond
@@ -113,6 +124,14 @@
               ;; The real CLI would now call the API on the user's subscription.
               (record "would-call-api")
               (result n "result" "on the subscription"))
+             ((equal *mode* "fail-once")
+              (if (member "failed-once" (with-open-file (r *record* :external-format :utf-8)
+                                          (loop for l = (read-line r nil) while l collect l))
+                          :test #'equal)
+                  (result n "result" (format nil "answer ~D: ~A" n text))
+                  (progn (record "failed-once")
+                         (result n "is_error" t "api_error_status" 500 "api_error_type" "api_error"
+                                 "result" "Internal server error"))))
              ((equal *mode* "slow-text")
               (send (obj "type" "stream_event"
                          "event" (obj "type" "content_block_delta"

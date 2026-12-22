@@ -21,14 +21,30 @@ its tag.
   agent loop passes `:turns :agent`. An app that passes a `:responder` is not affected.
   - Each user's conversation with a persona gets its own session, opened at its first turn on the
     first backend in the app's order whose status is ready, with the persona agent's
-    `agent-system-prompt`. Later turns go to the same session.
+    `agent-system-prompt`. Later turns go to the same session. The status check that chooses the
+    backend is the one the status route keeps for `:check-seconds`.
   - The text the CLI writes is shown on the events route as the `draft` while the turn runs.
-  - A session that has had no turn for the conversations' idle time (`:conversation-idle-seconds`
-    in `:web-options`, 1800 by default) is closed, and the next turn opens one that resumes the
-    conversation. `close-backend-sessions` ends every open session, for an app that is stopping.
-  - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`) and `:session-options`,
-    a plist for `praxeon/agent-backend:open-session` with keys `:directory`, `:mcp-servers`,
-    `:allowed-tools`, `:model` and `:max-turns`.
+  - **A session that is closed and reopened starts without the conversation's earlier turns.** The
+    CLI is run without a saved transcript, so there is nothing to resume. This happens after a turn
+    fails, after the conversation has been idle for `:conversation-idle-seconds` (in
+    `:web-options`, 1800 by default), and when `:max-sessions` closes it to make room. Keeping the
+    earlier turns is #1579.
+  - A thread named "praxeon-assistant session reaper" closes idle sessions and stops turns that
+    run too long, without waiting for a request. It ends when no session is open.
+  - `:max-sessions` (16 by default, NIL for no limit) caps the CLI processes one assistant runs.
+    At the limit the longest-idle session is closed; when every session is running a turn, the
+    turn fails with `praxeon/assistant:too-many-sessions`. Each anonymous visitor can hold one
+    session, so an app that lets visitors talk to a persona without signing in should keep this
+    low.
+  - `:turn-seconds` (600 by default, NIL for no limit): a turn that runs longer is stopped, its
+    session closed, and the turn fails with `praxeon/assistant:backend-turn-timed-out`, which the
+    status route reports as "unknown".
+  - `close-backend-sessions` ends every open session and every session still opening, and turns
+    started after it fail, for an app that is stopping.
+  - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`), `:max-sessions`,
+    `:turn-seconds`, and `:session-options`, a plist for `praxeon/agent-backend:open-session`
+    with keys `:directory`, `:mcp-servers`, `:allowed-tools`, `:model` and `:max-turns`. New
+    variable `praxeon/assistant:*reap-seconds*` (1), how often the reaper looks.
   - `backend-error-state` reads `praxeon/agent-backend:no-backend-ready` as the first backend's
     `:logged-out` or `:not-installed`, so the status route says "logged-out" when no backend can
     open a session because the user is not signed in.
@@ -58,6 +74,17 @@ its tag.
   #1546). For the Claude backend this covers both `claude --version` and `claude auth status
   --json`. Before, a CLI that never exited kept the calling thread waiting and the process
   running for good.
+  - The program is ended with the processes it started: on Unix its process group is killed, so
+    the real CLI behind a wrapper such as npx does not outlive the check, and on Windows
+    `taskkill /t` ends the tree.
+  - The output of `claude auth status`, which can name the account, is written to a new
+    directory only the current user can read, and removed afterwards.
+  - Only a failure to start the program reports `:not-installed`; any other error is no longer
+    read as "the CLI is not installed".
+
+- **The Claude backend runs the CLI with `--disable-slash-commands`** (part of #1546). Without it
+  a user message such as "/cost" ran the CLI's own command instead of reaching the model; the CLI
+  now answers that the command is not available.
 
 - **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
   `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to
