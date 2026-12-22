@@ -1871,6 +1871,78 @@ does not run the framed panel, so no grant is asked for and no session is opened
               (dolist (h handlers) (ignore-errors (srv:stop h)))))))))
 
 ;;; --------------------------------------------------------------------------
+;;; The Stop button is hidden on a page that loads Bulma (#1565)
+;;; --------------------------------------------------------------------------
+
+(defun %stop-display (page)
+  "The computed display of #px-stop in PAGE."
+  (aion/cdp:evaluate page "getComputedStyle(document.getElementById('px-stop')).display"))
+
+(defun %display-becomes (page test-js &optional (seconds 10))
+  "True when #px-stop's computed display satisfies TEST-JS, a JavaScript test of the variable d,
+within SECONDS."
+  (handler-case
+      (progn (aion/cdp:wait-for page :expression
+                                (format nil "(d => ~A)(getComputedStyle(document.getElementById('px-stop')).display)" test-js)
+                                :timeout seconds)
+             t)
+    (aion/cdp:cdp-timeout () nil)))
+
+(test the-stop-button-shows-only-while-a-turn-runs-in-a-real-browser
+  "Bulma's .button sets display:inline-flex, which beats the browser's own rule for the hidden
+attribute. Read in a browser: on the chat page #px-stop's computed display is none with no turn
+running, something else while a turn runs, and none again after it ends. On the embed panel,
+which uses the same button and stylesheet, it is none with no session, and stops being none once
+the attribute is removed, so the check can see the button."
+  (let ((browser-path (aion/cdp:find-browser)))
+    (if (null browser-path)
+        (skip "No Chrome or Edge found; set OURANOS_BROWSER to run the Stop button test")
+        (multiple-value-bind (priv pub) (aion/signature:generate-key-pair)
+          (declare (ignore priv))
+          (let* ((entered (sb-thread:make-semaphore :name "px-stop-entered"))
+                 (gate (sb-thread:make-semaphore :name "px-stop-gate"))
+                 (chat (web:make-app
+                        :agent-name "Echo"
+                        :responder (lambda (agent message locale)
+                                     (declare (ignore agent locale))
+                                     (sb-thread:signal-semaphore entered)
+                                     (sb-thread:wait-on-semaphore gate :timeout 20)
+                                     (format nil "echo: ~A" message))))
+                 (panel (%grant-app pub :embed-origins (list "http://127.0.0.1:1")))
+                 (handlers '()))
+            (unwind-protect
+                 (multiple-value-bind (chat-handler chat-port) (%start-on-a-port chat)
+                   (push chat-handler handlers)
+                   (multiple-value-bind (panel-handler panel-port) (%start-on-a-port panel)
+                     (push panel-handler handlers)
+                     (aion/cdp:with-browser (browser :executable browser-path)
+                       (let ((page (aion/cdp:new-page browser)))
+                         (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/" chat-port))
+                         (is-true (aion/cdp:wait-for page :expression "getComputedStyle(document.body).getPropertyValue('--bulma-link') !== ''" :timeout 10)
+                                  "the page did not load Bulma")
+                         (is (equal "none" (%stop-display page))
+                             "with no turn running, #px-stop is shown")
+                         (aion/cdp:type-text page "#msg" "hello")
+                         (aion/cdp:click page "#px-send")
+                         (is-true (sb-thread:wait-on-semaphore entered :timeout 10)
+                                  "the turn never started")
+                         (is-true (%display-becomes page "d !== 'none'")
+                                  "while a turn runs, #px-stop is not shown: ~S" (%stop-display page))
+                         (sb-thread:signal-semaphore gate)
+                         (is-true (aion/cdp:wait-for page :expression "document.getElementById('chat').textContent.includes('echo: hello')" :timeout 10)
+                                  "the reply did not arrive")
+                         (is-true (%display-becomes page "d === 'none'")
+                                  "after the turn ended, #px-stop is shown: ~S" (%stop-display page))
+                         (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/embed/panel" panel-port))
+                         (is (equal "none" (%stop-display page))
+                             "on the embed panel with no session, #px-stop is shown")
+                         (aion/cdp:evaluate page "document.getElementById('px-stop').hidden = false")
+                         (is (not (equal "none" (%stop-display page)))
+                             "on the embed panel, #px-stop stays hidden without the attribute")))))
+              (sb-thread:signal-semaphore gate 2)
+              (dolist (h handlers) (ignore-errors (srv:stop h)))))))))
+
+;;; --------------------------------------------------------------------------
 ;;; An app's own bubble renderer (#1340)
 ;;; --------------------------------------------------------------------------
 

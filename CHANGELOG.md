@@ -211,6 +211,13 @@ its tag.
   version changed during the job and prints the updater's log lines. An app's own CI on macOS
   can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
 
+- **`praxeon/web`'s chat page and embed panel show the Stop button (`#px-stop`) only while a turn
+  runs** (#1565). Before, it showed with no turn running: the page loads Bulma, whose `.button`
+  rule sets `display`, and that beat the browser's own rule for the `hidden` attribute.
+  `praxeon/chat-ui:*chat-css*` now starts with `[hidden]{display:none!important}`, so any element
+  with the attribute stays hidden on those pages. An app that hid `#px-stop` in its own theme CSS
+  to work around this no longer needs to.
+
 ## v0.1.8 — 2026-12-19
 
 ### An app may have to act
