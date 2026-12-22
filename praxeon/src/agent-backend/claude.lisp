@@ -65,6 +65,64 @@ See this file's header for how the CLI is held to the credential AUTH names."
     (when (secret:secretp key) (setf key (secret:reveal key)))
     (and (stringp key) (plusp (length key)) key)))
 
+;;; A program BACKEND-STATUS runs gets *STATUS-SECONDS* to answer (#1546). Its output goes to a
+;;; file in a directory only this user can read, because `auth status' can name the account, and
+;;; this thread polls the process, so no thread is started. A program that has not ended by then
+;;; is ended with the processes it started: SBCL starts each child as the leader of its own
+;;; process group (measured), so on Unix the whole group is killed, which also ends the real CLI
+;;; behind a wrapper such as npx; on Windows, taskkill /t ends the tree.
+
+(define-condition %cannot-start (error) ()
+  (:documentation "The program could not be started."))
+
+(defun %private-directory ()
+  "A new directory under the temporary directory that only this user can open."
+  (let ((dir (merge-pathnames (format nil "praxeon-status-~36R/" (random (expt 36 10) (make-random-state t)))
+                              (uiop:temporary-directory))))
+    #-win32 (sb-posix:mkdir (namestring dir) #o700)
+    #+win32 (ensure-directories-exist dir)
+    dir))
+
+(defun %end-process-tree (process)
+  "End PROCESS and the processes it started, and reap it."
+  (let ((pid (uiop:process-info-pid process)))
+    #-win32 (ignore-errors (sb-posix:killpg pid sb-posix:sigkill))
+    #+win32 (ignore-errors (uiop:run-program (list "taskkill" "/f" "/t" "/pid" (princ-to-string pid))
+                                             :output nil :error-output nil :ignore-error-status t))
+    (when (uiop:process-alive-p process) (ignore-errors (uiop:terminate-process process :urgent t)))
+    (uiop:wait-process process)))
+
+(defun %run-briefly (arguments &key environment)
+  "Run ARGUMENTS, the program and its arguments, with stdin and stderr closed, for at most
+*STATUS-SECONDS*. Returns its output as a string and its exit code. When it has not ended in that
+time it is ended with the processes it started, and the values are NIL and :TIMEOUT. Signals
+%CANNOT-START when the program cannot be started."
+  (let* ((dir (%private-directory))
+         (out (merge-pathnames "output" dir)))
+    (unwind-protect
+         (let ((process (handler-case
+                            (apply #'uiop:launch-program arguments
+                                   :input nil :output out :if-output-exists :supersede
+                                   :error-output nil
+                                   (and environment (list :environment environment)))
+                          (error () (error '%cannot-start))))
+               (deadline (+ (get-internal-real-time)
+                            (round (* *status-seconds* internal-time-units-per-second)))))
+           (loop while (and (uiop:process-alive-p process) (< (get-internal-real-time) deadline))
+                 do (sleep 0.02))
+           (cond ((uiop:process-alive-p process)
+                  (%end-process-tree process)
+                  (values nil :timeout))
+                 (t (let ((code (uiop:wait-process process)))
+                      (values (if (probe-file out) (uiop:read-file-string out) "") code)))))
+      ;; On Windows a file another process has just closed can stay open for a moment, for
+      ;; example while a virus scanner reads it, so removing it is tried for up to a second.
+      (loop repeat 20
+            do (ignore-errors (when (probe-file out) (delete-file out)))
+               (ignore-errors (uiop:delete-empty-directory dir))
+            while (uiop:directory-exists-p dir)
+            do (sleep 0.05)))))
+
 (defun %logged-in-p (backend)
   "Ask the CLI whether the user is signed in: `auth status --json', run with the environment a
 session gets. Returns T or NIL, or :UNKNOWN when the answer cannot be read. Only the loggedIn
@@ -72,10 +130,9 @@ member is read. The rest of the answer, which can name the account, is discarded
 logged."
   (let ((command (claude-command backend)))
     (handler-case
-        (let* ((output (uiop:run-program (append command '("auth" "status" "--json"))
-                                         :output :string :error-output nil
-                                         :ignore-error-status t
-                                         :environment (%child-environment nil)))
+        (let* ((output (or (%run-briefly (append command '("auth" "status" "--json"))
+                                          :environment (%child-environment nil))
+                           (return-from %logged-in-p :unknown)))
                (answer (jzon:parse output)))
           (multiple-value-bind (value present) (and (hash-table-p answer)
                                                     (gethash "loggedIn" answer))
@@ -90,14 +147,14 @@ for :AUTH :API-KEY, :LOGGED-OUT when BACKEND has no key; for :AUTH :SUBSCRIPTION
 whether the user is signed in (%LOGGED-IN-P), :LOGGED-OUT when not and :UNKNOWN when it cannot
 tell. :READY otherwise."
   (let ((command (claude-command backend)))
-    (multiple-value-bind (output error-output code)
-        (handler-case (uiop:run-program (append command '("--version"))
-                                        :output :string :error-output nil
-                                        :ignore-error-status t)
-          (error ()
+    (multiple-value-bind (output code)
+        (handler-case (%run-briefly (append command '("--version")))
+          (%cannot-start ()
             (return-from backend-status
               (make-status :not-installed :note "The Claude Code CLI was not found."))))
-      (declare (ignore error-output))
+      (when (eq code :timeout)
+        (return-from backend-status
+          (make-status :unknown :note "The Claude Code CLI did not answer in time.")))
       (let ((version (first (uiop:split-string (string-trim '(#\Space #\Newline #\Return) output)
                                                :separator '(#\Space)))))
         (cond ((not (eql code 0))
@@ -175,7 +232,11 @@ CLI gets no ANTHROPIC_API_KEY at all."
   "The CLI's arguments for a session with these options."
   (append (list "-p" "--input-format" "stream-json" "--output-format" "stream-json" "--verbose"
                 "--setting-sources" "" "--settings" "{\"disableAllHooks\": true}"
-                "--strict-mcp-config" "--tools" "")
+                "--strict-mcp-config" "--tools" ""
+                ;; A message such as "/cost" would otherwise run the CLI's own command rather
+                ;; than reach the model (measured on 2.1.349, #1578); with this the CLI answers
+                ;; that the command is not available.
+                "--disable-slash-commands")
           (when mcp-servers (list "--mcp-config" (%mcp-config mcp-servers)))
           (when model (list "--model" model))
           (when system-prompt (list "--system-prompt" system-prompt))
@@ -198,22 +259,24 @@ CLI gets no ANTHROPIC_API_KEY at all."
     (when (and (eq (claude-backend-auth backend) :api-key) (null key))
       (error 'backend-not-logged-in :backend (backend-name backend)
                                     :detail "no Anthropic API key has been given"))
-    (let* ((made (null directory))
+    (let* ((command (claude-command backend))
+           ;; Built before the handler below, so that only a failure to start the program reads
+           ;; as "not installed" (#1578).
+           (arguments (append (rest command)
+                              (%arguments :system-prompt system-prompt
+                                          :append-system-prompt append-system-prompt
+                                          :mcp-servers mcp-servers
+                                          :allowed-tools allowed-tools
+                                          :model model :json-schema json-schema
+                                          :resume resume :max-turns max-turns)))
+           (made (null directory))
            (directory (or directory
                           (ensure-directories-exist
                            (merge-pathnames (format nil "praxeon-claude-~36R/"
                                                     (random (expt 36 10) (make-random-state t)))
                                             (uiop:temporary-directory)))))
-           (command (claude-command backend))
            (process (handler-case
-                        (sb-ext:run-program (first command)
-                                            (append (rest command)
-                                                    (%arguments :system-prompt system-prompt
-                                                                :append-system-prompt append-system-prompt
-                                                                :mcp-servers mcp-servers
-                                                                :allowed-tools allowed-tools
-                                                                :model model :json-schema json-schema
-                                                                :resume resume :max-turns max-turns))
+                        (sb-ext:run-program (first command) arguments
                                             :search t :wait nil :directory directory
                                             :environment (%child-environment key)
                                             :input :stream :output :stream :error nil
@@ -243,14 +306,50 @@ CLI gets no ANTHROPIC_API_KEY at all."
                        when (equal "text" (%get block "type")) collect (%get block "text"))))
         (t "")))
 
+(defparameter *kill-seconds* 2
+  "How long the CLI has to exit after it is asked to stop before it is killed (#1578).")
+
+(defun %signal-group (process hard)
+  "Ask PROCESS, and the processes it started, to stop; with HARD, kill them. SBCL starts each
+child as the leader of its own process group (measured), so on Unix the group is signalled, and a
+CLI started through a wrapper that does not pass signals on gets the signal itself. On Windows the
+tree is ended with taskkill /f /t either way. Only call this while PROCESS has not been reaped, so
+that its id cannot belong to another process."
+  (declare (ignorable hard))
+  (let ((pid (sb-ext:process-pid process)))
+    #-win32 (ignore-errors (sb-posix:killpg pid (if hard sb-posix:sigkill sb-posix:sigterm)))
+    #+win32 (progn
+              (ignore-errors (uiop:run-program (list "taskkill" "/f" "/t" "/pid" (princ-to-string pid))
+                                               :output nil :error-output nil :ignore-error-status t))
+              (ignore-errors (sb-ext:process-kill process 1)))))
+
+(defun %ended-within-p (process seconds)
+  "Wait up to SECONDS for PROCESS to exit. True when it has."
+  (loop with deadline = (+ (get-internal-real-time) (round (* seconds internal-time-units-per-second)))
+        while (and (sb-ext:process-alive-p process) (< (get-internal-real-time) deadline))
+        do (sleep 0.05))
+  (not (sb-ext:process-alive-p process)))
+
+(defun %stop-process (process)
+  "Ask PROCESS's group to stop, and kill the group if PROCESS has not exited within
+*KILL-SECONDS*. Returns true once PROCESS has exited. Never waits longer than twice
+*KILL-SECONDS*, so a CLI that ignores SIGTERM cannot hold the calling thread (#1578)."
+  (or (not (sb-ext:process-alive-p process))
+      (progn (%signal-group process nil)
+             (%ended-within-p process *kill-seconds*))
+      (progn (%signal-group process t)
+             (%ended-within-p process *kill-seconds*))))
+
 (defun %end-session (session)
-  "Stop SESSION's process at once and mark the session closed."
+  "Stop SESSION's process and mark the session closed. Returns within twice *KILL-SECONDS*; a
+process that has still not exited then is left unclosed rather than waited for."
   (setf (%session-closed session) t)
   (let ((process (%session-process session)))
-    (when (sb-ext:process-alive-p process)
-      (ignore-errors (sb-ext:process-kill process #+win32 1 #-win32 15)))
-    (ignore-errors (sb-ext:process-wait process))
-    (ignore-errors (sb-ext:process-close process))
+    (if (%stop-process process)
+        (ignore-errors (sb-ext:process-close process))
+        (log:warn "praxeon/agent-backend: the CLI did not exit when killed"
+                  :backend (backend-name (%session-backend session))
+                  :pid (sb-ext:process-pid process)))
     (when (%session-made-directory session)
       (ignore-errors (uiop:delete-empty-directory (%session-directory session))))))
 
@@ -402,13 +501,12 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
                     :steps (%get message "num_turns"))))))))))))
 
 (defmethod cancel-session-turn ((session claude-session))
-  "Stop the CLI. Claude Code has no way, over this interface, to stop a turn and keep the
-process, so the session ends; a new session can RESUME its id when it was opened with RESUME
-or, later, with persistence."
+  "Stop the CLI, with the processes it started. Claude Code has no way, over this interface, to
+stop a turn and keep the process, so the session ends; a new session can RESUME its id when it
+was opened with RESUME or, later, with persistence. A CLI that has not exited *KILL-SECONDS*
+after SIGTERM is killed, so this returns within twice *KILL-SECONDS* (#1578)."
   (setf (%session-cancelled session) t)
-  (let ((process (%session-process session)))
-    (when (sb-ext:process-alive-p process)
-      (ignore-errors (sb-ext:process-kill process #+win32 1 #-win32 15))))
+  (%stop-process (%session-process session))
   session)
 
 (defparameter *close-seconds* 5

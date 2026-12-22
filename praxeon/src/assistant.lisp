@@ -41,6 +41,37 @@
 ;;;; and status routes, and starts no check. A signed-out or not-installed state is forgotten
 ;;;; after the conversations' idle time, and a usage limit at its reset time.
 ;;;;
+;;;; WHO RUNS A TURN (#1546). With :BACKEND and no :RESPONDER, each user's conversation with a
+;;;; persona runs its turns on its own `praxeon/agent-backend' session, such as the Claude Code CLI
+;;;; on the user's own subscription. :TURNS :AGENT runs turns in praxeon's own agent loop instead,
+;;;; and a :RESPONDER, when given, runs them itself.
+;;;;   - The session opens at the conversation's first turn, on the first backend in the app's
+;;;;     order that the last status check found ready, with the persona agent's system prompt.
+;;;;     The text the CLI writes is shown as it comes.
+;;;;   - A NEW SESSION STARTS WITHOUT THE EARLIER TURNS. The CLI keeps no transcript, so a session
+;;;;     that was closed cannot be resumed: the next turn's session has the system prompt and
+;;;;     that turn only, while praxeon/web still shows the whole conversation to the user. A
+;;;;     session is closed when a turn on it does not finish (an error, a usage limit, a sign-out,
+;;;;     the turn deadline), after the conversations' idle time with no turn, and to make room
+;;;;     under :MAX-SESSIONS. Keeping transcripts so a session can resume is #1579.
+;;;;   - At most :MAX-SESSIONS sessions, and so CLI processes, are open at once (16 by default).
+;;;;     A new one takes the place of the session idle longest; when every session is running a
+;;;;     turn, the turn fails with TOO-MANY-SESSIONS. Each user key holds at most one session per
+;;;;     persona, so an app whose :CONVERSATION-KEY gives every anonymous visitor a key lets
+;;;;     anonymous visitors start CLI processes, on the app's own login, up to that limit.
+;;;;   - A turn that runs longer than :TURN-SECONDS (600 by default) has its session closed, ends
+;;;;     with BACKEND-TURN-TIMED-OUT, and the status route says "unknown" for that user.
+;;;;   - The CLI's own commands, such as a message "/cost", are turned off (--disable-slash-
+;;;;     commands): the CLI answers that the command is not available.
+;;;;   - Idle sessions, sessions closed to make room, and turns past :TURN-SECONDS are closed or
+;;;;     stopped by one reaper thread per assistant, each on a short thread of its own, so no
+;;;;     request waits for them and one that does not return cannot hold up the rest. Two closes
+;;;;     happen elsewhere: a turn that does not finish closes its own session on its own thread,
+;;;;     and CLOSE-BACKEND-SESSIONS, for an app that is stopping, closes every session on the
+;;;;     thread that calls it and stops the reaper.
+;;;;   - :TURN-SECONDS covers the turn, not the opening of its session: a backend that does not
+;;;;     return from OPEN-SESSION holds that request until it does.
+;;;;
 ;;;; STOP. POST PREFIX/p/ID/api/cancel stops a turn that praxeon's own agent loop runs. It does
 ;;;; not yet interrupt a turn run by an agent-backend session, such as the Claude Code CLI's
 ;;;; (#1562): the turn is shown as stopped, and the backend runs it to its end.
@@ -55,7 +86,9 @@
    "An assistant with personas, each its own praxeon/web conversation, served as a JSON API
     under one prefix for an app's own chat panel (#1544).")
   (:export #:make-assistant #:assistant-app #:wrap-assistant #:clear-backend-state
-           #:backend-error-state #:persona-id-p #:*check-seconds* #:*check-deadline-seconds*))
+           #:backend-error-state #:persona-id-p #:*check-seconds* #:*check-deadline-seconds*
+           #:close-backend-sessions #:backend-turn-timed-out #:too-many-sessions
+           #:*reap-seconds*))
 
 (in-package #:praxeon/assistant)
 
@@ -71,6 +104,11 @@ call goes on in its own thread, and no other call for that backend starts until 
   '(:transport :gate :dictionary :conversation-idle-seconds)
   "The options of `praxeon/web:make-app' an app may pass through :WEB-OPTIONS. The rest are the
 assistant's to set: the prefix, the surface, the conversation key, the agent and the name.")
+
+(defparameter +session-option-keys+
+  '(:directory :mcp-servers :allowed-tools :model :max-turns)
+  "The options of `praxeon/agent-backend:open-session' an app may pass through :SESSION-OPTIONS.
+The system prompt is the persona agent's, and a later session's :RESUME is the assistant's.")
 
 (defconstant +unix-epoch+ 2208988800 "The universal time of 1970-01-01T00:00:00Z.")
 
@@ -135,8 +173,13 @@ only dots."
 
 (defstruct (assistant (:constructor %make-assistant) (:conc-name %a-))
   prefix personas agent-for conversation-key default-persona backends classify-error
-  responder stream-text web-options
+  responder stream-text web-options turns session-options
   (clock #'get-universal-time)
+  (sessions (make-hash-table :test 'eq))                 ; agent -> its %SESSION
+  max-sessions turn-seconds
+  (to-close '())                                         ; sessions the reaper is to close
+  (reaper nil)                                           ; the reaper's thread, while it runs
+  (closed nil)                                           ; set by CLOSE-BACKEND-SESSIONS
   (apps (make-hash-table :test 'equal))                  ; persona id -> praxeon/web app
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> its user key
   (states (make-hash-table :test 'equal))                ; user key -> (state . recorded-at)
@@ -149,7 +192,8 @@ only dots."
 
 (defun make-assistant (&key (prefix "/assistant") personas agent-for conversation-key
                             default-persona backend (classify-error #'backend-error-state)
-                            responder (stream-text :auto) web-options
+                            responder (stream-text :auto) web-options (turns :auto)
+                            session-options (max-sessions 16) (turn-seconds 600)
                             (clock #'get-universal-time))
   "An assistant with personas. Serve it with ASSISTANT-APP, or put it in front of the host app
 with WRAP-ASSISTANT; the file's header lists the routes.
@@ -170,8 +214,19 @@ user's conversation with that persona. CONVERSATION-KEY is a function of the req
 returns the user's key, as `praxeon/web:make-app' takes it, or NIL to refuse the request.
 
 BACKEND, if given, is a `praxeon/agent-backend:agent-backend', or a list of them in the app's
-order; the status route's ?check=1 asks it for its state. CLASSIFY-ERROR is a function of a
-condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED, (:USAGE-LIMIT RESET) with
+order; the status route's ?check=1 asks it for its state. TURNS says who runs each turn:
+:BACKEND, a session of the first ready backend, one session per user's conversation with a
+persona; :AGENT, praxeon's own agent loop on the agent AGENT-FOR returns; :AUTO, the default,
+:BACKEND when BACKEND is given and RESPONDER is not, and :AGENT otherwise. SESSION-OPTIONS is a
+plist passed to each `praxeon/agent-backend:open-session', with keys from
++SESSION-OPTION-KEYS+, such as (:MODEL \"sonnet\"); the system prompt is the agent's.
+MAX-SESSIONS, 16 by default, is the most sessions, and so CLI processes, the assistant holds
+open at once; NIL sets no limit. TURN-SECONDS, 600 by default, is how long a turn on a session
+may run before its session is closed and the status route says \"unknown\"; NIL sets no limit.
+It does not cover opening the session: a backend that does not return from OPEN-SESSION holds
+the request until it does.
+
+CLASSIFY-ERROR is a function of a condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED, (:USAGE-LIMIT RESET) with
 RESET a universal time, or NIL for any other error; the default, BACKEND-ERROR-STATE, reads the
 agent-backend conditions. RESPONDER, if given, runs each turn, as `make-app' takes it, and
 STREAM-TEXT is as `make-app' takes it. WEB-OPTIONS goes to each persona's `make-app', with keys
@@ -188,6 +243,22 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
   (let ((backends (if (listp backend) backend (list backend))))
     (unless (every (lambda (b) (typep b 'ab:agent-backend)) backends)
       (error "praxeon/assistant: :BACKEND must be a praxeon/agent-backend:agent-backend or a list of them, not ~S." backend))
+    (unless (member turns '(:auto :agent :backend))
+      (error "praxeon/assistant: :TURNS must be :AUTO, :AGENT or :BACKEND, not ~S." turns))
+    (when (eq turns :auto)
+      (setf turns (if (and backends (null responder)) :backend :agent)))
+    (when (and (eq turns :backend) (null backends))
+      (error "praxeon/assistant: :TURNS :BACKEND needs a :BACKEND."))
+    (when (and (eq turns :backend) responder)
+      (error "praxeon/assistant: :TURNS :BACKEND runs turns on the backend; do not also give a :RESPONDER."))
+    (unless (and (listp session-options) (evenp (length session-options))
+                 (loop for k in session-options by #'cddr always (member k +session-option-keys+)))
+      (error "praxeon/assistant: :SESSION-OPTIONS must be a plist with keys from ~S, not ~S."
+             +session-option-keys+ session-options))
+    (unless (or (null max-sessions) (typep max-sessions '(integer 1)))
+      (error "praxeon/assistant: :MAX-SESSIONS must be a whole number, at least 1, or NIL, not ~S." max-sessions))
+    (unless (or (null turn-seconds) (typep turn-seconds '(integer 1)))
+      (error "praxeon/assistant: :TURN-SECONDS must be a whole number of seconds, at least 1, or NIL, not ~S." turn-seconds))
     (unless (%function-p classify-error)
       (error "praxeon/assistant: :CLASSIFY-ERROR must be a function of a condition, not ~S." classify-error))
     (unless (and (listp web-options) (evenp (length web-options))
@@ -197,7 +268,9 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
     (%make-assistant :prefix prefix :personas personas :agent-for agent-for
                      :conversation-key conversation-key :default-persona default-persona
                      :backends backends :classify-error classify-error :responder responder
-                     :stream-text stream-text :web-options web-options :clock clock)))
+                     :stream-text stream-text :web-options web-options :clock clock
+                     :turns turns :session-options session-options
+                     :max-sessions max-sessions :turn-seconds turn-seconds)))
 
 (defun %personas (a env)
   "The personas this request may see, checked."
@@ -215,8 +288,14 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
   "What CONDITION, one that ended a turn, says about the backend: :LOGGED-OUT for
 `praxeon/agent-backend:backend-not-logged-in', :NOT-INSTALLED for `backend-not-installed',
 (:USAGE-LIMIT RESET) for `backend-usage-limit' with the universal time it resets, and NIL for
-anything else, including a usage limit with no reset time, which no later request could end."
+anything else, including a usage limit with no reset time, which no later request could end.
+For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NOT-INSTALLED.
+:UNKNOWN for BACKEND-TURN-TIMED-OUT."
   (typecase condition
+    (backend-turn-timed-out :unknown)
+    (ab:no-backend-ready
+     (let ((first (cdr (first (ab:no-backend-ready-statuses condition)))))
+       (and first (find (ab:status-state first) '(:logged-out :not-installed)))))
     (ab:backend-not-logged-in :logged-out)
     (ab:backend-not-installed :not-installed)
     (ab:backend-usage-limit (let ((reset (ab:backend-usage-limit-resets-at condition)))
@@ -230,7 +309,7 @@ sign in again."
     (remhash key (%a-states assistant))))
 
 (defun %state-p (state)
-  (or (member state '(:logged-out :not-installed))
+  (or (member state '(:logged-out :not-installed :unknown))
       (and (consp state) (eq (first state) :usage-limit) (integerp (second state)))))
 
 (defun %idle-seconds (a)
@@ -335,7 +414,7 @@ comparison and the removal are made under one hold of the lock."
                          (remhash key (%a-states a))
                          nil)
                         ((and (eq checked :ready) ready-at
-                              (member (car entry) '(:logged-out :not-installed))
+                              (member (car entry) '(:logged-out :not-installed :unknown))
                               (> ready-at (cdr entry)))
                          (remhash key (%a-states a))
                          nil)
@@ -353,9 +432,229 @@ condition that ends a turn offered to %RECORD first."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (handler-bind ((error (lambda (c) (%record a agent c))))
-        (if inner
-            (funcall inner agent message locale)
-            (actor:run-turn agent message))))))
+        (cond (inner (funcall inner agent message locale))
+              ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+              (t (actor:run-turn agent message)))))))
+
+;;; --- turns on an agent backend (#1546) ---------------------------------------------------
+
+;;; One user's conversation with one persona. SESSION is its open session or NIL; OPENING is
+;;; true while one is being opened, so the cap counts it. USED-AT is the clock's time the last
+;;; turn ended. TURN-STARTED is the real time the running turn started, or NIL when none runs, and
+;;; TIMED-OUT is set when the reaper ended that turn at :TURN-SECONDS.
+(defstruct (%session (:constructor %make-session ()))
+  (session nil) (opening nil) (used-at 0) (turn-started nil) (timed-out nil))
+
+(define-condition backend-turn-timed-out (ab:backend-error) ()
+  (:documentation "A turn on an agent-backend session ran longer than the assistant's
+:TURN-SECONDS, and the session was closed. BACKEND-ERROR-STATE reads it as :UNKNOWN."))
+
+(define-condition too-many-sessions (ab:backend-error) ()
+  (:documentation "A conversation needed a new agent-backend session while the assistant held
+:MAX-SESSIONS open and every one was running a turn."))
+
+(defun %ready-backend (a)
+  "The first of A's backends, in the app's order, that the last check (%BACKEND-CHECK, which keeps
+a check for *CHECK-SECONDS*) found ready. Signals `praxeon/agent-backend:no-backend-ready' with
+each backend's state when there is none."
+  (let ((states '()))
+    (dolist (b (%a-backends a))
+      (let ((state (%backend-check a b)))
+        (when (eq state :ready) (return-from %ready-backend b))
+        (push (cons (ab:backend-name b) (ab:make-status state)) states)))
+    (error 'ab:no-backend-ready :statuses (nreverse states) :detail "no agent backend is ready")))
+
+(defun %open-count (a)
+  "How many sessions A holds open or is opening. Caller holds A's lock."
+  (let ((n 0))
+    (maphash (lambda (agent s)
+               (declare (ignore agent))
+               (when (or (%session-session s) (%session-opening s)) (incf n)))
+             (%a-sessions a))
+    n))
+
+(defun %make-room (a)
+  "Make room for one more session under :MAX-SESSIONS: when A is at the cap, take the session
+of the conversation whose last turn ended longest ago and that is not running one, and queue it
+for the reaper to close. Signals TOO-MANY-SESSIONS when every session is running a turn. Caller
+holds A's lock, so it returns NIL when there is no room rather than signalling: the caller
+signals TOO-MANY-SESSIONS after leaving the lock, because a handler, such as the one that calls
+:CLASSIFY-ERROR, may take the lock again (#1578). Returns true when there is room."
+  (let ((max (%a-max-sessions a)))
+    (when (and max (>= (%open-count a) max))
+      (let ((oldest nil))
+        (maphash (lambda (agent s)
+                   (declare (ignore agent))
+                   (when (and (%session-session s) (null (%session-turn-started s))
+                              (or (null oldest) (< (%session-used-at s) (%session-used-at oldest))))
+                     (setf oldest s)))
+                 (%a-sessions a))
+        (unless oldest (return-from %make-room nil))
+        (push (%session-session oldest) (%a-to-close a))
+        (setf (%session-session oldest) nil)))
+    t))
+
+(defun %open-session (a agent s)
+  "Open a new session for AGENT on the first ready backend, with the persona agent's system
+prompt. It starts without the conversation's earlier turns: the CLI keeps no transcript
+(--no-session-persistence), so there is nothing to resume."
+  (let ((backend (%ready-backend a))
+        (refusal nil))
+    ;; Decided under the lock and signalled after it, because a handler may take the lock.
+    (sb-thread:with-mutex ((%a-lock a))
+      (cond ((%a-closed a) (setf refusal :closed))
+            ((not (%make-room a)) (setf refusal :full))
+            (t (setf (%session-opening s) t))))
+    (case refusal
+      (:closed (error "praxeon/assistant: the assistant's backend sessions have been closed."))
+      (:full (error 'too-many-sessions
+                    :detail (format nil "~D agent-backend sessions are running turns"
+                                    (%a-max-sessions a)))))
+    (%ensure-reaper a)
+    (let ((session nil) (keep nil))
+      (unwind-protect
+           (let ((prompt (actor:agent-system-prompt agent)))
+             (setf session (apply #'ab:open-session backend
+                                  (append (and (plusp (length prompt)) (list :system-prompt prompt))
+                                          (%a-session-options a))))
+             (sb-thread:with-mutex ((%a-lock a))
+               (setf (%session-opening s) nil)
+               ;; CLOSE-BACKEND-SESSIONS may have run while this one was opening.
+               (unless (%a-closed a)
+                 (setf (%session-session s) session keep t)))
+             (unless keep
+               (error "praxeon/assistant: the assistant's backend sessions have been closed."))
+             session)
+        (unless keep
+          (sb-thread:with-mutex ((%a-lock a)) (setf (%session-opening s) nil))
+          (when session (ignore-errors (ab:close-session session))))))))
+
+(defun %backend-turn (a agent message)
+  "Run one turn of AGENT's conversation on its backend session, opening one first if it has
+none, and return the reply. When the turn does not finish, for any reason, the session is closed,
+and the next turn opens a new one."
+  (let (s (completed nil))
+    (sb-thread:with-mutex ((%a-lock a))
+      (setf s (or (gethash agent (%a-sessions a))
+                  (setf (gethash agent (%a-sessions a)) (%make-session)))
+            (%session-turn-started s) (get-internal-real-time)
+            (%session-timed-out s) nil))
+    (unwind-protect
+         (handler-bind ((error (lambda (c)
+                                 (when (and (%session-timed-out s)
+                                            (not (typep c 'backend-turn-timed-out)))
+                                   (error 'backend-turn-timed-out
+                                          :detail (format nil "the turn ran longer than ~D seconds"
+                                                          (%a-turn-seconds a)))))))
+           (let* ((session (or (%session-session s) (%open-session a agent s)))
+                  (result (ab:send-turn session message)))
+             (setf completed t)
+             (ab:turn-result-text result)))
+      (let ((stale nil))
+        (sb-thread:with-mutex ((%a-lock a))
+          (unless completed
+            (setf stale (%session-session s) (%session-session s) nil))
+          (setf (%session-turn-started s) nil
+                (%session-used-at s) (funcall (%a-clock a))))
+        ;; This conversation's own session, which this turn left mid-turn.
+        (when stale (ignore-errors (ab:close-session stale)))))))
+
+;;; THE REAPER. One thread per assistant, running while it holds any conversation's session. Once
+;;; a second it closes the sessions queued by %MAKE-ROOM, the sessions of conversations that have
+;;; had no turn for the conversations' idle time, and the session of a turn that has run longer
+;;; than :TURN-SECONDS; and it forgets conversations that have been idle that long. Each close and
+;;; each stop runs on a thread of its own, so a backend that does not return from CLOSE-SESSION or
+;;; CANCEL-SESSION-TURN holds only that thread, and the reaper keeps closing idle sessions and
+;;; stopping late turns for every other user (#1578). The reaper ends once it holds no
+;;; conversation, which is the conversations' idle time after the last turn, or when
+;;; CLOSE-BACKEND-SESSIONS stops it.
+
+(defparameter *reap-seconds* 1 "How often the reaper looks at the sessions.")
+
+(defun %reap (a)
+  "One look at A's sessions. Returns the sessions to close; as a second value the sessions whose
+turn has run past :TURN-SECONDS, to stop with `cancel-session-turn' (the turn's own thread then
+closes the session); and as a third true when A holds nothing and the reaper can end. Caller
+holds A's lock."
+  (let ((now (funcall (%a-clock a)))
+        (real (get-internal-real-time))
+        (deadline (and (%a-turn-seconds a)
+                       (* (%a-turn-seconds a) internal-time-units-per-second)))
+        (close (%a-to-close a))
+        (cancel '())
+        (forget '()))
+    (setf (%a-to-close a) '())
+    (maphash (lambda (agent s)
+               (let ((started (%session-turn-started s)))
+                 (cond (started
+                        (when (and deadline (not (%session-timed-out s))
+                                   (> (- real started) deadline))
+                          (setf (%session-timed-out s) t)
+                          (when (%session-session s) (push (%session-session s) cancel))))
+                       ((%session-opening s))
+                       ((>= (- now (%session-used-at s)) (%idle-seconds a))
+                        (when (%session-session s) (push (%session-session s) close))
+                        (push agent forget)))))
+             (%a-sessions a))
+    (dolist (agent forget) (remhash agent (%a-sessions a)))
+    (values close cancel (zerop (hash-table-count (%a-sessions a))))))
+
+(defun %off-reaper (function session)
+  "Call FUNCTION on SESSION on a new thread, so that a backend that does not return cannot stop
+the reaper."
+  ;; THREAD-LIFETIME: independent. It ends when FUNCTION returns; a backend that never returns
+  ;; keeps only this thread.
+  (sb-thread:make-thread (lambda ()
+                           (aion/dynamic:unblock-interrupts)
+                           (ignore-errors (funcall function session)))
+                         :name "praxeon-assistant session closer"))
+
+(defun %ensure-reaper (a)
+  "Start A's reaper unless it is running or A's sessions have been closed."
+  (sb-thread:with-mutex ((%a-lock a))
+    (unless (or (%a-reaper a) (%a-closed a))
+      (setf (%a-reaper a)
+            ;; THREAD-LIFETIME: independent. It outlives the request that started it, and ends
+            ;; when the assistant holds no conversation or CLOSE-BACKEND-SESSIONS stops it.
+            (sb-thread:make-thread
+             (lambda ()
+               (aion/dynamic:unblock-interrupts)
+               (loop
+                 (sleep *reap-seconds*)
+                 (multiple-value-bind (close cancel done)
+                     (sb-thread:with-mutex ((%a-lock a))
+                       (if (%a-closed a)
+                           (values '() '() t)
+                           (multiple-value-bind (close cancel done) (%reap a)
+                             (when done (setf (%a-reaper a) nil))
+                             (values close cancel done))))
+                   (dolist (session cancel) (%off-reaper #'ab:cancel-session-turn session))
+                   (dolist (session close) (%off-reaper #'ab:close-session session))
+                   (when done (return)))))
+             :name "praxeon-assistant session reaper")))))
+
+(defun close-backend-sessions (assistant)
+  "End every agent-backend session ASSISTANT holds open, for an app that is stopping, on the
+calling thread, and stop the reaper and wait for it to end. From then on a turn that needs a new
+session fails, rather than opening one. Returns how many were open."
+  (let ((open '()) (reaper nil))
+    (sb-thread:with-mutex ((%a-lock assistant))
+      (setf (%a-closed assistant) t
+            reaper (%a-reaper assistant)
+            (%a-reaper assistant) nil)
+      (setf open (%a-to-close assistant)
+            (%a-to-close assistant) '())
+      (maphash (lambda (agent s)
+                 (declare (ignore agent))
+                 (when (%session-session s)
+                   (push (%session-session s) open)
+                   (setf (%session-session s) nil)))
+               (%a-sessions assistant)))
+    (dolist (session open) (ignore-errors (ab:close-session session)))
+    ;; The reaper sees the flag at its next look, within *REAP-SECONDS*.
+    (when (and reaper (not (eq reaper sb-thread:*current-thread*)))
+      (sb-thread:join-thread reaper :default nil :timeout (+ 5 *reap-seconds*)))
+    (length open)))
 
 (defun %persona-app (a persona)
   "PERSONA's praxeon/web app, made the first time it is asked for."
