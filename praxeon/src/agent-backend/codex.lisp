@@ -1,9 +1,9 @@
 ;;;; codex.lisp --- OpenAI's Codex CLI as an agent backend, over `codex app-server' (#1546)
 ;;;;
 ;;;; One session is one `codex app-server' process, speaking JSON-RPC over stdio, one message per
-;;;; line, and one thread in it. SEND-TURN sends `turn/start' and reads the process's output on the
-;;;; caller's thread until the turn's `turn/completed'. No thread is started. The process's stderr
-;;;; is discarded. The messages and fields read here are the ones measured on codex-cli 0.179.0 and
+;;;; line, and one thread in it. A thread of the session's own reads the process's output into an
+;;;; inbox; SEND-TURN sends `turn/start' and takes messages from the inbox until the turn's
+;;;; `turn/completed'. The process's stderr is discarded. The messages and fields read here are the ones measured on codex-cli 0.179.0 and
 ;;;; listed by its `app-server generate-json-schema' (#1534 comment 7858775182).
 ;;;;
 ;;;; WHICH CREDENTIAL. The user's own Codex sign-in with a ChatGPT account, made in the CLI's own
@@ -13,6 +13,9 @@
 ;;;; not build yet (#1534 comments 7858739123 and 7858745300). Every OPENAI_* variable and
 ;;;; CODEX_API_KEY is removed from the process's environment, so a key set for something else is
 ;;;; not used, and a session starts only when `account/read' reports an account of type "chatgpt".
+;;;; The thread is started with the model provider "openai", which a user's configuration cannot
+;;;; redefine: a configuration that sets another provider as its default would otherwise send the
+;;;; turns there, on that provider's key (measured on 0.179.0, #1546).
 ;;;; Only that type, and whether there is an account at all, is read: the answer also carries the
 ;;;; account's email, plan and user id, which are discarded and never logged.
 ;;;;
@@ -33,8 +36,9 @@
 ;;;;     ask for as "disabled". Otherwise the session ends with CODEX-MCP-SERVERS-NOT-OFF before
 ;;;;     any turn, so a server from a source this code does not know about is refused rather than
 ;;;;     let through. The condition gives a count, never the names.
-;;;;   - during a turn, a startup notification from such a server, or an item that runs a command
-;;;;     or changes a file, ends the session.
+;;;;   - during a turn, a startup notification from such a server, or an item from a tool the
+;;;;     backend turns off, such as one that runs a command or changes a file, ends the session,
+;;;;     whichever thread the item is on.
 ;;;; The thread runs with the sandbox read-only, approvals never asked for, and nothing kept on
 ;;;; disk (ephemeral). A request from app-server, such as an approval, is declined.
 ;;;;
@@ -70,6 +74,13 @@ multi_agent_v2). Measured on codex-cli 0.179.0 (#1546 comment 7950975563).")
   "How long OPEN-SESSION waits for each answer from app-server before it ends the process and
 signals BACKEND-TURN-FAILED with reason :ERROR.")
 
+(defparameter *turn-silence-seconds* nil
+  "How long SEND-TURN waits for the next message from app-server during a turn, or NIL for no
+limit, the default. When it passes, the process is stopped and the turn fails with reason :ERROR.
+A turn can be quiet for a long time while the model works or an MCP tool runs, so there is no
+default limit; a caller that wants one sets this, or calls CANCEL-SESSION-TURN, as
+praxeon/assistant does at its :turn-seconds.")
+
 (defparameter *close-seconds* 5
   "How long CLOSE-SESSION waits for app-server to exit once its stdin is closed, before it stops
 the process.")
@@ -81,13 +92,15 @@ from the user's own Codex configuration. COUNT is how many. The session is ended
 The servers' names are part of the user's configuration and are not given."))
 
 (defparameter +removed-variables+ '("OPENAI_" "CODEX_API_KEY")
-  "Variables of this process left out of app-server's environment, by prefix: an API key or a
-base URL that would make Codex use something other than the user's sign-in. CODEX_HOME is kept,
-because the sign-in lives there.")
+  "Variables of this process left out of app-server's environment, by prefix, compared without
+case because Windows reads variable names that way: an API key or a base URL that would make
+Codex use something other than the user's sign-in. CODEX_HOME is kept, because the sign-in lives
+there.")
 
 (defun %child-environment ()
   (remove-if (lambda (entry)
-               (some (lambda (prefix) (uiop:string-prefix-p prefix entry)) +removed-variables+))
+               (let ((name (string-upcase (subseq entry 0 (or (position #\= entry) (length entry))))))
+                 (some (lambda (prefix) (uiop:string-prefix-p prefix name)) +removed-variables+)))
              (sb-ext:posix-environ)))
 
 ;;; --- status ---------------------------------------------------------------------------------
@@ -142,12 +155,17 @@ prints, on stdout and stderr, is read for the word ChatGPT only and then discard
    (thread-id :initform nil :accessor %session-thread-id)
    (turn-id :initform nil :accessor %session-turn-id)
    (in-turn :initform nil :accessor %session-in-turn)
+   (turn-number :initform 0 :accessor %session-turn-number)
+   (finished-turns :initform '() :accessor %session-finished-turns)
+   (state-lock :initform (sb-thread:make-mutex :name "codex session turn state")
+               :reader %session-state-lock)
    (next-id :initform 0 :accessor %session-next-id)
    (lock :initform (sb-thread:make-mutex :name "codex session") :reader %session-lock)
    (write-lock :initform (sb-thread:make-mutex :name "codex session writes") :reader %session-write-lock)
    (cancelled :initform nil :accessor %session-cancelled)
    (closed :initform nil :accessor %session-closed)
    (inbox :initform '() :accessor %session-inbox)
+   (inbox-tail :initform nil :accessor %session-inbox-tail)
    (inbox-lock :initform (sb-thread:make-mutex :name "codex session messages") :reader %session-inbox-lock)
    (inbox-ready :initform (sb-thread:make-waitqueue :name "codex session messages")
                 :reader %session-inbox-ready))
@@ -168,7 +186,11 @@ A thread of its own reads app-server's output into the session's inbox."))
 
 (defun %deliver (session item)
   (sb-thread:with-mutex ((%session-inbox-lock session))
-    (setf (%session-inbox session) (append (%session-inbox session) (list item)))
+    (let ((cell (list item)))
+      (if (%session-inbox session)
+          (setf (cdr (%session-inbox-tail session)) cell)
+          (setf (%session-inbox session) cell))
+      (setf (%session-inbox-tail session) cell))
     (sb-thread:condition-broadcast (%session-inbox-ready session))))
 
 (defun %read-into-inbox (session out)
@@ -227,12 +249,16 @@ when SECONDS, unless NIL, pass first."
             ;; :EOF stays in the inbox, so every later read also sees that the output ended.
             (return (if (eq (first inbox) :eof)
                         :eof
-                        (progn (setf (%session-inbox session) (rest inbox)) (first inbox))))))
+                        (progn (setf (%session-inbox session) (rest inbox))
+                               (unless (rest inbox) (setf (%session-inbox-tail session) nil))
+                               (first inbox))))))
         (if deadline
-            (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+            (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second))
+                  (lock (%session-inbox-lock session)))
               (when (<= left 0) (return :timeout))
-              (sb-thread:condition-wait (%session-inbox-ready session) (%session-inbox-lock session)
-                                        :timeout left))
+              ;; TIMED-WAIT returns holding the mutex, which CONDITION-WAIT with :TIMEOUT does not
+              ;; when it times out (#1266), and the inbox is read only while holding it.
+              (aion/dynamic:timed-wait (%session-inbox-ready session) lock left))
             (sb-thread:condition-wait (%session-inbox-ready session) (%session-inbox-lock session)))))))
 
 (defun %decline (session request)
@@ -252,7 +278,8 @@ is reason :ERROR. Either way the session is ended first."
   (loop
     (let ((message (%read-message session seconds)))
       (case message
-        (:eof (let ((cancelled (%session-cancelled session)))
+        (:eof (let ((cancelled (and (%session-cancelled session)
+                                    (eql (%session-cancelled session) (%session-turn-number session)))))
                 (%end-session session)
                 (if cancelled
                     (%fail session :cancelled "the turn was cancelled")
@@ -264,16 +291,21 @@ is reason :ERROR. Either way the session is ended first."
                (let ((value (funcall handler message)))
                  (when value (return value)))))))))
 
-(defun %request (session method params &key (on-notification (constantly nil)) seconds)
+(defun %answer-to-p (message id)
+  "Whether MESSAGE answers the request ID. An error answer whose id is null, which JSON-RPC sends
+when it could not read the request's id, is taken as the answer to the one request waiting: the
+session has only one at a time."
+  (and (null (%get message "method"))
+       (multiple-value-bind (its present) (gethash "id" message)
+         (or (equal its id)
+             (and present (null its) (hash-table-p (%get message "error")))))))
+
+(defun %request (session method params &key seconds)
   "Send METHOD with PARAMS and return the result, reading messages until the answer comes. Other
-messages go to ON-NOTIFICATION. An error answer is returned as the second value, with NIL."
+messages are dropped. An error answer is returned as the second value, with NIL."
   (let ((id (%new-id session)))
     (%send session (%object "jsonrpc" "2.0" "id" id "method" method "params" params))
-    (let ((answer (%pump session
-                         (lambda (message)
-                           (if (and (equal (%get message "id") id) (null (%get message "method")))
-                               message
-                               (progn (funcall on-notification message) nil)))
+    (let ((answer (%pump session (lambda (message) (and (%answer-to-p message id) message))
                          :seconds seconds)))
       (multiple-value-bind (error has-error) (gethash "error" answer)
         (if (and has-error error)
@@ -353,7 +385,7 @@ Nothing else from the configuration is kept."
 (defun %servers-not-off (session)
   "How many MCP servers `mcpServerStatus/list' reports for the thread that the session did not
 ask for and that are not \"disabled\"."
-  (let ((count 0) (cursor nil))
+  (let ((count 0) (cursor nil) (seen '()))
     (loop
       (let ((answer (%open-request session "mcpServerStatus/list"
                                    (apply #'%object "threadId" (%session-thread-id session)
@@ -366,7 +398,11 @@ ask for and that are not \"disabled\"."
                              (equal (%get server "runtimeStatus") "disabled"))
                     do (incf count))))
         (setf cursor (%get answer "nextCursor"))
-        (unless (stringp cursor) (return count))))))
+        (unless (stringp cursor) (return count))
+        (when (member cursor seen :test #'equal)
+          (%end-session session)
+          (%fail session :error "codex app-server repeated a page of mcpServerStatus/list"))
+        (push cursor seen)))))
 
 (defun %start (session &key system-prompt append-system-prompt mcp-servers allowed-tools model)
   "Initialize app-server, check the sign-in, turn off the user's MCP servers, start the thread
@@ -398,6 +434,7 @@ and check that those servers are off. Signals, with the session ended, on any fa
              (thread (%open-request
                       session "thread/start"
                       (apply #'%object "cwd" (namestring (%session-directory session))
+                             "modelProvider" "openai"
                              "sandbox" "read-only" "approvalPolicy" "never" "ephemeral" t
                              "config" (%object "mcp_servers" own "web_search" "disabled"
                                                ;; Sub-agents' tools, such as spawn_agent.
@@ -410,6 +447,11 @@ and check that those servers are off. Signals, with the session ended, on any fa
         (unless (stringp (%session-thread-id session))
           (%end-session session)
           (%fail session :error "codex app-server started no thread"))
+        (let ((provider (%get thread "modelProvider")))
+          (unless (equal provider "openai")
+            (%end-session session)
+            (%fail session nil "Codex would send the turns to a model provider other than OpenAI"
+                   'backend-auth-mismatch :expected "openai" :actual provider)))
         (let ((count (%servers-not-off session)))
           (when (plusp count)
             (%end-session session)
@@ -443,6 +485,7 @@ and check that those servers are off. Signals, with the session ended, on any fa
                          (merge-pathnames (format nil "praxeon-codex-~36R/"
                                                   (random (expt 36 10) (make-random-state t)))
                                           (uiop:temporary-directory)))))
+         (directory (truename directory))
          (process (handler-case
                       (sb-ext:run-program (first command) arguments
                                           :search t :wait nil :directory directory
@@ -453,9 +496,14 @@ and check that those servers are off. Signals, with the session ended, on any fa
                       (when made (ignore-errors (uiop:delete-empty-directory directory)))
                       (error 'backend-not-installed :backend (backend-name backend)
                                                     :detail "the Codex CLI could not be started"))))
-         (session (make-instance 'codex-session :backend backend :process process
-                                                :directory (truename directory) :made-directory made
-                                                :json-schema json-schema)))
+         (session (handler-bind ((error (lambda (e)
+                                          (declare (ignore e))
+                                          (%stop-process process)
+                                          (ignore-errors (sb-ext:process-close process))
+                                          (when made (ignore-errors (uiop:delete-empty-directory directory))))))
+                    (make-instance 'codex-session :backend backend :process process
+                                                  :directory directory :made-directory made
+                                                  :json-schema json-schema))))
     (log:info "praxeon/agent-backend: session started" :backend (backend-name backend)
                                                         :pid (sb-ext:process-pid process))
     (let ((done nil))
@@ -522,9 +570,13 @@ snapshot the session saw, or NIL. The error's message is not copied, only its ki
           (status (%fail session :api-error (format nil "the API answered ~A" status)))
           (t (%fail session :error "the turn failed")))))
 
-(defparameter +refused-items+ '("commandExecution" "fileChange")
-  "Item types that run a command or change a file. The backend turns off the tools that make
-them, so one appearing means a tool is on that should not be, and the session ends.")
+(defparameter +refused-items+
+  '("commandExecution" "fileChange" "webSearch" "imageView" "imageGeneration" "dynamicToolCall"
+    "collabAgentToolCall" "subAgentActivity")
+  "Item types from tools the backend turns off: running a command, changing a file, searching the
+web, viewing or making an image, a tool the client offers (this backend offers none), and
+starting or running a sub-agent. One appearing, on any thread, means a tool is on that should not
+be, and the session ends.")
 
 (defun %structured (session text)
   (when (%session-json-schema session)
@@ -538,22 +590,70 @@ them, so one appearing means a tool is on that should not be, and the session en
     (let* ((backend (%name session))
            (thread (%session-thread-id session))
            (started (get-internal-real-time))
+           (request-id (%new-id session))
+           (number (sb-thread:with-mutex ((%session-state-lock session))
+                     (setf (%session-turn-id session) nil
+                           (%session-in-turn session) t)
+                     (incf (%session-turn-number session))))
            (limits nil) (usage nil) (answers '()))
-      (setf (%session-cancelled session) nil
-            (%session-turn-id session) nil
-            (%session-in-turn session) t)
-      (flet ((ours-p (message) (equal (%get message "params" "threadId") thread))
-             (refuse (detail)
-               (%end-session session)
-               (%fail session :error detail)))
+      (labels ((cancelled-p () (eql (%session-cancelled session) number))
+               (ours-p (message) (equal (%get message "params" "threadId") thread))
+               (earlier-turn-p (turn-id)
+                 ;; A message about a turn that has ended, such as its token usage sent after its
+                 ;; turn/completed, or about a turn other than this one once its id is known.
+                 (and (stringp turn-id)
+                      (or (member turn-id (%session-finished-turns session) :test #'equal)
+                          (let ((current (%session-turn-id session)))
+                            (and current (not (equal turn-id current)))))))
+               (refuse (detail)
+                 (%end-session session)
+                 (%fail session :error detail))
+               (refuse-item (item verb)
+                 (when (member (%get item "type") +refused-items+ :test #'equal)
+                   (refuse (format nil "codex ~A a ~A item, which this backend turns off"
+                                   verb (%get item "type")))))
+               (take-turn-id (turn-id)
+                 (sb-thread:with-mutex ((%session-state-lock session))
+                   (setf (%session-turn-id session) turn-id))
+                 (when (cancelled-p) (%interrupt session turn-id))))
         (let ((handler
                 (lambda (message)
                   (let ((method (%get message "method"))
                         (params (%get message "params")))
                     (cond
+                      ((%answer-to-p message request-id)
+                       (when (hash-table-p (%get message "error"))
+                         (%fail session :error "codex app-server refused the turn"))
+                       (take-turn-id (%get message "result" "turn" "id"))
+                       nil)
                       ((equal method "mcpServer/startupStatus/updated")
                        (unless (member (%get params "name") (%session-own-servers session) :test #'equal)
                          (refuse "an MCP server the session did not ask for started during the turn"))
+                       nil)
+                      ;; Checked on every thread: a sub-agent's thread is not this session's, but a
+                      ;; tool it runs is still a tool the backend turned off.
+                      ((equal method "item/started") (refuse-item (%get params "item") "started")
+                       (when (ours-p message)
+                         (let ((item (%get params "item")))
+                           (when (and (equal (%get item "type") "mcpToolCall")
+                                      (not (earlier-turn-p (%get params "turnId"))))
+                             (evt:emit :tool-call :id (%get item "id")
+                                                  :name (format nil "mcp__~A__~A" (%get item "server") (%get item "tool"))
+                                                  :arguments (%get item "arguments")
+                                                  :source (list :backend backend)))))
+                       nil)
+                      ((equal method "item/completed") (refuse-item (%get params "item") "ran")
+                       (when (and (ours-p message) (not (earlier-turn-p (%get params "turnId"))))
+                         (let ((item (%get params "item")))
+                           (cond ((equal (%get item "type") "agentMessage")
+                                  (push (or (%get item "text") "") answers))
+                                 ((equal (%get item "type") "mcpToolCall")
+                                  (apply #'evt:emit :tool-result :id (%get item "id")
+                                         :content (%tool-result-text (%get item "result"))
+                                         :source (list :backend backend)
+                                         (when (or (equal (%get item "status") "failed")
+                                                   (hash-table-p (%get item "error")))
+                                           (list :is-error t)))))))
                        nil)
                       ((equal method "account/rateLimits/updated")
                        (setf limits (%get params "rateLimits"))
@@ -564,57 +664,37 @@ them, so one appearing means a tool is on that should not be, and the session en
                                                :resets-at (%universal-time (%get window "resetsAt"))))
                        nil)
                       ((not (ours-p message)) nil)
+                      ((equal method "turn/started")
+                       (unless (earlier-turn-p (%get params "turn" "id"))
+                         (unless (%session-turn-id session)
+                           (take-turn-id (%get params "turn" "id"))))
+                       nil)
+                      ((earlier-turn-p (%get params "turnId")) nil)
                       ((equal method "item/agentMessage/delta")
                        (evt:emit :text-delta :text (%get params "delta"))
-                       nil)
-                      ((equal method "item/started")
-                       (let ((item (%get params "item")))
-                         (cond ((member (%get item "type") +refused-items+ :test #'equal)
-                                (refuse (format nil "codex started a ~A item, which this backend turns off"
-                                                (%get item "type"))))
-                               ((equal (%get item "type") "mcpToolCall")
-                                (evt:emit :tool-call :id (%get item "id")
-                                                     :name (format nil "mcp__~A__~A" (%get item "server") (%get item "tool"))
-                                                     :arguments (%get item "arguments")
-                                                     :source (list :backend backend)))))
-                       nil)
-                      ((equal method "item/completed")
-                       (let ((item (%get params "item")))
-                         (cond ((member (%get item "type") +refused-items+ :test #'equal)
-                                (refuse (format nil "codex ran a ~A item, which this backend turns off"
-                                                (%get item "type"))))
-                               ((equal (%get item "type") "agentMessage")
-                                (push (or (%get item "text") "") answers))
-                               ((equal (%get item "type") "mcpToolCall")
-                                (apply #'evt:emit :tool-result :id (%get item "id")
-                                       :content (%tool-result-text (%get item "result"))
-                                       :source (list :backend backend)
-                                       (when (or (equal (%get item "status") "failed")
-                                                 (hash-table-p (%get item "error")))
-                                         (list :is-error t))))))
                        nil)
                       ((equal method "thread/tokenUsage/updated")
                        (setf usage (%get params "tokenUsage" "last"))
                        nil)
-                      ((equal method "turn/completed") (%get params "turn"))
+                      ;; The turn's end can come before the answer to turn/start, as when the
+                      ;; sign-in is refused at once, so it is not waited for.
+                      ((equal method "turn/completed")
+                       (let ((turn (%get params "turn")))
+                         (unless (earlier-turn-p (%get turn "id")) turn)))
                       (t nil))))))
-          (handler-case
-              (multiple-value-bind (result error)
-                  (%request session "turn/start"
-                            (apply #'%object "threadId" thread
-                                   "input" (vector (%object "type" "text" "text" text))
-                                   (let ((schema (%session-json-schema session)))
-                                     (and schema (list "outputSchema" schema))))
-                            :on-notification handler)
-                (when error
-                  (setf (%session-in-turn session) nil)
-                  (%fail session :error "codex app-server refused the turn"))
-                (setf (%session-turn-id session) (%get result "turn" "id"))
-                (when (%session-cancelled session)
-                  (%interrupt session)))
-            (error (e) (setf (%session-in-turn session) nil) (error e)))
-          (let ((turn (unwind-protect (%pump session handler)
-                        (setf (%session-in-turn session) nil))))
+          (let ((turn (unwind-protect
+                           (progn
+                             (%send session
+                                    (%object "jsonrpc" "2.0" "id" request-id "method" "turn/start"
+                                             "params" (apply #'%object "threadId" thread
+                                                             "input" (vector (%object "type" "text" "text" text))
+                                                             (let ((schema (%session-json-schema session)))
+                                                               (and schema (list "outputSchema" schema))))))
+                             (%pump session handler :seconds *turn-silence-seconds*))
+                        (sb-thread:with-mutex ((%session-state-lock session))
+                          (setf (%session-in-turn session) nil)))))
+            (when (stringp (%get turn "id"))
+              (push (%get turn "id") (%session-finished-turns session)))
             (let ((ms (round (* 1000 (- (get-internal-real-time) started))
                              internal-time-units-per-second))
                   (status (%get turn "status")))
@@ -626,7 +706,7 @@ them, so one appearing means a tool is on that should not be, and the session en
                                                       :error (and (not (equal status "completed")) t))
               (cond
                 ((equal status "interrupted")
-                 (if (%session-cancelled session)
+                 (if (cancelled-p)
                      (%fail session :cancelled "the turn was cancelled")
                      (%fail session :error "codex interrupted the turn")))
                 ((equal status "failed") (%turn-failure session turn limits))
@@ -645,32 +725,42 @@ them, so one appearing means a tool is on that should not be, and the session en
                  :cache-read (%get usage "cachedInputTokens")
                  :cache-write (%get usage "cacheWriteInputTokens"))))))))))
 
-(defun %interrupt (session)
-  "Ask app-server to stop the session's turn. Its answer is read, and ignored, by SEND-TURN."
-  (let ((turn (%session-turn-id session)))
-    (when turn
-      (ignore-errors
-       (%send session (%object "jsonrpc" "2.0" "id" (%new-id session) "method" "turn/interrupt"
-                               "params" (%object "threadId" (%session-thread-id session)
-                                                 "turnId" turn)))))))
+(defun %interrupt (session turn-id)
+  "Ask app-server to stop TURN-ID. Its answer is read, and ignored, by SEND-TURN."
+  (when turn-id
+    (ignore-errors
+     (%send session (%object "jsonrpc" "2.0" "id" (%new-id session) "method" "turn/interrupt"
+                             "params" (%object "threadId" (%session-thread-id session)
+                                               "turnId" turn-id))))))
 
 (defmethod cancel-session-turn ((session codex-session))
   "Ask app-server to stop the turn in progress with turn/interrupt, which keeps the process and
-the thread for later turns. When the turn has not ended within *KILL-SECONDS*, the process is
+the thread for later turns. When that turn has not ended within *KILL-SECONDS*, the process is
 stopped as the Claude backend stops it, and the session ends. Returns within three times
-*KILL-SECONDS*. Does nothing when no turn is in progress."
-  (when (and (%session-in-turn session) (not (%session-closed session)))
-    (setf (%session-cancelled session) t)
-    (%interrupt session)
-    (unless (%ended-within-turn-p session *kill-seconds*)
-      (%stop-process (%session-process session))))
+*KILL-SECONDS*. Does nothing when no turn is in progress. The cancel is for the turn in progress
+when it is called: a turn that starts after it is not cancelled."
+  (let (number turn-id)
+    (sb-thread:with-mutex ((%session-state-lock session))
+      (when (and (%session-in-turn session) (not (%session-closed session)))
+        (setf number (%session-turn-number session)
+              turn-id (%session-turn-id session)
+              (%session-cancelled session) number)))
+    (when number
+      ;; With no turn id yet, SEND-TURN sends the interrupt once turn/start's answer gives one.
+      (%interrupt session turn-id)
+      (unless (%turn-ended-within-p session number *kill-seconds*)
+        (%stop-process (%session-process session)))))
   session)
 
-(defun %ended-within-turn-p (session seconds)
-  (loop with deadline = (+ (get-internal-real-time) (round (* seconds internal-time-units-per-second)))
-        while (and (%session-in-turn session) (< (get-internal-real-time) deadline))
-        do (sleep 0.05))
-  (not (%session-in-turn session)))
+(defun %turn-ended-within-p (session number seconds)
+  "Wait up to SECONDS for turn NUMBER to end. True when it has."
+  (flet ((running-p ()
+           (sb-thread:with-mutex ((%session-state-lock session))
+             (and (%session-in-turn session) (eql (%session-turn-number session) number)))))
+    (loop with deadline = (+ (get-internal-real-time) (round (* seconds internal-time-units-per-second)))
+          while (and (running-p) (< (get-internal-real-time) deadline))
+          do (sleep 0.05))
+    (not (running-p))))
 
 (defmethod close-session ((session codex-session))
   (unless (%session-closed session)

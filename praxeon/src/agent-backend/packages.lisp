@@ -85,5 +85,5 @@
     runs on the user's own Codex sign-in. See codex.lisp's header for what app-server is given and
     what is checked.")
   (:export #:codex-backend #:make-codex-backend #:codex-session
-           #:+disabled-features+ #:*open-seconds*
+           #:+disabled-features+ #:*open-seconds* #:*turn-silence-seconds*
            #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))

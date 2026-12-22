@@ -10,8 +10,10 @@
 ;;;; for each request, "thread PARAMS" with thread/start's params as JSON, "turn N TEXT" for each
 ;;;; turn, and "eof" when stdin ends.
 ;;;;
-;;;; Its pretend user configuration names two MCP servers, "user-one" and "user-two". A server
-;;;; the thread's config does not turn off is reported "connected" by mcpServerStatus/list.
+;;;; Its pretend user configuration names two MCP servers, "user-one" and "user-two", and sets a
+;;;; custom model provider as the default, so a thread started without modelProvider reports
+;;;; "custom". mcpServerStatus/list reports those two servers, and the servers the thread's config
+;;;; adds, as "connected" unless the config turns them off.
 ;;;;
 ;;;; MODE is one of:
 ;;;;   ok             every turn succeeds: a text delta, an MCP tool call and its result, token
@@ -22,6 +24,16 @@
 ;;;;                  name, as connected: a server from a source the backend does not know about
 ;;;;   late-server    during a turn, a startup notification from "user-hidden"
 ;;;;   command        during a turn, a commandExecution item starts
+;;;;   foreign-command  during a turn, a commandExecution item starts on another thread, as a
+;;;;                  sub-agent's would
+;;;;   web-search     during a turn, a webSearch item starts
+;;;;   early-complete the turn fails with a 401 in a turn/completed sent before turn/start's answer
+;;;;   null-error     turn/start is answered with an error whose id is null
+;;;;   mid-silent     turn/start is answered, and then nothing more is written
+;;;;   late-usage     no token usage during a turn; after its turn/completed, a usage update for
+;;;;                  that turn with 5555 input tokens
+;;;;   provider       thread/start reports the model provider "custom" whatever it was asked
+;;;;   cursor-loop    mcpServerStatus/list always gives the same next cursor
 ;;;;   auth           the turn fails with codexErrorInfo {httpConnectionFailed: {httpStatusCode: 401}}
 ;;;;   limit          a rate-limit update with rateLimitReachedType, then the turn fails with
 ;;;;                  usageLimitExceeded
@@ -94,8 +106,10 @@
 (record "env OPENAI_API_KEY=~A" (or (sb-ext:posix-getenv "OPENAI_API_KEY") "none"))
 (record "env CODEX_API_KEY=~A" (or (sb-ext:posix-getenv "CODEX_API_KEY") "none"))
 (record "env PRAXEON_AB_TEST=~A" (or (sb-ext:posix-getenv "PRAXEON_AB_TEST") "none"))
+(record "env openai_api_key=~A" (or (sb-ext:posix-getenv "openai_api_key") "none"))
 
 (defvar *disabled* '() "The server names the thread's config turned off.")
+(defvar *added* '() "The server names the thread's config added and left on.")
 (defvar *turns* 0)
 (defvar *thread* "thr-1")
 
@@ -128,9 +142,33 @@
     (record "turn ~D ~A" n text)
     (when (get* params "outputSchema") (record "output-schema ~A" (stringify (get* params "outputSchema"))))
     (when (equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
+    (when (equal *mode* "null-error")
+      (send (obj "jsonrpc" "2.0" "id" nil "error" (obj "code" -32700 "message" "parse error")))
+      (return-from run-turn))
+    (when (equal *mode* "early-complete")
+      (complete n "failed" :error (obj "message" "401 Unauthorized" "codexErrorInfo" "unauthorized")))
     (answer id (obj "turn" (obj "id" (format nil "turn-~D" n) "status" "inProgress" "items" (vector))))
     (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
     (cond
+      ((equal *mode* "early-complete"))
+      ((equal *mode* "mid-silent")
+       (loop for line = (read-line *standard-input* nil) while line
+             do (record "call ~A" (get* (parse line) "method"))
+             finally (record "eof") (sb-ext:exit :code 0)))
+      ((equal *mode* "late-usage")
+       (complete n "completed" :text answer-text)
+       (notify "thread/tokenUsage/updated"
+               (obj "threadId" *thread* "turnId" (format nil "turn-~D" n)
+                    "tokenUsage" (obj "last" (obj "inputTokens" 5555 "cachedInputTokens" 0 "cacheWriteInputTokens" 0
+                                                  "outputTokens" 1 "reasoningOutputTokens" 0 "totalTokens" 5556)))))
+      ((member *mode* '("foreign-command" "web-search") :test #'equal)
+       (notify "item/started" (obj "threadId" (if (equal *mode* "web-search") *thread* "thr-sub")
+                                   "turnId" (if (equal *mode* "web-search") (format nil "turn-~D" n) "t-sub")
+                                   "item" (if (equal *mode* "web-search")
+                                              (obj "type" "webSearch" "id" "w1" "query" "x")
+                                              (obj "type" "commandExecution" "id" "c1" "command" "ls"
+                                                   "status" "inProgress"))))
+       (complete n "completed" :text answer-text))
       ((equal *mode* "hang") (wait-for-interrupt n t))
       ((equal *mode* "deaf") (wait-for-interrupt n nil))
       ((equal *mode* "late-server")
@@ -222,20 +260,25 @@
                     ;; jzon reads JSON false as NIL, so a server turned off has "enabled" present
                     ;; and NIL.
                     (maphash (lambda (k v)
-                               (when (and (hash-table-p v) (nth-value 1 (gethash "enabled" v))
-                                          (null (gethash "enabled" v)))
-                                 (push k *disabled*)))
+                               (if (and (hash-table-p v) (nth-value 1 (gethash "enabled" v))
+                                        (null (gethash "enabled" v)))
+                                   (push k *disabled*)
+                                   (unless (gethash k (configured-servers)) (push k *added*))))
                              servers)))
-                (answer id (obj "thread" (obj "id" *thread*) "model" (or (get* params "model") "a-model-the-plan-refuses"))))
+                (answer id (obj "thread" (obj "id" *thread*)
+                                "model" (or (get* params "model") "a-model-the-plan-refuses")
+                                "modelProvider" (if (equal *mode* "provider")
+                                                    "custom"
+                                                    (or (get* params "modelProvider") "custom")))))
                ((equal method "mcpServerStatus/list")
-                (let ((names (append '("user-one" "user-two")
+                (let ((names (append '("user-one" "user-two") (reverse *added*)
                                      (and (equal *mode* "hidden-server") '("user-hidden")))))
                   (answer id (obj "data" (coerce (loop for name in names
                                                        collect (obj "name" name
                                                                     "runtimeStatus" (if (member name *disabled* :test #'equal)
                                                                                         "disabled" "connected")))
                                                  'vector)
-                                  "nextCursor" nil))))
+                                  "nextCursor" (and (equal *mode* "cursor-loop") "c1")))))
                ((equal method "turn/start") (run-turn id params))
                ((equal method "turn/interrupt") (answer id (obj)))
                (id (send (obj "jsonrpc" "2.0" "id" id "error" (obj "code" -32601 "message" "unknown method"))))))))

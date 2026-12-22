@@ -107,6 +107,8 @@
       (is (equal "never" (%path params "approvalPolicy")))
       (is (eq t (%path params "ephemeral")))
       (is (equal "disabled" (%path params "config" "web_search")))
+      ;; The provider is pinned: the stand-in's pretend configuration sets another as its default.
+      (is (equal "openai" (%path params "modelProvider")))
       (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "agents"))
         (is (and present (null enabled)) "sub-agents are not turned off"))
       (dolist (name '("user-one" "user-two"))
@@ -139,6 +141,8 @@ isDefault model rather than leaving the model to the configuration (#1534)."
     (is (null (%path (%thread-params record) "baseInstructions")))))
 
 (test codex-session-servers-get-only-the-tools-allowed-tools-names
+  ;; The stand-in reports the session's own servers as connected, so the session opening at all
+  ;; shows the check after thread/start lets the servers the app asked for through.
   (with-codex-session (session "ok" record
                                :mcp-servers '((:name "app" :command ("app-server-program" "--stdio")
                                                :environment (("APP_TOKEN" . "t")))
@@ -202,6 +206,34 @@ isDefault model rather than leaving the model to the configuration (#1534)."
             (is (equal '("none") (%recorded record "env CODEX_API_KEY=")))
             (is (equal '("kept") (%recorded record "env PRAXEON_AB_TEST=")))))))))
 
+(test codex-session-variables-are-removed-whatever-their-case
+  "Windows reads variable names without case, so openai_api_key there is OPENAI_API_KEY. The
+filter compares without case on every system; this runs where a test can set the variable."
+  (with-parent-variable ("openai_api_key" "sk-lower-case")
+    (with-codex-session (session "ok" record)
+      #-win32
+      (is (equal '("none") (%recorded record "env openai_api_key="))))))
+
+(test codex-session-is-refused-when-turns-would-go-to-another-provider
+  (let ((record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "provider" record))
+             (ab:backend-auth-mismatch (e) (setf failure e)))
+           (is (equal "openai" (and failure (ab:backend-auth-mismatch-expected failure))))
+           (is (equal "custom" (and failure (ab:backend-auth-mismatch-actual failure))))
+           (is (not (member "turn/start" (%recorded record "call ") :test #'equal))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-a-repeated-page-of-server-status-fails-the-open
+  (let ((record (%fresh-record)))
+    (unwind-protect
+         (let ((failure (handler-case (progn (ab:open-session (%codex "cursor-loop" record)) nil)
+                          (ab:backend-turn-failed (e) e))))
+           (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+           (is (<= (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal) 2)))
+      (ignore-errors (delete-file record)))))
+
 ;;; --- keeping the user's MCP servers out (#1546 comments 7858819493 and 7858824084) -------------
 
 (test codex-a-server-from-a-source-config-read-does-not-name-is-refused
@@ -255,6 +287,20 @@ session ends rather than letting the command's result reach the turn."
       (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
       (is (search "commandExecution" (princ-to-string failure))))))
 
+(test codex-a-command-on-another-thread-also-ends-the-session
+  "A sub-agent's command is on its own thread, which is not the session's, and still ends it."
+  (with-codex-session (session "foreign-command" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+      (is (search "commandExecution" (princ-to-string failure))))))
+
+(test codex-a-web-search-item-ends-the-session
+  (with-codex-session (session "web-search" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (search "webSearch" (princ-to-string failure))))))
+
 ;;; --- turns ----------------------------------------------------------------------------------
 
 (test codex-turn-returns-the-answer-and-emits-its-events
@@ -304,6 +350,40 @@ session ends rather than letting the command's result reach the turn."
       ;; The session survives a failed turn.
       (signals ab:backend-turn-failed (ab:send-turn session "again"))
       (is (member "turn 2 again" (%record-lines record) :test #'equal)))))
+
+(test codex-a-turn-that-ends-before-turn-start-is-answered-is-not-lost
+  "When the sign-in is refused at once, turn/completed can come before the answer to turn/start.
+The limit on silence is there so that losing it fails this test rather than holding it."
+  (let ((cx:*turn-silence-seconds* 10))
+    (with-codex-session (session "early-complete" record)
+      (let ((started (get-internal-real-time)))
+        (signals ab:backend-not-logged-in (ab:send-turn session "hello"))
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8))))))
+
+(test codex-an-error-answer-with-a-null-id-fails-the-turn
+  (let ((cx:*turn-silence-seconds* 10))
+    (with-codex-session (session "null-error" record)
+      (let* ((started (get-internal-real-time))
+             (failure (handler-case (progn (ab:send-turn session "hello") nil)
+                        (ab:backend-turn-failed (e) e))))
+        (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+        (is (search "refused" (princ-to-string failure)))
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8))))))
+
+(test codex-an-app-server-silent-during-a-turn-fails-it-at-the-silence-limit
+  (let ((cx:*turn-silence-seconds* 2))
+    (with-codex-session (session "mid-silent" record)
+      (let* ((started (get-internal-real-time))
+             (failure (handler-case (progn (ab:send-turn session "hello") nil)
+                        (ab:backend-turn-failed (e) e))))
+        (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 15))
+        (is (not (sb-ext:process-alive-p (cx::%session-process session))))))))
+
+(test codex-a-turn-s-usage-sent-after-it-ends-is-not-the-next-turn-s
+  (with-codex-session (session "late-usage" record)
+    (is (null (ab:turn-result-input (ab:send-turn session "one"))))
+    (is (null (ab:turn-result-input (ab:send-turn session "two"))))))
 
 (test codex-requests-from-app-server-are-declined
   (with-codex-session (session "ask" record)

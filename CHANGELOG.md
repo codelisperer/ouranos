@@ -138,7 +138,9 @@ its tag.
   - **Codex's own tools are turned off**, including its shell, with `--disable` for each feature
     in `praxeon/agent-backend/codex:+disabled-features+`, and web search and sub-agents (Codex's
     `spawn_agent` and the other collaboration tools) are turned off in the thread's
-    configuration. A turn in which Codex starts a command or a file change ends the session.
+    configuration. An item from one of those tools during a turn, on the session's thread or any
+    other, ends the session: a command, a file change, a web search, viewing or making an image,
+    a client tool, or a sub-agent.
   - **The user's own MCP servers are turned off by name**, and after the thread starts every
     server the session did not ask for must report "disabled". Otherwise the session ends with
     `praxeon/agent-backend/codex:codex-mcp-servers-not-off`, whose
@@ -146,15 +148,26 @@ its tag.
     with one of the user's.
   - A session starts only when Codex reports a ChatGPT account: `backend-not-logged-in` when it
     is not signed in, `backend-auth-mismatch` when it is signed in another way. `OPENAI_*`
-    variables and `CODEX_API_KEY` are removed from its environment. Only the account's type is
-    read, never its email, plan or user id.
+    variables and `CODEX_API_KEY` are removed from its environment, compared without case. Only
+    the account's type is read, never its email, plan or user id.
+  - The thread is started with the model provider "openai", so a user's configuration that sets
+    another provider as its default does not send the turns to that provider. If app-server
+    reports any other provider, the session ends with `backend-auth-mismatch`, expected
+    "openai".
   - With no `:model`, the session uses the model Codex lists as its default, because the user's
     own configuration can name one their plan refuses.
   - `:allowed-tools` names MCP tools as `mcp__SERVER__TOOL`, as for the Claude backend; a server
     none of them names gets no tools. `:resume` and `:max-turns` signal
     `backend-option-unsupported`.
   - `cancel-session-turn` sends `turn/interrupt`, which keeps the session for later turns. The
-    process is stopped only when the turn has not ended within `*kill-seconds*`.
+    process is stopped only when the turn has not ended within `*kill-seconds*`. It cancels the
+    turn running when it is called, never a later one.
+  - **`send-turn` has no time limit of its own.** A turn can be quiet for a long time while the
+    model works or a tool runs. A caller that wants a limit sets
+    `praxeon/agent-backend/codex:*turn-silence-seconds*`, how long a turn may go without a
+    message from app-server before the process is stopped and the turn fails with reason
+    `:error`, or calls `cancel-session-turn`, as `praxeon/assistant` does at its
+    `:turn-seconds`.
   - `backend-status` runs `codex --version` and `codex login status`, neither of which calls a
     model. `open-session` waits up to `praxeon/agent-backend/codex:*open-seconds*` (30) for each
     answer while it starts the session.
