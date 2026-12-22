@@ -30,7 +30,12 @@ its tag.
     `:web-options`, 1800 by default), and when `:max-sessions` closes it to make room. Keeping the
     earlier turns is #1579.
   - A thread named "praxeon-assistant session reaper" closes idle sessions and stops turns that
-    run too long, without waiting for a request. It ends when no session is open.
+    run too long, without waiting for a request. Each close and each stop runs on a short thread
+    of its own, so a CLI that does not exit holds up no other user's. The reaper ends once no
+    conversation has had a turn for the idle time, or when `close-backend-sessions` runs. A turn
+    that does not finish closes its own session on the turn's thread.
+  - `:turn-seconds` does not cover opening a session: a backend that does not return from
+    `open-session` holds that request until it does.
   - `:max-sessions` (16 by default, NIL for no limit) caps the CLI processes one assistant runs.
     At the limit the longest-idle session is closed; when every session is running a turn, the
     turn fails with `praxeon/assistant:too-many-sessions`. Each anonymous visitor can hold one
@@ -39,8 +44,9 @@ its tag.
   - `:turn-seconds` (600 by default, NIL for no limit): a turn that runs longer is stopped, its
     session closed, and the turn fails with `praxeon/assistant:backend-turn-timed-out`, which the
     status route reports as "unknown".
-  - `close-backend-sessions` ends every open session and every session still opening, and turns
-    started after it fail, for an app that is stopping.
+  - `close-backend-sessions` ends every open session and every session still opening on the
+    thread that calls it, stops the reaper and waits for it to end, and turns started after it
+    fail, for an app that is stopping.
   - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`), `:max-sessions`,
     `:turn-seconds`, and `:session-options`, a plist for `praxeon/agent-backend:open-session`
     with keys `:directory`, `:mcp-servers`, `:allowed-tools`, `:model` and `:max-turns`. New
@@ -81,6 +87,13 @@ its tag.
     directory only the current user can read, and removed afterwards.
   - Only a failure to start the program reports `:not-installed`; any other error is no longer
     read as "the CLI is not installed".
+
+- **The Claude backend's `close-session` and `cancel-session-turn` end the CLI's whole process
+  group, and kill it if it has not exited `praxeon/agent-backend/claude:*kill-seconds*` (2) after
+  SIGTERM** (part of #1546). Before, they signalled only the process they started, so a CLI
+  behind a wrapper that does not pass signals on kept running, and closing a CLI that ignored
+  SIGTERM waited for it with no limit. Each now returns within twice `*kill-seconds*`; on
+  Windows the tree is ended with `taskkill /f /t`.
 
 - **The Claude backend runs the CLI with `--disable-slash-commands`** (part of #1546). Without it
   a user message such as "/cost" ran the CLI's own command instead of reaching the model; the CLI

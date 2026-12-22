@@ -540,14 +540,15 @@ RECORD, with this image's SBCL."
 
 (defun %lines (record) (and (probe-file record) (uiop:read-file-lines record)))
 
-(defun %backend-assistant (backend)
-  "An assistant whose personas' turns run on BACKEND: no responder, and nothing else to say so."
-  (as:make-assistant :personas +personas+
+(defun %backend-assistant (backend &rest keys)
+  "An assistant whose personas' turns run on BACKEND: no responder, and nothing else to say so.
+KEYS go to MAKE-ASSISTANT as well."
+  (apply #'as:make-assistant :personas +personas+
                      :agent-for (lambda (id)
                                   (actor:make-agent :name id
                                                     :system-prompt (format nil "You are the ~A." id)))
                      :conversation-key #'%key
-                     :backend backend))
+                     :backend backend keys))
 
 (defun %post-message (app persona user text)
   "Create USER's conversation with PERSONA and send TEXT. Returns the events path and the cursor
@@ -623,8 +624,11 @@ and a second turn goes to the same session."
 status check finds the backend ready: another user's \"ready\" then comes from a check that ran,
 while the first user's recorded state is still \"logged-out\". A subscription that is not signed
 in fails the same way before any session opens."
+  ;; One fixed time for every record, so that the result does not depend on whether u1's state
+  ;; and u2's check land in the same second.
   (let* ((record (%record-file))
-         (a (%backend-assistant (%claude "logged-out" record :auth :api-key)))
+         (a (%backend-assistant (%claude "logged-out" record :auth :api-key)
+                                :clock (constantly 3900000000)))
          (app (as:assistant-app a)))
     (unwind-protect
          (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
@@ -868,3 +872,107 @@ and the turn fails."
     (is (= 0 (%turns b)) "a turn ran on the session opened after the close")
     (is (= 1 (%closed b)) "the session opened after the close was not closed")
     (is (null (as::%session-session (gethash agent (as::%a-sessions a)))))))
+
+;;; --- what the second review of #1578 asked for --------------------------------------------
+
+;;; A backend whose first CLOSE-SESSION does not return until RELEASE is signalled, and whose
+;;; SEND-TURN answers "quick" at once and otherwise waits until the turn is cancelled.
+(defclass %stuck-backend (ab:agent-backend)
+  ((release :initform (sb-thread:make-semaphore) :reader %release)
+   (closes :initform 0 :accessor %closes)
+   (lock :initform (sb-thread:make-mutex) :reader %stuck-lock)))
+(defclass %stuck-session ()
+  ((backend :initarg :backend :reader %stuck-backend)
+   (cancelled :initform (sb-thread:make-semaphore) :reader %cancelled)))
+(defmethod ab:backend-status ((b %stuck-backend)) (ab:make-status :ready))
+(defmethod ab:open-session ((b %stuck-backend) &key &allow-other-keys)
+  (make-instance '%stuck-session :backend b))
+(defmethod ab:send-turn ((s %stuck-session) text)
+  (if (equal text "quick")
+      (ab:make-turn-result :text "done")
+      (progn (sb-thread:wait-on-semaphore (%cancelled s) :timeout 60)
+             (error 'ab:backend-turn-failed :backend "stuck" :detail "cancelled" :reason :cancelled))))
+(defmethod ab:cancel-session-turn ((s %stuck-session))
+  (sb-thread:signal-semaphore (%cancelled s) 10)
+  s)
+(defmethod ab:close-session ((s %stuck-session))
+  (let* ((b (%stuck-backend s))
+         (n (sb-thread:with-mutex ((%stuck-lock b)) (incf (%closes b)))))
+    (when (= n 1) (sb-thread:wait-on-semaphore (%release b) :timeout 120)))
+  s)
+
+(defun %stuck-assistant (backend &rest keys)
+  (apply #'as:make-assistant :personas +personas+
+         :agent-for (lambda (id) (actor:make-agent :name id))
+         :conversation-key #'%key :backend backend keys))
+
+(test a-close-that-does-not-return-does-not-stop-turn-deadlines-for-other-users
+  "#1578: u1's idle session is closed by a backend that does not return from CLOSE-SESSION.
+u2's turn, which runs past :TURN-SECONDS, is still stopped, because each close runs on a thread
+of its own rather than on the reaper. u2's turn is already running when u1 goes idle, so the
+reaper still holds a conversation and no second reaper is started; and its deadline, 3 seconds,
+falls after u1's close has begun."
+  (let* ((now 100000)
+         (b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b :turn-seconds 3 :clock (lambda () now)
+                                :web-options '(:conversation-idle-seconds 60)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (progn
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "quick"))))
+           (multiple-value-bind (events cursor) (%post-message app "lead" "u2" "slow")
+             (setf now (+ now 61))
+             (is (await (lambda () (= 1 (%closes b))) :timeout 10) "u1's session was not closed")
+             (let ((reaper (as::%a-reaper a)))
+               (let ((ended (%turn-end app events "u2" cursor :timeout 20)))
+                 (is (equal "error" (and ended (gethash "outcome" ended)))
+                     "u2's turn was not stopped at its deadline"))
+               (is (eq reaper (as::%a-reaper a)) "a second reaper was started"))))
+      (sb-thread:signal-semaphore (%release b) 10)
+      (as:close-backend-sessions a))))
+
+(test an-error-that-classify-error-maps-is-recorded-when-there-is-no-room
+  "#1578: TOO-MANY-SESSIONS is signalled after the assistant's lock is released, so a
+:CLASSIFY-ERROR that maps it to a state can be recorded; signalled inside the lock, recording it
+took the lock again and failed."
+  (let* ((b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b :max-sessions 1 :classify-error (constantly :unknown)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "slow")
+           (declare (ignore events cursor))
+           (is (await (lambda ()
+                        (sb-thread:with-mutex ((as::%a-lock a))
+                          (loop for s being the hash-values of (as::%a-sessions a)
+                                thereis (as::%session-session s))))
+                      :timeout 10)
+               "u1's session did not open")
+           (is (equal "error" (gethash "outcome" (%one-turn app "lead" "u2" "refused"))))
+           (is (equal "unknown" (gethash "state" (%status app "u2")))))
+      (sb-thread:signal-semaphore (%release b) 10)
+      (as:close-backend-sessions a))))
+
+(test an-error-that-classify-error-maps-is-recorded-after-the-sessions-are-closed
+  "#1578: the error for a turn after CLOSE-BACKEND-SESSIONS is signalled after the lock is
+released, so a :CLASSIFY-ERROR that maps it to a state can be recorded."
+  (let* ((b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b :classify-error (constantly :unknown)))
+         (app (as:assistant-app a)))
+    (sb-thread:signal-semaphore (%release b) 10)
+    (as:close-backend-sessions a)
+    (is (equal "error" (gethash "outcome" (%one-turn app "lead" "u1" "quick"))))
+    (is (equal "unknown" (gethash "state" (%status app "u1"))))))
+
+(test close-backend-sessions-stops-the-reaper
+  "#1578: the reaper holds a conversation for the idle time after its last turn, so without being
+stopped it would keep running for up to 30 minutes after CLOSE-BACKEND-SESSIONS."
+  (let* ((b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b))
+         (app (as:assistant-app a)))
+    (sb-thread:signal-semaphore (%release b) 10)
+    (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "quick"))))
+    (let ((reaper (as::%a-reaper a)))
+      (is (and reaper (sb-thread:thread-alive-p reaper)))
+      (as:close-backend-sessions a)
+      (is (null (as::%a-reaper a)))
+      (is (and reaper (not (sb-thread:thread-alive-p reaper))) "the reaper is still running"))))

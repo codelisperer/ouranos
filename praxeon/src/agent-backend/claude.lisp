@@ -301,14 +301,50 @@ CLI gets no ANTHROPIC_API_KEY at all."
                        when (equal "text" (%get block "type")) collect (%get block "text"))))
         (t "")))
 
+(defparameter *kill-seconds* 2
+  "How long the CLI has to exit after it is asked to stop before it is killed (#1578).")
+
+(defun %signal-group (process hard)
+  "Ask PROCESS, and the processes it started, to stop; with HARD, kill them. SBCL starts each
+child as the leader of its own process group (measured), so on Unix the group is signalled, and a
+CLI started through a wrapper that does not pass signals on gets the signal itself. On Windows the
+tree is ended with taskkill /f /t either way. Only call this while PROCESS has not been reaped, so
+that its id cannot belong to another process."
+  (declare (ignorable hard))
+  (let ((pid (sb-ext:process-pid process)))
+    #-win32 (ignore-errors (sb-posix:killpg pid (if hard sb-posix:sigkill sb-posix:sigterm)))
+    #+win32 (progn
+              (ignore-errors (uiop:run-program (list "taskkill" "/f" "/t" "/pid" (princ-to-string pid))
+                                               :output nil :error-output nil :ignore-error-status t))
+              (ignore-errors (sb-ext:process-kill process 1)))))
+
+(defun %ended-within-p (process seconds)
+  "Wait up to SECONDS for PROCESS to exit. True when it has."
+  (loop with deadline = (+ (get-internal-real-time) (round (* seconds internal-time-units-per-second)))
+        while (and (sb-ext:process-alive-p process) (< (get-internal-real-time) deadline))
+        do (sleep 0.05))
+  (not (sb-ext:process-alive-p process)))
+
+(defun %stop-process (process)
+  "Ask PROCESS's group to stop, and kill the group if PROCESS has not exited within
+*KILL-SECONDS*. Returns true once PROCESS has exited. Never waits longer than twice
+*KILL-SECONDS*, so a CLI that ignores SIGTERM cannot hold the calling thread (#1578)."
+  (or (not (sb-ext:process-alive-p process))
+      (progn (%signal-group process nil)
+             (%ended-within-p process *kill-seconds*))
+      (progn (%signal-group process t)
+             (%ended-within-p process *kill-seconds*))))
+
 (defun %end-session (session)
-  "Stop SESSION's process at once and mark the session closed."
+  "Stop SESSION's process and mark the session closed. Returns within twice *KILL-SECONDS*; a
+process that has still not exited then is left unclosed rather than waited for."
   (setf (%session-closed session) t)
   (let ((process (%session-process session)))
-    (when (sb-ext:process-alive-p process)
-      (ignore-errors (sb-ext:process-kill process #+win32 1 #-win32 15)))
-    (ignore-errors (sb-ext:process-wait process))
-    (ignore-errors (sb-ext:process-close process))
+    (if (%stop-process process)
+        (ignore-errors (sb-ext:process-close process))
+        (log:warn "praxeon/agent-backend: the CLI did not exit when killed"
+                  :backend (backend-name (%session-backend session))
+                  :pid (sb-ext:process-pid process)))
     (when (%session-made-directory session)
       (ignore-errors (uiop:delete-empty-directory (%session-directory session))))))
 
@@ -460,13 +496,12 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
                     :steps (%get message "num_turns"))))))))))))
 
 (defmethod cancel-session-turn ((session claude-session))
-  "Stop the CLI. Claude Code has no way, over this interface, to stop a turn and keep the
-process, so the session ends; a new session can RESUME its id when it was opened with RESUME
-or, later, with persistence."
+  "Stop the CLI, with the processes it started. Claude Code has no way, over this interface, to
+stop a turn and keep the process, so the session ends; a new session can RESUME its id when it
+was opened with RESUME or, later, with persistence. A CLI that has not exited *KILL-SECONDS*
+after SIGTERM is killed, so this returns within twice *KILL-SECONDS* (#1578)."
   (setf (%session-cancelled session) t)
-  (let ((process (%session-process session)))
-    (when (sb-ext:process-alive-p process)
-      (ignore-errors (sb-ext:process-kill process #+win32 1 #-win32 15))))
+  (%stop-process (%session-process session))
   session)
 
 (defparameter *close-seconds* 5

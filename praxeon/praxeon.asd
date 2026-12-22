@@ -343,6 +343,7 @@
   ;; captures it. sb-posix, on Unix, to set the variables the environment test checks.
   ;; tests/fake-claude.lisp is the program the tests start; it is never loaded here.
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
+               "aion/dynamic"   ; unblock-interrupts in the threads the tests start
                (:feature (:not :win32) "sb-posix"))
   :components ((:file "tests/agent-backend-tests")
                (:static-file "tests/fake-claude.lisp"))

@@ -58,4 +58,5 @@
    "The Claude Code CLI as a PRAXEON/AGENT-BACKEND backend, over stream-json (#1534). It runs on
     the user's own Claude login (:AUTH :SUBSCRIPTION) or on an Anthropic API key the app supplies
     (:AUTH :API-KEY). See claude.lisp's header for what the CLI is given and what is checked.")
-  (:export #:claude-backend #:make-claude-backend #:claude-backend-auth #:claude-session))
+  (:export #:claude-backend #:make-claude-backend #:claude-backend-auth #:claude-session
+           #:*kill-seconds*))

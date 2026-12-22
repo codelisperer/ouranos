@@ -28,6 +28,8 @@
 ;;;;                 RECORD-FILE ends with an API error, and every later turn answers (#1578)
 ;;;;   version-hang  --version records "pid N" and then never exits (#1546)
 ;;;;   status-hang   `auth status' records "pid N" and then never exits (#1546)
+;;;;   stubborn      ignores SIGTERM, records "pid N", and writes nothing for an hour after a
+;;;;                 message or the end of stdin, as a CLI that does not exit when asked (#1578)
 ;;;;
 ;;;; Every --version appends "version" to RECORD-FILE. A --resume is refused as the real CLI
 ;;;; refuses an id it has no transcript for: this stand-in keeps none (#1578).
@@ -84,6 +86,9 @@
 
 (record "args")
 (dolist (argument *cli-arguments*) (record "arg ~A" argument))
+(when (equal *mode* "stubborn")
+  (sb-sys:enable-interrupt sb-unix:sigterm :ignore)
+  (record "pid ~D" (sb-unix:unix-getpid)))
 (when (member "--resume" *cli-arguments* :test #'equal)
   (record "resume-refused")
   (format *error-output* "No conversation found with session ID~%")
@@ -140,6 +145,7 @@
               (result n "result" (format nil "slow answer ~D: ~A" n text)))
              ((equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
              ((equal *mode* "hang") (sleep 60))
+             ((equal *mode* "stubborn") (sleep 3600))
              ((equal *mode* "auth")
               (result n "is_error" t "api_error_status" 401 "api_error_type" "authentication_error"
                       "result" "Invalid API key"))
@@ -170,4 +176,5 @@
                   (result n "result" "" "structured_output" (obj "answer" 42))
                   (result n "result" (format nil "answer ~D: ~A" n text)))))))
 (record "eof")
+(when (equal *mode* "stubborn") (sleep 3600))
 (sb-ext:exit :code 0)

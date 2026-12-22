@@ -269,6 +269,102 @@ has none for, and the turn fails (#1578)."
       ;; Well before the fake's 60 seconds.
       (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30)))))
 
+(defun %await (predicate &key (timeout 30))
+  "Wait up to TIMEOUT seconds for PREDICATE to return true. Returns its value, or NIL."
+  (loop with deadline = (+ (get-internal-real-time) (* timeout internal-time-units-per-second))
+        for value = (funcall predicate)
+        when value return value
+        while (< (get-internal-real-time) deadline)
+        do (sleep 0.05)))
+
+(defun %recorded-pid-when-ready (record)
+  "The pid the stand-in records in stubborn mode, waiting up to 30 seconds for it."
+  (loop repeat 300
+        for pid = (%recorded-pid record)
+        when pid return pid
+        do (sleep 0.1)))
+
+(defun %in-thread (seconds function)
+  "Call FUNCTION on a new thread with the Claude backend's deadlines at 1 second, and wait up to
+SECONDS for it. Returns its value, or :TIMEOUT. A thread binds its own deadlines, because a
+dynamic binding does not reach a new thread."
+  (sb-thread:join-thread
+   (sb-thread:make-thread (lambda ()
+                            (aion/dynamic:unblock-interrupts)
+                            (let ((cb:*kill-seconds* 1) (cb::*close-seconds* 1))
+                              (handler-case (funcall function) (error (e) e)))))
+   :default :timeout :timeout seconds))
+
+(test closing-a-cli-that-ignores-sigterm-kills-it-and-returns
+  "#1578: a CLI that ignores SIGTERM and does not exit at the end of its input is killed once
+*KILL-SECONDS* have passed, so CLOSE-SESSION returns, and the thread that closes it, such as the
+assistant's reaper, is not held."
+  #+win32 (skip "SIGTERM is a Unix signal; on Windows the tree is ended with taskkill /f /t")
+  #-win32
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%backend "stubborn" record)))
+         (pid (%recorded-pid-when-ready record)))
+    (unwind-protect
+         (let ((started (get-internal-real-time)))
+           (is (integerp pid) "the stand-in recorded no pid")
+           (is (eq session (%in-thread 20 (lambda () (ab:close-session session)))))
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 10))
+           (is (and pid (not (%process-running-p pid))) "the stand-in ~A is still running" pid))
+      (when (and pid (%process-running-p pid)) (ignore-errors (sb-posix:kill pid 9)))
+      (ignore-errors (delete-file record)))))
+
+(test cancelling-a-turn-ends-a-cli-that-ignores-sigterm
+  "#1578: CANCEL-SESSION-TURN kills a CLI that ignores SIGTERM, so a turn past its deadline
+ends."
+  #+win32 (skip "SIGTERM is a Unix signal; on Windows the tree is ended with taskkill /f /t")
+  #-win32
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%backend "stubborn" record)))
+         (pid nil))
+    (unwind-protect
+         (let ((turn (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (handler-case (progn (ab:send-turn session "x") :answered)
+                          (ab:backend-turn-failed (e) (ab:backend-turn-failed-reason e)))))))
+           (setf pid (%recorded-pid-when-ready record))
+           (is (%await (lambda () (member "turn 1" (%record-lines record) :test #'equal))))
+           (%in-thread 20 (lambda () (ab:cancel-session-turn session)))
+           (is (eq :cancelled (sb-thread:join-thread turn :default :timeout :timeout 20))))
+      (when (and pid (%process-running-p pid)) (ignore-errors (sb-posix:kill pid 9)))
+      (ignore-errors (ab:close-session session))
+      (ignore-errors (delete-file record)))))
+
+(test cancelling-a-turn-ends-a-cli-behind-a-wrapper-that-does-not-pass-signals-on
+  "#1578: the CLI started through a wrapper, here /bin/sh running it as a child rather than in
+its place, gets the signal too, because its whole process group is signalled. Before, the
+wrapper alone was stopped, the CLI kept its output open, and the turn ran to the stand-in's 60
+seconds."
+  #+win32 (skip "process groups are a Unix measurement; taskkill /t covers Windows")
+  #-win32
+  (let* ((record (%fresh-record))
+         (session (ab:open-session
+                   (cb:make-claude-backend
+                    :api-key "sk-test-key"
+                    :command (list "/bin/sh" "-c" "\"$0\" \"$@\"; exit $?"
+                                   (namestring sb-ext:*runtime-pathname*)
+                                   "--core" (namestring sb-ext:*core-pathname*)
+                                   "--script" (namestring *fake*)
+                                   (%quicklisp-setup) "hang" (namestring record))))))
+    (unwind-protect
+         (let ((turn (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (handler-case (progn (ab:send-turn session "x") :answered)
+                          (ab:backend-turn-failed (e) (ab:backend-turn-failed-reason e))))))
+               (started (get-internal-real-time)))
+           (is (%await (lambda () (member "turn 1" (%record-lines record) :test #'equal))))
+           (%in-thread 20 (lambda () (ab:cancel-session-turn session)))
+           (is (eq :cancelled (sb-thread:join-thread turn :default :timeout :timeout 45)))
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30)))
+      (ignore-errors (ab:close-session session))
+      (ignore-errors (delete-file record)))))
+
 (test the-log-never-holds-the-turns-text
   (let ((log (make-string-output-stream))
         (appenders (copy-list (log4cl:logger-appenders log4cl:*root-logger*)))
