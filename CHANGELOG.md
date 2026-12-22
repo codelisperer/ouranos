@@ -48,8 +48,16 @@ its tag.
   An origin record states the usage policy a model's card binds it to, besides its licence. A model
   whose record names one passes only when that policy's URL and SHA-256 are on the policy file's
   `:approved-usage-policies` list, which is empty. A deployment that writes origin records for its
-  manifest can run the `--manifest` check on them now. The component table and the CI step wait
-  for the maintainer's rulings on #1464.
+  manifest can run the `--manifest` check on them now.
+
+  The maintainer's rulings of 2026-12-22 are in the policy file:
+  - zlib, the Unlicense and public domain are allowed;
+  - the LLGPL is allowed with notices: a component under it needs `:source` and `:notices` in the
+    component table;
+  - `introspect-environment` (WTFPL) is a named exception under `:exceptions`;
+  - a model trained on the outputs of an excluded model is excluded.
+
+  The reviewed component table and the CI step come later.
 
 - **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
   `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to

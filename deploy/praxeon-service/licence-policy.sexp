@@ -1,10 +1,21 @@
 ;;; The rules of praxeon/docs/licence-policy.md, as the licence check reads them (#1464).
 ;;; A ruling by the maintainer changes this file. The check itself is praxeon/licences.
 (:licence-policy
- ;; "Code that ships" and "Models": permissive licences, named by SPDX identifier. Other
- ;; permissive licences (zlib, public domain, Unlicense, WTFPL) wait for the maintainer's ruling
- ;; on #1464, so a component under one of them fails the check until then.
- :allowed-licences ("Apache-2.0" "MIT" "BSD-2-Clause" "BSD-3-Clause" "PostgreSQL")
+ ;; "Code that ships" and "Models": permissive licences, named by SPDX identifier. The
+ ;; maintainer allowed zlib, public domain and the Unlicense generally, and the LLGPL with
+ ;; notices, on 2026-12-22 (#1464). Public domain and the LLGPL have no SPDX identifier, so they
+ ;; are written LicenseRef-Public-Domain and LicenseRef-LLGPL.
+ :allowed-licences ("Apache-2.0" "MIT" "BSD-2-Clause" "BSD-3-Clause" "PostgreSQL"
+                    "Zlib" "Unlicense" "LicenseRef-Public-Domain" "LicenseRef-LLGPL")
+ ;; A component used under one of these needs, in the component table, :source (where its source
+ ;; can be obtained) and :notices (the file of its licence text and notices that ships with the
+ ;; image).
+ :notice-licences ("LicenseRef-LLGPL")
+ ;; Components the maintainer approved by name, at one release, under a licence that is otherwise
+ ;; not allowed.
+ :exceptions ((:name "introspect-environment" :release "20241012-git" :licence "WTFPL"
+               :reason "trivia, which spinneret uses, reaches it; WTFPL is not allowed generally"
+               :approved-by "the maintainer" :approved-on "2026-12-22"))
  ;; "Models", excluded: matched as whole words in a model's id, source, path and origin, and in
  ;; its origin record's developer, ancestry and training data. A word followed only by digits
  ;; also matches, so "Qwen" matches "Qwen2.5". Gemma 1 models carry no number in their names

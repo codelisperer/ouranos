@@ -12,15 +12,25 @@ reads and what is not wired into CI yet.
 ## Code that ships
 
 **Allowed:** permissive licences, namely Apache-2.0, MIT, the BSD licences (BSD-2-Clause,
-BSD-3-Clause) and the PostgreSQL License.
+BSD-3-Clause), the PostgreSQL License, zlib, the Unlicense, and public domain. The maintainer added
+the last three on 2026-12-22 (#1464).
 
 **Excluded:** GPL and AGPL, in any version. For example, Poppler and PyMuPDF are excluded, so PDFs
 are parsed by Apache Tika (#1457), which is Apache-2.0.
 
-**LGPL, including the LLGPL that many Lisp libraries use:** allowed only by an explicit
-exception. Each exception names the component and its release, the reason it is needed, and who
-approved it and when. None has been approved yet. The table under "Findings" lists the LGPL
-components the service's graph reaches today. Being listed there is not an exception.
+**The LLGPL, which many Lisp libraries use, is allowed with notices** (the maintainer, 2026-12-22,
+#1464). The image ships each LLGPL component's licence text and notices. The component table
+records where the component's source can be obtained (`:source`) and which notices file ships
+(`:notices`), and the check fails an LLGPL component whose entry lacks either.
+
+**Other LGPL licences, and any licence not allowed above:** allowed only by an explicit exception.
+Each exception names the component and its release, the licence, the reason it is needed, and who
+approved it and when. They are listed under `:exceptions` in
+`deploy/praxeon-service/licence-policy.sexp`. One is approved:
+
+| Component | Release | Licence | Reason | Approved |
+|---|---|---|---|---|
+| `introspect-environment` | 20241012-git | WTFPL | `trivia`, which `spinneret` uses, reaches it; WTFPL is not allowed generally | the maintainer, 2026-12-22 |
 
 **What counts as shipping:** everything in the service image. That includes:
 - every Lisp system the service loads, with the systems they depend on;
@@ -41,7 +51,8 @@ image (#1462). The choices are:
   build, and list the rest as exceptions.
 
 Until this is ruled on, the check applies the code rules to what the build adds and reports the
-base image's GPL packages without failing on them.
+base image's GPL packages without failing on them. The maintainer confirmed that on 2026-12-22
+(#1464).
 
 ## Models
 
@@ -58,10 +69,13 @@ runs the model.
   excluded by this rule.
 - **Jina's embedding models,** because of their licence.
 
-**Open question for the maintainer, from #1454:** OLMo 3 Instruct and Think were post-trained on
-the outputs of models of PRC origin (QwQ-32B, DeepSeek R1, Qwen3). Does "built on them" cover a
-model trained on such outputs, or only a fine-tune of such a model? Until this is ruled on, the
-check treats a model trained on such outputs as excluded.
+**A model trained on the outputs of excluded models is excluded too** (the maintainer, 2026-12-22,
+#1464). The question came from #1454: OLMo 3 Instruct and Think were post-trained on the outputs of
+models of PRC origin (QwQ-32B, DeepSeek R1, Qwen3), so they are excluded.
+
+**A usage policy is not approved for the offline service because it is approved elsewhere.** Muse
+Glimmer 1.5 may be used in the maintainer's own commercial apps. It stays off this policy's
+approved list, because government acceptance of its usage policy would take time.
 
 **What the check needs to know about a model.** A model's licence and its base model can be read
 from its card. Whether its training data included outputs of an excluded model cannot be read
@@ -114,19 +128,16 @@ generator `praxeon/web` uses:
 | `in-nomine` | LLGPL | `spinneret` |
 | `trivial-cltl2` | LLGPL | `trivia` |
 
-These are allowed only if this document names them with a reason. That reason is the
-maintainer's to give or refuse. Leaving them out means a service with no `praxeon/web`, or a web
-layer without `spinneret`.
+The LLGPL is now allowed with notices (above), so these pass once their table entries record
+their source and notices.
 
-Other entries that the check cannot pass as they stand:
+Other entries that the check cannot pass as they stand. The zlib, public-domain and Unlicense
+components that were listed here pass since the ruling of 2026-12-22:
 
 | Component | Declared licence | Why it needs a decision |
 |---|---|---|
 | `ironclad`, `log4cl`, `idna`, `cl-utilities`, `mgl-pax.asdf`, `3bmd-ext-code-blocks`, `swank` | none | the system declares no `:license`; the licence must be read from the files it ships |
-| `array-utils`, `documentation-utils`, `float-features`, `plump`, `trivial-arguments`, `trivial-indent`, `trivial-mimes` | zlib | permissive, but not among the four licences this policy names |
-| `alexandria`, `anaphora`, `trivial-garbage` | public domain (alexandria: "Public Domain / 0-clause MIT") | as above |
-| `trivial-macroexpand-all` | Unlicense | as above |
-| `introspect-environment` | WTFPL | as above, and it is not approved by the OSI |
+| `introspect-environment` | WTFPL | a named exception now (above) |
 | the SBCL contribs (`sb-posix`, `sb-bsd-sockets`, `sb-cltl2`, `sb-rotate-byte`, `sb-introspect`) | none declared | they are part of SBCL, so SBCL's licence applies |
 
 **`swank` is in the `praxeon/web` graph because `clack` depends on it.** `clack.asd` lists
@@ -149,7 +160,9 @@ error, never a pass.
 
 **The rules are data.** `deploy/praxeon-service/licence-policy.sexp` holds:
 
-- the allowed licences, by SPDX identifier;
+- the allowed licences, by SPDX identifier. Public domain and the LLGPL have no SPDX identifier,
+  so they are written `LicenseRef-Public-Domain` and `LicenseRef-LLGPL`;
+- the licences that need notices (`:notice-licences`), and the named exceptions (`:exceptions`);
 - the excluded model names and developers;
 - the excluded countries;
 - the excluded programs;
@@ -179,7 +192,10 @@ A component fails when:
 
 - the table has no entry for it;
 - the entry is for another release;
-- the entry's licence is not allowed.
+- the entry's licence is not allowed, and no exception names this component, release and licence;
+- it is used under a notice licence and its entry has no `:source` or `:notices`. For `A OR B`,
+  a component is taken to be used under an allowed licence that needs no notices when there is
+  one.
 
 The licence a component declares in its `.asd` file is quoted in the failure and never used to pass
 it.
@@ -205,8 +221,8 @@ An origin record is:
 ```
 
 The record fails when its country is excluded, or when an excluded name appears in its developer, in
-any model of its ancestry, or in its training data. Until the question about OLMo above is ruled
-on, training data that names an excluded model fails.
+any model of its ancestry, or in its training data: a model trained on the outputs of an excluded
+model is excluded (above).
 
 **Usage policies.** A model's weights can be under an allowed licence while its card binds its use
 to a separate usage or acceptable-use policy. Muse Glimmer 1.5 is an example (#1571): its weights
@@ -229,15 +245,16 @@ Dockerfile that installs Ollama.
 **Not done yet:**
 
 1. **The reviewed component table, and the step in CI.** The table needs each component's licence
-   read from the files it ships. Some components cannot pass under today's allowed list. Those are
-   the zlib, public-domain, Unlicense and WTFPL ones under "Findings", and SBCL's own licence. So
-   the CI step waits for the maintainer's ruling on those licences (#1464). It will run in the
-   `image` job of `.github/workflows/praxeon-image.yml` on the bill of materials inside the built
-   image, `/usr/share/praxeon/sbom.cdx.json`, because a lane's registry can resolve differently.
-2. **What that bill of materials covers.** The image's bill is made for `praxeon/models` only.
+   read from the files it ships, and its source and notices recorded for an LLGPL component. The
+   step will run in the `image` job of `.github/workflows/praxeon-image.yml` on the bill of
+   materials inside the built image, `/usr/share/praxeon/sbom.cdx.json`, because a lane's registry
+   can resolve differently.
+2. **Shipping the notices.** The image does not yet carry the licence texts and notices of its
+   LLGPL components, which the ruling requires.
+3. **What that bill of materials covers.** The image's bill is made for `praxeon/models` only.
    `deploy/praxeon-service/build.lisp` also loads `aion/random/openssl`, so the bill should cover
    every system the program loads.
-3. **The base image's packages,** from Syft's output, reported without failing, as the open
+4. **The base image's packages,** from Syft's output, reported without failing, as the open
    question above says.
-4. **The deployment's list of programs** (#1462). Until it exists, `--programs` checks the
+5. **The deployment's list of programs** (#1462). Until it exists, `--programs` checks the
    Dockerfiles this tree builds.

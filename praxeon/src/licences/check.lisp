@@ -18,7 +18,8 @@
   (:export #:read-licence-policy #:read-component-table #:read-origin-record
            #:licence-policy #:licence-policy-allowed-licences #:licence-policy-excluded-names
            #:licence-policy-excluded-countries #:licence-policy-excluded-programs
-           #:licence-policy-approved-usage-policies
+           #:licence-policy-approved-usage-policies #:licence-policy-notice-licences
+           #:licence-policy-exceptions #:component-source #:component-notices
            #:component-entry #:component-name #:component-group #:component-release
            #:component-spdx
            #:licence-file-invalid #:licence-file-invalid-path #:licence-file-invalid-detail
@@ -92,10 +93,14 @@ key in REQUIRED is present. CONTEXT names the place in the file for the error."
 
 (defstruct (licence-policy (:constructor %make-licence-policy) (:copier nil))
   "The rules, as the policy file states them. ALLOWED-LICENCES are SPDX identifiers.
+NOTICE-LICENCES are allowed licences under which a component also needs its source location and
+its notices recorded (the LLGPL, #1464). EXCEPTIONS are (NAME RELEASE LICENCE) lists: a component
+the maintainer approved by name, at one release, under a licence that is otherwise not allowed.
 EXCLUDED-NAMES are lists of lowercase words, each a name the policy excludes, such as (\"qwen\") or
 (\"arctic\" \"embed\" \"v2\"). EXCLUDED-COUNTRIES are compared without regard to case.
 EXCLUDED-PROGRAMS are lowercase program names. APPROVED-USAGE-POLICIES are (URL . SHA256) pairs."
-  (allowed-licences '() :read-only t) (excluded-names '() :read-only t)
+  (allowed-licences '() :read-only t) (notice-licences '() :read-only t)
+  (exceptions '() :read-only t) (excluded-names '() :read-only t)
   (excluded-countries '() :read-only t) (excluded-programs '() :read-only t)
   (approved-usage-policies '() :read-only t))
 
@@ -114,21 +119,39 @@ EXCLUDED-PROGRAMS are lowercase program names. APPROVED-USAGE-POLICIES are (URL 
   "Read the policy file at PATH and return a LICENCE-POLICY. The file is one list:
   (:licence-policy
    :allowed-licences (\"Apache-2.0\" ...)
+   :notice-licences (\"LicenseRef-LLGPL\")
+   :exceptions ((:name \"...\" :release \"...\" :licence \"...\" :reason \"...\"
+                 :approved-by \"...\" :approved-on \"YYYY-MM-DD\") ...)
    :excluded-names (\"Qwen\" \"Arctic-Embed v2\" ...)
    :excluded-countries (\"China\" ...)
    :excluded-programs (\"ollama\" ...)
    :approved-usage-policies ((:url \"...\" :sha256 \"...\") ...))
 An excluded name is matched as a run of whole words (EXCLUDED-NAME), so \"Yi\" matches
 \"Yi-34B\" and not \"Yield\". Signals LICENCE-FILE-INVALID when the file is not in this form."
-  (let* ((fields '(:allowed-licences :excluded-names :excluded-countries :excluded-programs
-                   :approved-usage-policies))
+  (let* ((fields '(:allowed-licences :notice-licences :exceptions :excluded-names
+                   :excluded-countries :excluded-programs :approved-usage-policies))
          (plist (%plist path "the policy" (%read-file path :licence-policy) fields fields)))
     (flet ((field (key) (%strings path (format nil "~S" key) (getf plist key))))
-      (let ((approved (getf plist :approved-usage-policies)))
+      (let ((approved (getf plist :approved-usage-policies))
+            (exceptions (getf plist :exceptions)))
         (unless (listp approved)
           (%invalid path ":approved-usage-policies is not a list"))
+        (unless (listp exceptions)
+          (%invalid path ":exceptions is not a list"))
+        (unless (subsetp (field :notice-licences) (field :allowed-licences) :test #'string=)
+          (%invalid path "every one of :notice-licences must also be in :allowed-licences"))
         (%make-licence-policy
          :allowed-licences (field :allowed-licences)
+         :notice-licences (field :notice-licences)
+         :exceptions
+         (loop for entry in exceptions
+               for i from 1
+               collect (let* ((fields '(:name :release :licence :reason :approved-by :approved-on))
+                              (e (%plist path (format nil "exception ~D" i) entry fields fields)))
+                         (dolist (key fields)
+                           (unless (%non-empty-string-p (getf e key))
+                             (%invalid path "exception ~D's ~S is not a non-empty string" i key)))
+                         (list (getf e :name) (getf e :release) (getf e :licence))))
          :excluded-names (mapcar (lambda (name)
                                    (or (%words name)
                                        (%invalid path "the excluded name ~S has no words" name)))
@@ -182,6 +205,21 @@ AND and OR."
                           (notany (lambda (i) (member i '("AND" "OR") :test #'string=)) ids))
                  (values (if (string= "OR" (first ops)) :or :and) ids)))))))
 
+(defun %licences-used (expression policy)
+  "The licences a component under EXPRESSION is used under, for an expression POLICY allows: for
+A OR B, an allowed one that needs no notices if there is one, otherwise the allowed ones; for one
+licence or A AND B, all of them."
+  (multiple-value-bind (operator ids) (%spdx-terms expression)
+    (let* ((allowed (remove-if-not (lambda (id) (member id (licence-policy-allowed-licences policy)
+                                                        :test #'string=))
+                                   ids))
+           (plain (remove-if (lambda (id) (member id (licence-policy-notice-licences policy)
+                                                  :test #'string=))
+                             allowed)))
+      (if (eq operator :or)
+          (if plain (list (first plain)) allowed)
+          ids))))
+
 (defun licence-allowed-p (expression policy)
   "Whether EXPRESSION, an SPDX licence expression, is allowed by POLICY: its one licence is allowed;
 for A OR B, one of them is; for A AND B, every one is. Returns a second value, the reason when it
@@ -217,35 +255,40 @@ which rule it breaks, in a sentence."
                             (:copier nil))
   "One component in the reviewed table. GROUP is NIL or a string such as \"sbcl-contrib\". RELEASE
 is the version the bill of materials gives, or NIL when it gives none. SPDX is the licence
-expression read from LICENCE-FILE by READ-BY on READ-ON."
+expression read from LICENCE-FILE by READ-BY on READ-ON. SOURCE, where the component's source can
+be obtained, and NOTICES, the file of its licence text and notices that ships with the image, are
+required under a licence the policy lists in :NOTICE-LICENCES."
   (name nil :read-only t) (group nil :read-only t) (release nil :read-only t)
   (spdx nil :read-only t) (licence-file nil :read-only t) (read-by nil :read-only t)
-  (read-on nil :read-only t))
+  (read-on nil :read-only t) (source nil :read-only t) (notices nil :read-only t))
 
 (defun read-component-table (path)
   "Read the reviewed component table at PATH: (:component-table (:component :name ... :release ...
 :spdx ... :licence-file ... :read-by ... :read-on ...) ...), with :group optional. :release is a
 string, or NIL for a component whose bill-of-materials entry has no version. Signals
 LICENCE-FILE-INVALID when the file is not in this form or lists one component twice."
-  (let ((fields '(:name :group :release :spdx :licence-file :read-by :read-on))
+  (let ((fields '(:name :group :release :spdx :licence-file :read-by :read-on :source :notices))
         (entries '()))
     (loop for form in (%read-file path :component-table)
           for i from 1
           for context = (format nil "component ~D" i)
           do (unless (and (consp form) (eq :component (first form)))
                (%invalid path "~A is not a (:component ...) list" context))
-             (let ((p (%plist path context (rest form) fields (remove :group fields))))
+             (let ((p (%plist path context (rest form) fields
+                              (set-difference fields '(:group :source :notices)))))
                (dolist (key '(:name :spdx :licence-file :read-by :read-on))
                  (unless (%non-empty-string-p (getf p key))
                    (%invalid path "~A's ~S is not a non-empty string" context key)))
                (unless (or (null (getf p :release)) (%non-empty-string-p (getf p :release)))
                  (%invalid path "~A's :release is neither a string nor NIL" context))
-               (unless (or (null (getf p :group)) (%non-empty-string-p (getf p :group)))
-                 (%invalid path "~A's :group is neither a string nor absent" context))
+               (dolist (key '(:group :source :notices))
+                 (unless (or (null (getf p key)) (%non-empty-string-p (getf p key)))
+                   (%invalid path "~A's ~S is neither a string nor absent" context key)))
                (let ((entry (%make-component-entry
                              :name (getf p :name) :group (getf p :group) :release (getf p :release)
                              :spdx (getf p :spdx) :licence-file (getf p :licence-file)
-                             :read-by (getf p :read-by) :read-on (getf p :read-on))))
+                             :read-by (getf p :read-by) :read-on (getf p :read-on)
+                             :source (getf p :source) :notices (getf p :notices))))
                  (when (find-if (lambda (e) (%same-component-p e (component-group entry)
                                                                (component-name entry)))
                                 entries)
@@ -282,8 +325,9 @@ model manifest is checked on its own."
 (defun check-components (sbom-path table policy)
   "The violations of POLICY by the library components of the bill of materials at SBOM-PATH, as
 TABLE, a list of COMPONENT-ENTRY, records their licences. A component breaks the policy when the
-table has no entry for it, when the entry is for another release, or when the entry's licence is
-not allowed. The licence a component declares is never used: it is only quoted."
+table has no entry for it, when the entry is for another release, when the entry's licence is not
+allowed and no exception names this component, release and licence, or when it is used under a
+notice licence and the entry has no :SOURCE or :NOTICES. The licence a component declares is never used: it is only quoted."
   (loop for (group name version declared) in (%sbom-components sbom-path)
         for subject = (format nil "component ~@[~A/~]~A ~A" group name (or version "(no version)"))
         for entry = (find-if (lambda (e) (%same-component-p e group name)) table)
@@ -293,10 +337,20 @@ not allowed. The licence a component declares is never used: it is only quoted."
                      ((not (equal (component-release entry) version))
                       (list (%violation subject
                                         (format nil "the reviewed licence table's entry is for release ~:[(no version)~;~:*~A~], so this release's licence has not been read" (component-release entry)))))
+                     ((find (list name version (component-spdx entry))
+                            (licence-policy-exceptions policy) :test #'equal)
+                      '())
                      (t (multiple-value-bind (ok why) (licence-allowed-p (component-spdx entry) policy)
-                          (unless ok
-                            (list (%violation subject
-                                              (format nil "~A (read from ~A)" why (component-licence-file entry))))))))))
+                          (cond ((not ok)
+                                 (list (%violation subject
+                                                   (format nil "~A (read from ~A)" why (component-licence-file entry)))))
+                                ((and (intersection (%licences-used (component-spdx entry) policy)
+                                                    (licence-policy-notice-licences policy)
+                                                    :test #'string=)
+                                      (not (and (component-source entry) (component-notices entry))))
+                                 (list (%violation subject
+                                                   (format nil "it is used under ~A, so its table entry needs :source, where its source can be obtained, and :notices, the file of its licence text and notices that ships with the image"
+                                                           (component-spdx entry)))))))))))
 
 ;;; --- models -----------------------------------------------------------------------------------
 

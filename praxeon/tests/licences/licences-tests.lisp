@@ -38,7 +38,9 @@
 
 (defun %policy-text (&key (approved ""))
   (format nil "(:licence-policy
- :allowed-licences (\"Apache-2.0\" \"MIT\" \"BSD-3-Clause\")
+ :allowed-licences (\"Apache-2.0\" \"MIT\" \"BSD-3-Clause\" \"LicenseRef-LLGPL\")
+ :notice-licences (\"LicenseRef-LLGPL\")
+ :exceptions ((:name \"odd\" :release \"1\" :licence \"WTFPL\" :reason \"a test\" :approved-by \"a test\" :approved-on \"2026-12-22\"))
  :excluded-names (\"Qwen\" \"Yi\" \"Arctic-Embed-L-v2\" \"Llama\" \"BAAI\")
  :excluded-countries (\"China\")
  :excluded-programs (\"ollama\")
@@ -92,7 +94,11 @@
     (is (typep (%policy dir) 'lic:licence-policy))
     (signals lic:licence-file-invalid
       (lic:read-licence-policy
-       (%write dir "p1.sexp" "(:licence-policy :allowed-licences (\"MIT\") :excluded-names () :excluded-countries () :excluded-programs () :approved-usage-policies () :extra 1)")))
+       (%write dir "p1.sexp" "(:licence-policy :allowed-licences (\"MIT\") :notice-licences () :exceptions () :excluded-names () :excluded-countries () :excluded-programs () :approved-usage-policies () :extra 1)")))
+    (signals lic:licence-file-invalid
+      (lic:read-licence-policy
+       (%write dir "p3.sexp" "(:licence-policy :allowed-licences (\"MIT\") :notice-licences (\"LicenseRef-LLGPL\") :exceptions () :excluded-names () :excluded-countries () :excluded-programs () :approved-usage-policies ())"))
+      "a notice licence that is not allowed")
     (signals lic:licence-file-invalid
       (lic:read-licence-policy (%write dir "p2.sexp" "(:licence-policy :allowed-licences (\"MIT\"))"))
       "a field left out")
@@ -110,14 +116,21 @@
     (is (member "ollama" (lic:licence-policy-excluded-programs policy) :test #'string=))
     (is (equal "qwen" (lic:excluded-name "Qwen3-Embedding-0.6B" policy)))
     (is (equal "gemma 3" (lic:excluded-name "gemma-3-4b-it" policy)))
+    (is-true (lic:licence-allowed-p "Zlib" policy) "zlib is allowed (the maintainer, 2026-12-22)")
+    (is-true (lic:licence-allowed-p "LicenseRef-Public-Domain" policy))
+    (is-false (lic:licence-allowed-p "WTFPL" policy) "WTFPL is allowed only by a named exception")
+    (is (equal '(("introspect-environment" "20241012-git" "WTFPL"))
+               (lic:licence-policy-exceptions policy)))
+    (is (equal '("LicenseRef-LLGPL") (lic:licence-policy-notice-licences policy)))
     (is (null (lic:excluded-name "gemma-4-e4b-it" policy)) "Gemma 4 is not excluded")))
 
 (defun %table-text (&rest components)
   (format nil "(:component-table~{~%  ~A~})" components))
 
-(defun %component (name release spdx &optional group)
-  (format nil "(:component :name ~S~@[ :group ~S~] :release ~:[nil~;~:*~S~] :spdx ~S :licence-file \"LICENSE\" :read-by \"a reviewer\" :read-on \"2026-12-21\")"
-          name group release spdx))
+(defun %component (name release spdx &optional group notices)
+  "A component table entry. With NOTICES, it also gives :source and :notices."
+  (format nil "(:component :name ~S~@[ :group ~S~] :release ~:[nil~;~:*~S~] :spdx ~S :licence-file \"LICENSE\" :read-by \"a reviewer\" :read-on \"2026-12-21\"~:[~; :source \"https://example.invalid/src.tgz\" :notices \"notices/x.txt\"~])"
+          name group release spdx notices))
 
 (test the-component-table-refuses-a-component-listed-twice-and-a-missing-field
   (with-directory (dir)
@@ -265,3 +278,38 @@ lists, plus one model, which the component check leaves to the manifest."
                                            policy))))
       (is (null (lic:check-programs (list (%write dir "Dockerfile.3" "RUN echo ollamas\n")) policy))
           "a whole word only"))))
+
+;;; --- the maintainer's rulings: notices and named exceptions (#1464) -----------------------
+
+(test a-component-under-a-notice-licence-needs-its-source-and-notices-recorded
+  (with-directory (dir)
+    (let* ((policy (%policy dir))
+           (table (lic:read-component-table
+                   (%write dir "t.sexp"
+                           (%table-text (%component "noted" "1" "LicenseRef-LLGPL" nil t)
+                                        (%component "bare" "1" "LicenseRef-LLGPL")
+                                        (%component "either" "1" "MIT OR LicenseRef-LLGPL")))))
+           (sbom (%write dir "s.json" (%sbom-text '(nil "noted" "1" "LLGPL") '(nil "bare" "1" "LLGPL")
+                                                  '(nil "either" "1" nil))))
+           (v (lic:check-components sbom table policy)))
+      (is (= 1 (length v)) "~S" (%rules v))
+      (is (equal "component bare 1" (lic:violation-subject (first v))))
+      (is (%mentions-p v ":source")))))
+
+(test an-exception-covers-only-its-own-component-release-and-licence
+  (with-directory (dir)
+    (let* ((policy (%policy dir))
+           (table (lic:read-component-table
+                   (%write dir "t.sexp"
+                           (%table-text (%component "odd" "1" "WTFPL")
+                                        (%component "other" "1" "WTFPL")))))
+           (pass (%write dir "p.json" (%sbom-text '(nil "odd" "1" nil))))
+           (fail (%write dir "f.json" (%sbom-text '(nil "other" "1" nil)))))
+      (is (null (lic:check-components pass table policy)) "the named component at its release")
+      (is (%mentions-p (lic:check-components fail table policy) "WTFPL")
+          "another component under the same licence")
+      (let ((later (lic:read-component-table (%write dir "t2.sexp" (%table-text (%component "odd" "2" "WTFPL"))))))
+        (is (%mentions-p (lic:check-components (%write dir "l.json" (%sbom-text '(nil "odd" "2" nil)))
+                                               later policy)
+                         "WTFPL")
+            "the same component at another release")))))
