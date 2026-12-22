@@ -5,9 +5,9 @@ This document says what Praxeon's offline retrieval service (#1454) may ship and
 - the models it loads;
 - the programs it runs beside it.
 
-The rules come from #1464. A CI check will enforce them against the model manifest (#1458) and the
-bill of materials `cons sbom` writes (#1461). That check is described at the end and is not
-written yet.
+The rules come from #1464. The check `praxeon/licences` enforces them against the model manifest
+(#1458) and the bill of materials `cons sbom` writes (#1461). "The check", at the end, says what it
+reads and what is not wired into CI yet.
 
 ## Code that ships
 
@@ -134,25 +134,110 @@ Other entries that the check cannot pass as they stand:
 but the code is loaded and ships in the image. Swank evaluates whatever its client sends, so
 #1459 and the image (#1462) should make sure nothing starts it.
 
-## The check (not written yet)
+## The check
 
-It needs #1458's model manifest and #1461's bill of materials, and runs in CI as follows.
+`praxeon/licences` is the check, and `scripts/check-licences.lisp` runs it:
 
-1. Build the service's bill of materials with `cons sbom`, and read the image's package list
-   from Syft's output for the built image.
-2. Look up each component in a reviewed table that maps the component and its release to an
-   SPDX licence expression. The table lives in the tree. Each entry says who read the licence
-   file and when, so that the declared `:license` string is not the only evidence.
-3. Fail when a component has no entry, when its expression contains a licence that is not
-   allowed, or when it contains an LGPL or LLGPL licence and has no approved exception for that
-   release.
-4. Apply steps 2 and 3 to every native library and program the build adds to the image, and
-   report the base image's packages as the open question above says.
-5. Read the model manifest. Fail when a model's licence is not allowed, or when its origin record
-   is missing or incomplete, or names an excluded model or origin anywhere in its ancestry. For
-   this, each manifest entry has to point to its origin record, which #1458's manifest does not
-   include yet.
-6. Check the programs the deployment runs beside the service, such as the inference server and
-   the OCR engine, against "Programs beside the service". This needs the deployment's list of
-   programs, from #1462.
-7. Print each failure with the component, package, model or program, and the rule it breaks.
+```sh
+sbcl --script scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp \
+  [--sbom SBOM --components TABLE] [--manifest MANIFEST] [--programs FILE ...]
+```
+
+It prints one `FAIL` line for each thing that breaks the policy, naming it and the rule. It exits 1
+when anything does, and 2 when a file cannot be read in the form below. A file it cannot read is an
+error, never a pass.
+
+**The rules are data.** `deploy/praxeon-service/licence-policy.sexp` holds:
+
+- the allowed licences, by SPDX identifier;
+- the excluded model names and developers;
+- the excluded countries;
+- the excluded programs;
+- the approved usage policies.
+
+A ruling by the maintainer is an edit to that file. An excluded name matches as a run of whole
+words, and a word with only digits after the name's word also matches: "Qwen" matches "Qwen2.5-7B",
+and "Yi" does not match "Yield". Gemma 1's model names carry no number, so a Gemma 1 model is
+caught by its licence, the Gemma terms of use, which is not allowed.
+
+**Licence expressions.** The check reads one SPDX identifier, or identifiers joined by `OR`, or
+identifiers joined by `AND`. For `OR`, one allowed licence is enough; for `AND`, every licence must
+be allowed. It refuses an expression with parentheses, `WITH`, or both `AND` and `OR`, so a person
+has to look at it.
+
+**Components (`--sbom`, `--components`).** Every library component in the bill of materials needs
+an entry in a reviewed table for its own release:
+
+```lisp
+(:component-table
+ (:component :name "cl-ppcre" :release "20250622-git" :spdx "BSD-2-Clause"
+             :licence-file "LICENSE" :read-by "<who read it>" :read-on "2026-12-21")
+ (:component :name "sb-posix" :group "sbcl-contrib" :release nil :spdx "..." ...))
+```
+
+A component fails when:
+
+- the table has no entry for it;
+- the entry is for another release;
+- the entry's licence is not allowed.
+
+The licence a component declares in its `.asd` file is quoted in the failure and never used to pass
+it.
+
+**Models (`--manifest`).** For each model in the manifest:
+
+- its licence must be allowed;
+- no excluded name may appear in its id, source, path or origin;
+- the file its `:origin-record` names, relative to the manifest's directory, must exist and be
+  complete.
+
+An origin record is:
+
+```lisp
+(:origin-record
+ :model-id "<the manifest's model id>"
+ :developer "..." :country "..."
+ :ancestry ((:model "<the model itself>" :revision "...")
+            (:model "<what it was trained from>" :revision "...")) ; back to the first pretrained model
+ :training-data "<what is published about it, including other models' outputs>"
+ :usage-policy :none
+ :reviewed-by "..." :reviewed-on "YYYY-MM-DD")
+```
+
+The record fails when its country is excluded, or when an excluded name appears in its developer, in
+any model of its ancestry, or in its training data. Until the question about OLMo above is ruled
+on, training data that names an excluded model fails.
+
+**Usage policies.** A model's weights can be under an allowed licence while its card binds its use
+to a separate usage or acceptable-use policy. Muse Glimmer 1.5 is an example (#1571): its weights
+are Apache-2.0, and its card points to a policy that prohibits military, warfare, ITAR and
+critical-infrastructure uses. A check that read only the licence would pass it. So each origin
+record states its model's usage policy:
+
+- `:none`, which the reviewer writes only after reading the model's card and finding no policy
+  besides the licence;
+- or `(:url "..." :sha256 "...")`: where the policy is, and the SHA-256 of the text the reviewer
+  read.
+
+A usage policy passes only when the same URL and SHA-256 are on the policy file's approved list.
+The maintainer approves entries; the list is empty. Text that changed at the same URL has another
+SHA-256, so it is not approved.
+
+**Programs (`--programs`).** A file that names an excluded program as a whole word fails, such as a
+Dockerfile that installs Ollama.
+
+**Not done yet:**
+
+1. **The reviewed component table, and the step in CI.** The table needs each component's licence
+   read from the files it ships. Some components cannot pass under today's allowed list. Those are
+   the zlib, public-domain, Unlicense and WTFPL ones under "Findings", and SBCL's own licence. So
+   the CI step waits for the maintainer's ruling on those licences (#1464). It will run in the
+   `image` job of `.github/workflows/praxeon-image.yml` on the bill of materials inside the built
+   image, `/usr/share/praxeon/sbom.cdx.json`, because a lane's registry can resolve differently.
+2. **What that bill of materials covers.** The image's bill is made for `praxeon/models` only.
+   `deploy/praxeon-service/build.lisp` also loads `aion/random/openssl`, so the bill should cover
+   every system the program loads.
+3. **The base image's packages,** from Syft's output, reported without failing, as the open
+   question above says.
+4. **The deployment's list of programs** (#1462). Until it exists, `--programs` checks the
+   Dockerfiles this tree builds.
