@@ -46,7 +46,9 @@ drop-in, not a `local-projects` symlink. It does not install Coalton: the monore
   `fiveam`, plus the web layer's `clack`, `quri`, `spinneret`. The HTTP server is the app's
   choice: `praxeon/elise` declares `hyperion/server-uv`.
 - An **LLM provider**: an Anthropic API key with credits, an OpenRouter key, a key for
-  Meta's Model API, or a local Ollama/LM Studio endpoint.
+  Meta's Model API, or a local model server. The default local server is llama.cpp's
+  `llama-server` (the `llama-cpp` backend). Ollama and LM Studio also work, but use them for
+  development only; "Which local runtime to use" in §8 says why.
 - **Optional**: a **Tavily** API key (`TAVILY_API_KEY`) to give agents web search.
 
 > If loading fails with `Bug in readtable iterators or concurrent access?`, that's
@@ -616,6 +618,32 @@ With per-provider vars set (step 1), switching is one line in `.env`:
 PRAXEON_LLM_IMPL=anthropic        # <-> openrouter, ollama, llama-cpp, openai, meta
 ```
 
+### Which local runtime to use
+
+For a model that runs on your own machines, use llama.cpp's `llama-server` through the
+`llama-cpp` backend. It is the default local runtime, and the only one the offline service and its
+images use: `deploy/llama-server` and `deploy/llama-server-cuda` build it from the release
+`llama-cpp.pin` names, without the RPC backend. The next section says how to run it.
+
+Ollama, through the `ollama` backend, stays supported for development on your own machine. Do not
+use it for the offline service or for anything that has to be certified, for these reasons:
+
+- Ollama's API has no authentication by default. Any program that can reach its port can use
+  its models, pull new ones and delete them.
+- Ollama has had serious vulnerabilities. CVE-2024-37032 was a path traversal in pulling a model
+  that allowed remote code execution.
+- A local Ollama server also serves cloud models through the same local address (#1171). A check
+  that allows only loopback addresses, such as offline mode's, would therefore allow a request
+  that Ollama sends on to ollama.com. `praxeon/llm:ollama-model-location` asks Ollama where a
+  model runs, but it is a separate check that an app has to call.
+
+LM Studio is in the same position as Ollama: it is fine for development, but the tree neither
+builds nor checks it.
+
+Nothing defaults to Ollama. With no settings, the chat backend is `anthropic`. The `openai`
+backend has no default address, and there is no default embedding backend (#1455). Ollama's
+address, `http://localhost:11434/v1`, is used only when an app names the `ollama` backend.
+
 ### A local llama.cpp server (`llama-cpp`), and offline mode
 
 The `llama-cpp` backend talks to llama.cpp's `llama-server`, which serves the OpenAI-compatible
@@ -645,7 +673,10 @@ run on the machine this was written on, so check them against your llama.cpp rel
 - `--host 127.0.0.1`, so the server accepts connections from this machine only;
 - `--offline`, so it never downloads anything;
 - `--no-webui` and `--no-slots`, which turn off the browser interface and the `/slots` endpoint;
-- `--api-key-file <path>`, so a request needs one of the keys in that file;
+- `--api-key-file <path>`, so a request needs one of the keys in that file. Without it,
+  llama-server answers any request that reaches it. Use the file rather than `--api-key`, which
+  puts the key on the command line, where other users of the machine can read it in the process
+  list;
 - `-m <path>`, a fixed path to a model file you have checked;
 - a build without `GGML_RPC`.
 

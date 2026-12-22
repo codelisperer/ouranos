@@ -86,12 +86,16 @@ As the CPU image, with the GPU given to the container. `--n-gpu-layers` puts the
 the GPU:
 
 ```sh
-docker run --rm --gpus all --read-only --tmpfs /tmp -p 8080:8080 \
-  -v /srv/models:/models:ro llama-server-cuda -m /models/chat.gguf --n-gpu-layers 99
+docker run --rm --gpus all --read-only --tmpfs /tmp -p 127.0.0.1:8080:8080 \
+  -v /srv/models:/models:ro -v /srv/llama-keys:/keys:ro \
+  llama-server-cuda -m /models/chat.gguf --n-gpu-layers 99 --api-key-file /keys/api-keys
 ```
 
 The rest is as for the CPU image: user 1001, port 8080, `--offline --no-ui --no-slots`, models
-mounted read-only and checked by the Praxeon service (#1458).
+mounted read-only and checked by the Praxeon service (#1458). The hardening the deployment still
+has to do is the same too: let only the Praxeon service reach the port, start llama-server with
+`--api-key-file`, and load only model files whose checksums match the manifest. See "Hardening
+the deployment still has to do" in [the CPU image's README](../llama-server/README.md).
 
 ## Building it outside Iron Bank
 

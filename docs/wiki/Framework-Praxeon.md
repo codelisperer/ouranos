@@ -80,7 +80,7 @@ the CLI and as a web app.
 | Area | What works |
 |---|---|
 | **Tool-use dispatch** | The `deliberate → act` loop closes (`actor.lisp`): `agent-tool-specs` advertises the means registry, each chosen means is applied through `act` under the retry/substitute/abandon restarts, `tool-result`s feed back, bounded by `:max-steps`. |
-| **Provider neutrality** | Two providers proven live — `anthropic` (Messages API, `x-api-key`) and `openai-compatible` (any OpenAI `/v1` endpoint: Ollama, LM Studio, OpenRouter) — plus a network-free `scripted` provider for tests. |
+| **Provider neutrality** | Two providers proven live — `anthropic` (Messages API, `x-api-key`) and `openai-compatible` (any OpenAI `/v1` endpoint: llama.cpp's `llama-server`, which is the default local runtime, OpenRouter, and Ollama or LM Studio for development only) — plus a network-free `scripted` provider for tests. |
 | **Config** | Env-driven selection with `PRAXEON_LLM_*` and per-provider `PRAXEON_<IMPL>_*` overrides, loaded from a git-ignored `.env`. |
 | **Per-agent models (roles)** | Config is **not global**: `PRAXEON_<ROLE>_*` > `PRAXEON_<IMPL>_*` > `PRAXEON_LLM_*`, so one process runs several agents each on its own model/vendor. `PRAXEON_LLM_*` applies only to the provider `PRAXEON_LLM_IMPL` names. Embedding providers read only `PRAXEON_<ROLE>_EMBED_*`, `PRAXEON_EMBED_*` and the backend's own variables, and there is no default one (#290). |
 | **Studio DX** | `agent-summary` / `describe-agent` / `show-transcript` / `trace-turn`, with a deliberate data/render split. |
