@@ -45,16 +45,38 @@ The entrypoint starts llama-server with the flags `praxeon/docs/user-guide.md` l
 - `--no-ui`;
 - `--no-slots`, which turns off the `/slots` endpoint.
 
-Add `--api-key-file` where anything other than the Praxeon service can reach the port.
-
 ```sh
-docker run --rm --read-only --tmpfs /tmp -p 8080:8080 \
-  -v /srv/models:/models:ro llama-server -m /models/chat.gguf
+docker run --rm --read-only --tmpfs /tmp -p 127.0.0.1:8080:8080 \
+  -v /srv/models:/models:ro -v /srv/llama-keys:/keys:ro \
+  llama-server -m /models/chat.gguf --api-key-file /keys/api-keys
 ```
 
-The Praxeon service checks the model files against its model manifest when it starts (#1458).
-Point the service's llama-cpp provider at this server's address, and list that host in
-`PRAXEON_OFFLINE_HOSTS` (#1459).
+Point the service's llama-cpp provider at this server's address, with one of the keys in
+`PRAXEON_LLAMA_CPP_API_KEY`, and list that host in `PRAXEON_OFFLINE_HOSTS` (#1459).
+
+## Hardening the deployment still has to do
+
+The image cannot do these things itself, because each depends on where it runs. Do all three.
+
+1. **Let only the Praxeon service reach the port.** Inside the container llama-server listens on
+   every interface (`--host 0.0.0.0`), because a server bound to the container's own loopback
+   address cannot be reached from outside the container. So restrict the port where it is
+   published:
+   - with Docker or Podman on one host, publish it on loopback (`-p 127.0.0.1:8080:8080`, as in
+     the example above), or on a local address that only the service's host can reach;
+   - in Kubernetes, give the pod no external Service, and add a `NetworkPolicy` that allows
+     ingress on port 8080 only from the Praxeon service's pods;
+   - when llama-server runs outside a container, start it with `--host 127.0.0.1`.
+2. **Require a key.** Start llama-server with `--api-key-file <path>`. Without it, llama-server
+   answers any request that reaches the port, with no authentication. Mount the key file
+   read-only, and give the service one of its keys in `PRAXEON_LLAMA_CPP_API_KEY`. Do not use
+   `--api-key <key>`, which puts the key in the process list.
+3. **Load only model files whose checksums match the manifest.** Mount models read-only. The
+   Praxeon service checks every file its model manifest lists when it starts, and refuses
+   to start when a size or SHA-256 differs (`praxeon/models`, #1458). That check runs in the
+   service, not in this image, so llama-server must load the same files from the same mount: name
+   the file with `-m`, and never use `-hf`, `--model-url` or `--docker-repo`, which download a
+   model.
 
 ## Building it outside Iron Bank
 

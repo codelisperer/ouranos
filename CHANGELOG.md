@@ -75,6 +75,33 @@ its tag.
 
 ### Added
 
+- **`praxeon/licences` checks the offline service against `praxeon/docs/licence-policy.md`**
+  (#1464). `scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp` takes
+  any of:
+  - `--sbom` with `--components`: every library in a `cons sbom` bill of materials must have an
+    entry, for its own release, in a reviewed licence table (`read-component-table`), and that
+    licence must be allowed;
+  - `--manifest`: every model in a model manifest must have an allowed licence, no excluded name,
+    and a complete origin record (`read-origin-record`) at the path its `:origin-record` field
+    gives;
+  - `--programs`: a file, such as a Dockerfile, must not name an excluded program, such as Ollama.
+
+  An origin record states the usage policy a model's card binds it to, besides its licence. A model
+  whose record names one passes only when that policy's URL and SHA-256 are on the policy file's
+  `:approved-usage-policies` list, which is empty. A deployment that writes origin records for its
+  manifest can run the `--manifest` check on them now.
+
+  The maintainer's rulings of 2026-12-22 are in the policy file:
+  - zlib, the Unlicense and public domain are allowed;
+  - the LLGPL is allowed with notices: a component under it needs `:source` and `:notices` in the
+    component table;
+  - `introspect-environment` (WTFPL) is a named exception under `:exceptions`;
+  - a model trained on the outputs of an excluded model is excluded.
+
+  `deploy/praxeon-service/licences.sexp` is the reviewed component table for the service's 54
+  library components. The `image` job of `.github/workflows/praxeon-image.yml` checks the bill of
+  materials inside the built image against it.
+
 - **`praxeon/agent-backend:backend-status` ends a program that does not answer within
   `praxeon/agent-backend:*status-seconds*` (5 by default) and reports `:unknown`** (part of
   #1546). For the Claude backend this covers both `claude --version` and `claude auth status
@@ -324,6 +351,13 @@ its tag.
   reach the copy. `scripts/ci-browser-kill-log.sh` now also says whether the installed Chrome's
   version changed during the job and prints the updater's log lines. An app's own CI on macOS
   can avoid the same failure the same way: copy the browser and set `OURANOS_BROWSER`.
+
+- **`praxeon/web`'s chat page and embed panel show the Stop button (`#px-stop`) only while a turn
+  runs** (#1565). Before, it showed with no turn running: the page loads Bulma, whose `.button`
+  rule sets `display`, and that beat the browser's own rule for the `hidden` attribute.
+  `praxeon/chat-ui:*chat-css*` now starts with `[hidden]{display:none!important}`, so any element
+  with the attribute stays hidden on those pages. An app that hid `#px-stop` in its own theme CSS
+  to work around this no longer needs to.
 
 ## v0.1.8 — 2026-12-19
 
