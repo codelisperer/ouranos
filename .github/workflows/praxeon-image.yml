@@ -164,7 +164,7 @@ jobs:
         shell: bash
         env:
           # The tree itself, then the default registry (Coalton under ~/common-lisp).
-          CL_SOURCE_REGISTRY: ${{ github.workspace }}//:
+          CL_SOURCE_REGISTRY: "${{ github.workspace }}//:"
         run: |
           set -euo pipefail
           # The bill of materials inside the built image, not one made here: the image's registry
