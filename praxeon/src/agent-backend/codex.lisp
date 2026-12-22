@@ -143,8 +143,41 @@ prints, on stdout and stderr, is read for the word ChatGPT only and then discard
    (lock :initform (sb-thread:make-mutex :name "codex session") :reader %session-lock)
    (write-lock :initform (sb-thread:make-mutex :name "codex session writes") :reader %session-write-lock)
    (cancelled :initform nil :accessor %session-cancelled)
-   (closed :initform nil :accessor %session-closed))
-  (:documentation "A session with Codex: one running `codex app-server' process and one thread."))
+   (closed :initform nil :accessor %session-closed)
+   (inbox :initform '() :accessor %session-inbox)
+   (inbox-lock :initform (sb-thread:make-mutex :name "codex session messages") :reader %session-inbox-lock)
+   (inbox-ready :initform (sb-thread:make-waitqueue :name "codex session messages")
+                :reader %session-inbox-ready))
+  (:documentation "A session with Codex: one running `codex app-server' process and one thread.
+A thread of its own reads app-server's output into the session's inbox."))
+
+(defmethod initialize-instance :after ((session codex-session) &key)
+  ;; app-server's output is read on a thread of its own, and a reader waits on the inbox with a
+  ;; timeout. On Windows SBCL cannot interrupt a read from a pipe, so a deadline around READ-LINE
+  ;; never fires there and a silent app-server would hold the caller for good.
+  (let ((out (sb-ext:process-output (%session-process session))))
+    ;; THREAD-LIFETIME: independent. It lasts as long as the process, ending when the output
+    ;; ends, which stopping the process causes, and it reads no caller's context.
+    (sb-thread:make-thread (lambda ()
+                             (aion/dynamic:unblock-interrupts)
+                             (%read-into-inbox session out))
+                           :name "praxeon codex app-server reader")))
+
+(defun %deliver (session item)
+  (sb-thread:with-mutex ((%session-inbox-lock session))
+    (setf (%session-inbox session) (append (%session-inbox session) (list item)))
+    (sb-thread:condition-broadcast (%session-inbox-ready session))))
+
+(defun %read-into-inbox (session out)
+  "Put each JSON object app-server writes into SESSION's inbox, then :EOF when its output ends or
+cannot be read. A line that is not a JSON object is skipped."
+  (unwind-protect
+       (loop
+         (let ((line (handler-case (read-line out nil) (error () nil))))
+           (unless line (return))
+           (let ((message (handler-case (jzon:parse line) (error () nil))))
+             (when (hash-table-p message) (%deliver session message)))))
+    (%deliver session :eof)))
 
 (defmethod session-id ((session codex-session))
   (%session-thread-id session))
@@ -181,19 +214,23 @@ prints, on stdout and stderr, is read for the word ChatGPT only and then discard
 
 (defun %read-message (session seconds)
   "The next message from app-server as parsed JSON, :EOF when its output has ended, or :TIMEOUT
-when SECONDS, unless NIL, pass first. A line that is not JSON is skipped."
-  (let ((out (sb-ext:process-output (%session-process session))))
-    (loop
-      (let ((line (handler-case
-                      (if seconds
-                          (sb-sys:with-deadline (:seconds seconds)
-                            (read-line out nil))
-                          (read-line out nil))
-                    (sb-sys:deadline-timeout () (return :timeout))
-                    (error () nil))))
-        (unless line (return :eof))
-        (let ((message (handler-case (jzon:parse line) (error () nil))))
-          (when (hash-table-p message) (return message)))))))
+when SECONDS, unless NIL, pass first."
+  (let ((deadline (and seconds (+ (get-internal-real-time)
+                                  (* seconds internal-time-units-per-second)))))
+    (sb-thread:with-mutex ((%session-inbox-lock session))
+      (loop
+        (let ((inbox (%session-inbox session)))
+          (when inbox
+            ;; :EOF stays in the inbox, so every later read also sees that the output ended.
+            (return (if (eq (first inbox) :eof)
+                        :eof
+                        (progn (setf (%session-inbox session) (rest inbox)) (first inbox))))))
+        (if deadline
+            (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+              (when (<= left 0) (return :timeout))
+              (sb-thread:condition-wait (%session-inbox-ready session) (%session-inbox-lock session)
+                                        :timeout left))
+            (sb-thread:condition-wait (%session-inbox-ready session) (%session-inbox-lock session)))))))
 
 (defun %decline (session request)
   "Answer REQUEST, a request app-server sent, with an error: the session asks for nothing to be

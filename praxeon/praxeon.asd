@@ -346,6 +346,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon"
+               "aion/dynamic"      ; unblock-interrupts, first in the codex reader thread (#541)
                "aion/log"          ; a turn's duration and step count, never its text
                "aion/secret"       ; an API key given as a secret
                "com.inuoe.jzon"    ; stream-json messages
