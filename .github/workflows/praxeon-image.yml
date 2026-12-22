@@ -160,6 +160,25 @@ jobs:
           printf 'x' >> "$models/embed.gguf"
           expect 3 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
 
+      - name: Check the image's licences against the policy (#1464)
+        shell: bash
+        env:
+          # The tree itself, then the default registry (Coalton under ~/common-lisp).
+          CL_SOURCE_REGISTRY: ${{ github.workspace }}//:
+        run: |
+          set -euo pipefail
+          # The bill of materials inside the built image, not one made here: the image's registry
+          # is what decides which components ship.
+          id=$(docker create praxeon-service:ci)
+          docker cp "$id:/usr/share/praxeon/sbom.cdx.json" "$RUNNER_TEMP/sbom.cdx.json"
+          docker rm "$id" >/dev/null
+          sbcl --dynamic-space-size 4096 --script scripts/check-licences.lisp \
+            --policy deploy/praxeon-service/licence-policy.sexp \
+            --sbom "$RUNNER_TEMP/sbom.cdx.json" \
+            --components deploy/praxeon-service/licences.sexp \
+            --programs deploy/praxeon-service/Dockerfile deploy/llama-server/Dockerfile \
+                       deploy/llama-server-cuda/Dockerfile
+
   # The llama-server image (deploy/llama-server), built and checked the same way. Its one resource
   # is llama.cpp's archive, so it needs no Lisp toolchain except to check the manifest.
   llama-server:

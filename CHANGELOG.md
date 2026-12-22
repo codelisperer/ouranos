@@ -57,7 +57,9 @@ its tag.
   - `introspect-environment` (WTFPL) is a named exception under `:exceptions`;
   - a model trained on the outputs of an excluded model is excluded.
 
-  The reviewed component table and the CI step come later.
+  `deploy/praxeon-service/licences.sexp` is the reviewed component table for the service's 54
+  library components. The `image` job of `.github/workflows/praxeon-image.yml` checks the bill of
+  materials inside the built image against it.
 
 - **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
   `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to

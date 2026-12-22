@@ -6,8 +6,8 @@ This document says what Praxeon's offline retrieval service (#1454) may ship and
 - the programs it runs beside it.
 
 The rules come from #1464. The check `praxeon/licences` enforces them against the model manifest
-(#1458) and the bill of materials `cons sbom` writes (#1461). "The check", at the end, says what it
-reads and what is not wired into CI yet.
+(#1458) and the bill of materials `cons sbom` writes (#1461), and the image's CI job runs it. "The
+check", at the end, says what it reads and what it does not cover yet.
 
 ## Code that ships
 
@@ -18,10 +18,11 @@ the last three on 2026-12-22 (#1464).
 **Excluded:** GPL and AGPL, in any version. For example, Poppler and PyMuPDF are excluded, so PDFs
 are parsed by Apache Tika (#1457), which is Apache-2.0.
 
-**The LLGPL, which many Lisp libraries use, is allowed with notices** (the maintainer, 2026-12-22,
-#1464). The image ships each LLGPL component's licence text and notices. The component table
-records where the component's source can be obtained (`:source`) and which notices file ships
-(`:notices`), and the check fails an LLGPL component whose entry lacks either.
+**The LLGPL, which many Lisp libraries use, is allowed with notices.** The maintainer ruled on
+2026-12-22, in #1464 comment 7938916446, as for the other rulings dated that day below. The image
+ships each LLGPL component's licence text and notices. The component table records where the
+component's source can be obtained (`:source`) and which notices file ships (`:notices`), and the
+check fails an LLGPL component whose entry lacks either.
 
 **Other LGPL licences, and any licence not allowed above:** allowed only by an explicit exception.
 Each exception names the component and its release, the licence, the reason it is needed, and who
@@ -242,19 +243,35 @@ SHA-256, so it is not approved.
 **Programs (`--programs`).** A file that names an excluded program as a whole word fails, such as a
 Dockerfile that installs Ollama.
 
+**In CI.** The `image` job of `.github/workflows/praxeon-image.yml` copies the bill of materials
+out of the built image (`/usr/share/praxeon/sbom.cdx.json`), because the image's registry decides
+what ships, and checks it against `deploy/praxeon-service/licences.sexp`. It also checks the three
+Dockerfiles in `deploy/` with `--programs`.
+
+**The reviewed component table** is `deploy/praxeon-service/licences.sexp`. It has one entry for
+each of the 54 library components of the service's graph, and each entry names the file its licence
+was read from. The table covers the Linux graph and the Windows one, which differ in one component:
+`dexador` uses `cl+ssl` on Linux and `winhttp` on Windows. Ten components ship no licence file;
+their entries name the README section or source header the licence was read from instead. None of
+the 54 is under the LLGPL, so none needs notices yet. Every system that
+`deploy/praxeon-service/build.lisp` loads is covered: a component is a whole `.asd` file, so `aion/random/openssl` is part of the `aion`
+component, and the systems it depends on (`ironclad`, `bordeaux-threads`, `cffi`) are in the graph.
+
+Two things about `cons sbom` were found while writing the table. They are recorded here because they
+affect what the table must hold:
+- It names only the first system it is given; `cons sbom A B` ignores `B` and says nothing.
+- It describes an SBCL contrib such as `sb-posix` in two ways. Found under the running SBCL's own
+  directory, it gets the group `sbcl-contrib` and SBCL's version. Found by ASDF elsewhere, it is a
+  directory system with no group and no version, which is how both the Windows and the Linux (WSL)
+  runs here described all four contribs. The table lists each contrib both ways.
+
 **Not done yet:**
 
-1. **The reviewed component table, and the step in CI.** The table needs each component's licence
-   read from the files it ships, and its source and notices recorded for an LLGPL component. The
-   step will run in the `image` job of `.github/workflows/praxeon-image.yml` on the bill of
-   materials inside the built image, `/usr/share/praxeon/sbom.cdx.json`, because a lane's registry
-   can resolve differently.
-2. **Shipping the notices.** The image does not yet carry the licence texts and notices of its
-   LLGPL components, which the ruling requires.
-3. **What that bill of materials covers.** The image's bill is made for `praxeon/models` only.
-   `deploy/praxeon-service/build.lisp` also loads `aion/random/openssl`, so the bill should cover
-   every system the program loads.
-4. **The base image's packages,** from Syft's output, reported without failing, as the open
+1. **Shipping the notices.** No component of today's graph is under the LLGPL. When one enters it,
+   the image has to carry that component's licence text and notices, and the check fails until the
+   table's entry records them with `:source` and `:notices`. Nothing in the image build copies
+   notices yet.
+2. **The base image's packages,** from Syft's output, reported without failing, as the open
    question above says.
-5. **The deployment's list of programs** (#1462). Until it exists, `--programs` checks the
+3. **The deployment's list of programs** (#1462). Until it exists, `--programs` checks the
    Dockerfiles this tree builds.
