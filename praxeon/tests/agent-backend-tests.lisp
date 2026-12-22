@@ -473,8 +473,9 @@ new group."
     (let ((child (loop for line in (%record-lines record)
                        when (uiop:string-prefix-p "child " line) return (parse-integer line :start 6))))
       (is (integerp child) "the wrapper recorded no child")
-      ;; Once killed, the orphaned child is reaped by init, which can take a moment.
-      (is (loop repeat 50 never (%process-running-p child) do (sleep 0.1))
+      ;; Once killed, the orphaned child is reaped by init, which can take a moment, so this waits
+      ;; up to 5 seconds for it to be gone.
+      (is (and child (%await (lambda () (not (%process-running-p child))) :timeout 5))
           "the wrapper's child ~A is still running, in state ~A" child
           (or (%linux-process-state child) "unknown"))
       (when (and child (%process-running-p child)) (ignore-errors (sb-posix:kill child 9))))
