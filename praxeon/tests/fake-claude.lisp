@@ -22,6 +22,17 @@
 ;;;;   logged-out    `auth status' says loggedIn false, and a turn gets the result the CLI gives
 ;;;;                 when it is not signed in: no init, is_error, no status, and "/login" in the text
 ;;;;   status-junk   `auth status' writes something that is not JSON
+;;;;   slow-text     on the subscription, as subscription: a text delta "Drafting", then 2 seconds
+;;;;                 with nothing written, then the answer "slow answer N: TEXT" (#1546)
+;;;;   fail-once     on the subscription: the first turn of all the processes that share
+;;;;                 RECORD-FILE ends with an API error, and every later turn answers (#1578)
+;;;;   version-hang  --version records "pid N" and then never exits (#1546)
+;;;;   status-hang   `auth status' records "pid N" and then never exits (#1546)
+;;;;   stubborn      ignores SIGTERM, records "pid N", and writes nothing for an hour after a
+;;;;                 message or the end of stdin, as a CLI that does not exit when asked (#1578)
+;;;;
+;;;; Every --version appends "version" to RECORD-FILE. A --resume is refused as the real CLI
+;;;; refuses an id it has no transcript for: this stand-in keeps none (#1578).
 ;;;;
 ;;;; `auth status --json' answers loggedIn true in every other mode, and appends
 ;;;; "auth-status ANTHROPIC_API_KEY=<value or none>" to RECORD-FILE.
@@ -34,6 +45,16 @@
   (with-open-file (s *record* :direction :output :if-exists :append :if-does-not-exist :create
                               :external-format :utf-8)
     (format s "~?~%" control arguments)))
+
+(defun hang ()
+  "Record this process's id, then wait without writing or exiting, as a CLI that hangs does."
+  (record "pid ~D" (sb-unix:unix-getpid))
+  (sleep 3600)
+  (sb-ext:exit :code 0))
+
+(when (equal *cli-arguments* '("--version")) (record "version"))
+(when (and (equal *cli-arguments* '("--version")) (equal *mode* "version-hang")) (hang))
+(when (and (equal *cli-arguments* '("auth" "status" "--json")) (equal *mode* "status-hang")) (hang))
 
 (when (equal *cli-arguments* '("auth" "status" "--json"))
   (record "auth-status ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
@@ -65,6 +86,16 @@
 
 (record "args")
 (dolist (argument *cli-arguments*) (record "arg ~A" argument))
+;; Unix only, and read only on Unix: on Windows SB-SYS has no ENABLE-INTERRUPT, and a symbol
+;; the reader cannot find stops the script whatever the mode (#1578).
+#-win32
+(when (equal *mode* "stubborn")
+  (sb-sys:enable-interrupt sb-unix:sigterm :ignore)
+  (record "pid ~D" (sb-unix:unix-getpid)))
+(when (member "--resume" *cli-arguments* :test #'equal)
+  (record "resume-refused")
+  (format *error-output* "No conversation found with session ID~%")
+  (sb-ext:exit :code 1 :abort t))
 (record "env ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
 (record "env ANTHROPIC_BASE_URL=~A" (or (sb-ext:posix-getenv "ANTHROPIC_BASE_URL") "none"))
 (record "env PRAXEON_AB_TEST=~A" (or (sb-ext:posix-getenv "PRAXEON_AB_TEST") "none"))
@@ -92,15 +123,32 @@
              (sb-ext:exit :code 1))
            (when (= n 1)
              (send (obj "type" "system" "subtype" "init" "session_id" "sess-1"
-                        "apiKeySource" (if (equal *mode* "subscription") "none" "ANTHROPIC_API_KEY")
+                        "apiKeySource" (if (member *mode* '("subscription" "slow-text" "fail-once")
+                                                   :test #'equal)
+                                         "none" "ANTHROPIC_API_KEY")
                         "model" "claude-haiku-5-5" "tools" (vector))))
            (cond
              ((equal *mode* "subscription")
               ;; The real CLI would now call the API on the user's subscription.
               (record "would-call-api")
               (result n "result" "on the subscription"))
+             ((equal *mode* "fail-once")
+              (if (member "failed-once" (with-open-file (r *record* :external-format :utf-8)
+                                          (loop for l = (read-line r nil) while l collect l))
+                          :test #'equal)
+                  (result n "result" (format nil "answer ~D: ~A" n text))
+                  (progn (record "failed-once")
+                         (result n "is_error" t "api_error_status" 500 "api_error_type" "api_error"
+                                 "result" "Internal server error"))))
+             ((equal *mode* "slow-text")
+              (send (obj "type" "stream_event"
+                         "event" (obj "type" "content_block_delta"
+                                      "delta" (obj "type" "text_delta" "text" "Drafting"))))
+              (sleep 2)
+              (result n "result" (format nil "slow answer ~D: ~A" n text)))
              ((equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
              ((equal *mode* "hang") (sleep 60))
+             ((equal *mode* "stubborn") (sleep 3600))
              ((equal *mode* "auth")
               (result n "is_error" t "api_error_status" 401 "api_error_type" "authentication_error"
                       "result" "Invalid API key"))
@@ -131,4 +179,5 @@
                   (result n "result" "" "structured_output" (obj "answer" 42))
                   (result n "result" (format nil "answer ~D: ~A" n text)))))))
 (record "eof")
+(when (equal *mode* "stubborn") (sleep 3600))
 (sb-ext:exit :code 0)

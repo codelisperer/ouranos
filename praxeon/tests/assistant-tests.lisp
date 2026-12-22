@@ -2,13 +2,15 @@
 ;;;;
 ;;;; Each test calls the assistant's Clack app with a request env, as an app's own chat panel
 ;;;; would over HTTP, and reads the JSON back. No agent here calls a model: each turn runs the
-;;;; test's responder. The user is the X-User header (%KEY).
+;;;; test's responder, or, in the tests of turns on an agent backend (#1546), the stand-in for the
+;;;; Claude Code CLI in tests/fake-claude.lisp. The user is the X-User header (%KEY).
 
 (cl:defpackage #:praxeon/assistant/tests
   (:use #:cl #:fiveam)
   (:local-nicknames (#:as #:praxeon/assistant)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
+                    (#:cb #:praxeon/agent-backend/claude)
                     (#:pe #:praxeon/persona)
                     (#:http #:hyperion/http)
                     (#:jzon #:com.inuoe.jzon))
@@ -514,3 +516,463 @@ You write drafts.
     (is-true (refused :backend "claude"))
     (is-true (refused :web-options '(:surface :ui)))
     (is-false (refused :web-options '(:conversation-idle-seconds 60)))))
+
+;;; --- turns on an agent backend, from the setting alone (#1546) -----------------------------
+
+(defun %claude (mode record &key (auth :subscription))
+  "A Claude backend that runs tests/fake-claude.lisp in MODE in place of the CLI, recording to
+RECORD, with this image's SBCL."
+  (apply #'cb:make-claude-backend
+         :command (list (namestring sb-ext:*runtime-pathname*)
+                        "--core" (namestring sb-ext:*core-pathname*)
+                        "--script" (namestring (asdf:system-relative-pathname
+                                                :praxeon "tests/fake-claude.lisp"))
+                        (namestring (merge-pathnames "setup.lisp"
+                                                     (symbol-value (find-symbol "*QUICKLISP-HOME*" "QL"))))
+                        mode (namestring record))
+         :auth auth
+         (if (eq auth :api-key) (list :api-key "sk-test-key") '())))
+
+(defun %record-file ()
+  (merge-pathnames (format nil "praxeon-assistant-claude-~36R.log"
+                           (random (expt 36 10) (make-random-state t)))
+                   (uiop:temporary-directory)))
+
+(defun %lines (record) (and (probe-file record) (uiop:read-file-lines record)))
+
+(defun %backend-assistant (backend &rest keys)
+  "An assistant whose personas' turns run on BACKEND: no responder, and nothing else to say so.
+KEYS go to MAKE-ASSISTANT as well."
+  (apply #'as:make-assistant :personas +personas+
+                     :agent-for (lambda (id)
+                                  (actor:make-agent :name id
+                                                    :system-prompt (format nil "You are the ~A." id)))
+                     :conversation-key #'%key
+                     :backend backend keys))
+
+(defun %post-message (app persona user text)
+  "Create USER's conversation with PERSONA and send TEXT. Returns the events path and the cursor
+just past the message."
+  (let* ((root (format nil "/assistant/p/~A/api/conversations" persona))
+         (id (gethash "id" (nth-value 1 (%json-call app :post root :user user)))))
+    (values (format nil "~A/~A/events" root id)
+            (%send app (format nil "~A/~A/messages" root id) user text))))
+
+(defun %send (app messages-path user text)
+  (multiple-value-bind (s o)
+      (%json-call app :post messages-path :user user
+                  :json (jzon:stringify (let ((h (make-hash-table :test 'equal)))
+                                          (setf (gethash "message" h) text) h)))
+    (assert (eql 202 s) () "the message was answered ~S" s)
+    (gethash "cursor" o)))
+
+(defun %turn-end (app events user cursor &key (timeout 60))
+  "Poll EVENTS from CURSOR until the turn ends. Returns the turn-ended item and every draft seen
+while the turn was running."
+  (let ((drafts '()) (ended nil))
+    (await (lambda ()
+             (let ((u (nth-value 1 (%json-call app :get events :user user
+                                                         :query (format nil "after=~A" cursor)))))
+               (when u
+                 (let ((d (gethash "draft" u)))
+                   (when (and (stringp d) (gethash "running" u)) (pushnew d drafts :test #'equal)))
+                 (setf ended (find "turn-ended" (gethash "items" u)
+                                   :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
+           :timeout timeout :interval 0.05)
+    (values ended (reverse drafts))))
+
+(test a-persona-s-turns-run-on-the-claude-cli-from-the-backend-setting-alone
+  "#1546: with :BACKEND and no :RESPONDER, a persona's turns run on a Claude Code CLI session on
+the user's subscription. The text the CLI writes is shown as a draft on the events route while
+the turn runs, the reply is the CLI's answer, the session is given the persona's system prompt,
+and a second turn goes to the same session."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "slow-text" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (multiple-value-bind (ended drafts) (%turn-end app events "u1" cursor)
+             (is (equal "ok" (and ended (gethash "outcome" ended))) "the turn ended ~S"
+                 (and ended (gethash "outcome" ended)))
+             (is (member "Drafting" drafts :test #'equal)
+                 "the CLI's text delta was not shown while the turn ran: ~S" drafts))
+           (let ((texts (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user "u1")))))
+             (is (equal '("hello" "slow answer 1: hello") texts) "~S" texts))
+           (let ((args (loop for l in (%lines record)
+                             when (uiop:string-prefix-p "arg " l) collect (subseq l 4))))
+             (is (equal "You are the lead." (second (member "--system-prompt" args :test #'equal)))
+                 "the session's arguments: ~S" args)
+             (is (member "--disable-slash-commands" args :test #'equal)))
+           (is (equal "ready" (gethash "state" (%status app "u1" t))))
+           ;; The second turn is the same process's second turn, not a new process's first.
+           (let ((cursor (%send app (substitute-events events) "u1" "again")))
+             (%turn-end app events "u1" cursor)
+             (is (member "turn 2" (%lines record) :test #'equal) "~S" (%lines record))
+             (is (= 1 (count "args" (%lines record) :test #'equal))
+                 "one CLI session was started, not ~D" (count "args" (%lines record) :test #'equal))))
+      (is (= 1 (as:close-backend-sessions a)))
+      (is (equal "eof" (car (last (%lines record)))) "the session's CLI was not ended")
+      (ignore-errors (delete-file record)))))
+
+(defun substitute-events (events)
+  "The messages path of the conversation whose events path is EVENTS."
+  (concatenate 'string (subseq events 0 (- (length events) (length "events"))) "messages"))
+
+(test a-signed-out-cli-makes-the-status-logged-out-for-that-user
+  "#1546: a turn refused because the CLI is not signed in makes the status route say
+\"logged-out\" for that user only. The CLI here runs on an API key and the turn is refused, so a
+status check finds the backend ready: another user's \"ready\" then comes from a check that ran,
+while the first user's recorded state is still \"logged-out\". A subscription that is not signed
+in fails the same way before any session opens."
+  ;; One fixed time for every record, so that the result does not depend on whether u1's state
+  ;; and u2's check land in the same second.
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "logged-out" record :auth :api-key)
+                                :clock (constantly 3900000000)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (let ((ended (%turn-end app events "u1" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended)))))
+           (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+           (is (equal "ready" (gethash "state" (%status app "u2" t)))
+               "u2's status, from a check that ran"))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record))))
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "logged-out" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (%turn-end app events "u1" cursor)
+           (is (equal "logged-out" (gethash "state" (%status app "u1"))))
+           (is (not (member "args" (%lines record) :test #'equal))
+               "a session was started on a subscription that is not signed in"))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test a-usage-limit-from-the-cli-is-reported-with-its-reset-time
+  "#1546: when the CLI reports a usage limit, the status route says \"usage-limit\" with the reset
+time the CLI gave, as Unix time."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "limit" record :auth :api-key)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "editor" "u1" "hello")
+           (%turn-end app events "u1" cursor)
+           (let ((o (%status app "u1")))
+             (is (equal "usage-limit" (gethash "state" o)) "~S" (gethash "state" o))
+             (is (eql 1800000000 (gethash "resets_at" o)) "~S" (gethash "resets_at" o))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test who-runs-a-turn-follows-turns-and-refuses-what-cannot-work
+  "#1546: :TURNS :BACKEND needs a backend and no responder, and :SESSION-OPTIONS takes only the
+open-session options an app may set."
+  (let ((backend (%claude "ok" (%record-file))))
+    ;; make-assistant itself, not %ASSISTANT, whose own :RESPONDER comes before the caller's
+    ;; keys and so would win over :RESPONDER NIL.
+    (flet ((make (&rest keys)
+             (apply #'as:make-assistant :personas +personas+ :agent-for #'actor:make-agent
+                    :conversation-key #'%key keys)))
+      (signals error (make :turns :backend))
+      (signals error (make :backend backend :turns :backend :responder #'%echo))
+      (signals error (make :turns :sometimes))
+      (signals error (make :backend backend :max-sessions 0))
+      (signals error (make :backend backend :turn-seconds -1))
+      (finishes (make :backend backend :turns :backend :max-sessions nil :turn-seconds nil)))
+    (signals error (as:make-assistant :personas +personas+ :agent-for #'actor:make-agent
+                                      :conversation-key #'%key :backend backend
+                                      :session-options '(:system-prompt "x")))
+    (finishes (as:make-assistant :personas +personas+ :agent-for #'actor:make-agent
+                                 :conversation-key #'%key :backend backend
+                                 :session-options '(:model "sonnet")))
+    ;; With a responder, turns stay the responder's, as before #1546.
+    (let ((app (as:assistant-app (%assistant :backend backend))))
+      (is (equal '("hi" "echo: hi") (%texts (%say app "lead" "u1" "hi")))))))
+
+;;; --- what the review of #1578 asked for ---------------------------------------------------
+
+(defun %count-line (line record) (count line (%lines record) :test #'equal))
+
+(defun %one-turn (app persona user text)
+  "Send TEXT in a new conversation of USER's with PERSONA and wait for the turn to end. Returns
+the turn-ended item and the conversation's texts."
+  (multiple-value-bind (events cursor) (%post-message app persona user text)
+    (values (%turn-end app events user cursor)
+            (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user user))))))
+
+(test a-turn-after-a-failed-one-opens-a-fresh-session-without-resume
+  "#1578: the CLI keeps no transcript, so after a turn fails the next turn opens a new session
+that does not ask to resume. The stand-in refuses any --resume, as the CLI refuses an id it has
+no transcript for."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "fail-once" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (is (equal "error" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (let ((ended (%turn-end app events "u1" (%send app (substitute-events events) "u1" "again"))))
+             (is (equal "ok" (and ended (gethash "outcome" ended)))))
+           (is (= 2 (%count-line "args" record)) "~S" (%lines record))
+           (is (zerop (%count-line "arg --resume" record)))
+           (is (zerop (%count-line "resume-refused" record))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test an-idle-session-is-closed-with-no-request-and-the-next-turn-opens-a-fresh-one
+  "#1578: the reaper closes a session idle for the conversations' idle time without waiting for
+anyone's next request, and the next turn opens a new session without --resume."
+  (let* ((now 100000)
+         (record (%record-file))
+         (a (as:make-assistant :personas +personas+
+                               :agent-for (lambda (id) (actor:make-agent :name id))
+                               :conversation-key #'%key
+                               :backend (%claude "subscription" record)
+                               :web-options '(:conversation-idle-seconds 60)
+                               :clock (lambda () now)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (progn
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "hello"))))
+           (setf now (+ now 61))
+           (is (await (lambda () (= 1 (%count-line "eof" record))) :timeout 5)
+               "the idle session's CLI was not ended: ~S" (%lines record))
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "again"))))
+           (is (= 2 (%count-line "args" record)))
+           (is (zerop (%count-line "arg --resume" record))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test max-sessions-closes-the-longest-idle-session-and-refuses-when-all-are-busy
+  "#1578: with :MAX-SESSIONS 1, a second user's turn takes the place of the first user's idle
+session; while the one session is running a turn, another user's turn fails."
+  (let* ((record (%record-file))
+         (a (as:make-assistant :personas +personas+ :agent-for (lambda (id) (actor:make-agent :name id))
+                               :conversation-key #'%key :backend (%claude "subscription" record)
+                               :max-sessions 1))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (progn
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "one"))))
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u2" "two"))))
+           (is (= 2 (%count-line "args" record)))
+           (is (await (lambda () (= 1 (%count-line "eof" record))) :timeout 5)
+               "u1's session was not closed to make room: ~S" (%lines record)))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record))))
+  (let* ((record (%record-file))
+         (a (as:make-assistant :personas +personas+ :agent-for (lambda (id) (actor:make-agent :name id))
+                               :conversation-key #'%key :backend (%claude "slow-text" record)
+                               :max-sessions 1))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "slow")
+           (is (await (lambda () (member "turn 1" (%lines record) :test #'equal)) :timeout 20))
+           (is (equal "error" (gethash "outcome" (%one-turn app "lead" "u2" "refused"))))
+           (is (equal "ok" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (= 1 (%count-line "args" record))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test a-turn-past-turn-seconds-is-stopped-and-the-status-is-unknown
+  "#1578: a turn that runs longer than :TURN-SECONDS has its session stopped, ends with an error,
+and the status route says \"unknown\" for that user."
+  (let* ((record (%record-file))
+         (a (as:make-assistant :personas +personas+ :agent-for (lambda (id) (actor:make-agent :name id))
+                               :conversation-key #'%key
+                               :backend (%claude "hang" record :auth :api-key)
+                               :turn-seconds 1))
+         (app (as:assistant-app a))
+         (start (get-internal-real-time)))
+    (unwind-protect
+         (let ((ended (%one-turn app "lead" "u1" "hello"))
+               (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+           (is (equal "error" (and ended (gethash "outcome" ended))))
+           (is (< seconds 30) "the turn took ~,1F seconds" seconds)
+           (is (equal "unknown" (gethash "state" (%status app "u1"))))
+           (is (equal "ready" (gethash "state" (%status app "u2")))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test opening-a-session-uses-the-status-check-kept-for-check-seconds
+  "#1578: a status check made just before is used to choose the backend, rather than starting
+the CLI's status programs again."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "subscription" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (progn
+           (is (equal "ready" (gethash "state" (%status app "u1" t))))
+           (is (= 1 (%count-line "version" record)))
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "hello"))))
+           (is (= 1 (%count-line "version" record)) "--version ran ~D times"
+               (%count-line "version" record)))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test a-turn-that-is-interrupted-closes-its-session
+  "#1578: a turn left by a non-local exit, not an error, still closes its session, so the next
+turn does not read the old turn's answer."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "slow-text" record)))
+         (agent (actor:make-agent :name "lead"))
+         (thread (sb-thread:make-thread
+                  (lambda ()
+                    (aion/dynamic:unblock-interrupts)
+                    ;; An error is returned, not left to the debugger, which would stop the
+                    ;; run instead of failing the test.
+                    (handler-case (catch 'stop (as::%backend-turn a agent "hello"))
+                      (error (e) e))))))
+    (unwind-protect
+         (progn
+           (is (await (lambda () (member "turn 1" (%lines record) :test #'equal)) :timeout 20))
+           (sb-thread:interrupt-thread thread (lambda () (throw 'stop :stopped)))
+           (let ((outcome (sb-thread:join-thread thread :default :timeout :timeout 10)))
+             (is (eq :stopped outcome) "the turn's thread returned ~A" outcome))
+           (let ((s (gethash agent (as::%a-sessions a))))
+             (is (and s (null (as::%session-session s))) "the session was kept")
+             (is (and s (null (as::%session-turn-started s))))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+;;; A backend whose OPEN-SESSION waits for GATE, and whose sessions record that they were closed.
+(defclass %slow-open-backend (ab:agent-backend)
+  ((entered :initform (sb-thread:make-semaphore) :reader %entered)
+   (gate :initform (sb-thread:make-semaphore) :reader %gate)
+   (closed :initform 0 :accessor %closed)
+   (turns :initform 0 :accessor %turns)))
+(defclass %stub-session () ((backend :initarg :backend :reader %stub-backend)))
+(defmethod ab:backend-status ((b %slow-open-backend)) (ab:make-status :ready))
+(defmethod ab:open-session ((b %slow-open-backend) &key &allow-other-keys)
+  (sb-thread:signal-semaphore (%entered b))
+  (sb-thread:wait-on-semaphore (%gate b))
+  (make-instance '%stub-session :backend b))
+(defmethod ab:close-session ((s %stub-session)) (incf (%closed (%stub-backend s))) s)
+(defmethod ab:send-turn ((s %stub-session) text)
+  (incf (%turns (%stub-backend s)))
+  (ab:make-turn-result :text text))
+
+(test close-backend-sessions-during-an-open-closes-the-new-session
+  "#1578: a session that finishes opening after CLOSE-BACKEND-SESSIONS ran is closed, not kept,
+and the turn fails."
+  (let* ((b (make-instance '%slow-open-backend))
+         (a (as:make-assistant :personas +personas+ :agent-for (lambda (id) (actor:make-agent :name id))
+                               :conversation-key #'%key :backend b))
+         (agent (actor:make-agent :name "lead"))
+         (thread (sb-thread:make-thread
+                  (lambda ()
+                    (aion/dynamic:unblock-interrupts)
+                    (handler-case (as::%backend-turn a agent "hello")
+                      (error () :failed))))))
+    (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+    (is (= 0 (as:close-backend-sessions a)))
+    (sb-thread:signal-semaphore (%gate b))
+    (is (eq :failed (sb-thread:join-thread thread :default :timeout :timeout 10)))
+    (is (= 0 (%turns b)) "a turn ran on the session opened after the close")
+    (is (= 1 (%closed b)) "the session opened after the close was not closed")
+    (is (null (as::%session-session (gethash agent (as::%a-sessions a)))))))
+
+;;; --- what the second review of #1578 asked for --------------------------------------------
+
+;;; A backend whose first CLOSE-SESSION does not return until RELEASE is signalled, and whose
+;;; SEND-TURN answers "quick" at once and otherwise waits until the turn is cancelled.
+(defclass %stuck-backend (ab:agent-backend)
+  ((release :initform (sb-thread:make-semaphore) :reader %release)
+   (closes :initform 0 :accessor %closes)
+   (lock :initform (sb-thread:make-mutex) :reader %stuck-lock)))
+(defclass %stuck-session ()
+  ((backend :initarg :backend :reader %stuck-backend)
+   (cancelled :initform (sb-thread:make-semaphore) :reader %cancelled)))
+(defmethod ab:backend-status ((b %stuck-backend)) (ab:make-status :ready))
+(defmethod ab:open-session ((b %stuck-backend) &key &allow-other-keys)
+  (make-instance '%stuck-session :backend b))
+(defmethod ab:send-turn ((s %stuck-session) text)
+  (if (equal text "quick")
+      (ab:make-turn-result :text "done")
+      (progn (sb-thread:wait-on-semaphore (%cancelled s) :timeout 60)
+             (error 'ab:backend-turn-failed :backend "stuck" :detail "cancelled" :reason :cancelled))))
+(defmethod ab:cancel-session-turn ((s %stuck-session))
+  (sb-thread:signal-semaphore (%cancelled s) 10)
+  s)
+(defmethod ab:close-session ((s %stuck-session))
+  (let* ((b (%stuck-backend s))
+         (n (sb-thread:with-mutex ((%stuck-lock b)) (incf (%closes b)))))
+    (when (= n 1) (sb-thread:wait-on-semaphore (%release b) :timeout 120)))
+  s)
+
+(defun %stuck-assistant (backend &rest keys)
+  (apply #'as:make-assistant :personas +personas+
+         :agent-for (lambda (id) (actor:make-agent :name id))
+         :conversation-key #'%key :backend backend keys))
+
+(test a-close-that-does-not-return-does-not-stop-turn-deadlines-for-other-users
+  "#1578: u1's idle session is closed by a backend that does not return from CLOSE-SESSION.
+u2's turn, which runs past :TURN-SECONDS, is still stopped, because each close runs on a thread
+of its own rather than on the reaper. u2's turn is already running when u1 goes idle, so the
+reaper still holds a conversation and no second reaper is started; and its deadline, 3 seconds,
+falls after u1's close has begun."
+  (let* ((now 100000)
+         (b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b :turn-seconds 3 :clock (lambda () now)
+                                :web-options '(:conversation-idle-seconds 60)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (progn
+           (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "quick"))))
+           (multiple-value-bind (events cursor) (%post-message app "lead" "u2" "slow")
+             (setf now (+ now 61))
+             (is (await (lambda () (= 1 (%closes b))) :timeout 10) "u1's session was not closed")
+             (let ((reaper (as::%a-reaper a)))
+               (let ((ended (%turn-end app events "u2" cursor :timeout 20)))
+                 (is (equal "error" (and ended (gethash "outcome" ended)))
+                     "u2's turn was not stopped at its deadline"))
+               (is (eq reaper (as::%a-reaper a)) "a second reaper was started"))))
+      (sb-thread:signal-semaphore (%release b) 10)
+      (as:close-backend-sessions a))))
+
+(test an-error-that-classify-error-maps-is-recorded-when-there-is-no-room
+  "#1578: TOO-MANY-SESSIONS is signalled after the assistant's lock is released, so a
+:CLASSIFY-ERROR that maps it to a state can be recorded; signalled inside the lock, recording it
+took the lock again and failed."
+  (let* ((b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b :max-sessions 1 :classify-error (constantly :unknown)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "slow")
+           (declare (ignore events cursor))
+           (is (await (lambda ()
+                        (sb-thread:with-mutex ((as::%a-lock a))
+                          (loop for s being the hash-values of (as::%a-sessions a)
+                                thereis (as::%session-session s))))
+                      :timeout 10)
+               "u1's session did not open")
+           (is (equal "error" (gethash "outcome" (%one-turn app "lead" "u2" "refused"))))
+           (is (equal "unknown" (gethash "state" (%status app "u2")))))
+      (sb-thread:signal-semaphore (%release b) 10)
+      (as:close-backend-sessions a))))
+
+(test an-error-that-classify-error-maps-is-recorded-after-the-sessions-are-closed
+  "#1578: the error for a turn after CLOSE-BACKEND-SESSIONS is signalled after the lock is
+released, so a :CLASSIFY-ERROR that maps it to a state can be recorded."
+  (let* ((b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b :classify-error (constantly :unknown)))
+         (app (as:assistant-app a)))
+    (sb-thread:signal-semaphore (%release b) 10)
+    (as:close-backend-sessions a)
+    (is (equal "error" (gethash "outcome" (%one-turn app "lead" "u1" "quick"))))
+    (is (equal "unknown" (gethash "state" (%status app "u1"))))))
+
+(test close-backend-sessions-stops-the-reaper
+  "#1578: the reaper holds a conversation for the idle time after its last turn, so without being
+stopped it would keep running for up to 30 minutes after CLOSE-BACKEND-SESSIONS."
+  (let* ((b (make-instance '%stuck-backend))
+         (a (%stuck-assistant b))
+         (app (as:assistant-app a)))
+    (sb-thread:signal-semaphore (%release b) 10)
+    (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "u1" "quick"))))
+    (let ((reaper (as::%a-reaper a)))
+      (is (and reaper (sb-thread:thread-alive-p reaper)))
+      (as:close-backend-sessions a)
+      (is (null (as::%a-reaper a)))
+      (is (and reaper (not (sb-thread:thread-alive-p reaper))) "the reaper is still running"))))

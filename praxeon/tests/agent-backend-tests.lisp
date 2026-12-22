@@ -65,7 +65,10 @@ back after. On Windows BODY runs with the environment as it is."
   `(progn ,value ,@body))
 
 (defun %record-lines (record)
-  (and (probe-file record) (uiop:read-file-lines record)))
+  "What the stand-in recorded, without the \"version\" line each --version adds (#1578), so a
+test that no session started can still ask for an empty record."
+  (and (probe-file record)
+       (remove "version" (uiop:read-file-lines record) :test #'equal)))
 
 (defun %arguments (record)
   "The CLI arguments the fake recorded, in order."
@@ -176,6 +179,7 @@ back after. On Windows BODY runs with the environment as it is."
         (is (equal "" (after "--setting-sources")))
         (is (equal "{\"disableAllHooks\": true}" (after "--settings")))
         (is (member "--strict-mcp-config" arguments :test #'equal))
+        (is (member "--disable-slash-commands" arguments :test #'equal))
         (is (member "--no-session-persistence" arguments :test #'equal))
         (is (equal "haiku" (after "--model")))
         (is (equal "Be brief." (after "--append-system-prompt")))
@@ -188,8 +192,11 @@ back after. On Windows BODY runs with the environment as it is."
           (is (equal "1" (gethash "A" (gethash "env" (gethash "app" (gethash "mcpServers" config)))))))))))
 
 (test resume-replaces-no-session-persistence
+  "The stand-in keeps no transcripts, so it refuses the resume as the real CLI refuses an id it
+has none for, and the turn fails (#1578)."
   (with-session (session "ok" record :resume "sess-0")
-    (ab:send-turn session "again")
+    (signals ab:backend-turn-failed (ab:send-turn session "again"))
+    (is (member "resume-refused" (%record-lines record) :test #'equal))
     (let ((arguments (%arguments record)))
       (is (equal "sess-0" (second (member "--resume" arguments :test #'equal))))
       (is (not (member "--no-session-persistence" arguments :test #'equal))))))
@@ -262,6 +269,102 @@ back after. On Windows BODY runs with the environment as it is."
       ;; Well before the fake's 60 seconds.
       (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30)))))
 
+(defun %await (predicate &key (timeout 30))
+  "Wait up to TIMEOUT seconds for PREDICATE to return true. Returns its value, or NIL."
+  (loop with deadline = (+ (get-internal-real-time) (* timeout internal-time-units-per-second))
+        for value = (funcall predicate)
+        when value return value
+        while (< (get-internal-real-time) deadline)
+        do (sleep 0.05)))
+
+(defun %recorded-pid-when-ready (record)
+  "The pid the stand-in records in stubborn mode, waiting up to 30 seconds for it."
+  (loop repeat 300
+        for pid = (%recorded-pid record)
+        when pid return pid
+        do (sleep 0.1)))
+
+(defun %in-thread (seconds function)
+  "Call FUNCTION on a new thread with the Claude backend's deadlines at 1 second, and wait up to
+SECONDS for it. Returns its value, or :TIMEOUT. A thread binds its own deadlines, because a
+dynamic binding does not reach a new thread."
+  (sb-thread:join-thread
+   (sb-thread:make-thread (lambda ()
+                            (aion/dynamic:unblock-interrupts)
+                            (let ((cb:*kill-seconds* 1) (cb::*close-seconds* 1))
+                              (handler-case (funcall function) (error (e) e)))))
+   :default :timeout :timeout seconds))
+
+(test closing-a-cli-that-ignores-sigterm-kills-it-and-returns
+  "#1578: a CLI that ignores SIGTERM and does not exit at the end of its input is killed once
+*KILL-SECONDS* have passed, so CLOSE-SESSION returns, and the thread that closes it, such as the
+assistant's reaper, is not held."
+  #+win32 (skip "SIGTERM is a Unix signal; on Windows the tree is ended with taskkill /f /t")
+  #-win32
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%backend "stubborn" record)))
+         (pid (%recorded-pid-when-ready record)))
+    (unwind-protect
+         (let ((started (get-internal-real-time)))
+           (is (integerp pid) "the stand-in recorded no pid")
+           (is (eq session (%in-thread 20 (lambda () (ab:close-session session)))))
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 10))
+           (is (and pid (not (%process-running-p pid))) "the stand-in ~A is still running" pid))
+      (when (and pid (%process-running-p pid)) (ignore-errors (sb-posix:kill pid 9)))
+      (ignore-errors (delete-file record)))))
+
+(test cancelling-a-turn-ends-a-cli-that-ignores-sigterm
+  "#1578: CANCEL-SESSION-TURN kills a CLI that ignores SIGTERM, so a turn past its deadline
+ends."
+  #+win32 (skip "SIGTERM is a Unix signal; on Windows the tree is ended with taskkill /f /t")
+  #-win32
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%backend "stubborn" record)))
+         (pid nil))
+    (unwind-protect
+         (let ((turn (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (handler-case (progn (ab:send-turn session "x") :answered)
+                          (ab:backend-turn-failed (e) (ab:backend-turn-failed-reason e)))))))
+           (setf pid (%recorded-pid-when-ready record))
+           (is (%await (lambda () (member "turn 1" (%record-lines record) :test #'equal))))
+           (%in-thread 20 (lambda () (ab:cancel-session-turn session)))
+           (is (eq :cancelled (sb-thread:join-thread turn :default :timeout :timeout 20))))
+      (when (and pid (%process-running-p pid)) (ignore-errors (sb-posix:kill pid 9)))
+      (ignore-errors (ab:close-session session))
+      (ignore-errors (delete-file record)))))
+
+(test cancelling-a-turn-ends-a-cli-behind-a-wrapper-that-does-not-pass-signals-on
+  "#1578: the CLI started through a wrapper, here /bin/sh running it as a child rather than in
+its place, gets the signal too, because its whole process group is signalled. Before, the
+wrapper alone was stopped, the CLI kept its output open, and the turn ran to the stand-in's 60
+seconds."
+  #+win32 (skip "process groups are a Unix measurement; taskkill /t covers Windows")
+  #-win32
+  (let* ((record (%fresh-record))
+         (session (ab:open-session
+                   (cb:make-claude-backend
+                    :api-key "sk-test-key"
+                    :command (list "/bin/sh" "-c" "\"$0\" \"$@\"; exit $?"
+                                   (namestring sb-ext:*runtime-pathname*)
+                                   "--core" (namestring sb-ext:*core-pathname*)
+                                   "--script" (namestring *fake*)
+                                   (%quicklisp-setup) "hang" (namestring record))))))
+    (unwind-protect
+         (let ((turn (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (handler-case (progn (ab:send-turn session "x") :answered)
+                          (ab:backend-turn-failed (e) (ab:backend-turn-failed-reason e))))))
+               (started (get-internal-real-time)))
+           (is (%await (lambda () (member "turn 1" (%record-lines record) :test #'equal))))
+           (%in-thread 20 (lambda () (ab:cancel-session-turn session)))
+           (is (eq :cancelled (sb-thread:join-thread turn :default :timeout :timeout 45)))
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30)))
+      (ignore-errors (ab:close-session session))
+      (ignore-errors (delete-file record)))))
+
 (test the-log-never-holds-the-turns-text
   (let ((log (make-string-output-stream))
         (appenders (copy-list (log4cl:logger-appenders log4cl:*root-logger*)))
@@ -310,6 +413,89 @@ back after. On Windows BODY runs with the environment as it is."
            (is (not (member "turn 2" (%record-lines record) :test #'equal))))
       (ab:close-session session)
       (ignore-errors (delete-file record)))))
+
+(defun %recorded-pid (record)
+  "The process id the fake recorded with \"pid N\", or NIL."
+  (loop for line in (%record-lines record)
+        when (uiop:string-prefix-p "pid " line) return (parse-integer line :start 4)))
+
+(defun %linux-process-state (pid)
+  "The state letter Linux reports for PID in /proc/PID/stat, such as R, S or Z, or NIL."
+  (let ((stat (ignore-errors (uiop:read-file-string (format nil "/proc/~D/stat" pid)))))
+    (and stat
+         (let ((end (search ") " stat :from-end t)))
+           (and end (< (+ end 2) (length stat)) (char stat (+ end 2)))))))
+
+(defun %process-running-p (pid)
+  "True when a process with id PID exists and has not exited. A zombie, a process that has
+exited and waits for its parent to collect it, has exited: an orphan killed with its group stays
+one until whatever adopted it reaps it (#1578). On Windows, where this is not asked, NIL."
+  #-win32 (and (eql 0 (sb-unix:unix-kill pid 0))   ; 0 when the process exists, -1 when it does not
+               (not (member (%linux-process-state pid) '(#\Z #\X))))
+  #+win32 (progn pid nil))
+
+(test a-cli-that-never-answers-is-ended-and-the-status-is-unknown
+  "#1546: BACKEND-STATUS gives each program it runs *STATUS-SECONDS*. A stand-in that never exits,
+on --version and on `auth status', is ended, and the state is :UNKNOWN within the deadline."
+  (let ((ab:*status-seconds* 2))
+    (dolist (case '(("version-hang" :api-key) ("status-hang" :subscription)))
+      (destructuring-bind (mode auth) case
+        (let* ((record (%fresh-record))
+               (start (get-internal-real-time))
+               (status (ab:backend-status (%backend mode record :auth auth)))
+               (seconds (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+               (pid (%recorded-pid record)))
+          (is (eq :unknown (ab:status-state status)) "~A: ~S" mode (ab:status-state status))
+          (is (< seconds 4) "~A took ~,1F seconds" mode seconds)
+          ;; The control for the timing: the stand-in really was waiting, not gone at once.
+          (is (>= seconds 2) "~A answered after ~,1F seconds, before the deadline" mode seconds)
+          (is (integerp pid) "~A recorded no pid" mode)
+          #-win32 (is (not (%process-running-p pid)) "~A's process ~A is still running" mode pid)
+          (ignore-errors (delete-file record)))))))
+
+(test a-status-check-that-does-not-answer-ends-the-processes-it-started
+  "#1578: a CLI started through a wrapper, such as npx, is a child of the process BACKEND-STATUS
+starts, in its process group. At the deadline the whole group is ended, so the child does not
+outlive the check. The wrapper here is /bin/sh, whose background child stays in its group, as a
+wrapper's does; a child the SBCL stand-in started would not, because SBCL puts every child in a
+new group."
+  #+win32 (skip "process groups are a Unix measurement; taskkill /t covers Windows")
+  #-win32
+  (let* ((ab:*status-seconds* 2)
+         (record (%fresh-record))
+         (backend (cb:make-claude-backend
+                   :api-key "sk-test-key"
+                   :command (list "/bin/sh" "-c"
+                                  (format nil "sleep 3600 & echo \"child $!\" >> '~A'; wait"
+                                          (namestring record))
+                                  "wrapper"))))
+    (is (eq :unknown (ab:status-state (ab:backend-status backend))))
+    (let ((child (loop for line in (%record-lines record)
+                       when (uiop:string-prefix-p "child " line) return (parse-integer line :start 6))))
+      (is (integerp child) "the wrapper recorded no child")
+      ;; Once killed, the orphaned child is reaped by init, which can take a moment.
+      (is (loop repeat 50 never (%process-running-p child) do (sleep 0.1))
+          "the wrapper's child ~A is still running, in state ~A" child
+          (or (%linux-process-state child) "unknown"))
+      (when (and child (%process-running-p child)) (ignore-errors (sb-posix:kill child 9))))
+    (ignore-errors (delete-file record))))
+
+(test a-status-check-writes-its-output-where-only-this-user-can-read-it
+  "#1578: `auth status' can name the account, so its output goes to a 0700 directory, which is
+removed afterwards."
+  (let ((dir (cb::%private-directory)))
+    (unwind-protect
+         (progn
+           (is (uiop:directory-exists-p dir))
+           #-win32 (is (= #o700 (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring dir)))))))
+      (uiop:delete-empty-directory dir)))
+  (let* ((before (directory (merge-pathnames "praxeon-status-*/" (uiop:temporary-directory))))
+         (record (%fresh-record)))
+    (is (eq :ready (ab:status-state (ab:backend-status (%backend "ok" record :auth :subscription)))))
+    (is (equal (length before)
+               (length (directory (merge-pathnames "praxeon-status-*/" (uiop:temporary-directory)))))
+        "a status check left its directory behind")
+    (ignore-errors (delete-file record))))
 
 (test subscription-status-asks-the-cli-whether-it-is-signed-in
   (with-parent-variable ("ANTHROPIC_API_KEY" "sk-from-the-parent")
