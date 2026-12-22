@@ -21,13 +21,13 @@
     failures are conditions under BACKEND-ERROR.
 
     Nothing in this package belongs to one vendor. Each backend lives in its own package and
-    reads its vendor's output format there: the first is PRAXEON/AGENT-BACKEND/CLAUDE, the
-    Claude Code CLI.")
+    reads its vendor's output format there: PRAXEON/AGENT-BACKEND/CLAUDE, the Claude Code CLI,
+    and PRAXEON/AGENT-BACKEND/CODEX, OpenAI's `codex app-server'.")
   (:export
    ;; the protocol
    #:agent-backend #:backend-name
    #:backend-status #:status #:make-status #:status-state #:status-version #:status-note
-   #:*status-seconds*
+   #:*status-seconds* #:*kill-seconds*
    #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
    #:first-ready-backend
    #:turn-result #:make-turn-result #:turn-result-text #:turn-result-structured #:turn-result-session-id
@@ -40,7 +40,11 @@
    #:backend-auth-mismatch #:backend-auth-mismatch-expected #:backend-auth-mismatch-actual
    #:backend-option-unsupported #:backend-option-unsupported-option
    #:backend-turn-failed #:backend-turn-failed-reason
-   #:no-backend-ready #:no-backend-ready-statuses))
+   #:no-backend-ready #:no-backend-ready-statuses)
+  ;; Internal helpers the vendor backends share (support.lisp). Interned here so that each
+  ;; backend's package can import them.
+  (:intern #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
+           #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process))
 
 (cl:defpackage #:praxeon/agent-backend/claude
   (:use #:cl)
@@ -49,7 +53,9 @@
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
                 #:make-turn-result #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
-                #:backend-turn-failed #:*status-seconds*)
+                #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
+                #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
+                #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
                     (#:secret #:aion/secret)
@@ -60,3 +66,24 @@
     (:AUTH :API-KEY). See claude.lisp's header for what the CLI is given and what is checked.")
   (:export #:claude-backend #:make-claude-backend #:claude-backend-auth #:claude-session
            #:*kill-seconds*))
+
+(cl:defpackage #:praxeon/agent-backend/codex
+  (:use #:cl)
+  (:import-from #:praxeon/agent-backend
+                #:agent-backend #:backend-name #:backend-status #:status #:make-status
+                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+                #:make-turn-result #:backend-error #:backend-not-installed #:backend-not-logged-in
+                #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
+                #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
+                #:%cannot-start #:%run-briefly #:%object #:%get #:%signal-group
+                #:%ended-within-p #:%stop-process)
+  (:local-nicknames (#:jzon #:com.inuoe.jzon)
+                    (#:log #:aion/log)
+                    (#:evt #:praxeon/event))
+  (:documentation
+   "OpenAI's Codex CLI as a PRAXEON/AGENT-BACKEND backend, over `codex app-server' (#1546). It
+    runs on the user's own Codex sign-in. See codex.lisp's header for what app-server is given and
+    what is checked.")
+  (:export #:codex-backend #:make-codex-backend #:codex-session
+           #:+disabled-features+ #:*open-seconds*
+           #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))

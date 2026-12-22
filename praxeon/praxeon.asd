@@ -321,7 +321,7 @@
 ;;; Agents whose loop runs in another process, such as the Claude Code CLI (#1534). Opt-in,
 ;;; outside core; it adds no library the tree lacks.
 (defsystem "praxeon/agent-backend"
-  :description "Agents whose loop runs in another process, and the Claude Code CLI as the first such backend (#1534)."
+  :description "Agents whose loop runs in another process, with the Claude Code CLI (#1534) and codex app-server (#1546) as backends."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon"
@@ -334,19 +334,25 @@
                 :serial t
                 :components ((:file "packages")
                              (:file "protocol")
-                             (:file "claude"))))
+                             (:file "support")
+                             (:file "claude")
+                             (:file "codex"))))
   :in-order-to ((test-op (test-op "praxeon/agent-backend/tests"))))
 
 (defsystem "praxeon/agent-backend/tests"
-  :description "praxeon/agent-backend against a stand-in for the Claude Code CLI, run with this image's SBCL (#1534)."
+  :description "praxeon/agent-backend against stand-ins for the Claude Code CLI and codex app-server, run with this image's SBCL (#1534, #1546)."
   ;; log4cl, which aion/log is built on, to put the log's setup back after the test that
   ;; captures it. sb-posix, on Unix, to set the variables the environment test checks.
-  ;; tests/fake-claude.lisp is the program the tests start; it is never loaded here.
+  ;; tests/fake-claude.lisp and tests/fake-codex.lisp are the programs the tests start; they are
+  ;; never loaded here.
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
                "aion/dynamic"   ; unblock-interrupts in the threads the tests start
                (:feature (:not :win32) "sb-posix"))
+  :serial t
   :components ((:file "tests/agent-backend-tests")
-               (:static-file "tests/fake-claude.lisp"))
+               (:file "tests/codex-backend-tests")
+               (:static-file "tests/fake-claude.lisp")
+               (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))
 
 ;;; OpenTelemetry spans for every turn, model call and tool call (#1225). Opt-in: an app loads
