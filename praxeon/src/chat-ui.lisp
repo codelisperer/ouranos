@@ -34,7 +34,8 @@
   ;; Parenscript matches its own macros by symbol identity, so these are the real ones.
   (:import-from #:parenscript #:chain #:@ #:create #:new)
   (:export #:*chat-css* #:chat-js #:events-js #:gate-modal #:user-bubble #:assistant-bubble
-           #:composer #:stop-button #:embed-panel-js #:embed-loader-js))
+           #:composer #:stop-button #:embed-panel-js #:embed-loader-js
+           #:chat-fragment #:chat-fragment-css #:chat-fragment-js))
 
 (cl:in-package #:praxeon/chat-ui)
 
@@ -441,3 +442,319 @@ script answers its requests for a grant: see the hand-off in this file's header.
                                           (toggle "praxeon-embed-open" (not (@ panel hidden)))))))
                          (chain document body (append-child panel))
                          (chain document body (append-child button)))))))))))))
+
+;;; --- the chat fragment, for a host app's own page (#1544) -------------------------------------
+;;;
+;;; CHAT-FRAGMENT is a chat that a host app puts in its own page, with no iframe: a transcript, a
+;;; status line and a composer, driven by CHAT-FRAGMENT-JS against a praxeon/web app served with
+;;; :SURFACE :SERVICE (#1338), such as one persona's app under `praxeon/assistant'. It uses no
+;;; Bulma class and its stylesheet, CHAT-FRAGMENT-CSS, has no rule for html, body or :root: every
+;;; selector starts with .px-chat. The host themes it with custom properties, set on the fragment
+;;; or on any element around it, and each falls back to Bulma's variable when the page has Bulma:
+;;;   --px-chat-font, --px-chat-font-size   the font; the host's own by default
+;;;   --px-chat-text, --px-chat-bg          the text and the background (--bulma-text,
+;;;                                         --bulma-scheme-main)
+;;;   --px-chat-accent, --px-chat-accent-text  the user's messages and the Send button
+;;;                                         (--bulma-link, --bulma-link-invert)
+;;;   --px-chat-reply-bg                    the replies (--bulma-background)
+;;;   --px-chat-border                      the composer's borders (--bulma-border)
+;;;   --px-chat-radius                      the corners (--bulma-radius)
+;;; The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's,
+;;; wins over a layered one whatever its specificity. The element's hidden attribute always hides
+;;; it, because a rule that sets display would otherwise win over the browser's own [hidden] rule.
+
+(defparameter +fragment-labels+
+  '(:send "Send" :stop "Stop" :placeholder "Write a message" :input "Message"
+    :error "The reply could not be finished." :stopped "Stopped."
+    :unavailable "The assistant could not be reached.")
+  "The fragment's words, as a plist. A host passes :LABELS to CHAT-FRAGMENT with any of these keys
+to replace them, for its own wording or language.")
+
+(defun %fragment-api-p (api)
+  "True when API is a path on the page's own site that the script can put its own paths after. It
+starts with one `/', not with `//' or `/\\', which a browser reads as another host. It is not
+`/' alone and does not end with `/', because the script adds `/api/...' and `//api/...' names a
+host called api. It has no control character, because a browser's URL parser removes a tab or a
+newline, so `/<tab>/x' is read as `//x'."
+  (and (stringp api) (> (length api) 1) (char= (char api 0) #\/)
+       (not (member (char api 1) '(#\/ #\\)))
+       (char/= (char api (1- (length api))) #\/)
+       (notany (lambda (c) (or (< (char-code c) 32) (= (char-code c) 127))) api)))
+
+(defun chat-fragment (&key api (id nil) labels (csrf-token (hyperion/csrf:current-token)))
+  "A chat for a host app's own page: HTML for a transcript, a status line and a composer, which
+CHAT-FRAGMENT-JS connects to API, the path of a praxeon/web app served with :SURFACE :SERVICE,
+such as \"/assistant/p/lead\", with no `/' at the end. API must be a path on the page's own site,
+so it starts with `/' and not with `//', it is not `/' alone, and it has no control
+character. The script sends the requests from the host's page, so
+they carry its cookies, and the app's :CONVERSATION-KEY picks the user's conversation. ID, if given,
+is the root element's id. LABELS replaces any of +FRAGMENT-LABELS+.
+
+CSRF-TOKEN is sent as the X-CSRF-Token header of every POST the script makes, for a host whose
+routes are wrapped in hyperion/csrf:wrap-csrf. It defaults to hyperion/csrf:current-token, which is
+the token of the request being answered when the page is rendered inside WRAP-CSRF, and NIL
+otherwise, in which case no token is sent.
+
+The page also needs CHAT-FRAGMENT-CSS and CHAT-FRAGMENT-JS. The fragment fills the height of the
+element it is put in, so the host sizes that element."
+  (unless (%fragment-api-p api)
+    (error "praxeon/chat-ui:chat-fragment: :API must be a path on the page's own site, starting with / and not with // or /\\, not / alone, not ending with /, and with no control character, not ~S." api))
+  (check-type id (or null string))
+  (check-type csrf-token (or null string))
+  (unless (and (listp labels) (evenp (length labels))
+               (loop for (k v) on labels by #'cddr
+                     always (and (getf +fragment-labels+ k) (stringp v))))
+    (error "praxeon/chat-ui:chat-fragment: :LABELS must be a plist of strings with keys from ~S, not ~S."
+           (loop for k in +fragment-labels+ by #'cddr collect k) labels))
+  (flet ((label (k) (or (getf labels k) (getf +fragment-labels+ k))))
+    (spinneret:with-html-string
+      (:div :class "px-chat" :id id
+            :data-px-chat-api api
+            :data-px-chat-csrf csrf-token
+            :data-px-chat-error (label :error)
+            :data-px-chat-stopped (label :stopped)
+            :data-px-chat-unavailable (label :unavailable)
+        (:div :class "px-chat-log" :role "log" :aria-live "polite"
+          (:div :class "px-chat-msg px-chat-reply px-chat-draft" :hidden t))
+        (:p :class "px-chat-status" :role "status" :hidden t)
+        (:form :class "px-chat-form"
+          (:textarea :class "px-chat-input" :rows "1" :aria-label (label :input)
+                     :placeholder (label :placeholder))
+          (:button :type "submit" :class "px-chat-send" (label :send))
+          (:button :type "button" :class "px-chat-stop" :hidden t (label :stop)))))))
+
+(defparameter +fragment-radius+ "var(--px-chat-radius,var(--bulma-radius,.375rem))")
+(defparameter +fragment-border+ "var(--px-chat-border,var(--bulma-border,#dbdbdb))")
+(defparameter +fragment-accent+ "var(--px-chat-accent,var(--bulma-link,#485fc7))")
+(defparameter +fragment-accent-text+ "var(--px-chat-accent-text,var(--bulma-link-invert,#fff))")
+
+(defun chat-fragment-css ()
+  "The fragment's stylesheet, for a <style> element or a stylesheet the host serves. Every selector
+starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
+  (format nil "~{~A~}"
+          (list
+           ".px-chat{display:flex;flex-direction:column;box-sizing:border-box;height:100%;min-height:12rem;"
+           "font-family:var(--px-chat-font,inherit);font-size:var(--px-chat-font-size,inherit);"
+           "color:var(--px-chat-text,var(--bulma-text,inherit));"
+           "background:var(--px-chat-bg,var(--bulma-scheme-main,transparent))}"
+           ".px-chat *,.px-chat *::before,.px-chat *::after{box-sizing:border-box}"
+           ".px-chat [hidden]{display:none!important}"
+           ".px-chat .px-chat-log{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.75rem;"
+           "display:flex;flex-direction:column;gap:.5rem}"
+           ".px-chat .px-chat-msg{max-width:85%;margin:0 .75rem;padding:.5rem .75rem;line-height:1.45;"
+           "white-space:pre-wrap;overflow-wrap:anywhere;border-radius:" +fragment-radius+ "}"
+           ".px-chat .px-chat-log .px-chat-msg{margin:0}"
+           ".px-chat .px-chat-user{align-self:flex-end;background:" +fragment-accent+ ";color:"
+           +fragment-accent-text+ "}"
+           ".px-chat .px-chat-reply{align-self:flex-start;color:inherit;"
+           "background:var(--px-chat-reply-bg,var(--bulma-background,#f5f5f5))}"
+           ".px-chat .px-chat-draft{opacity:.8}"
+           ".px-chat .px-chat-note{align-self:center;font-size:.875em;opacity:.75}"
+           ".px-chat .px-chat-status{margin:0;padding:.25rem .75rem;font-size:.875em}"
+           ".px-chat .px-chat-form{display:flex;gap:.5rem;align-items:flex-end;margin:0;"
+           "padding:.5rem .75rem .75rem;border-top:1px solid " +fragment-border+ "}"
+           ".px-chat .px-chat-input{flex:1 1 auto;min-width:0;min-height:2.5em;max-height:10em;"
+           "resize:vertical;margin:0;padding:.4rem .6rem;font:inherit;color:inherit;"
+           "background:var(--px-chat-bg,var(--bulma-scheme-main,#fff));"
+           "border:1px solid " +fragment-border+ ";border-radius:" +fragment-radius+ "}"
+           ".px-chat .px-chat-send,.px-chat .px-chat-stop{flex:0 0 auto;margin:0;padding:.4rem .9rem;"
+           "font:inherit;line-height:1.5;cursor:pointer;border:1px solid transparent;"
+           "border-radius:" +fragment-radius+ "}"
+           ".px-chat .px-chat-send{background:" +fragment-accent+ ";color:" +fragment-accent-text+ "}"
+           ".px-chat .px-chat-stop{background:transparent;color:inherit;border-color:"
+           +fragment-border+ "}")))
+
+(defun chat-fragment-js ()
+  "The fragment's script. At load it connects every .px-chat element with data-px-chat-api in the
+page; window.pxChatStart(ELEMENT) connects one put in the page later. Connecting is done once per
+element, and not at all when data-px-chat-api is not a path on the page's own origin. Before each
+request the script checks that API followed by the request's path is a URL on the page's own
+origin, and makes no request when it is not.
+
+For a fragment it: posts API/api/conversations for the user's conversation and shows its
+transcript; posts each message to API/api/conversations/ID/messages, as JSON; polls
+API/api/conversations/ID/events from its cursor while a turn runs or a message is waiting for
+its turn, and only then; shows the Stop button while a turn runs, which posts API/api/cancel; and
+shows the reply as the model writes it, at the end of the transcript. Every POST carries
+data-px-chat-csrf, when the element has it, as the X-CSRF-Token header. Enter sends and
+Shift+Enter starts a new line.
+
+When the conversation could not be opened, the next message opens it first. A poll that fails
+is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most; it is not tried again
+after a 4xx answer other than 404, or once the fragment is no longer in the page. A poll answered
+with 404 means the app no longer has the conversation, and the fragment opens a new one after the
+same waits, counted with the failures: a successful poll resets the count, and opening a
+conversation does not. Sending a message starts the polls again. Messages
+are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the
+error's text."
+  (out:js-string
+   '(funcall
+     (lambda ()
+       (let ((same-origin-p
+               (lambda (api)
+                 (and api
+                      (= (chain api (char-at 0)) "/")
+                      (not (= (chain api (char-at 1)) "/"))
+                      (not (= (chain api (char-at 1)) "\\"))
+                      (let ((a (chain document (create-element "a"))))
+                        (setf (@ a href) api)
+                        (= (@ a origin) (@ location origin))))))
+             (ok-json
+               (lambda (r)
+                 (if (@ r ok) (chain r (json)) (chain *promise (reject r))))))
+         (let ((start
+                 (lambda (root)
+                   (when (and root (not (@ root px-chat-started))
+                              (funcall same-origin-p (chain root (get-attribute "data-px-chat-api"))))
+                     (setf (@ root px-chat-started) t)
+                     (let* ((api (chain root (get-attribute "data-px-chat-api")))
+                            (token (chain root (get-attribute "data-px-chat-csrf")))
+                            (log (chain root (query-selector ".px-chat-log")))
+                            (draft (chain root (query-selector ".px-chat-draft")))
+                            (status (chain root (query-selector ".px-chat-status")))
+                            (form (chain root (query-selector ".px-chat-form")))
+                            (input (chain root (query-selector ".px-chat-input")))
+                            (stop (chain root (query-selector ".px-chat-stop")))
+                            (conv nil)
+                            (cursor 0)
+                            (awaiting -1)
+                            (busy nil)
+                            (again nil)
+                            (failures 0)
+                            (halted nil))
+                       (labels ((label (name) (chain root (get-attribute (+ "data-px-chat-" name))))
+                                (alive () (and (not halted) (@ root is-connected)))
+                                (say (text)
+                                  (setf (@ status text-content) (or text "")
+                                        (@ status hidden) (not text)))
+                                (to-end () (setf (@ log scroll-top) (@ log scroll-height)))
+                                (request (method path body)
+                                  (let ((url (+ api path))
+                                        (headers (create "Accept" "application/json"
+                                                         "Content-Type" "application/json")))
+                                    (when (and token (not (= method "GET")))
+                                      (setf (aref headers "X-CSRF-Token") token))
+                                    (if (funcall same-origin-p url)
+                                        (fetch url
+                                               (create method method
+                                                       credentials "same-origin"
+                                                       headers headers
+                                                       body (if body (chain *json* (stringify body)) undefined)))
+                                        (progn (setf halted t)
+                                               (chain *promise (reject nil))))))
+                                (add (kind text)
+                                  (let ((el (chain document (create-element "div"))))
+                                    (setf (@ el class-name) (+ "px-chat-msg px-chat-" kind)
+                                          (@ el text-content) text)
+                                    (chain log (insert-before el draft))
+                                    (to-end)))
+                                (render (item)
+                                  (let ((kind (@ item kind)))
+                                    (cond ((= kind "user") (add "user" (@ item text)))
+                                          ((= kind "assistant") (add "reply" (@ item text)))
+                                          ((= kind "turn-ended")
+                                           (cond ((= (@ item outcome) "error") (add "note" (label "error")))
+                                                 ((= (@ item outcome) "cancelled")
+                                                  (add "note" (label "stopped"))))))))
+                                (show (running text)
+                                  (setf (@ stop hidden) (not running)
+                                        (@ draft text-content) (or text "")
+                                        (@ draft hidden) (not text))
+                                  (when text (to-end)))
+                                (retry (next)
+                                  (setf failures (+ failures 1))
+                                  (if (> failures 6)
+                                      (progn (setf halted t)
+                                             (say (label "unavailable")))
+                                      (set-timeout (lambda () (when (alive) (funcall next)))
+                                                   (min 30000 (* 1000 (expt 2 failures))))))
+                                (poll ()
+                                  (cond (busy (setf again t))
+                                        ((and conv (alive))
+                                         (setf busy t)
+                                         (chain (request "GET" (+ "/api/conversations/" conv
+                                                                  "/events?after=" cursor)
+                                                         nil)
+                                                (then (lambda (r)
+                                                        (if (= (@ r status) 404)
+                                                            (progn (setf conv nil) nil)
+                                                            (funcall ok-json r))))
+                                                (then (lambda (j)
+                                                        (setf busy nil)
+                                                        (if j
+                                                            (progn
+                                                              (chain (@ j items) (for-each render))
+                                                              (setf cursor (@ j cursor)
+                                                                    failures 0)
+                                                              (show (@ j running) (@ j draft))
+                                                              (say nil)
+                                                              (when (and (alive)
+                                                                         (or again (@ j running) (<= cursor awaiting)))
+                                                                (setf again nil)
+                                                                (set-timeout poll 500)))
+                                                            (retry open))))
+                                                (catch (lambda (r)
+                                                         (setf busy nil)
+                                                         (say (label "unavailable"))
+                                                         (if (and r (>= (@ r status) 400) (< (@ r status) 500))
+                                                             (setf halted t)
+                                                             (retry poll))))))))
+                                (open ()
+                                  (chain (request "POST" "/api/conversations" (create))
+                                         (then ok-json)
+                                         (then (lambda (j)
+                                                 (setf conv (@ j id)
+                                                       cursor 0
+                                                       awaiting -1
+                                                       halted nil
+                                                       (@ log text-content) "")
+                                                 (chain log (append-child draft))
+                                                 (say nil)
+                                                 (poll)
+                                                 t))
+                                         (catch (lambda () (say (label "unavailable")) false))))
+                                (post (text)
+                                  (setf halted nil failures 0)
+                                  (chain (request "POST" (+ "/api/conversations/" conv "/messages")
+                                                  (create message text))
+                                         (then ok-json)
+                                         (then (lambda (j)
+                                                 (setf awaiting (@ j cursor))
+                                                 (poll)))
+                                         (catch (lambda (r)
+                                                  (setf (@ input value) text)
+                                                  (if (and r (= (@ r status) 404))
+                                                      (open)
+                                                      (say (label "unavailable")))))))
+                                (send ()
+                                  (let ((text (chain input value (trim))))
+                                    (when text
+                                      (setf (@ input value) "")
+                                      (if conv
+                                          (post text)
+                                          (chain (open)
+                                                 (then (lambda (opened)
+                                                         (if (and opened conv)
+                                                             (post text)
+                                                             (setf (@ input value) text))))))))))
+                         (chain form (add-event-listener "submit"
+                                                         (lambda (e)
+                                                           (chain e (prevent-default))
+                                                           (send))))
+                         (chain input (add-event-listener "keydown"
+                                                          (lambda (e)
+                                                            (when (and (= (@ e key) "Enter")
+                                                                       (not (@ e shift-key))
+                                                                       (not (@ e is-composing)))
+                                                              (chain e (prevent-default))
+                                                              (send)))))
+                         (chain stop (add-event-listener "click"
+                                                         (lambda ()
+                                                           (setf halted nil failures 0)
+                                                           (chain (request "POST" "/api/cancel" nil)
+                                                                  (then (lambda () (poll)))
+                                                                  (catch (lambda () (say (label "unavailable"))))))))
+                         (open)))))))
+           (setf (@ window px-chat-start) start)
+           (chain *array prototype for-each
+                  (call (chain document (query-selector-all ".px-chat[data-px-chat-api]")) start))))))))

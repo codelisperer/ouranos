@@ -457,6 +457,37 @@ Stop interrupts a turn that praxeon's own agent loop runs. It does not yet inter
 a `praxeon/agent-backend` session, such as the Claude Code CLI's: the turn is shown as stopped,
 and the backend runs it to its end (#1562).
 
+### A chat in the app's own page, themed by the app (`chat-fragment`)
+
+`praxeon/chat-ui:chat-fragment` is a chat that a host app puts straight into its own page, with no iframe: a transcript, a status line and a composer with Send and Stop (#1544). `chat-fragment-js` connects it to a `praxeon/web` app served with `:surface :service` (see "The chat as a JSON service" above), such as one persona's app under `praxeon/assistant`:
+
+```lisp
+(:style (:raw (praxeon/chat-ui:chat-fragment-css)))
+(:div :class "assistant-panel"            ; the host sizes this box; the chat fills its height
+  (:raw (praxeon/chat-ui:chat-fragment :api "/assistant/p/lead")))
+(:script (:raw (praxeon/chat-ui:chat-fragment-js)))
+```
+
+- **Requests.** `:api` must be a path on the page's own site: it starts with `/`, not with `//` or `/\`; it is not `/` alone and does not end with `/`, because the script adds `/api/...` after it and `//api/...` names another host; and it has no control character, because a browser's URL parser removes a tab or a newline. Before each request the script checks that the full URL is on the page's own origin, and makes no request when it is not. The script sends its requests from the host's page, so they carry the host's cookies, and the service's `:conversation-key` picks the user's conversation. It creates or finds the conversation and shows it so far. It posts each message, and polls for the turn's items only while a turn runs or a message waits for one. While a turn runs it shows the reply as the model writes it, at the end of the transcript, and a Stop button that posts `api/cancel`.
+- **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
+- **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one after the same waits, counted with the failures, so a service that keeps answering 404 is asked six times at most. A successful poll resets the count, and so does sending a message or pressing Stop.
+- **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
+- **Keys.** Enter sends, and Shift+Enter starts a new line.
+- **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.
+
+**Styles.** The fragment uses no Bulma class, and `chat-fragment-css` has no rule for `html`, `body` or `:root`: every selector starts with `.px-chat`. The host themes it with custom properties, set on the fragment or on any element around it. On a page with Bulma, each one falls back to Bulma's variable, so an app on Bulma gets its own colours with nothing set:
+
+| Property | What it styles | Without it |
+| --- | --- | --- |
+| `--px-chat-font`, `--px-chat-font-size` | the text | the host's own font |
+| `--px-chat-text`, `--px-chat-bg` | text and background | `--bulma-text`, `--bulma-scheme-main` |
+| `--px-chat-accent`, `--px-chat-accent-text` | the user's messages and Send | `--bulma-link`, `--bulma-link-invert` |
+| `--px-chat-reply-bg` | the replies | `--bulma-background` |
+| `--px-chat-border` | the composer's borders | `--bulma-border` |
+| `--px-chat-radius` | the corners | `--bulma-radius` |
+
+The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language.
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —
