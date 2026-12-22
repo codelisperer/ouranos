@@ -633,6 +633,7 @@
                "aion/http-client"     ; the #719 tests build an http-error to stand for a refused connection
                "aion/retry"           ; the #79 tests set a retry policy and record its waits
                "quri"                 ; the #1034 tests read a provider's request URL as the request does
+               "cl-ppcre"             ; the #1459 sweep of praxeon/src for requests sent unchecked
                "fiveam"
                "aion/test-threads"    ; the #531 tests continue a held turn on another thread
                "aion/dynamic"         ; the #1172 test starts a thread through INHERITING
