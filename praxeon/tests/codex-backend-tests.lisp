@@ -1,0 +1,453 @@
+;;;; codex-backend-tests.lisp --- the codex app-server backend (#1546)
+;;;;
+;;;; These start tests/fake-codex.lisp in place of `codex', with this image's SBCL, so nothing here
+;;;; calls a model, needs the Codex CLI, or reads anyone's Codex configuration. The stand-in
+;;;; speaks app-server's JSON-RPC in the shapes measured on codex-cli 0.179.0 and records what it
+;;;; was sent, which the tests read back.
+
+(cl:in-package #:praxeon/agent-backend/tests)
+
+(in-suite agent-backend)
+
+(defparameter *fake-codex*
+  (asdf:system-relative-pathname :praxeon "tests/fake-codex.lisp"))
+
+(defun %codex (mode record)
+  (cx:make-codex-backend
+   :command (list (namestring sb-ext:*runtime-pathname*)
+                  "--core" (namestring sb-ext:*core-pathname*)
+                  "--script" (namestring *fake-codex*)
+                  (%quicklisp-setup) mode (namestring record))))
+
+(defun %recorded (record prefix)
+  "The recorded lines that start with PREFIX, without it."
+  (loop for line in (%record-lines record)
+        when (uiop:string-prefix-p prefix line) collect (subseq line (length prefix))))
+
+(defun %thread-params (record)
+  "The thread/start params the stand-in recorded, parsed."
+  (let ((line (first (%recorded record "thread "))))
+    (and line (jzon:parse line))))
+
+(defun %path (object &rest keys)
+  (loop for key in keys do (setf object (and (hash-table-p object) (gethash key object))))
+  object)
+
+(defmacro with-codex-session ((session mode record &rest open-keys) &body body)
+  `(let* ((,record (%fresh-record))
+          (,session (ab:open-session (%codex ,mode ,record) ,@open-keys)))
+     (unwind-protect (progn ,@body)
+       (ab:close-session ,session)
+       (ignore-errors (delete-file ,record)))))
+
+(defun %events-of (thunk)
+  "Call THUNK, and return its value and the events it emitted, in order."
+  (let ((events '()))
+    (let ((value (evt:with-observer ((lambda (event) (push event events)))
+                   (funcall thunk))))
+      (values value (nreverse events)))))
+
+;;; --- status ---------------------------------------------------------------------------------
+
+(test codex-status-reads-the-version-and-whether-codex-is-signed-in-with-chatgpt
+  (with-parent-variable ("OPENAI_API_KEY" "sk-from-the-parent")
+    (let ((record (%fresh-record)))
+      (unwind-protect
+           (let ((ready (ab:backend-status (%codex "ok" record))))
+             (is (eq :ready (ab:status-state ready)))
+             (is (equal "0.179.0" (ab:status-version ready)))
+             (is (null (ab:status-note ready)))
+             (is (eq :logged-out (ab:status-state (ab:backend-status (%codex "logged-out" record)))))
+             ;; Signed in with an API key is not the sign-in this backend runs on.
+             (let ((key (ab:backend-status (%codex "api-key" record))))
+               (is (eq :logged-out (ab:status-state key)))
+               (is (search "ChatGPT" (ab:status-note key))))
+             (is (eq :unknown (ab:status-state (ab:backend-status (%codex "no-version" record)))))
+             ;; `login status' is asked without the parent's key.
+             #-win32
+             (is (equal '("OPENAI_API_KEY=none")
+                        (remove-duplicates (%recorded record "login-status ") :test #'equal))))
+        (ignore-errors (delete-file record))))))
+
+(test codex-status-is-not-installed-when-the-program-cannot-start
+  (is (eq :not-installed
+          (ab:status-state (ab:backend-status
+                            (cx:make-codex-backend :command '("praxeon-no-such-codex-program")))))))
+
+(test codex-status-ends-a-codex-that-never-answers
+  (let ((ab:*status-seconds* 2)
+        (record (%fresh-record)))
+    (unwind-protect
+         (let ((started (get-internal-real-time)))
+           (is (eq :unknown (ab:status-state (ab:backend-status (%codex "version-hang" record)))))
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 15))
+           #-win32
+           (let ((pid (%recorded-pid record)))
+             (is (and pid (%await (lambda () (not (%process-running-p pid))) :timeout 10)))))
+      (ignore-errors (delete-file record)))))
+
+;;; --- opening a session ------------------------------------------------------------------------
+
+(test codex-session-starts-app-server-with-codex-s-own-tools-turned-off
+  (with-codex-session (session "ok" record)
+    (let ((arguments (%recorded record "arg ")))
+      (is (equal "app-server" (first arguments)))
+      (dolist (feature cx:+disabled-features+)
+        (is (search (list "--disable" feature) arguments :test #'equal)
+            "~A is not turned off" feature))
+      ;; The shell is among them (#1546 comment 7950975563).
+      (is (member "shell_tool" cx:+disabled-features+ :test #'equal))
+      (is (member "unified_exec" cx:+disabled-features+ :test #'equal))
+      (is (member "multi_agent_v2" cx:+disabled-features+ :test #'equal)))))
+
+(test codex-thread-runs-read-only-with-the-user-s-servers-and-web-search-off
+  (with-codex-session (session "ok" record)
+    (let ((params (%thread-params record)))
+      (is (equal "read-only" (%path params "sandbox")))
+      (is (equal "never" (%path params "approvalPolicy")))
+      (is (eq t (%path params "ephemeral")))
+      (is (equal "disabled" (%path params "config" "web_search")))
+      ;; The provider is pinned: the stand-in's pretend configuration sets another as its default.
+      (is (equal "openai" (%path params "modelProvider")))
+      (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "agents"))
+        (is (and present (null enabled)) "sub-agents are not turned off"))
+      (dolist (name '("user-one" "user-two"))
+        (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "mcp_servers" name))
+          (is (and present (null enabled)) "~A is not turned off" name)))
+      ;; Only the names are taken from the user's configuration: a server's own settings, which
+      ;; can hold a credential, are not copied into the thread.
+      (is (not (search "do-not-read" (first (%recorded record "thread ")))))
+      (is (not (search "user-one-command" (first (%recorded record "thread ")))))
+      ;; The configuration is read for the session's directory, so a project's own servers are
+      ;; among the names turned off.
+      (is (equal (list (namestring (cx::%session-directory session))) (%recorded record "config-cwd ")))
+      (is (equal "thr-1" (ab:session-id session))))))
+
+(test codex-thread-gets-the-default-model-unless-the-app-names-one
+  "The user's configuration can name a model their plan refuses, so the session passes model/list's
+isDefault model rather than leaving the model to the configuration (#1534)."
+  (with-codex-session (session "ok" record)
+    (is (equal "default-model" (%path (%thread-params record) "model"))))
+  (with-codex-session (session "ok" record :model "chosen-model")
+    (is (equal "chosen-model" (%path (%thread-params record) "model")))
+    (is (not (member "model/list" (%recorded record "call ") :test #'equal)))))
+
+(test codex-system-prompts-become-base-or-developer-instructions
+  (with-codex-session (session "ok" record :system-prompt "You are terse.")
+    (is (equal "You are terse." (%path (%thread-params record) "baseInstructions")))
+    (is (null (%path (%thread-params record) "developerInstructions"))))
+  (with-codex-session (session "ok" record :append-system-prompt "Also be kind.")
+    (is (equal "Also be kind." (%path (%thread-params record) "developerInstructions")))
+    (is (null (%path (%thread-params record) "baseInstructions")))))
+
+(test codex-session-servers-get-only-the-tools-allowed-tools-names
+  ;; The stand-in reports the session's own servers as connected, so the session opening at all
+  ;; shows the check after thread/start lets the servers the app asked for through.
+  (with-codex-session (session "ok" record
+                               :mcp-servers '((:name "app" :command ("app-server-program" "--stdio")
+                                               :environment (("APP_TOKEN" . "t")))
+                                              (:name "other" :command ("other-program")))
+                               :allowed-tools '("mcp__app__lookup" "mcp__app__save"))
+    (let ((servers (%path (%thread-params record) "config" "mcp_servers")))
+      (is (equal "app-server-program" (%path servers "app" "command")))
+      (is (equalp #("--stdio") (%path servers "app" "args")))
+      (is (equal "t" (%path servers "app" "env" "APP_TOKEN")))
+      (is (equalp #("lookup" "save") (%path servers "app" "enabled_tools")))
+      ;; A server none of ALLOWED-TOOLS names gets no tools.
+      (is (equalp #() (%path servers "other" "enabled_tools")))
+      (is (not (nth-value 1 (gethash "enabled" (%path servers "app"))))))))
+
+(test codex-refuses-options-it-cannot-honour
+  (let ((record (%fresh-record)))
+    (unwind-protect
+         (progn
+           (signals ab:backend-option-unsupported (ab:open-session (%codex "ok" record) :resume "thr-0"))
+           (signals ab:backend-option-unsupported (ab:open-session (%codex "ok" record) :max-turns 3))
+           (signals ab:backend-option-unsupported
+             (ab:open-session (%codex "ok" record) :system-prompt "a" :append-system-prompt "b"))
+           ;; None of those started app-server.
+           (is (null (%recorded record "args")))
+           ;; A tool for a server the session does not have.
+           (signals ab:backend-option-unsupported
+             (ab:open-session (%codex "ok" record) :allowed-tools '("mcp__nowhere__tool")))
+           ;; A server named like one of the user's: Codex would merge the user's settings into it.
+           (signals ab:backend-option-unsupported
+             (ab:open-session (%codex "ok" record)
+                              :mcp-servers '((:name "user-one" :command ("x"))))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-session-is-refused-when-codex-is-not-signed-in
+  (let ((record (%fresh-record)))
+    (unwind-protect
+         (progn
+           (signals ab:backend-not-logged-in (ab:open-session (%codex "logged-out" record)))
+           (is (not (member "thread/start" (%recorded record "call ") :test #'equal))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-session-is-refused-on-an-api-key-sign-in
+  (let ((record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "api-key" record))
+             (ab:backend-auth-mismatch (e) (setf failure e)))
+           (is (equal "chatgpt" (and failure (ab:backend-auth-mismatch-expected failure))))
+           (is (equal "apiKey" (and failure (ab:backend-auth-mismatch-actual failure))))
+           (is (not (member "thread/start" (%recorded record "call ") :test #'equal))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-session-gets-no-openai-key-from-this-process
+  (with-parent-variable ("OPENAI_API_KEY" "sk-from-the-parent")
+    (with-parent-variable ("CODEX_API_KEY" "sk-codex-from-the-parent")
+      (with-parent-variable ("PRAXEON_AB_TEST" "kept")
+        (with-codex-session (session "ok" record)
+          #-win32
+          (progn
+            (is (equal '("none") (%recorded record "env OPENAI_API_KEY=")))
+            (is (equal '("none") (%recorded record "env CODEX_API_KEY=")))
+            (is (equal '("kept") (%recorded record "env PRAXEON_AB_TEST=")))))))))
+
+(test codex-session-variables-are-removed-whatever-their-case
+  "Windows reads variable names without case, so openai_api_key there is OPENAI_API_KEY. The
+filter compares without case on every system; this runs where a test can set the variable."
+  (with-parent-variable ("openai_api_key" "sk-lower-case")
+    (with-codex-session (session "ok" record)
+      #-win32
+      (is (equal '("none") (%recorded record "env openai_api_key="))))))
+
+(test codex-session-is-refused-when-turns-would-go-to-another-provider
+  (let ((record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "provider" record))
+             (ab:backend-auth-mismatch (e) (setf failure e)))
+           (is (equal "openai" (and failure (ab:backend-auth-mismatch-expected failure))))
+           (is (equal "custom" (and failure (ab:backend-auth-mismatch-actual failure))))
+           (is (not (member "turn/start" (%recorded record "call ") :test #'equal))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-a-repeated-page-of-server-status-fails-the-open
+  (let ((record (%fresh-record)))
+    (unwind-protect
+         (let ((failure (handler-case (progn (ab:open-session (%codex "cursor-loop" record)) nil)
+                          (ab:backend-turn-failed (e) e))))
+           (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+           (is (<= (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal) 2)))
+      (ignore-errors (delete-file record)))))
+
+;;; --- keeping the user's MCP servers out (#1546 comments 7858819493 and 7858824084) -------------
+
+(test codex-a-server-from-a-source-config-read-does-not-name-is-refused
+  "A server app-server runs that `config/read' did not name, as from a source added after the
+configuration was read, is caught by the check after thread/start, before any turn."
+  (let ((record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "hidden-server" record))
+             (cx:codex-mcp-servers-not-off (e) (setf failure e)))
+           (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
+           ;; The condition's text gives a count and not the server's name.
+           (is (and failure (not (search "user-hidden" (princ-to-string failure)))))
+           (is (not (member "turn/start" (%recorded record "call ") :test #'equal)))
+           ;; The refused session's app-server has been ended.
+           #-win32
+           (let ((pid (%recorded-pid record)))
+             (is (and pid (not (%process-running-p pid))))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-a-configured-server-left-on-is-refused
+  "Control for the check after thread/start: when the list of servers turned off misses one that
+the configuration names, that server stays on, and the session is refused. This shows the check,
+not only the list, is what keeps the server out."
+  (let* ((record (%fresh-record))
+         (original (fdefinition 'cx::%configured-server-names))
+         (failure nil))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'cx::%configured-server-names)
+                 (lambda (session) (remove "user-two" (funcall original session) :test #'equal)))
+           (handler-case (ab:open-session (%codex "ok" record))
+             (cx:codex-mcp-servers-not-off (e) (setf failure e)))
+           (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
+           (is (not (member "turn/start" (%recorded record "call ") :test #'equal))))
+      (setf (fdefinition 'cx::%configured-server-names) original)
+      (ignore-errors (delete-file record)))))
+
+(test codex-a-server-that-starts-during-a-turn-ends-the-session
+  (with-codex-session (session "late-server" record)
+    (signals ab:backend-turn-failed (ab:send-turn session "hello"))
+    (signals ab:backend-turn-failed (ab:send-turn session "again"))
+    (is (not (member "turn 2 again" (%record-lines record) :test #'equal)))))
+
+(test codex-a-command-item-ends-the-session
+  "The backend turns off Codex's shell. A commandExecution item would mean it is on, so the
+session ends rather than letting the command's result reach the turn."
+  (with-codex-session (session "command" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+      (is (search "commandExecution" (princ-to-string failure))))))
+
+(test codex-a-command-on-another-thread-also-ends-the-session
+  "A sub-agent's command is on its own thread, which is not the session's, and still ends it."
+  (with-codex-session (session "foreign-command" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+      (is (search "commandExecution" (princ-to-string failure))))))
+
+(test codex-a-web-search-item-ends-the-session
+  (with-codex-session (session "web-search" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (search "webSearch" (princ-to-string failure))))))
+
+;;; --- turns ----------------------------------------------------------------------------------
+
+(test codex-turn-returns-the-answer-and-emits-its-events
+  (with-codex-session (session "ok" record)
+    (multiple-value-bind (result events) (%events-of (lambda () (ab:send-turn session "hello")))
+      (is (equal "answer 1: hello" (ab:turn-result-text result)))
+      (is (equal "thr-1" (ab:turn-result-session-id result)))
+      ;; The turn's own usage: `last', not the thread's running `total'.
+      (is (eql 120 (ab:turn-result-input result)))
+      (is (eql 7 (ab:turn-result-output result)))
+      (is (eql 80 (ab:turn-result-cache-read result)))
+      (is (null (ab:turn-result-cost result)))
+      (flet ((of (kind) (remove kind events :key #'evt:event-type :test-not #'eq))
+             (field (key) (lambda (e) (evt:event-get e key))))
+        ;; A delta from another thread, such as a sub-agent's, is not this session's text.
+        (is (equal '("ans") (mapcar (field :text) (of :text-delta))))
+        (is (equal '("mcp__app__lookup") (mapcar (field :name) (of :tool-call))))
+        (is (equal '("found") (mapcar (field :content) (of :tool-result))))
+        (is (equal '(120) (mapcar (field :input) (of :usage))))
+        (let ((limit (first (of :rate-limit))))
+          (is (equal "allowed" (and limit (evt:event-get limit :status))))
+          (is (equal "300-minute" (and limit (evt:event-get limit :window))))
+          (is (eql (+ 1800000000 2208988800) (and limit (evt:event-get limit :resets-at)))))))
+    ;; A second turn goes to the same process.
+    (is (equal "answer 2: again" (ab:turn-result-text (ab:send-turn session "again"))))
+    (is (= 1 (count "args" (%record-lines record) :test #'equal)))))
+
+(test codex-turn-with-a-json-schema-returns-the-record
+  (let ((schema (jzon:parse "{\"type\": \"object\", \"properties\": {\"answer\": {\"type\": \"integer\"}}}")))
+    (with-codex-session (session "schema" record :json-schema schema)
+      (let ((result (ab:send-turn session "hello")))
+        (is (eql 42 (gethash "answer" (ab:turn-result-structured result))))
+        (is (= 1 (length (%recorded record "output-schema "))))))))
+
+(test codex-failed-turns-signal-what-went-wrong
+  (with-codex-session (session "auth" record)
+    (signals ab:backend-not-logged-in (ab:send-turn session "hello")))
+  (with-codex-session (session "limit" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-usage-limit (e) e))))
+      (is (eql (+ 1800000000 2208988800) (and failure (ab:backend-usage-limit-resets-at failure))))
+      (is (equal "300-minute" (and failure (ab:backend-usage-limit-window failure))))))
+  (with-codex-session (session "failed" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :api-error (and failure (ab:backend-turn-failed-reason failure))))
+      ;; The session survives a failed turn.
+      (signals ab:backend-turn-failed (ab:send-turn session "again"))
+      (is (member "turn 2 again" (%record-lines record) :test #'equal)))))
+
+(test codex-a-turn-that-ends-before-turn-start-is-answered-is-not-lost
+  "When the sign-in is refused at once, turn/completed can come before the answer to turn/start.
+The limit on silence is there so that losing it fails this test rather than holding it."
+  (let ((cx:*turn-silence-seconds* 10))
+    (with-codex-session (session "early-complete" record)
+      (let ((started (get-internal-real-time)))
+        (signals ab:backend-not-logged-in (ab:send-turn session "hello"))
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8))))))
+
+(test codex-an-error-answer-with-a-null-id-fails-the-turn
+  (let ((cx:*turn-silence-seconds* 10))
+    (with-codex-session (session "null-error" record)
+      (let* ((started (get-internal-real-time))
+             (failure (handler-case (progn (ab:send-turn session "hello") nil)
+                        (ab:backend-turn-failed (e) e))))
+        (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+        (is (search "refused" (princ-to-string failure)))
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 8))))))
+
+(test codex-an-app-server-silent-during-a-turn-fails-it-at-the-silence-limit
+  (let ((cx:*turn-silence-seconds* 2))
+    (with-codex-session (session "mid-silent" record)
+      (let* ((started (get-internal-real-time))
+             (failure (handler-case (progn (ab:send-turn session "hello") nil)
+                        (ab:backend-turn-failed (e) e))))
+        (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+        (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 15))
+        (is (not (sb-ext:process-alive-p (cx::%session-process session))))))))
+
+(test codex-a-turn-s-usage-sent-after-it-ends-is-not-the-next-turn-s
+  (with-codex-session (session "late-usage" record)
+    (is (null (ab:turn-result-input (ab:send-turn session "one"))))
+    (is (null (ab:turn-result-input (ab:send-turn session "two"))))))
+
+(test codex-requests-from-app-server-are-declined
+  (with-codex-session (session "ask" record)
+    (is (equal "answer 1: hello" (ab:turn-result-text (ab:send-turn session "hello"))))
+    (is (equal '("error") (%recorded record "approval-reply ")))))
+
+(test codex-a-cli-that-exits-during-a-turn-fails-the-turn
+  (with-codex-session (session "exit" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (eq :exited (and failure (ab:backend-turn-failed-reason failure)))))))
+
+(test codex-an-app-server-that-never-answers-fails-the-open-in-time
+  (let ((cx:*open-seconds* 2)
+        (record (%fresh-record)))
+    (unwind-protect
+         (let ((started (get-internal-real-time))
+               (failure (handler-case (progn (ab:open-session (%codex "silent" record)) nil)
+                          (ab:backend-turn-failed (e) e))))
+           (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
+           (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 20)))
+      (ignore-errors (delete-file record)))))
+
+(test codex-cancelling-interrupts-the-turn-and-keeps-the-session
+  (with-codex-session (session "hang" record)
+    (let ((canceller (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (%await (lambda () (member "turn 1 hello" (%record-lines record) :test #'equal)))
+                        (sleep 0.2)
+                        (ab:cancel-session-turn session)))))
+      (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                       (ab:backend-turn-failed (e) e))))
+        (sb-thread:join-thread canceller :default nil :timeout 30)
+        (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
+        (is (member "turn/interrupt" (%recorded record "call ") :test #'equal))
+        ;; turn/interrupt keeps app-server and the thread: the process is still there.
+        (is (not (member "eof" (%record-lines record) :test #'equal)))
+        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+(test codex-cancelling-a-turn-app-server-does-not-stop-ends-the-process
+  (with-codex-session (session "deaf" record)
+    (let* ((canceller (sb-thread:make-thread
+                       (lambda ()
+                         (aion/dynamic:unblock-interrupts)
+                         (let ((ab:*kill-seconds* 1))
+                           (%await (lambda () (member "turn 1 hello" (%record-lines record) :test #'equal)))
+                           (sleep 0.2)
+                           (ab:cancel-session-turn session)))))
+           (failure (handler-case (progn (ab:send-turn session "hello") nil)
+                      (ab:backend-turn-failed (e) e))))
+      (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
+      (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
+      (is (not (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+(test codex-closing-ends-app-server
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%codex "ok" record))))
+    (unwind-protect
+         (progn
+           (ab:close-session session)
+           (is (member "eof" (%record-lines record) :test #'equal))
+           (is (not (sb-ext:process-alive-p (cx::%session-process session))))
+           (signals ab:backend-turn-failed (ab:send-turn session "after close"))
+           ;; Closing twice does nothing.
+           (ab:close-session session))
+      (ignore-errors (delete-file record)))))
