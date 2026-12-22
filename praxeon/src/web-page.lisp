@@ -43,6 +43,7 @@
                     (#:src #:praxeon/source)
                     (#:http #:aion/http-client)
                     (#:jzon #:com.inuoe.jzon)
+                    (#:llm #:praxeon/llm)
                     (#:log #:aion/log))
   (:export
    ;; the protocol
@@ -308,6 +309,11 @@ bytes have no NUL or other control byte apart from whitespace, else NIL."
         (if (and (plusp (length head)) (char= #\< (char head 0))) "text/html" "text/plain")))))
 
 (defmethod read-page ((r public-fetch) url)
+  ;; #1459: while PRAXEON_OFFLINE is on, only loopback and PRAXEON_OFFLINE_HOSTS are allowed, and
+  ;; this reader refuses addresses that are not public, so every page is refused. The refusal is
+  ;; OFFLINE-HOST-REFUSED itself, signalled before the handlers below, so it is not reported as an
+  ;; unreadable page.
+  (llm:check-offline-url url)
   (multiple-value-bind (response final-url)
       (handler-case
           (http:fetch-public url :headers '(("Accept" . "text/html,application/xhtml+xml,text/plain;q=0.9"))
@@ -372,6 +378,10 @@ PUBLIC-FETCH."))
   (and (stringp api-key) (plusp (length api-key))
        (apply #'make-instance 'tavily-extract :api-key api-key initargs)))
 
+(defmethod initialize-instance :after ((r tavily-extract) &key)
+  ;; #1459: a Tavily endpoint that offline mode does not allow fails when the reader is made.
+  (llm:check-offline-url (%endpoint r)))
+
 (defmethod reader-name ((r tavily-extract)) "tavily")
 
 (defmethod print-object ((r tavily-extract) stream)
@@ -386,6 +396,8 @@ PUBLIC-FETCH."))
     (jzon:stringify body)))
 
 (defmethod read-page ((r tavily-extract) url)
+  ;; #1459: checked again here, so a reader made before PRAXEON_OFFLINE was turned on is caught.
+  (llm:check-offline-url (%endpoint r))
   (%check-url url (%resolve r) (%address-policy r))
   (let* ((response
            (handler-case
@@ -442,7 +454,11 @@ the number of characters left out."
   "Read the page at URL with READER and return the string the model is given: the page's text,
 cut to BUDGET characters, with the URL it was read from and its title, marked as quoted source.
 The PAGE is the second value. Signals WEB-PAGE-UNREADABLE when URL is not an http or https URL
-with a host, when its host is not public, or when the page cannot be read or has no text."
+with a host, when its host is not public, or when the page cannot be read or has no text. While
+PRAXEON_OFFLINE is on, signals PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED instead, before anything is
+looked up or sent (#1459): for PUBLIC-FETCH when the URL's host is not loopback or listed in
+PRAXEON_OFFLINE_HOSTS, which is every public host, and for TAVILY-EXTRACT when its endpoint's host
+is not."
   (check-type budget (integer 1))
   (unless (and (stringp url) (<= 1 (length url) 2048))
     (%unreadable (if (stringp url) (subseq url 0 (min 80 (length url))) "the URL") :invalid-url
@@ -458,6 +474,8 @@ with a host, when its host is not public, or when the page cannot be read or has
                                                           :reason (web-page-unreadable-reason c)
                                                           :ms (ms)))))
         (when (typep reader 'public-fetch)
+          ;; #1459: before %CHECK-URL, whose resolver would send a DNS query for the host.
+          (llm:check-offline-url url)
           ;; FETCH-PUBLIC checks too, but checking first gives every backend the same refusal.
           (%check-url url (%resolve reader) (%address-policy reader)))
         (let ((page (read-page reader url)))
