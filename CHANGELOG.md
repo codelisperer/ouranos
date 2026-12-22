@@ -34,6 +34,33 @@ its tag.
 
 ### Added
 
+- **`praxeon/licences` checks the offline service against `praxeon/docs/licence-policy.md`**
+  (#1464). `scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp` takes
+  any of:
+  - `--sbom` with `--components`: every library in a `cons sbom` bill of materials must have an
+    entry, for its own release, in a reviewed licence table (`read-component-table`), and that
+    licence must be allowed;
+  - `--manifest`: every model in a model manifest must have an allowed licence, no excluded name,
+    and a complete origin record (`read-origin-record`) at the path its `:origin-record` field
+    gives;
+  - `--programs`: a file, such as a Dockerfile, must not name an excluded program, such as Ollama.
+
+  An origin record states the usage policy a model's card binds it to, besides its licence. A model
+  whose record names one passes only when that policy's URL and SHA-256 are on the policy file's
+  `:approved-usage-policies` list, which is empty. A deployment that writes origin records for its
+  manifest can run the `--manifest` check on them now.
+
+  The maintainer's rulings of 2026-12-22 are in the policy file:
+  - zlib, the Unlicense and public domain are allowed;
+  - the LLGPL is allowed with notices: a component under it needs `:source` and `:notices` in the
+    component table;
+  - `introspect-environment` (WTFPL) is a named exception under `:exceptions`;
+  - a model trained on the outputs of an excluded model is excluded.
+
+  `deploy/praxeon-service/licences.sexp` is the reviewed component table for the service's 54
+  library components. The `image` job of `.github/workflows/praxeon-image.yml` checks the bill of
+  materials inside the built image against it.
+
 - **`deploy/praxeon-service/Dockerfile` builds SBCL, the tree and the program with
   `RUN --network=none`.** Only the builder's `dnf` install uses the network, so a step that tried to
   download a file outside the build context now fails instead of downloading it (#1469).

@@ -5,22 +5,33 @@ This document says what Praxeon's offline retrieval service (#1454) may ship and
 - the models it loads;
 - the programs it runs beside it.
 
-The rules come from #1464. A CI check will enforce them against the model manifest (#1458) and the
-bill of materials `cons sbom` writes (#1461). That check is described at the end and is not
-written yet.
+The rules come from #1464. The check `praxeon/licences` enforces them against the model manifest
+(#1458) and the bill of materials `cons sbom` writes (#1461), and the image's CI job runs it. "The
+check", at the end, says what it reads and what it does not cover yet.
 
 ## Code that ships
 
 **Allowed:** permissive licences, namely Apache-2.0, MIT, the BSD licences (BSD-2-Clause,
-BSD-3-Clause) and the PostgreSQL License.
+BSD-3-Clause), the PostgreSQL License, zlib, the Unlicense, and public domain. The maintainer added
+the last three on 2026-12-22 (#1464).
 
 **Excluded:** GPL and AGPL, in any version. For example, Poppler and PyMuPDF are excluded, so PDFs
 are parsed by Apache Tika (#1457), which is Apache-2.0.
 
-**LGPL, including the LLGPL that many Lisp libraries use:** allowed only by an explicit
-exception. Each exception names the component and its release, the reason it is needed, and who
-approved it and when. None has been approved yet. The table under "Findings" lists the LGPL
-components the service's graph reaches today. Being listed there is not an exception.
+**The LLGPL, which many Lisp libraries use, is allowed with notices.** The maintainer ruled on
+2026-12-22, in #1464 comment 7938916446, as for the other rulings dated that day below. The image
+ships each LLGPL component's licence text and notices. The component table records where the
+component's source can be obtained (`:source`) and which notices file ships (`:notices`), and the
+check fails an LLGPL component whose entry lacks either.
+
+**Other LGPL licences, and any licence not allowed above:** allowed only by an explicit exception.
+Each exception names the component and its release, the licence, the reason it is needed, and who
+approved it and when. They are listed under `:exceptions` in
+`deploy/praxeon-service/licence-policy.sexp`. One is approved:
+
+| Component | Release | Licence | Reason | Approved |
+|---|---|---|---|---|
+| `introspect-environment` | 20241012-git | WTFPL | `trivia`, which `spinneret` uses, reaches it; WTFPL is not allowed generally | the maintainer, 2026-12-22 |
 
 **What counts as shipping:** everything in the service image. That includes:
 - every Lisp system the service loads, with the systems they depend on;
@@ -41,7 +52,8 @@ image (#1462). The choices are:
   build, and list the rest as exceptions.
 
 Until this is ruled on, the check applies the code rules to what the build adds and reports the
-base image's GPL packages without failing on them.
+base image's GPL packages without failing on them. The maintainer confirmed that on 2026-12-22
+(#1464).
 
 ## Models
 
@@ -58,10 +70,13 @@ runs the model.
   excluded by this rule.
 - **Jina's embedding models,** because of their licence.
 
-**Open question for the maintainer, from #1454:** OLMo 3 Instruct and Think were post-trained on
-the outputs of models of PRC origin (QwQ-32B, DeepSeek R1, Qwen3). Does "built on them" cover a
-model trained on such outputs, or only a fine-tune of such a model? Until this is ruled on, the
-check treats a model trained on such outputs as excluded.
+**A model trained on the outputs of excluded models is excluded too** (the maintainer, 2026-12-22,
+#1464). The question came from #1454: OLMo 3 Instruct and Think were post-trained on the outputs of
+models of PRC origin (QwQ-32B, DeepSeek R1, Qwen3), so they are excluded.
+
+**A usage policy is not approved for the offline service because it is approved elsewhere.** Muse
+Glimmer 1.5 may be used in the maintainer's own commercial apps. It stays off this policy's
+approved list, because government acceptance of its usage policy would take time.
 
 **What the check needs to know about a model.** A model's licence and its base model can be read
 from its card. Whether its training data included outputs of an excluded model cannot be read
@@ -114,19 +129,16 @@ generator `praxeon/web` uses:
 | `in-nomine` | LLGPL | `spinneret` |
 | `trivial-cltl2` | LLGPL | `trivia` |
 
-These are allowed only if this document names them with a reason. That reason is the
-maintainer's to give or refuse. Leaving them out means a service with no `praxeon/web`, or a web
-layer without `spinneret`.
+The LLGPL is now allowed with notices (above), so these pass once their table entries record
+their source and notices.
 
-Other entries that the check cannot pass as they stand:
+Other entries that the check cannot pass as they stand. The zlib, public-domain and Unlicense
+components that were listed here pass since the ruling of 2026-12-22:
 
 | Component | Declared licence | Why it needs a decision |
 |---|---|---|
 | `ironclad`, `log4cl`, `idna`, `cl-utilities`, `mgl-pax.asdf`, `3bmd-ext-code-blocks`, `swank` | none | the system declares no `:license`; the licence must be read from the files it ships |
-| `array-utils`, `documentation-utils`, `float-features`, `plump`, `trivial-arguments`, `trivial-indent`, `trivial-mimes` | zlib | permissive, but not among the four licences this policy names |
-| `alexandria`, `anaphora`, `trivial-garbage` | public domain (alexandria: "Public Domain / 0-clause MIT") | as above |
-| `trivial-macroexpand-all` | Unlicense | as above |
-| `introspect-environment` | WTFPL | as above, and it is not approved by the OSI |
+| `introspect-environment` | WTFPL | a named exception now (above) |
 | the SBCL contribs (`sb-posix`, `sb-bsd-sockets`, `sb-cltl2`, `sb-rotate-byte`, `sb-introspect`) | none declared | they are part of SBCL, so SBCL's licence applies |
 
 **`swank` is in the `praxeon/web` graph because `clack` depends on it.** `clack.asd` lists
@@ -134,25 +146,132 @@ Other entries that the check cannot pass as they stand:
 but the code is loaded and ships in the image. Swank evaluates whatever its client sends, so
 #1459 and the image (#1462) should make sure nothing starts it.
 
-## The check (not written yet)
+## The check
 
-It needs #1458's model manifest and #1461's bill of materials, and runs in CI as follows.
+`praxeon/licences` is the check, and `scripts/check-licences.lisp` runs it:
 
-1. Build the service's bill of materials with `cons sbom`, and read the image's package list
-   from Syft's output for the built image.
-2. Look up each component in a reviewed table that maps the component and its release to an
-   SPDX licence expression. The table lives in the tree. Each entry says who read the licence
-   file and when, so that the declared `:license` string is not the only evidence.
-3. Fail when a component has no entry, when its expression contains a licence that is not
-   allowed, or when it contains an LGPL or LLGPL licence and has no approved exception for that
-   release.
-4. Apply steps 2 and 3 to every native library and program the build adds to the image, and
-   report the base image's packages as the open question above says.
-5. Read the model manifest. Fail when a model's licence is not allowed, or when its origin record
-   is missing or incomplete, or names an excluded model or origin anywhere in its ancestry. For
-   this, each manifest entry has to point to its origin record, which #1458's manifest does not
-   include yet.
-6. Check the programs the deployment runs beside the service, such as the inference server and
-   the OCR engine, against "Programs beside the service". This needs the deployment's list of
-   programs, from #1462.
-7. Print each failure with the component, package, model or program, and the rule it breaks.
+```sh
+sbcl --script scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp \
+  [--sbom SBOM --components TABLE] [--manifest MANIFEST] [--programs FILE ...]
+```
+
+It prints one `FAIL` line for each thing that breaks the policy, naming it and the rule. It exits 1
+when anything does, and 2 when a file cannot be read in the form below. A file it cannot read is an
+error, never a pass.
+
+**The rules are data.** `deploy/praxeon-service/licence-policy.sexp` holds:
+
+- the allowed licences, by SPDX identifier. Public domain and the LLGPL have no SPDX identifier,
+  so they are written `LicenseRef-Public-Domain` and `LicenseRef-LLGPL`;
+- the licences that need notices (`:notice-licences`), and the named exceptions (`:exceptions`);
+- the excluded model names and developers;
+- the excluded countries;
+- the excluded programs;
+- the approved usage policies.
+
+A ruling by the maintainer is an edit to that file. An excluded name matches as a run of whole
+words, and a word with only digits after the name's word also matches: "Qwen" matches "Qwen2.5-7B",
+and "Yi" does not match "Yield". Gemma 1's model names carry no number, so a Gemma 1 model is
+caught by its licence, the Gemma terms of use, which is not allowed.
+
+**Licence expressions.** The check reads one SPDX identifier, or identifiers joined by `OR`, or
+identifiers joined by `AND`. For `OR`, one allowed licence is enough; for `AND`, every licence must
+be allowed. It refuses an expression with parentheses, `WITH`, or both `AND` and `OR`, so a person
+has to look at it.
+
+**Components (`--sbom`, `--components`).** Every library component in the bill of materials needs
+an entry in a reviewed table for its own release:
+
+```lisp
+(:component-table
+ (:component :name "cl-ppcre" :release "20250622-git" :spdx "BSD-2-Clause"
+             :licence-file "LICENSE" :read-by "<who read it>" :read-on "2026-12-21")
+ (:component :name "sb-posix" :group "sbcl-contrib" :release nil :spdx "..." ...))
+```
+
+A component fails when:
+
+- the table has no entry for it;
+- the entry is for another release;
+- the entry's licence is not allowed, and no exception names this component, release and licence;
+- it is used under a notice licence and its entry has no `:source` or `:notices`. For `A OR B`,
+  a component is taken to be used under an allowed licence that needs no notices when there is
+  one.
+
+The licence a component declares in its `.asd` file is quoted in the failure and never used to pass
+it.
+
+**Models (`--manifest`).** For each model in the manifest:
+
+- its licence must be allowed;
+- no excluded name may appear in its id, source, path or origin;
+- the file its `:origin-record` names, relative to the manifest's directory, must exist and be
+  complete.
+
+An origin record is:
+
+```lisp
+(:origin-record
+ :model-id "<the manifest's model id>"
+ :developer "..." :country "..."
+ :ancestry ((:model "<the model itself>" :revision "...")
+            (:model "<what it was trained from>" :revision "...")) ; back to the first pretrained model
+ :training-data "<what is published about it, including other models' outputs>"
+ :usage-policy :none
+ :reviewed-by "..." :reviewed-on "YYYY-MM-DD")
+```
+
+The record fails when its country is excluded, or when an excluded name appears in its developer, in
+any model of its ancestry, or in its training data: a model trained on the outputs of an excluded
+model is excluded (above).
+
+**Usage policies.** A model's weights can be under an allowed licence while its card binds its use
+to a separate usage or acceptable-use policy. Muse Glimmer 1.5 is an example (#1571): its weights
+are Apache-2.0, and its card points to a policy that prohibits military, warfare, ITAR and
+critical-infrastructure uses. A check that read only the licence would pass it. So each origin
+record states its model's usage policy:
+
+- `:none`, which the reviewer writes only after reading the model's card and finding no policy
+  besides the licence;
+- or `(:url "..." :sha256 "...")`: where the policy is, and the SHA-256 of the text the reviewer
+  read.
+
+A usage policy passes only when the same URL and SHA-256 are on the policy file's approved list.
+The maintainer approves entries; the list is empty. Text that changed at the same URL has another
+SHA-256, so it is not approved.
+
+**Programs (`--programs`).** A file that names an excluded program as a whole word fails, such as a
+Dockerfile that installs Ollama.
+
+**In CI.** The `image` job of `.github/workflows/praxeon-image.yml` copies the bill of materials
+out of the built image (`/usr/share/praxeon/sbom.cdx.json`), because the image's registry decides
+what ships, and checks it against `deploy/praxeon-service/licences.sexp`. It also checks the three
+Dockerfiles in `deploy/` with `--programs`.
+
+**The reviewed component table** is `deploy/praxeon-service/licences.sexp`. It has one entry for
+each of the 54 library components of the service's graph, and each entry names the file its licence
+was read from. The table covers the Linux graph and the Windows one, which differ in one component:
+`dexador` uses `cl+ssl` on Linux and `winhttp` on Windows. Ten components ship no licence file;
+their entries name the README section or source header the licence was read from instead. None of
+the 54 is under the LLGPL, so none needs notices yet. Every system that
+`deploy/praxeon-service/build.lisp` loads is covered: a component is a whole `.asd` file, so `aion/random/openssl` is part of the `aion`
+component, and the systems it depends on (`ironclad`, `bordeaux-threads`, `cffi`) are in the graph.
+
+Two things about `cons sbom` were found while writing the table. They are recorded here because they
+affect what the table must hold:
+- It names only the first system it is given; `cons sbom A B` ignores `B` and says nothing.
+- It describes an SBCL contrib such as `sb-posix` in two ways. Found under the running SBCL's own
+  directory, it gets the group `sbcl-contrib` and SBCL's version. Found by ASDF elsewhere, it is a
+  directory system with no group and no version, which is how both the Windows and the Linux (WSL)
+  runs here described all four contribs. The table lists each contrib both ways.
+
+**Not done yet:**
+
+1. **Shipping the notices.** No component of today's graph is under the LLGPL. When one enters it,
+   the image has to carry that component's licence text and notices, and the check fails until the
+   table's entry records them with `:source` and `:notices`. Nothing in the image build copies
+   notices yet.
+2. **The base image's packages,** from Syft's output, reported without failing, as the open
+   question above says.
+3. **The deployment's list of programs** (#1462). Until it exists, `--programs` checks the
+   Dockerfiles this tree builds.

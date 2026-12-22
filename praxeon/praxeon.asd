@@ -241,6 +241,27 @@
                 :components ((:file "models-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/models/tests :run-tests)))
 
+(defsystem "praxeon/licences"
+  :description "The licence and model-origin check for the offline service: a bill of materials against a reviewed licence table, a model manifest against its origin records, and files that start programs (#1464)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon/models"   ; reads the model manifest
+               "aion/sexp"        ; the policy, the table and the origin records are plain data
+               "com.inuoe.jzon")  ; the bill of materials is CycloneDX JSON
+  :serial t
+  :components ((:module "src/licences"
+                :components ((:file "check"))))
+  :in-order-to ((test-op (test-op "praxeon/licences/tests"))))
+
+(defsystem "praxeon/licences/tests"
+  :description "Tests for praxeon/licences: each rule, in both directions, and the policy file the tree ships."
+  :depends-on ("praxeon/licences" "praxeon/models" "fiveam")
+  :serial t
+  :components ((:module "tests/licences"
+                :components ((:file "licences-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/licences/tests :run-tests)))
+
 (defsystem "praxeon/examples/sqlite-probe"
   :description "Clean-room probe: praxeon retrieval on the SQLite a desktop bundle carries (#899)."
   :author "Bob <eternal.recursion@proton.me>"
