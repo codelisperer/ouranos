@@ -23,6 +23,9 @@
 ;;;;     and unified_exec is what removes the shell: in a live turn with them on, the model ran a
 ;;;;     command; with them off, it had none (#1546 comment 7950975563). Web search is turned off
 ;;;;     in the thread's configuration.
+;;;;   - sub-agents are turned off with `agents.enabled = false' in the thread's configuration,
+;;;;     and multi_agent_v2, which overrides that setting, with --disable. Turning off
+;;;;     multi_agent alone left the collaboration tools, such as spawn_agent, in a live turn.
 ;;;;   - every MCP server the user's configuration names, read from `config/read' for the session's
 ;;;;     directory by name only, is turned off in the thread's configuration. A server's settings
 ;;;;     can hold credentials, so nothing else under that table is read or logged.
@@ -57,11 +60,11 @@ kind of sign-in for local use, development and open-source apps only; see this f
 (defparameter +disabled-features+
   '("apps" "plugins" "computer_use" "hooks" "shell_tool" "unified_exec" "code_mode_host"
     "image_generation" "browser_use" "browser_use_external" "view_image" "goals" "multi_agent"
-    "tool_suggest" "sleep_tool" "skill_mcp_dependency_install")
+    "multi_agent_v2" "tool_suggest" "sleep_tool" "skill_mcp_dependency_install")
   "The Codex features each session turns off with --disable: the ones that start MCP servers the
 app did not ask for (apps, plugins, computer_use), run the user's hooks, or give the model a tool
-of Codex's own, such as its shell (shell_tool, unified_exec). Measured on codex-cli 0.179.0
-(#1546 comment 7950975563).")
+of Codex's own, such as its shell (shell_tool, unified_exec) or sub-agents (multi_agent,
+multi_agent_v2). Measured on codex-cli 0.179.0 (#1546 comment 7950975563).")
 
 (defparameter *open-seconds* 30
   "How long OPEN-SESSION waits for each answer from app-server before it ends the process and
@@ -396,7 +399,9 @@ and check that those servers are off. Signals, with the session ended, on any fa
                       session "thread/start"
                       (apply #'%object "cwd" (namestring (%session-directory session))
                              "sandbox" "read-only" "approvalPolicy" "never" "ephemeral" t
-                             "config" (%object "mcp_servers" own "web_search" "disabled")
+                             "config" (%object "mcp_servers" own "web_search" "disabled"
+                                               ;; Sub-agents' tools, such as spawn_agent.
+                                               "agents" (%object "enabled" nil))
                              (append (and model (list "model" model))
                                      (and system-prompt (list "baseInstructions" system-prompt))
                                      (and append-system-prompt

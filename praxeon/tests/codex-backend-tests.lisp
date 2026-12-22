@@ -97,7 +97,8 @@
             "~A is not turned off" feature))
       ;; The shell is among them (#1546 comment 7950975563).
       (is (member "shell_tool" cx:+disabled-features+ :test #'equal))
-      (is (member "unified_exec" cx:+disabled-features+ :test #'equal)))))
+      (is (member "unified_exec" cx:+disabled-features+ :test #'equal))
+      (is (member "multi_agent_v2" cx:+disabled-features+ :test #'equal)))))
 
 (test codex-thread-runs-read-only-with-the-user-s-servers-and-web-search-off
   (with-codex-session (session "ok" record)
@@ -106,6 +107,8 @@
       (is (equal "never" (%path params "approvalPolicy")))
       (is (eq t (%path params "ephemeral")))
       (is (equal "disabled" (%path params "config" "web_search")))
+      (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "agents"))
+        (is (and present (null enabled)) "sub-agents are not turned off"))
       (dolist (name '("user-one" "user-two"))
         (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "mcp_servers" name))
           (is (and present (null enabled)) "~A is not turned off" name)))

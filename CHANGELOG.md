@@ -136,8 +136,9 @@ its tag.
     approvals never asked for, and nothing kept on disk. A request from app-server, such as an
     approval, is declined.
   - **Codex's own tools are turned off**, including its shell, with `--disable` for each feature
-    in `praxeon/agent-backend/codex:+disabled-features+`, and web search is turned off. A turn in
-    which Codex starts a command or a file change ends the session.
+    in `praxeon/agent-backend/codex:+disabled-features+`, and web search and sub-agents (Codex's
+    `spawn_agent` and the other collaboration tools) are turned off in the thread's
+    configuration. A turn in which Codex starts a command or a file change ends the session.
   - **The user's own MCP servers are turned off by name**, and after the thread starts every
     server the session did not ask for must report "disabled". Otherwise the session ends with
     `praxeon/agent-backend/codex:codex-mcp-servers-not-off`, whose
