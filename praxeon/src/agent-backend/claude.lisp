@@ -115,8 +115,13 @@ time it is ended with the processes it started, and the values are NIL and :TIME
                   (values nil :timeout))
                  (t (let ((code (uiop:wait-process process)))
                       (values (if (probe-file out) (uiop:read-file-string out) "") code)))))
-      (ignore-errors (when (probe-file out) (delete-file out)))
-      (ignore-errors (uiop:delete-empty-directory dir)))))
+      ;; On Windows a file another process has just closed can stay open for a moment, for
+      ;; example while a virus scanner reads it, so removing it is tried for up to a second.
+      (loop repeat 20
+            do (ignore-errors (when (probe-file out) (delete-file out)))
+               (ignore-errors (uiop:delete-empty-directory dir))
+            while (uiop:directory-exists-p dir)
+            do (sleep 0.05)))))
 
 (defun %logged-in-p (backend)
   "Ask the CLI whether the user is signed in: `auth status --json', run with the environment a

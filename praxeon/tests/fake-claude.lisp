@@ -86,6 +86,9 @@
 
 (record "args")
 (dolist (argument *cli-arguments*) (record "arg ~A" argument))
+;; Unix only, and read only on Unix: on Windows SB-SYS has no ENABLE-INTERRUPT, and a symbol
+;; the reader cannot find stops the script whatever the mode (#1578).
+#-win32
 (when (equal *mode* "stubborn")
   (sb-sys:enable-interrupt sb-unix:sigterm :ignore)
   (record "pid ~D" (sb-unix:unix-getpid)))

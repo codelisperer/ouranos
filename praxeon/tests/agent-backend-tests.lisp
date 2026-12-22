@@ -419,9 +419,19 @@ seconds."
   (loop for line in (%record-lines record)
         when (uiop:string-prefix-p "pid " line) return (parse-integer line :start 4)))
 
+(defun %linux-process-state (pid)
+  "The state letter Linux reports for PID in /proc/PID/stat, such as R, S or Z, or NIL."
+  (let ((stat (ignore-errors (uiop:read-file-string (format nil "/proc/~D/stat" pid)))))
+    (and stat
+         (let ((end (search ") " stat :from-end t)))
+           (and end (< (+ end 2) (length stat)) (char stat (+ end 2)))))))
+
 (defun %process-running-p (pid)
-  "True when a process with id PID exists. On Windows, where this is not asked, NIL."
-  #-win32 (eql 0 (sb-unix:unix-kill pid 0))   ; 0 when the process exists, -1 when it does not
+  "True when a process with id PID exists and has not exited. A zombie, a process that has
+exited and waits for its parent to collect it, has exited: an orphan killed with its group stays
+one until whatever adopted it reaps it (#1578). On Windows, where this is not asked, NIL."
+  #-win32 (and (eql 0 (sb-unix:unix-kill pid 0))   ; 0 when the process exists, -1 when it does not
+               (not (member (%linux-process-state pid) '(#\Z #\X))))
   #+win32 (progn pid nil))
 
 (test a-cli-that-never-answers-is-ended-and-the-status-is-unknown
@@ -465,7 +475,8 @@ new group."
       (is (integerp child) "the wrapper recorded no child")
       ;; Once killed, the orphaned child is reaped by init, which can take a moment.
       (is (loop repeat 50 never (%process-running-p child) do (sleep 0.1))
-          "the wrapper's child ~A is still running" child)
+          "the wrapper's child ~A is still running, in state ~A" child
+          (or (%linux-process-state child) "unknown"))
       (when (and child (%process-running-p child)) (ignore-errors (sb-posix:kill child 9))))
     (ignore-errors (delete-file record))))
 
