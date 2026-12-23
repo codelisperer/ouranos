@@ -9,13 +9,14 @@
   (:use #:cl #:fiveam)
   (:local-nicknames (#:ab #:praxeon/agent-backend)
                     (#:cb #:praxeon/agent-backend/claude)
+                    (#:cx #:praxeon/agent-backend/codex)
                     (#:evt #:praxeon/event)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
 
 (cl:in-package #:praxeon/agent-backend/tests)
 
-(def-suite agent-backend :description "praxeon/agent-backend: the protocol and the Claude Code backend.")
+(def-suite agent-backend :description "praxeon/agent-backend: the protocol, the Claude Code backend and the codex backend.")
 (in-suite agent-backend)
 
 (defun run-tests ()

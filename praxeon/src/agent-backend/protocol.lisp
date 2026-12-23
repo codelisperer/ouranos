@@ -46,7 +46,8 @@ DIRECTORY is the working directory the agent runs in; the backend makes a fresh 
 NIL. SYSTEM-PROMPT replaces the backend's own system prompt; APPEND-SYSTEM-PROMPT adds to it;
 give at most one. MCP-SERVERS is a list of plists, each (:NAME name :COMMAND (program arg ...)
 [:ENVIRONMENT ((name . value) ...)]), the MCP servers the agent may use. ALLOWED-TOOLS is the
-list of tool names the agent may call without asking, and the agent may call no other.
+list of tool names the agent may call without asking, and the agent may call no other. An MCP
+server's tool is named mcp__SERVER__TOOL, which every backend accepts.
 MODEL is the backend's model name. JSON-SCHEMA is a JSON schema, as a hash table, for a
 record each turn returns in TURN-RESULT-STRUCTURED. RESUME is a SESSION-ID from an earlier
 session to continue. MAX-TURNS bounds the model calls in one turn.
