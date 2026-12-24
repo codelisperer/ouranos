@@ -3896,6 +3896,88 @@ refused when the reranker is made (#1493's review)."
                  (%offline-refusal #'llm:make-reranker-from-env))
           "control: a host that is not listed is refused when the reranker is made"))))
 
+;;; A reranker served by llama.cpp's llama-server started with --reranking (#1222).
+
+(defparameter +llama-server-rerank-reply+
+  "[{\"index\":2,\"score\":4.25},{\"index\":0,\"score\":-1.5},{\"index\":1,\"score\":-7.75}]"
+  "llama-server's reply to a request carrying `texts': a bare array of `index' and `score', best
+first, as format_response_rerank writes it at llama.cpp v1.2.0 (7b923e60). Scores are the model's
+raw logits, so they can be negative.")
+
+(test a-llama-cpp-reranker-comes-from-the-environment-without-a-key-or-model
+  "#1222. PRAXEON_RERANK_IMPL=llama-cpp makes a reranker at llama-server's default address,
+http://127.0.0.1:8080, with no key and no model required, also in offline mode. The backend's own
+base URL, PRAXEON_LLAMA_CPP_BASE_URL, wins over the default, and PRAXEON_RERANK_BASE_URL wins over
+that. A key, when set, is the reranker's. Control: PRAXEON_RERANK_IMPL=tei still makes TEI's, at
+its own default address."
+  (with-emb-env (("PRAXEON_RERANK_IMPL" "llama-cpp") ("PRAXEON_SEARCH_RERANK_IMPL" nil)
+                 ("PRAXEON_RERANK_BASE_URL" nil) ("PRAXEON_LLAMA_CPP_BASE_URL" nil)
+                 ("PRAXEON_TEI_BASE_URL" nil)
+                 ("PRAXEON_RERANK_API_KEY" nil) ("PRAXEON_LLAMA_CPP_API_KEY" nil)
+                 ("PRAXEON_RERANK_MODEL" nil) ("PRAXEON_LLAMA_CPP_RERANK_MODEL" nil)
+                 ("PRAXEON_OFFLINE" "1") ("PRAXEON_OFFLINE_HOSTS" nil))
+    (let ((dexador.util:*default-proxy* nil))
+      (let ((r (llm:make-reranker-from-env)))
+        (is (typep r 'llm:tei-reranker))
+        (is (string= "http://127.0.0.1:8080" (llm:reranker-base-url r)))
+        (is (null (llm:reranker-api-key r)))
+        (is (null (llm:reranker-model-of r))))
+      (setf (uiop:getenv "PRAXEON_LLAMA_CPP_BASE_URL") "http://127.0.0.1:8090")
+      (is (string= "http://127.0.0.1:8090" (llm:reranker-base-url (llm:make-reranker-from-env))))
+      (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "http://127.0.0.1:8091")
+      (is (string= "http://127.0.0.1:8091" (llm:reranker-base-url (llm:make-reranker-from-env))))
+      (setf (uiop:getenv "PRAXEON_LLAMA_CPP_API_KEY") "local-key"
+            (uiop:getenv "PRAXEON_LLAMA_CPP_RERANK_MODEL") "bge-reranker-v2-m3")
+      (let ((r (llm:make-reranker-from-env)))
+        (is (string= "local-key" (llm:reranker-api-key r)))
+        (is (string= "bge-reranker-v2-m3" (llm:reranker-model-of r))))
+      (setf (uiop:getenv "PRAXEON_RERANK_IMPL") "tei")
+      (setf (uiop:getenv "PRAXEON_RERANK_BASE_URL") "")
+      (is (string= "http://127.0.0.1:3000" (llm:reranker-base-url (llm:make-reranker-from-env)))
+          "control: tei keeps its own default"))))
+
+(test a-llama-cpp-reranker-posts-to-rerank-and-ranks-llama-server-s-reply
+  "#1222, against a fake server answering with llama-server's recorded reply. The request goes to
+<base>/rerank with `query' and `texts', the key as a bearer token, and no model. The ranking is
+the reply's, best first, negative scores included."
+  (multiple-value-bind (port server) (%serve-replies (list +llama-server-rerank-reply+))
+    (with-emb-env (("PRAXEON_RERANK_IMPL" "llama-cpp") ("PRAXEON_SEARCH_RERANK_IMPL" nil)
+                   ("PRAXEON_RERANK_BASE_URL" (format nil "http://127.0.0.1:~D" port))
+                   ("PRAXEON_RERANK_API_KEY" "local-key") ("PRAXEON_RERANK_MODEL" nil)
+                   ("PRAXEON_LLAMA_CPP_RERANK_MODEL" nil))
+      (let ((dexador.util:*default-proxy* nil))
+        (let* ((ranking (llm:rerank (llm:make-reranker-from-env) "which?" '("d0" "d1" "d2")))
+               (request (first (aion/test-threads:join server :timeout 10)))
+               (body (jzon:parse (third request))))
+          (is (equal '(2 0 1) (mapcar #'car ranking)))
+          (is (equal '(4.25d0 -1.5d0 -7.75d0) (mapcar (lambda (e) (coerce (cdr e) 'double-float)) ranking)))
+          (is (string= "POST /rerank HTTP/1.1" (first request)))
+          (is (string= "Bearer local-key"
+                       (cdr (assoc "authorization" (second request) :test #'string=))))
+          (is (string= "which?" (gethash "query" body)))
+          (is (equalp #("d0" "d1" "d2") (gethash "texts" body)))
+          (is (null (nth-value 1 (gethash "model" body)))))))))
+
+(test a-llama-cpp-rerank-reply-with-a-bad-index-or-score-is-refused
+  "#1222. A reply from llama-server naming an index outside the request, or carrying a score that is
+not a number, is a DELIBERATION-FAILURE, as it is for Voyage. Control: the recorded reply with the
+same three documents is ranked."
+  (flet ((rank-with (reply)
+           (multiple-value-bind (port server) (%serve-replies (list reply))
+             (unwind-protect
+                  (with-emb-env (("PRAXEON_RERANK_IMPL" "llama-cpp") ("PRAXEON_SEARCH_RERANK_IMPL" nil)
+                                 ("PRAXEON_RERANK_BASE_URL" (format nil "http://127.0.0.1:~D" port))
+                                 ("PRAXEON_RERANK_API_KEY" nil))
+                    (let ((dexador.util:*default-proxy* nil))
+                      (handler-case (mapcar #'car (llm:rerank (llm:make-reranker-from-env) "q" '("a" "b" "c")))
+                        (cnd:deliberation-failure () :refused))))
+               (aion/test-threads:join server :timeout 10)))))
+    (is (eq :refused (rank-with "[{\"index\":3,\"score\":1.0},{\"index\":0,\"score\":0.5},{\"index\":1,\"score\":0.1}]"))
+        "an index outside the three documents")
+    (is (eq :refused (rank-with "[{\"index\":2,\"score\":\"high\"},{\"index\":0,\"score\":0.5},{\"index\":1,\"score\":0.1}]"))
+        "a score that is not a number")
+    (is (equal '(2 0 1) (rank-with +llama-server-rerank-reply+)) "control: the recorded reply is ranked")))
+
 (test the-batcher-keeps-order-and-never-drops-or-cuts-a-text
   "SPLIT-INTO-BATCHES is pure, so its edges are checked directly. A text over the token limit
 on its own gets a batch of its own, so that the service refuses it by name."
