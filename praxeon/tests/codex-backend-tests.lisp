@@ -155,7 +155,11 @@ isDefault model rather than leaving the model to the configuration (#1534)."
       (is (equalp #("lookup" "save") (%path servers "app" "enabled_tools")))
       ;; A server none of ALLOWED-TOOLS names gets no tools.
       (is (equalp #() (%path servers "other" "enabled_tools")))
-      (is (not (nth-value 1 (gethash "enabled" (%path servers "app"))))))))
+      (is (not (nth-value 1 (gethash "enabled" (%path servers "app")))))
+      ;; The check after thread/start saw the session's own servers running, and let them through.
+      (is (member "listed app connected" (%record-lines record) :test #'equal))
+      (is (member "listed other connected" (%record-lines record) :test #'equal))
+      (is (member "listed user-one disabled" (%record-lines record) :test #'equal)))))
 
 (test codex-refuses-options-it-cannot-honour
   (let ((record (%fresh-record)))
@@ -438,6 +442,75 @@ The limit on silence is there so that losing it fails this test rather than hold
       (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
       (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
       (is (not (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+(test codex-a-failed-interrupt-with-a-null-id-does-not-fail-the-turn-as-refused
+  "An error answer with a null id that comes while a turn/interrupt is in flight is the
+interrupt's, not turn/start's: the turn ends as cancelled."
+  (with-codex-session (session "interrupt-null-error" record)
+    (let ((canceller (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (%await (lambda () (member "turn 1 hello" (%record-lines record) :test #'equal)))
+                        (sleep 0.2)
+                        (ab:cancel-session-turn session)))))
+      (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                       (ab:backend-turn-failed (e) e))))
+        (sb-thread:join-thread canceller :default nil :timeout 30)
+        (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
+        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+(test codex-a-cancel-whose-turn-has-ended-does-not-stop-the-next-turn
+  "CANCEL-SESSION-TURN stops the process only while the turn it was called for is in progress.
+Here that turn has ended and the next one is in progress, as when a turn ends just as the cancel's
+wait runs out; the process is left alone. The check and the stop are made holding the lock that
+SEND-TURN takes to start a turn, which is what keeps the next turn from starting between them."
+  (with-codex-session (session "ok" record)
+    (ab:send-turn session "one")
+    (let ((ended (cx::%session-turn-number session)))
+      (sb-thread:with-mutex ((cx::%session-state-lock session))
+        (setf (cx::%session-in-turn session) t)
+        (incf (cx::%session-turn-number session)))
+      (cx::%stop-if-running session ended)
+      (is (sb-ext:process-alive-p (cx::%session-process session)))
+      ;; The turn in progress is stopped.
+      (cx::%stop-if-running session (1+ ended))
+      (is (not (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+(test codex-a-session-keeps-only-the-last-few-ended-turns
+  (with-codex-session (session "ok" record)
+    (dotimes (i 12) (ab:send-turn session (format nil "turn ~D" i)))
+    (is (= cx::+finished-turns-kept+ (length (cx::%session-finished-turns session))))
+    (is (equal "turn-12" (first (cx::%session-finished-turns session))))))
+
+(test codex-closing-ends-mcp-servers-that-outlive-app-server
+  "An MCP server that does not exit when app-server does is still in app-server's process group,
+and closing the session ends it. The stand-in is started through /bin/sh, whose background child
+stays in the group as an MCP server would and does not exit at the end of app-server's input."
+  #+win32 (skip "process groups are a Unix measurement")
+  #-win32
+  (let* ((record (%fresh-record))
+         (backend (cx:make-codex-backend
+                   :command (list "/bin/sh" "-c"
+                                  (format nil "sleep 3600 & echo \"child $!\" >> '~A'; exec \"$@\""
+                                          (namestring record))
+                                  "wrapper"
+                                  (namestring sb-ext:*runtime-pathname*)
+                                  "--core" (namestring sb-ext:*core-pathname*)
+                                  "--script" (namestring *fake-codex*)
+                                  (%quicklisp-setup) "ok" (namestring record))))
+         (session (ab:open-session backend)))
+    (unwind-protect
+         (let ((child (loop for line in (%record-lines record)
+                            when (uiop:string-prefix-p "child " line)
+                              return (parse-integer line :start 6))))
+           (is (integerp child) "the wrapper recorded no child")
+           (is (and child (%process-running-p child)))
+           (ab:close-session session)
+           (is (member "eof" (%record-lines record) :test #'equal))
+           (is (and child (%await (lambda () (not (%process-running-p child))) :timeout 5))
+               "the server ~A is still running after close" child)
+           (when (and child (%process-running-p child)) (ignore-errors (sb-posix:kill child 9))))
+      (ignore-errors (delete-file record)))))
 
 (test codex-closing-ends-app-server
   (let* ((record (%fresh-record))
