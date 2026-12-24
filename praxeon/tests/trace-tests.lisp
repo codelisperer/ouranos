@@ -467,3 +467,72 @@ span content in the log line."
       (trace:shutdown-exporter exporter :timeout 10))
     (is (= 1 (trace:otlp-exporter-failed-batches exporter)))
     (is (= 0 (trace:otlp-exporter-sent-spans exporter)))))
+
+;;; --- while PRAXEON_OFFLINE is on (#1459) ----------------------------------------------------
+
+(defun %call-with-offline (value thunk)
+  "Call THUNK with PRAXEON_OFFLINE set to VALUE, or unset for NIL, and PRAXEON_OFFLINE_HOSTS unset,
+restoring both after. Skips where SB-POSIX cannot write the C environment UIOP:GETENV reads."
+  (let* ((package (find-package "SB-POSIX"))
+         (set (and package (find-symbol "SETENV" package)))
+         (unset (and package (find-symbol "UNSETENV" package)))
+         (names '("PRAXEON_OFFLINE" "PRAXEON_OFFLINE_HOSTS")))
+    (if (not (and set unset (fboundp set) (fboundp unset)))
+        (skip "this build cannot write the C environment uiop:getenv reads")
+        (let ((saved (mapcar (lambda (name) (cons name (uiop:getenv name))) names)))
+          (unwind-protect
+               (progn (dolist (name names) (funcall unset name))
+                      (when value (funcall set "PRAXEON_OFFLINE" value 1))
+                      (funcall thunk))
+            (loop for (name . old) in saved
+                  do (if old (funcall set name old 1) (funcall unset name))))))))
+
+(defun %export-failure-lines (exporter)
+  "Run one traced turn with EXPORTER, flush and shut it down, and return the log lines that report
+an export failure."
+  (let ((out (make-string-output-stream)))
+    (unwind-protect
+         (progn
+           (aion/log:setup :env :dev :level :warn :stream out)
+           (unwind-protect
+                (progn
+                  (trace:with-tracing ((trace:make-tracer :exporter exporter))
+                    (actor:run-turn (%two-tool-agent) "add 2 and 3"))
+                  (trace:flush-exporter exporter :timeout 30))
+             (trace:shutdown-exporter exporter :timeout 10)))
+      (aion/log:setup :env :dev :level :warn :stream *standard-output*))
+    (remove-if-not (lambda (l) (search "praxeon/trace: export failed" l))
+                   (uiop:split-string (get-output-stream-string out) :separator '(#\Newline)))))
+
+(test while-offline-the-otlp-exporter-sends-only-to-an-allowed-collector
+  "While PRAXEON_OFFLINE is on, MAKE-OTLP-EXPORTER refuses a collector whose host is not allowed,
+with OFFLINE-HOST-REFUSED. An exporter made before offline mode was turned on sends nothing: its
+batch fails, and the log line names OFFLINE-HOST-REFUSED. A collector on 127.0.0.1 is allowed and
+receives the batch. Control: with PRAXEON_OFFLINE off the hosted collector's batch fails for
+another reason, its host not resolving."
+  (let ((hosted "http://collector.example.invalid/v1/traces"))
+    (%call-with-offline "1"
+      (lambda ()
+        (is (eq :refused (handler-case (progn (trace:make-otlp-exporter :endpoint hosted) :made)
+                           (praxeon/conditions:offline-host-refused () :refused))))))
+    (let ((exporter (trace:make-otlp-exporter :endpoint hosted :timeout 5)))
+      (%call-with-offline "1"
+        (lambda ()
+          (let ((lines (%export-failure-lines exporter)))
+            (is (= 1 (trace:otlp-exporter-failed-batches exporter)))
+            (is (and lines (every (lambda (l) (search "OFFLINE-HOST-REFUSED" l)) lines))
+                "the failure is the offline refusal: ~S" lines)))))
+    (let ((exporter (trace:make-otlp-exporter :endpoint hosted :timeout 5)))
+      (let ((lines (%export-failure-lines exporter)))
+        (is (= 1 (trace:otlp-exporter-failed-batches exporter)))
+        (is (and lines (notany (lambda (l) (search "OFFLINE-HOST-REFUSED" l)) lines))
+            "control: with offline off the batch fails another way: ~S" lines))))
+  (let ((requests (list '())))
+    (th:with-server (server (%collector requests))
+      (%call-with-offline "1"
+        (lambda ()
+          (let ((exporter (trace:make-otlp-exporter :endpoint (th:server-url server "/v1/traces"))))
+            (is (null (%export-failure-lines exporter)))
+            (is (= 5 (trace:otlp-exporter-sent-spans exporter)))))))
+    (is (= 1 (length (car requests))) "the local collector received ~D batches"
+        (length (car requests)))))

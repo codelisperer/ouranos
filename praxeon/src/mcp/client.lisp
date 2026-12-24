@@ -198,7 +198,9 @@ it writes."
              (refuse ":stderr is NIL or a pathname.")))
           (t
            (when (or directory environment stderr)
-             (refuse ":directory, :environment and :stderr apply only to a :command."))))
+             (refuse ":directory, :environment and :stderr apply only to a :command."))
+           ;; #1459: a server that offline mode does not allow fails when the connection is made.
+           (when url (llm:check-offline-url url))))
     (unless (and (listp elicitation)
                  (every (lambda (m) (member m '(:form :url))) elicitation)
                  (= (length elicitation) (length (remove-duplicates elicitation))))
@@ -375,7 +377,10 @@ response back to %REQUEST, so the refused-token retry applies to the handshake a
 
 (defun %post (client body headers principal timeout)
   "POST BODY, a JSON-RPC message as a hash table, with HEADERS and the token for PRINCIPAL.
-Returns the response. A failed connection or a timeout fails the call."
+Returns the response. A failed connection or a timeout fails the call. While PRAXEON_OFFLINE is
+on, a server whose host is not allowed signals PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED before a
+token is fetched or anything is sent (#1459)."
+  (llm:check-offline-url (connection-url (client-connection client)))
   (let* ((connection (client-connection client))
          (token (setf *sent-token* (%token client principal)))
          (method (setf *in-flight-method* (gethash "method" body)))
@@ -431,6 +436,7 @@ requests.
 The thread sees the caller's AION/LOG:*CONTEXT* and, otherwise, the global values of special
 variables. That holds for aion/http-client, which reads none, but dexador's own variables, such
 as DEX:*DEFAULT-PROXY*, apply here only when they are set globally."
+  ;; OFFLINE: REQUEST is built by %POST, the only caller, which checks the connection's URL first.
   (let ((name (connection-name (client-connection client)))
         (context log:*context*))
     (when (>= (client-abandoned client) *max-abandoned-requests*)

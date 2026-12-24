@@ -746,6 +746,27 @@ so it reaches only the host that was checked. The refusal is not a `provider-req
 code that falls back to another provider on a failure does not fall back on it.
 `praxeon/llm:check-offline-url` makes the check for an app's own URL.
 
+Praxeon's other code that sends requests makes the same check, with the same allowed hosts:
+
+- `praxeon/web-search:tavily-search` checks `*endpoint*` before it sends.
+- In `praxeon/web-page`, `public-fetch` checks the page's URL before it looks up the host, so not
+  even a DNS query is sent. It reads only public pages, so while offline it refuses every page.
+  `tavily-extract` checks its endpoint when the reader is made and again for each page.
+- `praxeon/trace`'s OTLP exporter checks its collector's URL in `make-otlp-exporter`, and again for
+  each batch. A batch that is refused is counted and logged as a failed batch, like any other.
+- In `praxeon/mcp`, `make-connection` checks a `:url`. The client checks it again before each
+  request, before it asks for a token.
+
+A test sweeps `praxeon/src` for calls to `aion/http-client`'s `send-request`, `fetch-public` and
+`open-response-stream`, and fails on one that is not checked, so a new caller has to make the
+check too.
+
+Not covered: an MCP connection whose token source is `praxeon/mcp:oauth-token-source` asks its
+`aion/oauth` broker for tokens, and the broker's requests to the authorization server are made in
+`aion`, which does not read `PRAXEON_OFFLINE`. The broker sends only to public addresses. An
+offline deployment should not use an OAuth token source; egress rules block the broker's requests
+if one is used.
+
 The setting covers what praxeon sends. An offline deployment pairs it with:
 
 - a Kubernetes `NetworkPolicy` that denies egress from the pods, except to the services the

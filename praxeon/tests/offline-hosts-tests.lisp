@@ -285,3 +285,157 @@ first provider fails to connect, an ordinary failure, and the chain falls throug
                      (llm:completion-text (%complete-with-fallback (list first-provider local) messages)))
               "control: with offline off the chain falls through")
           (is (= 1 (length (aion/test-http:server-requests next)))))))))
+
+;;; --- the callers that are not providers (#1459) ----------------------------------------------
+;;;
+;;; Web search, both web-page readers, the OTLP trace exporter and the MCP client send requests
+;;; too. The exporter and the MCP client are tested in their own suites, trace-tests.lisp and
+;;; mcp-tests.lisp, because praxeon/tests does not load them.
+
+(defun %call-with-tavily-key (thunk)
+  "Call THUNK with TAVILY_API_KEY set to a test value, restoring it after."
+  (let ((saved (uiop:getenv "TAVILY_API_KEY"))
+        (set (%emb-env-fn "SETENV"))
+        (unset (%emb-env-fn "UNSETENV")))
+    (unwind-protect (progn (funcall set "TAVILY_API_KEY" "tvly-test-1459" 1) (funcall thunk))
+      (if saved (funcall set "TAVILY_API_KEY" saved 1) (funcall unset "TAVILY_API_KEY")))))
+
+(defparameter +offline-tavily-search-reply+
+  "{\"answer\":\"The local answer.\",\"results\":[{\"title\":\"T\",\"url\":\"https://docs.example/a\",\"content\":\"c\"}]}")
+
+(test offline-web-search-is-refused-before-it-sends-unless-its-endpoint-is-allowed
+  "While PRAXEON_OFFLINE is on, TAVILY-SEARCH refuses an endpoint whose host is not allowed before
+anything is sent, and sends to one that is (a stub on 127.0.0.1). Control: with PRAXEON_OFFLINE off
+the same hosted endpoint is not refused by this check; it fails to connect instead."
+  (with-model-env (("PRAXEON_OFFLINE" "1"))
+    (let ((praxeon/web-search:*endpoint* "http://api.example.invalid/search"))
+      (is (equal '(:not-allowed "api.example.invalid")
+                 (%offline-refusal (lambda () (praxeon/web-search:tavily-search "q")))))))
+  (aion/test-http:with-server (s (lambda (request stream)
+                                   (declare (ignore request))
+                                   (aion/test-http:write-response
+                                    stream 200 '(("Content-Type" . "application/json"))
+                                    +offline-tavily-search-reply+)))
+    (with-model-env (("PRAXEON_OFFLINE" "1"))
+      (%call-with-tavily-key
+       (lambda ()
+         (let ((praxeon/web-search:*endpoint* (aion/test-http:server-url s "/search")))
+           (is (search "The local answer." (praxeon/web-search:tavily-search "q"))
+               "an allowed endpoint is sent to")
+           (is (= 1 (length (aion/test-http:server-requests s)))))))))
+  (with-model-env ()
+    (%call-with-tavily-key
+     (lambda ()
+       (let* ((praxeon/web-search:*endpoint* "http://api.example.invalid/search")
+              (outcome (%offline-refusal (lambda () (praxeon/web-search:tavily-search "q")))))
+         (is (eq :other (first outcome))
+             "control: with offline off the request is attempted: ~S" outcome))))))
+
+(defun %recording-resolver (calls)
+  "A resolver that records each host it is asked about in the car of the cons CALLS and resolves
+every host to 10.0.0.5, an address that is not public, so nothing is ever connected to."
+  (lambda (host)
+    (push host (car calls))
+    (list (aion/http-client:parse-address "10.0.0.5"))))
+
+(test offline-public-fetch-refuses-every-page-before-looking-up-its-host
+  "While PRAXEON_OFFLINE is on, PUBLIC-FETCH refuses a public page with OFFLINE-HOST-REFUSED, through
+READ-WEB-PAGE and through READ-PAGE, before its resolver is asked about the host, so not even a DNS
+query is sent. Control: with PRAXEON_OFFLINE off the resolver is asked, and the page is refused by
+the reader's own rule for addresses that are not public."
+  (let* ((calls (list '()))
+         (reader (wp:make-public-fetch :resolve (%recording-resolver calls))))
+    (with-model-env (("PRAXEON_OFFLINE" "1"))
+      (is (equal '(:not-allowed "docs.example")
+                 (%offline-refusal (lambda () (wp:read-web-page reader "https://docs.example/terms")))))
+      (is (equal '(:not-allowed "docs.example")
+                 (%offline-refusal (lambda () (wp:read-page reader "https://docs.example/terms")))))
+      (is (null (car calls)) "the resolver was asked about ~S" (car calls)))
+    (with-model-env ()
+      (is (eq :not-public (%unreadable-reason
+                           (lambda () (wp:read-web-page reader "https://docs.example/terms"))))
+          "control: refused as an address that is not public")
+      (is (equal '("docs.example") (car calls)) "control: the resolver was asked"))))
+
+(test offline-tavily-extract-is-checked-when-made-and-when-it-reads
+  "While PRAXEON_OFFLINE is on, a TAVILY-EXTRACT reader refuses an endpoint whose host is not
+allowed when it is made. One made before offline mode was turned on is refused when it reads. An
+endpoint on 127.0.0.1 is allowed and is sent the request. Control: with PRAXEON_OFFLINE off the
+reader is made at the hosted endpoint."
+  (let ((hosted "http://api.example.invalid/extract")
+        (resolve (%page-resolver :docs.example "93.184.216.34")))
+    (with-model-env (("PRAXEON_OFFLINE" "1"))
+      (is (equal '(:not-allowed "api.example.invalid")
+                 (%offline-refusal (lambda () (wp:make-tavily-extract :api-key "k" :endpoint hosted))))))
+    (let ((reader (with-model-env ()
+                    (wp:make-tavily-extract :api-key "k" :endpoint hosted :resolve resolve))))
+      (is (typep reader 'wp:tavily-extract) "control: made with offline off")
+      (with-model-env (("PRAXEON_OFFLINE" "1"))
+        (is (equal '(:not-allowed "api.example.invalid")
+                   (%offline-refusal (lambda () (wp:read-web-page reader "https://docs.example/terms")))))))
+    (aion/test-http:with-server
+        (s (%tavily-reply 200 "{\"results\":[{\"url\":\"https://docs.example/terms\",\"raw_content\":\"# Terms\\n\\nYou may cancel.\",\"images\":[]}],\"failed_results\":[]}"))
+      (with-model-env (("PRAXEON_OFFLINE" "1"))
+        (is (search "You may cancel."
+                    (wp:read-web-page (wp:make-tavily-extract :api-key "k" :resolve resolve
+                                                              :endpoint (aion/test-http:server-url s "/extract"))
+                                      "https://docs.example/terms")))
+        (is (= 1 (length (aion/test-http:server-requests s))))))))
+
+;;; --- every send site in praxeon/src is checked ----------------------------------------------
+
+(defparameter +offline-send-pattern+
+  "\\((?:http|aion/http-client):(?:send-request|fetch-public|open-response-stream)\\b"
+  "A call to one of aion/http-client's three functions that send a request.")
+
+(defparameter +offline-check-pattern+
+  "check-offline-url|local-request-arguments|;+ *OFFLINE:"
+  "What marks a send site as checked: either call, or a comment beginning OFFLINE: that says why
+the site needs no check of its own.")
+
+(defun %top-level-forms (text)
+  "TEXT split into top-level forms: each starts at a line whose first character is an open
+parenthesis, and runs to the next such line. Comments above a form belong to the form before."
+  (let ((starts (loop for i from 0 below (length text)
+                      when (and (char= #\( (char text i)) (or (zerop i) (char= #\Newline (char text (1- i)))))
+                        collect i)))
+    (loop for (start end) on starts
+          collect (subseq text start (or end (length text))))))
+
+(defun %unchecked-send-sites (files)
+  "FILES is a list of (name . text). Returns two values: the names of the top-level forms that send
+a request and carry no offline check, as \"file: first line\", and the number of forms that send."
+  (let ((unchecked '()) (sending 0))
+    (loop for (name . text) in files
+          do (dolist (form (%top-level-forms text))
+               (when (cl-ppcre:scan +offline-send-pattern+ form)
+                 (incf sending)
+                 (unless (cl-ppcre:scan +offline-check-pattern+ form)
+                   (push (format nil "~A: ~A" name (subseq form 0 (or (position #\Newline form) (length form))))
+                         unchecked)))))
+    (values (nreverse unchecked) sending)))
+
+(test offline-every-form-in-praxeon-src-that-sends-a-request-is-checked
+  "Every top-level form in praxeon/src that calls SEND-REQUEST, FETCH-PUBLIC or OPEN-RESPONSE-STREAM
+also calls CHECK-OFFLINE-URL or LOCAL-REQUEST-ARGUMENTS, or carries a comment beginning OFFLINE:
+saying why it needs no check of its own (#1459). A new caller that sends without the check fails
+here. The count of forms that send is a floor, 11 when this was written, so that a sweep which
+found no files cannot pass. Control: a form that sends with no check is named, and the same form
+with the check is not."
+  (let* ((root (asdf:system-relative-pathname :praxeon "src/"))
+         (files (mapcar (lambda (p) (cons (enough-namestring p root) (uiop:read-file-string p)))
+                        (directory (merge-pathnames "**/*.lisp" root)))))
+    (multiple-value-bind (unchecked sending) (%unchecked-send-sites files)
+      (is (null unchecked) "forms that send with no offline check: ~{~%  ~A~}" unchecked)
+      (is (<= 11 sending) "only ~D forms that send were found" sending)))
+  (let ((bare "(defun f (u)
+  (http:send-request (http:make-request :url u) '()))
+")
+        (checked "(defun f (u)
+  (llm:check-offline-url u)
+  (http:send-request (http:make-request :url u) '()))
+"))
+    (is (equal '("x.lisp: (defun f (u)") (%unchecked-send-sites (list (cons "x.lisp" bare))))
+        "control: a send with no check is named")
+    (is (null (%unchecked-send-sites (list (cons "x.lisp" checked))))
+        "control: the same send with the check is not")))
