@@ -10,6 +10,7 @@
   (:local-nicknames (#:ab #:praxeon/agent-backend)
                     (#:cb #:praxeon/agent-backend/claude)
                     (#:cx #:praxeon/agent-backend/codex)
+                    (#:ch #:praxeon/agent-backend/choice)
                     (#:evt #:praxeon/event)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))

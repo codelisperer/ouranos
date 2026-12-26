@@ -67,9 +67,11 @@ See this file's header for how the CLI is held to the credential AUTH names."
 
 (defun %logged-in-p (backend)
   "Ask the CLI whether the user is signed in: `auth status --json', run with the environment a
-session gets. Returns T or NIL, or :UNKNOWN when the answer cannot be read. Only the loggedIn
-member is read. The rest of the answer, which can name the account, is discarded and never
-logged."
+session gets. Returns T for a sign-in to a Claude subscription, NIL when not signed in, :PER-TOKEN
+when signed in another way, such as a Console account billed per token, or :UNKNOWN when the
+answer cannot be read. Only the loggedIn and authMethod members are read: authMethod is
+\"claude.ai\" for a subscription sign-in. The rest of the answer, which can name the account, is
+discarded and never logged."
   (let ((command (claude-command backend)))
     (handler-case
         (let* ((output (or (%run-briefly (append command '("auth" "status" "--json"))
@@ -78,15 +80,19 @@ logged."
                (answer (jzon:parse output)))
           (multiple-value-bind (value present) (and (hash-table-p answer)
                                                     (gethash "loggedIn" answer))
-            (cond ((not present) :unknown)
-                  ((eq value t) t)
-                  (t nil))))
+            (let ((method (and (hash-table-p answer) (gethash "authMethod" answer))))
+              (cond ((not present) :unknown)
+                    ((not (eq value t)) nil)
+                    ((not (stringp method)) :unknown)
+                    ((string= method "claude.ai") t)
+                    (t :per-token)))))
       (error () :unknown))))
 
 (defmethod backend-status ((backend claude-backend))
   "Run COMMAND --version: :NOT-INSTALLED when it cannot be started, :UNKNOWN when it fails. Then,
 for :AUTH :API-KEY, :LOGGED-OUT when BACKEND has no key; for :AUTH :SUBSCRIPTION, ask the CLI
-whether the user is signed in (%LOGGED-IN-P), :LOGGED-OUT when not and :UNKNOWN when it cannot
+whether the user is signed in to a Claude subscription (%LOGGED-IN-P): :LOGGED-OUT when not,
+including when the CLI is signed in to an account billed per token, and :UNKNOWN when it cannot
 tell. :READY otherwise."
   (let ((command (claude-command backend)))
     (multiple-value-bind (output code)
@@ -106,6 +112,8 @@ tell. :READY otherwise."
                  ((t) (make-status :ready :version version))
                  ((nil) (make-status :logged-out :version version
                                      :note "Not signed in to Claude. Run claude and sign in with /login."))
+                 (:per-token (make-status :logged-out :version version
+                                          :note "Claude Code is signed in to an account billed per token, not to a Claude subscription. Run claude and sign in with /login to use a subscription."))
                  (t (make-status :unknown :version version
                                  :note "The Claude Code CLI did not say whether it is signed in."))))
               ((null (%api-key backend))
