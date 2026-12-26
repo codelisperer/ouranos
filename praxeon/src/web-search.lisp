@@ -16,7 +16,8 @@
   (:use #:cl)
   (:local-nicknames (#:actor #:praxeon/actor)
                     (#:http #:aion/http-client)
-                    (#:jzon #:com.inuoe.jzon))
+                    (#:jzon #:com.inuoe.jzon)
+                    (#:llm #:praxeon/llm))
   (:export #:tavily-search #:register #:*endpoint* #:*max-results*))
 
 (cl:in-package #:praxeon/web-search)
@@ -65,7 +66,9 @@ lists, never anything taken from a snippet."
   "Search the web via Tavily for QUERY; return a compact text summary (a
 synthesized answer plus a few sources) and, as a second value, the url fields of the
 sources listed. Signals on HTTP/parse failure so the ACT restart protocol (retry /
-substitute / abandon) applies."
+substitute / abandon) applies. While PRAXEON_OFFLINE is on, a *ENDPOINT* whose host is not
+allowed signals PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED before anything is sent (#1459)."
+  (llm:check-offline-url *endpoint*)
   ;; Build the request JSON by hand to keep booleans unambiguous; jzon:stringify
   ;; handles escaping the string values (api key, query).
   (let* ((body (format nil "{\"api_key\":~A,\"query\":~A,\"max_results\":~D,\"include_answer\":true,\"search_depth\":\"basic\"}"

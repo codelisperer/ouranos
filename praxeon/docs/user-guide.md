@@ -746,6 +746,27 @@ so it reaches only the host that was checked. The refusal is not a `provider-req
 code that falls back to another provider on a failure does not fall back on it.
 `praxeon/llm:check-offline-url` makes the check for an app's own URL.
 
+Praxeon's other code that sends requests makes the same check, with the same allowed hosts:
+
+- `praxeon/web-search:tavily-search` checks `*endpoint*` before it sends.
+- In `praxeon/web-page`, `public-fetch` checks the page's URL before it looks up the host, so not
+  even a DNS query is sent. It reads only public pages, so while offline it refuses every page.
+  `tavily-extract` checks its endpoint when the reader is made and again for each page.
+- `praxeon/trace`'s OTLP exporter checks its collector's URL in `make-otlp-exporter`, and again for
+  each batch. A batch that is refused is counted and logged as a failed batch, like any other.
+- In `praxeon/mcp`, `make-connection` checks a `:url`. The client checks it again before each
+  request, before it asks for a token.
+
+A test sweeps `praxeon/src` for calls to `aion/http-client`'s `send-request`, `fetch-public` and
+`open-response-stream`, and fails on one that is not checked, so a new caller has to make the
+check too.
+
+Not covered: an MCP connection whose token source is `praxeon/mcp:oauth-token-source` asks its
+`aion/oauth` broker for tokens, and the broker's requests to the authorization server are made in
+`aion`, which does not read `PRAXEON_OFFLINE`. The broker sends only to public addresses. An
+offline deployment should not use an OAuth token source; egress rules block the broker's requests
+if one is used.
+
 The setting covers what praxeon sends. An offline deployment pairs it with:
 
 - a Kubernetes `NetworkPolicy` that denies egress from the pods, except to the services the
@@ -1721,6 +1742,19 @@ the server was started with `--api-key`, goes in `PRAXEON_RERANK_API_KEY` or
 Requests post `query` and `texts` to `<base>/rerank`. They send `truncate: false`, so the server
 refuses a document longer than the model takes instead of scoring only its beginning, and at most
 32 documents per request, the server's default `--max-client-batch-size`.
+
+llama.cpp's `llama-server` can serve a reranker too (#1222). Start it with `--reranking` and a
+reranker model in GGUF form, and set `PRAXEON_RERANK_IMPL=llama-cpp`. The address is
+`PRAXEON_RERANK_BASE_URL`, then `PRAXEON_LLAMA_CPP_BASE_URL`, and defaults to
+`http://127.0.0.1:8080`, llama-server's own default. `PRAXEON_LLAMA_CPP_BASE_URL` is also the
+llama-cpp chat backend's setting, so when the reranker is a separate server from the chat model,
+name it in `PRAXEON_RERANK_BASE_URL`. No key or model setting is needed. A key, when the server was
+started with `--api-key`, goes in `PRAXEON_RERANK_API_KEY` or `PRAXEON_LLAMA_CPP_API_KEY`.
+llama-server answers the same request as Text Embeddings Inference, in the same format, so the
+backend is the same class, `praxeon/llm:tei-reranker`. llama-server ignores `truncate`, but it does
+not truncate a reranker's input either: an input longer than its batch size is refused. The
+offline service's reranker is Text Embeddings Inference, as the maintainer ruled on #1456; this
+backend is for an app that already runs llama-server.
 
 Whether contexts are worth their cost on an app's documents is a measurement, not a default.
 Build one corpus with a contextualizer and one without, sync the same sections into both, and

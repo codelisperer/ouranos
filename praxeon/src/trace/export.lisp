@@ -141,7 +141,9 @@ never waits for it. When MAX-QUEUE spans are already waiting, new ones are dropp
 HEADERS is an alist of (name . value) sent with every request, such as a collector's
 Authorization header. SERVICE-NAME is the service.name resource attribute. TIMEOUT, in
 seconds, limits one request as a whole. Call SHUTDOWN-EXPORTER when the app stops, so the last
-batch is sent."
+batch is sent. While PRAXEON_OFFLINE is on, an ENDPOINT whose host is not loopback or in
+PRAXEON_OFFLINE_HOSTS signals PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED here (#1459)."
+  (llm:check-offline-url endpoint)
   (make-instance 'otlp-exporter :endpoint endpoint :headers headers :service-name service-name
                                 :batch-size batch-size :interval interval
                                 :max-queue max-queue :timeout timeout))
@@ -218,9 +220,12 @@ held."
     batch))
 
 (defun %otlp-send (exporter batch)
-  "POST BATCH to the collector. A failure is logged with counts and goes no further."
+  "POST BATCH to the collector. A failure is logged with counts and goes no further. That includes
+OFFLINE-HOST-REFUSED, for an exporter made before PRAXEON_OFFLINE was turned on (#1459): the batch
+is not sent."
   (handler-case
       (progn
+        (llm:check-offline-url (otlp-exporter-endpoint exporter))
         (http:send-request
          (http:make-request :method :post :url (otlp-exporter-endpoint exporter)
                             :headers (cons '("content-type" . "application/json")

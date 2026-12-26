@@ -5,7 +5,8 @@
   (:local-nicknames (#:evt #:praxeon/event)
                     (#:log #:aion/log)
                     (#:http #:aion/http-client)
-                    (#:jzon #:com.inuoe.jzon))
+                    (#:jzon #:com.inuoe.jzon)
+                    (#:llm #:praxeon/llm))
   (:documentation
    "OpenTelemetry spans for an agent's turns, built from the events the actor loop already
 emits (praxeon/event), and exporters that send them to a collector.
