@@ -2665,3 +2665,57 @@ the type of each value is the same too, not only its size."
                             (praxeon/mcp::%backoff interval failures cap))
                   do (push (list interval failures cap) differences))))
       (is (null differences) "the schedule differs at ~S" differences))))
+
+;;; --- while PRAXEON_OFFLINE is on (#1459) ----------------------------------------------------
+
+(defun %call-with-offline (value thunk)
+  "Call THUNK with PRAXEON_OFFLINE set to VALUE, or unset for NIL, and PRAXEON_OFFLINE_HOSTS unset,
+restoring both after. Skips where SB-POSIX cannot write the C environment UIOP:GETENV reads."
+  (let* ((package (find-package "SB-POSIX"))
+         (set (and package (find-symbol "SETENV" package)))
+         (unset (and package (find-symbol "UNSETENV" package)))
+         (names '("PRAXEON_OFFLINE" "PRAXEON_OFFLINE_HOSTS")))
+    (if (not (and set unset (fboundp set) (fboundp unset)))
+        (skip "this build cannot write the C environment uiop:getenv reads")
+        (let ((saved (mapcar (lambda (name) (cons name (uiop:getenv name))) names)))
+          (unwind-protect
+               (progn (dolist (name names) (funcall unset name))
+                      (when value (funcall set "PRAXEON_OFFLINE" value 1))
+                      (funcall thunk))
+            (loop for (name . old) in saved
+                  do (if old (funcall set name old 1) (funcall unset name))))))))
+
+(defun %offline-outcome (thunk)
+  "(:REFUSED host) when THUNK signals OFFLINE-HOST-REFUSED, (:OTHER condition) for another error,
+or (:RETURNED)."
+  (handler-case (progn (funcall thunk) (list :returned))
+    (cnd:offline-host-refused (c) (list :refused (cnd:offline-host-refused-host c)))
+    (error (e) (list :other e))))
+
+(test while-offline-a-server-over-http-must-be-at-an-allowed-host
+  "While PRAXEON_OFFLINE is on, MAKE-CONNECTION refuses a :URL whose host is not allowed. A
+connection made before offline mode was turned on is refused at the client's first request, here
+LIST-TOOLS, before a token is asked for or anything is sent. A server on 127.0.0.1 is allowed and is
+sent the request. Control: with PRAXEON_OFFLINE off the same connection's request is attempted
+and fails another way."
+  (let ((hosted "http://mcp.example.invalid/mcp"))
+    (%call-with-offline "1"
+      (lambda ()
+        (is (equal '(:refused "mcp.example.invalid")
+                   (%offline-outcome (lambda () (mcp:make-connection :name "hosted" :url hosted)))))))
+    (let ((connection (mcp:make-connection :name "hosted" :url hosted :timeout 5)))
+      (%call-with-offline "1"
+        (lambda ()
+          (is (equal '(:refused "mcp.example.invalid")
+                     (%offline-outcome (lambda () (mcp:list-tools (mcp:make-client connection))))))))
+      (let ((outcome (%offline-outcome (lambda () (mcp:list-tools (mcp:make-client connection))))))
+        (is (eq :other (first outcome)) "control: with offline off it is attempted: ~S" outcome))))
+  (th:with-server (s (lambda (request stream)
+                       (declare (ignore request))
+                       (th:write-response stream 500 '(("Content-Type" . "text/plain")) "no")))
+    (%call-with-offline "1"
+      (lambda ()
+        (let ((connection (mcp:make-connection :name "local" :url (th:server-url s "/mcp") :timeout 5)))
+          (is (not (eq :refused (first (%offline-outcome (lambda () (mcp:list-tools (mcp:make-client connection)))))))
+              "a server on 127.0.0.1 is not refused")
+          (is (plusp (length (th:server-requests s))) "the local server received the request"))))))
