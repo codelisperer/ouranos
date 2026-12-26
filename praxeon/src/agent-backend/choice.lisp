@@ -1,0 +1,224 @@
+;;;; choice.lisp --- which agent backend an app runs on (#1546)
+;;;;
+;;;; One setting names the backend: its kind, a subscription through a vendor's CLI or an API key,
+;;;; and its vendor. BACKEND-SETTING reads it from code or from PRAXEON_AGENT_BACKEND, and
+;;;; MAKE-BACKEND-FOR makes the backend it names, so the app's agent code is the same whichever
+;;;; backend the setting names.
+;;;;
+;;;; DETECT-BACKENDS reports, for each vendor CLI praxeon knows, whether it is installed and
+;;;; signed in, as data and as a sentence an app can show. It runs each CLI's BACKEND-STATUS, which
+;;;; reads only whether the user is signed in: never the account's details or a credential.
+;;;;
+;;;; CHOOSE-BACKEND tries the backends in the order the framework sets, not the app:
+;;;;   1. the backend the setting names, when it names one;
+;;;;   2. each vendor's subscription CLI, in the order of +VENDORS+;
+;;;;   3. each API key the app supplied, which the vendor bills per token.
+;;;; A setting that names an API key runs on that key only, because the user chose it. Otherwise
+;;;; reaching an API key is a fallback that starts billing, and CHOOSE-BACKEND does not take it
+;;;; until the user's consent is recorded: CONSENT returns true for that vendor, or a handler of
+;;;; BILLING-CONSENT-REQUIRED invokes the restart GIVE-BILLING-CONSENT. With neither, the
+;;;; condition is an error, so an app that has not asked the user stops there.
+;;;;
+;;;; The events, for a UI (see event.lisp's list): :BACKEND-STATE for each backend CHOOSE-BACKEND
+;;;; checks, and when a turn finds the user signed out or at a usage limit (protocol.lisp's
+;;;; SEND-TURN :AROUND); :BACKEND-FALLBACK when the backend chosen is not the first in the order.
+
+(cl:in-package #:praxeon/agent-backend/choice)
+
+(defparameter +vendors+
+  '((:claude :title "Claude Code" :kinds (:subscription :api-key))
+    (:codex :title "Codex" :kinds (:subscription)))
+  "The vendor CLIs praxeon knows, in the order CHOOSE-BACKEND tries their subscriptions, with the
+name an app shows for each and the kinds of backend it has. Codex runs only on the user's own
+ChatGPT sign-in, so it has no API-key kind (see codex.lisp's header).")
+
+(defparameter +setting-variable+ "PRAXEON_AGENT_BACKEND"
+  "The environment variable BACKEND-SETTING reads when it is given no value.")
+
+(defun %vendor (vendor) (assoc vendor +vendors+))
+
+(defun %title (vendor) (getf (cdr (%vendor vendor)) :title))
+
+(define-condition invalid-backend-setting (backend-error)
+  ((setting :initarg :setting :reader invalid-backend-setting-setting))
+  (:documentation "A backend setting that names no kind and vendor praxeon has. SETTING is the
+value as it was given."))
+
+(defun %invalid (setting why)
+  (error 'invalid-backend-setting :setting setting
+                                  :detail (format nil "agent backend setting ~S: ~A" setting why)))
+
+(defun %keyword (string)
+  (intern (string-upcase (string-trim " " string)) :keyword))
+
+(defun backend-setting (&optional (value nil given))
+  "The backend setting as a plist (:KIND kind :VENDOR vendor), or (:KIND :AUTO) to let the
+framework choose. VALUE is the setting given in code; with none, PRAXEON_AGENT_BACKEND is read,
+and when that is not set either the setting is :AUTO.
+
+VALUE is :AUTO, a plist (:KIND kind :VENDOR vendor), or a string such as \"subscription:claude\",
+\"subscription:codex\", \"api-key:claude\" or \"auto\", which is the form the environment
+variable takes. KIND is :SUBSCRIPTION, the user's own sign-in to the vendor's CLI, or :API-KEY.
+Signals INVALID-BACKEND-SETTING for a kind or vendor praxeon does not have."
+  (let ((value (if given value (uiop:getenv +setting-variable+))))
+    (multiple-value-bind (kind vendor)
+        (cond ((or (null value) (eq value :auto)) (values :auto nil))
+              ((stringp value)
+               (let ((colon (position #\: value)))
+                 (cond ((string-equal (string-trim " " value) "auto") (values :auto nil))
+                       ((null colon) (%invalid value "write it as KIND:VENDOR, such as subscription:claude, or auto"))
+                       (t (values (%keyword (subseq value 0 colon))
+                                  (%keyword (subseq value (1+ colon))))))))
+              ((and (consp value) (keywordp (first value)))
+               (values (getf value :kind) (getf value :vendor)))
+              (t (%invalid value "give :auto, a plist (:kind kind :vendor vendor) or a string")))
+      (cond ((eq kind :auto) (list :kind :auto))
+            ((not (member kind '(:subscription :api-key)))
+             (%invalid value "the kind must be subscription or api-key"))
+            ((null (%vendor vendor))
+             (%invalid value (format nil "praxeon knows the vendors ~{~(~A~)~^, ~}"
+                                     (mapcar #'first +vendors+))))
+            ((not (member kind (getf (cdr (%vendor vendor)) :kinds)))
+             (%invalid value (format nil "~A has no ~(~A~) backend" (%title vendor) kind)))
+            (t (list :kind kind :vendor vendor))))))
+
+(defun %backend-name (kind vendor)
+  (if (eq kind :subscription)
+      (string-downcase (symbol-name vendor))
+      (format nil "~(~A~)-api-key" vendor)))
+
+(defun make-backend-for (kind vendor &key api-key commands)
+  "The backend of KIND for VENDOR: for :CLAUDE, the Claude Code CLI on the user's login
+(:SUBSCRIPTION) or on API-KEY (:API-KEY); for :CODEX, codex app-server on the user's ChatGPT
+sign-in. COMMANDS is a plist from vendor to the program and its leading arguments, for a CLI that
+is not on PATH under its usual name. The backend's name is the vendor's, such as \"claude\", or
+\"claude-api-key\" for an API key."
+  (backend-setting (list :kind kind :vendor vendor))   ; signals for a kind the vendor lacks
+  (let ((command (getf commands vendor))
+        (name (%backend-name kind vendor)))
+    (ecase vendor
+      (:claude (apply #'make-claude-backend :auth kind :name name
+                      (append (and command (list :command command))
+                              (and (eq kind :api-key) (list :api-key api-key)))))
+      (:codex (apply #'make-codex-backend :name name (and command (list :command command)))))))
+
+;;; --- detection --------------------------------------------------------------------------------
+
+(defstruct (detection (:constructor %make-detection))
+  "What DETECT-BACKENDS found for one vendor's CLI. STATE is the CLI's BACKEND-STATUS state:
+:READY (installed and signed in), :LOGGED-OUT (installed, not signed in), :NOT-INSTALLED or
+:UNKNOWN. SENTENCE says that in words an app can show, and NOTE is the backend's own advice, such
+as how to sign in, or NIL. Neither holds anything the CLI printed."
+  (vendor nil :type keyword)
+  (title "" :type string)
+  (state :unknown)
+  (version nil)
+  (sentence "" :type string)
+  (note nil))
+
+(defun %sentence (title state)
+  (ecase state
+    (:ready (format nil "~A is signed in." title))
+    (:logged-out (format nil "~A is installed but not signed in." title))
+    (:not-installed (format nil "~A is not installed." title))
+    (:unknown (format nil "~A did not say whether it is signed in." title))))
+
+(defun detect-backends (&key (vendors (mapcar #'first +vendors+)) commands)
+  "A DETECTION for each of VENDORS' subscription CLIs, in the order of +VENDORS+. COMMANDS is as
+MAKE-BACKEND-FOR takes it. Each CLI is asked with BACKEND-STATUS, which runs no turn and reads no
+credential, and takes up to *STATUS-SECONDS* for each program it runs."
+  (loop for (vendor) in +vendors+
+        when (member vendor vendors)
+          collect (let* ((status (backend-status (make-backend-for :subscription vendor :commands commands)))
+                         (state (status-state status)))
+                    (%make-detection :vendor vendor :title (%title vendor) :state state
+                                     :version (status-version status)
+                                     :sentence (%sentence (%title vendor) state)
+                                     :note (status-note status)))))
+
+(defun detection-summary (detections)
+  "One sentence for DETECTIONS as a whole: which CLI will be used, or that none is signed in and
+an API key is needed."
+  (let ((ready (find :ready detections :key #'detection-state)))
+    (if ready
+        (format nil "~A will be used." (detection-title ready))
+        "No signed-in CLI was found. Sign in to one, or enter an API key.")))
+
+;;; --- the order, and consent to billing --------------------------------------------------------
+
+(define-condition billing-consent-required (backend-error)
+  ((vendor :initarg :vendor :reader billing-consent-required-vendor))
+  (:documentation "CHOOSE-BACKEND reached an API key, which VENDOR bills per token, without the
+user's consent to that billing. BACKEND is the backend's name. To go on, record the user's
+consent and call CHOOSE-BACKEND again with CONSENT, or invoke the restart GIVE-BILLING-CONSENT
+from a handler once the user has agreed."))
+
+(defun backend-candidates (&key setting api-keys commands)
+  "The backends CHOOSE-BACKEND tries, in order, each as a plist (:BACKEND backend :KIND kind
+:VENDOR vendor :BILLING billed-per-token :CONSENT-NEEDED consent-needed). SETTING is as
+BACKEND-SETTING takes it, read from the environment when not given. API-KEYS is a plist from
+vendor to its API key, in any form the vendor's backend takes; a vendor with no key in it has no
+API-key candidate. See this file's header for the order."
+  (let* ((setting (if setting (backend-setting setting) (backend-setting)))
+         (kind (getf setting :kind))
+         (chosen (getf setting :vendor))
+         (pairs (if (eq kind :api-key)
+                    (list (cons :api-key chosen))
+                    (remove-duplicates
+                     (append (and chosen (list (cons :subscription chosen)))
+                             (loop for (vendor . properties) in +vendors+
+                                   when (member :subscription (getf properties :kinds))
+                                     collect (cons :subscription vendor))
+                             (loop for (vendor . properties) in +vendors+
+                                   when (and (member :api-key (getf properties :kinds))
+                                             (getf api-keys vendor))
+                                     collect (cons :api-key vendor)))
+                     :test #'equal :from-end t))))
+    (loop for (k . vendor) in pairs
+          collect (list :backend (make-backend-for k vendor :api-key (getf api-keys vendor)
+                                                            :commands commands)
+                        :kind k :vendor vendor
+                        :billing (eq k :api-key)
+                        :consent-needed (and (eq k :api-key) (not (eq kind :api-key)))))))
+
+(defun choose-backend (&key setting api-keys commands consent skip)
+  "The first backend in the framework's order that is ready, and its candidate plist (see
+BACKEND-CANDIDATES). SETTING, API-KEYS and COMMANDS are as BACKEND-CANDIDATES takes them.
+
+CONSENT, if given, is a function of a vendor that returns true when the user has agreed to that
+vendor's per-token billing. Before choosing an API key the setting did not name, CHOOSE-BACKEND
+signals BILLING-CONSENT-REQUIRED unless CONSENT says yes; it returns normally only if a handler
+invokes the restart GIVE-BILLING-CONSENT. SKIP is a list of backend names to pass over, such as a
+subscription that has reached its usage limit.
+
+Emits :BACKEND-STATE for each backend it checks, and :BACKEND-FALLBACK when the backend chosen is
+not the first in the order. Signals NO-BACKEND-READY when none is ready."
+  (let* ((candidates (backend-candidates :setting setting :api-keys api-keys :commands commands))
+         (first-name (and candidates (backend-name (getf (first candidates) :backend))))
+         (statuses '()))
+    (dolist (candidate candidates)
+      (let* ((backend (getf candidate :backend))
+             (name (backend-name backend))
+             (vendor (getf candidate :vendor)))
+        (unless (member name skip :test #'equal)
+          (let ((status (backend-status backend)))
+            (evt:emit :backend-state :backend name :vendor vendor :kind (getf candidate :kind)
+                                     :state (status-state status))
+            (push (cons name status) statuses)
+            (when (eq (status-state status) :ready)
+              (when (and (getf candidate :consent-needed)
+                         (not (and consent (funcall consent vendor))))
+                (restart-case
+                    (error 'billing-consent-required
+                           :backend name :vendor vendor
+                           :detail (format nil "~A's API key is billed per token, and the user has not agreed to that"
+                                           (%title vendor)))
+                  (give-billing-consent ()
+                    :report "The user has agreed to per-token billing; use the API key."
+                    nil)))
+              (unless (equal name first-name)
+                (evt:emit :backend-fallback :from first-name :to name
+                                            :billing (getf candidate :billing)))
+              (return-from choose-backend (values backend candidate)))))))
+    (error 'no-backend-ready :statuses (nreverse statuses)
+                             :detail "no agent backend is ready")))

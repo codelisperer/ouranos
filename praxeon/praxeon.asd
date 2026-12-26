@@ -358,7 +358,8 @@
                              (:file "protocol")
                              (:file "support")
                              (:file "claude")
-                             (:file "codex"))))
+                             (:file "codex")
+                             (:file "choice"))))
   :in-order-to ((test-op (test-op "praxeon/agent-backend/tests"))))
 
 (defsystem "praxeon/agent-backend/tests"
@@ -373,6 +374,7 @@
   :serial t
   :components ((:file "tests/agent-backend-tests")
                (:file "tests/codex-backend-tests")
+               (:file "tests/choice-tests")
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))

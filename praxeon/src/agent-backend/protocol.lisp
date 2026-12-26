@@ -60,6 +60,22 @@ than dropping it."))
 TURN-RESULT. The turn's progress is emitted as PRAXEON/EVENT events while it runs. A failure is
 signalled as a BACKEND-ERROR."))
 
+;; Any condition SEND-TURN signals already names its backend, so the events are emitted here,
+;; once, for every backend.
+(defmethod send-turn :around (session text)
+  "Emit :BACKEND-STATE when the turn finds the user signed out (:LOGGED-OUT) or at a usage limit
+(:USAGE-LIMIT, with RESETS-AT as a universal time or NIL), before the condition goes on to the
+caller (#1546)."
+  (declare (ignore session text))
+  (handler-bind ((backend-not-logged-in
+                   (lambda (c)
+                     (evt:emit :backend-state :backend (backend-error-backend c) :state :logged-out)))
+                 (backend-usage-limit
+                   (lambda (c)
+                     (evt:emit :backend-state :backend (backend-error-backend c) :state :usage-limit
+                                              :resets-at (backend-usage-limit-resets-at c)))))
+    (call-next-method)))
+
 (defgeneric cancel-session-turn (session)
   (:documentation "Stop SESSION's turn in progress, from another thread. The SEND-TURN that is
 waiting signals BACKEND-TURN-FAILED with reason :CANCELLED. For a backend that cannot stop a

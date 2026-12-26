@@ -75,6 +75,31 @@ its tag.
 
 ### Added
 
+- **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
+  reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
+  for consent before per-token billing** (part of #1546).
+  - `backend-setting` reads the setting from code, or from the environment variable
+    `PRAXEON_AGENT_BACKEND`: `subscription:claude`, `subscription:codex`, `api-key:claude` or
+    `auto`, or a plist `(:kind :subscription :vendor :claude)`. A kind or vendor praxeon does not
+    have signals `invalid-backend-setting`. `make-backend-for` makes the backend a setting names,
+    named `claude`, `codex` or `claude-api-key`.
+  - `detect-backends` returns a `detection` for Claude Code and for Codex: `detection-state` is
+    `:ready`, `:logged-out`, `:not-installed` or `:unknown`, and `detection-sentence` says it in
+    words an app can show, such as "Codex is installed but not signed in."
+    `detection-summary` gives one sentence for all of them. Detection runs each CLI's
+    `backend-status`, so it reads only whether the user is signed in.
+  - `choose-backend` tries, in order: the backend the setting names, each vendor's subscription
+    CLI (Claude Code, then Codex), then each API key in `:api-keys`. It returns the first that is
+    ready. Before it chooses an API key the setting did not name, it signals
+    `billing-consent-required`, unless `:consent` returns true for that vendor or a handler
+    invokes the restart `give-billing-consent`. `:skip` passes over backends by name, such as a
+    subscription at its usage limit. `backend-candidates` gives the order without checking
+    anything. `first-ready-backend`, which keeps the app's own order, is unchanged.
+  - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks and
+    when a turn on any backend finds the user signed out or at a usage limit (with
+    `:resets-at`), and `:backend-fallback`, with `:from`, `:to` and `:billing`, when the backend
+    chosen is not the first in the order.
+
 - **`praxeon/licences` checks the offline service against `praxeon/docs/licence-policy.md`**
   (#1464). `scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp` takes
   any of:
