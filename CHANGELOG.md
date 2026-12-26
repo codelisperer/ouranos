@@ -55,6 +55,25 @@ its tag.
     `:logged-out` or `:not-installed`, so the status route says "logged-out" when no backend can
     open a session because the user is not signed in.
 
+- **While `PRAXEON_OFFLINE` is on, web search, both web-page readers, the OTLP trace exporter and
+  the MCP client refuse a host that is not loopback and not in `PRAXEON_OFFLINE_HOSTS`, as the
+  model providers already did** (part of #1459). Each signals
+  `praxeon/conditions:offline-host-refused` before anything is sent. Before this, all five sent
+  wherever they were pointed. An offline deployment that used one of them now gets the refusal.
+  - `praxeon/web-search:tavily-search` checks `*endpoint*`.
+  - `praxeon/web-page:public-fetch` checks the page's URL before its host is looked up, so while
+    offline it refuses every page, through `read-web-page` and `read-page`.
+    `make-tavily-extract` checks its `:endpoint`, and the reader checks it again for each page.
+  - `praxeon/trace:make-otlp-exporter` checks `:endpoint`, and `OTEL_EXPORTER_OTLP_ENDPOINT` with
+    it. An exporter made before offline mode was turned on counts each refused batch as failed and
+    logs it.
+  - `praxeon/mcp:make-connection` checks a `:url`, and the client checks it again before each
+    request, before it asks a token source for a token.
+  - A new test in `praxeon/tests` fails on any form in `praxeon/src` that calls
+    `aion/http-client:send-request`, `fetch-public` or `open-response-stream` without the check.
+  - Not covered: the `aion/oauth` broker behind `praxeon/mcp:oauth-token-source` sends to its
+    authorization server without reading `PRAXEON_OFFLINE`.
+
 - **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
   not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
   nothing else changes for one that does not.
@@ -111,6 +130,14 @@ its tag.
     with a note saying so, when the CLI is signed in but not to a Claude subscription, such as to
     a Console account billed per token: `auth status` reports an `authMethod` other than
     `claude.ai`. Before, any sign-in reported `:ready`.
+
+- **`PRAXEON_RERANK_IMPL=llama-cpp` reranks with a local llama.cpp `llama-server` started with
+  `--reranking`** (part of #1222). No key or model setting is needed. The address is
+  `PRAXEON_RERANK_BASE_URL`, then `PRAXEON_LLAMA_CPP_BASE_URL`, defaulting to
+  `http://127.0.0.1:8080`. The reranker is a `praxeon/llm:tei-reranker`, because llama-server
+  answers Text Embeddings Inference's request format at `/rerank`. A reply with an index outside
+  the request, or a score that is not a number, is refused with `deliberation-failure`, as for the
+  other rerankers.
 
 - **`praxeon/licences` checks the offline service against `praxeon/docs/licence-policy.md`**
   (#1464). `scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp` takes

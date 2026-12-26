@@ -85,13 +85,16 @@ that its database connection is inside the boundary.
 
 `aion/http-client` uses `aion/tls` only on macOS and Windows (`aion/aion.asd`, the
 `(:feature (:or :os-windows :os-macosx) "aion/tls")` lines). On Linux it does not load it.
-The offline service should make no outbound https request at all. **PLANNED (#1459): the
-service does not yet refuse outbound calls at runtime.** Today `PRAXEON_OFFLINE` only makes each
-chat, embedding and rerank provider require a model named for it, instead of using a default
-model (`offline-p` in `praxeon/src/llm.lisp`). A provider configured with a hosted endpoint still
-sends its requests there. Until #1459 lands, the deployment's egress rules, such as a Kubernetes
-NetworkPolicy or a firewall, must block outbound traffic from the service, and that is what keeps
-the service inside the boundary.
+The offline service should make no outbound https request at all. While `PRAXEON_OFFLINE` is on,
+praxeon refuses to send to a host that is not loopback and not named in `PRAXEON_OFFLINE_HOSTS`
+(#1459). That covers every model provider, the Tika parser, the llama-server tokenizer, web search,
+both web-page readers, the OTLP trace exporter and the MCP client, and a test fails on any new
+call in `praxeon/src` that sends without the check. The user guide's section on offline mode lists
+them. One path is not covered: the `aion/oauth` broker behind an MCP connection's OAuth token
+source sends to its authorization server without reading the setting. So the deployment's egress
+rules, such as a Kubernetes NetworkPolicy or a firewall, still block outbound traffic from the
+service. The setting makes a misconfigured URL fail at startup. The egress rules are what keep
+traffic inside the boundary.
 
 ## Cryptography inside the service
 
