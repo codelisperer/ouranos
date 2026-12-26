@@ -157,6 +157,11 @@ prints, on stdout and stderr, is read for the word ChatGPT only and then discard
    (in-turn :initform nil :accessor %session-in-turn)
    (turn-number :initform 0 :accessor %session-turn-number)
    (finished-turns :initform '() :accessor %session-finished-turns)
+   (outstanding :initform '() :accessor %session-outstanding)
+   (start-request :initform nil :accessor %session-start-request
+                  :documentation "turn/start's request id until its answer comes.")
+   (interrupted :initform nil :accessor %session-interrupted
+                :documentation "The turn id the last turn/interrupt was sent for.")
    (state-lock :initform (sb-thread:make-mutex :name "codex session turn state")
                :reader %session-state-lock)
    (next-id :initform 0 :accessor %session-next-id)
@@ -220,9 +225,14 @@ cannot be read. A line that is not a JSON object is skipped."
   (sb-thread:with-mutex ((%session-write-lock session))
     (incf (%session-next-id session))))
 
+(defun %closed-p (session)
+  (sb-thread:with-mutex ((%session-state-lock session))
+    (%session-closed session)))
+
 (defun %end-session (session)
   "Stop SESSION's process and mark the session closed. Returns within twice *KILL-SECONDS*."
-  (setf (%session-closed session) t)
+  (sb-thread:with-mutex ((%session-state-lock session))
+    (setf (%session-closed session) t))
   (let ((process (%session-process session)))
     (if (%stop-process process)
         (ignore-errors (sb-ext:process-close process))
@@ -293,12 +303,41 @@ is reason :ERROR. Either way the session is ended first."
 
 (defun %answer-to-p (message id)
   "Whether MESSAGE answers the request ID. An error answer whose id is null, which JSON-RPC sends
-when it could not read the request's id, is taken as the answer to the one request waiting: the
-session has only one at a time."
+when it could not read the request's id, is taken as the answer to the one request waiting. This
+is for OPEN-SESSION, which has one request at a time; SEND-TURN, which can have a turn/interrupt
+in flight as well, decides with %TURN-ANSWER-P."
   (and (null (%get message "method"))
        (multiple-value-bind (its present) (gethash "id" message)
          (or (equal its id)
              (and present (null its) (hash-table-p (%get message "error")))))))
+
+(defun %null-id-error-p (message)
+  (and (null (%get message "method"))
+       (multiple-value-bind (its present) (gethash "id" message)
+         (and present (null its) (hash-table-p (%get message "error"))))))
+
+(defun %turn-answer-p (session message request-id)
+  "Whether MESSAGE answers turn/start's REQUEST-ID, and forget the request MESSAGE answers.
+SESSION's outstanding requests are turn/start's and any turn/interrupt's, of this turn or an
+earlier one. An error answer whose id is null is taken as turn/start's only when that is the one
+request outstanding; otherwise it is taken as the oldest other request's, and ignored, because a
+failed interrupt is handled by CANCEL-SESSION-TURN's wait."
+  (and (null (%get message "method"))
+       (sb-thread:with-mutex ((%session-state-lock session))
+         (let ((outstanding (%session-outstanding session)))
+           (cond ((%null-id-error-p message)
+                  (if (equal outstanding (list request-id))
+                      (progn (setf (%session-outstanding session) '()
+                                   (%session-start-request session) nil)
+                             t)
+                      (let ((oldest (car (last (remove request-id outstanding)))))
+                        (setf (%session-outstanding session) (remove oldest outstanding))
+                        nil)))
+                 (t (let ((id (%get message "id")))
+                      (setf (%session-outstanding session) (remove id outstanding))
+                      (when (eql id request-id)
+                        (setf (%session-start-request session) nil)
+                        t))))))))
 
 (defun %request (session method params &key seconds)
   "Send METHOD with PARAMS and return the result, reading messages until the answer comes. Other
@@ -582,10 +621,13 @@ be, and the session ends.")
   (when (%session-json-schema session)
     (handler-case (jzon:parse text) (error () nil))))
 
+(defconstant +finished-turns-kept+ 8
+  "How many ended turns' ids a session keeps, to ignore messages about them that come late.")
+
 (defmethod send-turn ((session codex-session) text)
   (check-type text string)
   (sb-thread:with-mutex ((%session-lock session))
-    (when (%session-closed session)
+    (when (%closed-p session)
       (%fail session :exited "the session is closed"))
     (let* ((backend (%name session))
            (thread (%session-thread-id session))
@@ -594,6 +636,8 @@ be, and the session ends.")
            (number (sb-thread:with-mutex ((%session-state-lock session))
                      (setf (%session-turn-id session) nil
                            (%session-in-turn session) t)
+                     (push request-id (%session-outstanding session))
+                     (setf (%session-start-request session) request-id)
                      (incf (%session-turn-number session))))
            (limits nil) (usage nil) (answers '()))
       (labels ((cancelled-p () (eql (%session-cancelled session) number))
@@ -621,7 +665,7 @@ be, and the session ends.")
                   (let ((method (%get message "method"))
                         (params (%get message "params")))
                     (cond
-                      ((%answer-to-p message request-id)
+                      ((%turn-answer-p session message request-id)
                        (when (hash-table-p (%get message "error"))
                          (%fail session :error "codex app-server refused the turn"))
                        (take-turn-id (%get message "result" "turn" "id"))
@@ -694,7 +738,10 @@ be, and the session ends.")
                         (sb-thread:with-mutex ((%session-state-lock session))
                           (setf (%session-in-turn session) nil)))))
             (when (stringp (%get turn "id"))
-              (push (%get turn "id") (%session-finished-turns session)))
+              ;; Only the last few: a message about a turn older than those is not expected.
+              (let ((finished (cons (%get turn "id") (%session-finished-turns session))))
+                (setf (%session-finished-turns session)
+                      (subseq finished 0 (min (length finished) +finished-turns-kept+)))))
             (let ((ms (round (* 1000 (- (get-internal-real-time) started))
                              internal-time-units-per-second))
                   (status (%get turn "status")))
@@ -726,12 +773,22 @@ be, and the session ends.")
                  :cache-write (%get usage "cacheWriteInputTokens"))))))))))
 
 (defun %interrupt (session turn-id)
-  "Ask app-server to stop TURN-ID. Its answer is read, and ignored, by SEND-TURN."
+  "Ask app-server to stop TURN-ID. Its answer is read, and ignored, by SEND-TURN. Nothing is sent
+while turn/start is unanswered, even when turn/started has already given the turn id: an error
+answer with a null id could then belong to either request. SEND-TURN calls this again when
+turn/start's answer comes. Nothing is sent twice for one turn."
   (when turn-id
-    (ignore-errors
-     (%send session (%object "jsonrpc" "2.0" "id" (%new-id session) "method" "turn/interrupt"
-                             "params" (%object "threadId" (%session-thread-id session)
-                                               "turnId" turn-id))))))
+    (let ((id (%new-id session)))
+      (unless (sb-thread:with-mutex ((%session-state-lock session))
+                (unless (or (%session-start-request session)
+                            (equal turn-id (%session-interrupted session)))
+                  (setf (%session-interrupted session) turn-id)
+                  (push id (%session-outstanding session))))
+        (return-from %interrupt nil))
+      (ignore-errors
+       (%send session (%object "jsonrpc" "2.0" "id" id "method" "turn/interrupt"
+                               "params" (%object "threadId" (%session-thread-id session)
+                                                 "turnId" turn-id)))))))
 
 (defmethod cancel-session-turn ((session codex-session))
   "Ask app-server to stop the turn in progress with turn/interrupt, which keeps the process and
@@ -746,28 +803,75 @@ when it is called: a turn that starts after it is not cancelled."
               turn-id (%session-turn-id session)
               (%session-cancelled session) number)))
     (when number
-      ;; With no turn id yet, SEND-TURN sends the interrupt once turn/start's answer gives one.
+      ;; With no turn id yet, or turn/start not yet answered, %INTERRUPT sends nothing, and
+      ;; SEND-TURN sends the interrupt once turn/start's answer comes.
       (%interrupt session turn-id)
       (unless (%turn-ended-within-p session number *kill-seconds*)
-        (%stop-process (%session-process session)))))
+        (%stop-if-running session number))))
   session)
+
+(defun %turn-running-p (session number)
+  "Whether turn NUMBER is in progress. Call with the state lock held."
+  (and (%session-in-turn session) (eql (%session-turn-number session) number)))
+
+(defun %stop-if-running (session number)
+  "End the session, stopping its process, if turn NUMBER is still in progress. The session is
+marked closed in the same hold of the state lock as the check, so no later turn can start, and a
+turn that starts after NUMBER ends cannot be the one stopped. Marking it closed also keeps
+CLOSE-SESSION from signalling the process group of a process this has already stopped and reaped.
+The process is stopped after the lock is released, so the reader is not held up while it is."
+  (when (sb-thread:with-mutex ((%session-state-lock session))
+          (when (and (%turn-running-p session number) (not (%session-closed session)))
+            (setf (%session-closed session) t)))
+    (%end-session session)))
 
 (defun %turn-ended-within-p (session number seconds)
   "Wait up to SECONDS for turn NUMBER to end. True when it has."
   (flet ((running-p ()
            (sb-thread:with-mutex ((%session-state-lock session))
-             (and (%session-in-turn session) (eql (%session-turn-number session) number)))))
+             (%turn-running-p session number))))
     (loop with deadline = (+ (get-internal-real-time) (round (* seconds internal-time-units-per-second)))
           while (and (running-p) (< (get-internal-real-time) deadline))
           do (sleep 0.05))
     (not (running-p))))
 
+(defun %stop-exited-group (pid)
+  "Ask the processes left in process group PID to stop, and kill them if they have not within
+*KILL-SECONDS*. For after app-server, the group's leader, has exited and been reaped: its MCP
+servers stay in the group. POSIX does not reuse a process group's id while the group has a member,
+so while any of them is alive the id is still theirs. Once the group is empty the signal finds
+nothing, unless in the meantime the id was given to a new process that made itself a group
+leader; that is the only process this could reach by mistake. A group whose members have exited
+but not been collected by their parent still answers, so where nothing reaps orphans, as under a
+container's first process, this waits the whole *KILL-SECONDS*. On Windows, which has no process
+groups, this does nothing: taskkill /t needs the parent, which has exited."
+  (declare (ignorable pid))
+  #-win32
+  (flet ((group-p () (ignore-errors (sb-posix:killpg pid 0) t)))
+    (when (group-p)
+      (ignore-errors (sb-posix:killpg pid sb-posix:sigterm))
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* *kill-seconds* internal-time-units-per-second)))
+            while (and (group-p) (< (get-internal-real-time) deadline))
+            do (sleep 0.05))
+      (when (group-p)
+        (ignore-errors (sb-posix:killpg pid sb-posix:sigkill))))))
+
 (defmethod close-session ((session codex-session))
-  (unless (%session-closed session)
-    (let ((process (%session-process session)))
+  "Close app-server's input, wait up to *CLOSE-SECONDS* for it to exit, and end the session. When
+app-server was running at the close and exits within that time, the MCP servers it leaves behind
+are stopped through its process group. When it had already exited before the close, its pid may
+since have been given to another process, so no group is signalled; MCP servers it left then are
+not stopped by this."
+  (unless (%closed-p session)
+    (let* ((process (%session-process session))
+           (running (sb-ext:process-alive-p process)))
       (ignore-errors (close (sb-ext:process-input process)))
-      (unless (%ended-within-p process *close-seconds*)
-        (log:info "praxeon/agent-backend: app-server did not exit at the end of its input"
-                  :backend (%name session)))
+      (cond ((not running))
+            ((%ended-within-p process *close-seconds*)
+             ;; An MCP server that outlives app-server is still in its process group.
+             (%stop-exited-group (sb-ext:process-pid process)))
+            (t (log:info "praxeon/agent-backend: app-server did not exit at the end of its input"
+                         :backend (%name session))))
       (%end-session session)))
   session)
