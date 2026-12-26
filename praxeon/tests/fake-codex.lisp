@@ -153,6 +153,12 @@ interrupt is answered with an error whose id is null."
       (return-from run-turn))
     (when (equal *mode* "early-complete")
       (complete n "failed" :error (obj "message" "401 Unauthorized" "codexErrorInfo" "unauthorized")))
+    (when (equal *mode* "started-first")
+      ;; turn/started before turn/start's answer, with time for a cancel to come in between.
+      (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
+      (sleep 1.5)
+      (loop while (listen *standard-input*)
+            do (record "before the answer ~A" (get* (parse (read-line *standard-input*)) "method"))))
     (answer id (obj "turn" (obj "id" (format nil "turn-~D" n) "status" "inProgress" "items" (vector))))
     (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
     (cond
@@ -178,6 +184,7 @@ interrupt is answered with an error whose id is null."
       ((equal *mode* "hang") (wait-for-interrupt n t))
       ((equal *mode* "deaf") (wait-for-interrupt n nil))
       ((equal *mode* "interrupt-null-error") (wait-for-interrupt n t :null-error t))
+      ((equal *mode* "started-first") (wait-for-interrupt n t))
       ((equal *mode* "late-server")
        (notify "mcpServer/startupStatus/updated" (obj "name" "user-hidden" "status" "starting"))
        (complete n "completed" :text answer-text))

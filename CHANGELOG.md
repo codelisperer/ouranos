@@ -190,9 +190,10 @@ its tag.
     process is stopped only when the turn has not ended within `*kill-seconds*`. It cancels the
     turn running when it is called, never a later one, and the process is stopped only while that
     turn is still running. An error answer to the interrupt does not fail the turn as refused.
-  - `close-session` also ends the MCP servers app-server started that are still running after it
-    exits, on Linux and macOS: they are in its process group, which is sent SIGTERM and then,
-    after `*kill-seconds*`, SIGKILL.
+  - When app-server exits within `*close-seconds*` of `close-session`, `close-session` also ends
+    the MCP servers it started that are still running, on Linux and macOS: they are in its process
+    group, which is sent SIGTERM and then, after `*kill-seconds*`, SIGKILL. No group is signalled
+    when app-server had already exited before the close, or did not exit in that time.
   - **`send-turn` has no time limit of its own.** A turn can be quiet for a long time while the
     model works or a tool runs. A caller that wants a limit sets
     `praxeon/agent-backend/codex:*turn-silence-seconds*`, how long a turn may go without a

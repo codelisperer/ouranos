@@ -476,6 +476,64 @@ SEND-TURN takes to start a turn, which is what keeps the next turn from starting
       (cx::%stop-if-running session (1+ ended))
       (is (not (sb-ext:process-alive-p (cx::%session-process session)))))))
 
+(test codex-no-interrupt-is-sent-before-turn-start-is-answered
+  "A cancel that comes after turn/started has given the turn id, but before turn/start's answer,
+sends turn/interrupt only once that answer has come, and only once."
+  (with-codex-session (session "started-first" record)
+    (let ((canceller (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (let ((ab:*kill-seconds* 5))
+                          (%await (lambda () (member "turn 1 hello" (%record-lines record) :test #'equal)))
+                          (sleep 0.5)
+                          (ab:cancel-session-turn session))))))
+      (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                       (ab:backend-turn-failed (e) e))))
+        (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
+        (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
+        (is (null (remove-if-not (lambda (line) (search "before the answer" line))
+                                 (%record-lines record))))
+        (is (= 1 (count "call turn/interrupt" (%record-lines record) :test #'equal)))
+        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+(defmacro with-group-signals ((count) &body body)
+  "Run BODY with COUNT bound to a list whose length is how many times a process group was signalled
+after its leader exited."
+  `(let ((,count (list)))
+     (sb-int:encapsulate 'cx::%stop-exited-group 'count
+                         (lambda (f pid) (push pid ,count) (funcall f pid)))
+     (unwind-protect (progn ,@body)
+       (sb-int:unencapsulate 'cx::%stop-exited-group 'count))))
+
+(test codex-closing-signals-no-group-for-an-app-server-that-had-already-exited
+  "When app-server exited and was reaped before CLOSE-SESSION, its pid may belong to another
+process by then, so no process group is signalled. A session the cancel's stop ended is closed,
+and closing it again signals nothing either."
+  #-win32
+  (with-group-signals (signals)
+    (with-codex-session (session "ok" record)
+      (ab:send-turn session "one")
+      (let ((process (cx::%session-process session)))
+        (sb-ext:process-kill process sb-posix:sigkill)
+        (%await (lambda () (not (sb-ext:process-alive-p process))))
+        (ab:close-session session)
+        (is (null signals))))
+    (with-codex-session (session "ok" record)
+      (ab:send-turn session "one")
+      (let ((ended (cx::%session-turn-number session)))
+        (sb-thread:with-mutex ((cx::%session-state-lock session))
+          (setf (cx::%session-in-turn session) t)
+          (incf (cx::%session-turn-number session)))
+        (cx::%stop-if-running session (1+ ended))
+        (is (cx::%closed-p session))
+        (ab:close-session session)
+        (is (null signals))))
+    ;; Control: app-server running at the close, so its group is signalled once it exits.
+    (with-codex-session (session "ok" record)
+      (ab:send-turn session "one")
+      (ab:close-session session)
+      (is (= 1 (length signals))))))
+
 (test codex-a-session-keeps-only-the-last-few-ended-turns
   (with-codex-session (session "ok" record)
     (dotimes (i 12) (ab:send-turn session (format nil "turn ~D" i)))
