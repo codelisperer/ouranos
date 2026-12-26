@@ -13,8 +13,10 @@
 ;;;;   1. the backend the setting names, when it names one;
 ;;;;   2. each vendor's subscription CLI, in the order of +VENDORS+;
 ;;;;   3. each API key the app supplied, which the vendor bills per token.
-;;;; A setting that names an API key runs on that key only, because the user chose it. Otherwise
-;;;; reaching an API key is a fallback that starts billing, and CHOOSE-BACKEND does not take it
+;;;; A setting that names an API key runs on that key only. Given in code, it needs no further
+;;;; consent, because the app chose it; read from PRAXEON_AGENT_BACKEND, it still does, so a value
+;;;; left in a shell profile cannot start billing on its own. Otherwise reaching an API key is a
+;;;; fallback that starts billing, and CHOOSE-BACKEND does not take it
 ;;;; until the user's consent is recorded: CONSENT returns true for that vendor, or a handler of
 ;;;; BILLING-CONSENT-REQUIRED invokes the restart GIVE-BILLING-CONSENT. With neither, the
 ;;;; condition is an error, so an app that has not asked the user stops there.
@@ -48,8 +50,23 @@ value as it was given."))
   (error 'invalid-backend-setting :setting setting
                                   :detail (format nil "agent backend setting ~S: ~A" setting why)))
 
-(defun %keyword (string)
-  (intern (string-upcase (string-trim " " string)) :keyword))
+(defparameter +blank+ '(#\Space #\Tab #\Newline #\Return #\Page)
+  "The characters trimmed from a setting given as a string.")
+
+(defparameter +kinds+ '(("subscription" . :subscription) ("api-key" . :api-key))
+  "Each kind's name in a setting string, and the kind.")
+
+(defun %kind-named (string)
+  (cdr (assoc (string-trim +blank+ string) +kinds+ :test #'string-equal)))
+
+(defun %vendor-named (string)
+  "The vendor STRING names, compared against +VENDORS+, so no keyword is made from it."
+  (car (find (string-trim +blank+ string) +vendors+
+             :key (lambda (entry) (symbol-name (car entry))) :test #'string-equal)))
+
+(defun %from-environment-p (setting)
+  "Whether CHOOSE-BACKEND reads SETTING from PRAXEON_AGENT_BACKEND: no SETTING was given."
+  (null setting))
 
 (defun backend-setting (&optional (value nil given))
   "The backend setting as a plist (:KIND kind :VENDOR vendor), or (:KIND :AUTO) to let the
@@ -58,17 +75,23 @@ and when that is not set either the setting is :AUTO.
 
 VALUE is :AUTO, a plist (:KIND kind :VENDOR vendor), or a string such as \"subscription:claude\",
 \"subscription:codex\", \"api-key:claude\" or \"auto\", which is the form the environment
-variable takes. KIND is :SUBSCRIPTION, the user's own sign-in to the vendor's CLI, or :API-KEY.
-Signals INVALID-BACKEND-SETTING for a kind or vendor praxeon does not have."
+variable takes. Spaces, tabs and line ends around the string and its two parts are ignored, and an
+empty string is :AUTO. KIND is :SUBSCRIPTION, the user's own sign-in to the vendor's CLI, or
+:API-KEY. Signals INVALID-BACKEND-SETTING for a kind or vendor praxeon does not have."
   (let ((value (if given value (uiop:getenv +setting-variable+))))
     (multiple-value-bind (kind vendor)
         (cond ((or (null value) (eq value :auto)) (values :auto nil))
               ((stringp value)
-               (let ((colon (position #\: value)))
-                 (cond ((string-equal (string-trim " " value) "auto") (values :auto nil))
+               (let ((trimmed (string-trim +blank+ value))
+                     (colon (position #\: value)))
+                 (cond ((or (string= trimmed "") (string-equal trimmed "auto")) (values :auto nil))
                        ((null colon) (%invalid value "write it as KIND:VENDOR, such as subscription:claude, or auto"))
-                       (t (values (%keyword (subseq value 0 colon))
-                                  (%keyword (subseq value (1+ colon))))))))
+                       ((null (%kind-named (subseq value 0 colon)))
+                        (%invalid value "the kind must be subscription or api-key"))
+                       (t (values (%kind-named (subseq value 0 colon))
+                                  (or (%vendor-named (subseq value (1+ colon)))
+                                      (%invalid value (format nil "praxeon knows the vendors ~{~(~A~)~^, ~}"
+                                                              (mapcar #'first +vendors+)))))))))
               ((and (consp value) (keywordp (first value)))
                (values (getf value :kind) (getf value :vendor)))
               (t (%invalid value "give :auto, a plist (:kind kind :vendor vendor) or a string")))
@@ -136,13 +159,22 @@ credential, and takes up to *STATUS-SECONDS* for each program it runs."
                                      :sentence (%sentence (%title vendor) state)
                                      :note (status-note status)))))
 
-(defun detection-summary (detections)
-  "One sentence for DETECTIONS as a whole: which CLI will be used, or that none is signed in and
-an API key is needed."
-  (let ((ready (find :ready detections :key #'detection-state)))
-    (if ready
-        (format nil "~A will be used." (detection-title ready))
-        "No signed-in CLI was found. Sign in to one, or enter an API key.")))
+(defun detection-summary (detections &key setting)
+  "One sentence for DETECTIONS as a whole: the CLI CHOOSE-BACKEND would use, or that none is
+signed in and an API key is needed. The CLIs are taken in CHOOSE-BACKEND's order for SETTING, read
+from the environment when not given, so the vendor a subscription setting names comes first. For a
+setting that names an API key, the sentence says that key will be used."
+  (let* ((setting (if setting (backend-setting setting) (backend-setting)))
+         (named (getf setting :vendor)))
+    (if (eq (getf setting :kind) :api-key)
+        (format nil "~A's API key will be used." (%title named))
+        (let ((ready (or (find-if (lambda (d) (and (eq (detection-vendor d) named)
+                                                   (eq (detection-state d) :ready)))
+                                  detections)
+                         (find :ready detections :key #'detection-state))))
+          (if ready
+              (format nil "~A will be used." (detection-title ready))
+              "No signed-in CLI was found. Sign in to one, or enter an API key.")))))
 
 ;;; --- the order, and consent to billing --------------------------------------------------------
 
@@ -158,8 +190,13 @@ from a handler once the user has agreed."))
 :VENDOR vendor :BILLING billed-per-token :CONSENT-NEEDED consent-needed). SETTING is as
 BACKEND-SETTING takes it, read from the environment when not given. API-KEYS is a plist from
 vendor to its API key, in any form the vendor's backend takes; a vendor with no key in it has no
-API-key candidate. See this file's header for the order."
-  (let* ((setting (if setting (backend-setting setting) (backend-setting)))
+API-key candidate. See this file's header for the order.
+
+An API-key setting passed in SETTING needs no further consent, because the app chose it in code.
+One read from PRAXEON_AGENT_BACKEND still needs it: a value left in a shell profile, an .env file
+or a CI job must not start per-token billing without the app asking the user."
+  (let* ((from-environment (%from-environment-p setting))
+         (setting (if setting (backend-setting setting) (backend-setting)))
          (kind (getf setting :kind))
          (chosen (getf setting :vendor))
          (pairs (if (eq kind :api-key)
@@ -179,7 +216,8 @@ API-key candidate. See this file's header for the order."
                                                             :commands commands)
                         :kind k :vendor vendor
                         :billing (eq k :api-key)
-                        :consent-needed (and (eq k :api-key) (not (eq kind :api-key)))))))
+                        :consent-needed (and (eq k :api-key)
+                                             (or from-environment (not (eq kind :api-key))))))))
 
 (defun choose-backend (&key setting api-keys commands consent skip)
   "The first backend in the framework's order that is ready, and its candidate plist (see

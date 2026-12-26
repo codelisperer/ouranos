@@ -182,3 +182,112 @@
              (is (eq :out value))
              (is (eq :logged-out (evt:event-get (first (%of-type :backend-state events)) :state))))
         (ab:close-session session)))))
+
+;;; --- review of #1591: the environment, whitespace, detection order, other statuses -------------
+
+(defmacro with-setting-variable ((value) &body body)
+  "Run BODY with PRAXEON_AGENT_BACKEND set to VALUE, or unset when VALUE is NIL, on Unix."
+  #-win32
+  `(let ((before (uiop:getenv ch:+setting-variable+)))
+     (if ,value
+         (sb-posix:setenv ch:+setting-variable+ ,value 1)
+         (sb-posix:unsetenv ch:+setting-variable+))
+     (unwind-protect (progn ,@body)
+       (if before
+           (sb-posix:setenv ch:+setting-variable+ before 1)
+           (sb-posix:unsetenv ch:+setting-variable+))))
+  #+win32
+  `(progn ,value ,@body))
+
+(test the-setting-from-the-environment-unset-empty-padded-or-malformed
+  #-win32
+  (progn
+    (with-setting-variable (nil)
+      (is (equal '(:kind :auto) (ch:backend-setting))))
+    (with-setting-variable ("")
+      (is (equal '(:kind :auto) (ch:backend-setting))))
+    (with-setting-variable (" 	")
+      (is (equal '(:kind :auto) (ch:backend-setting))))
+    (with-setting-variable (" subscription : codex
+")
+      (is (equal '(:kind :subscription :vendor :codex) (ch:backend-setting))))
+    (dolist (bad '("subscription:" ":claude" "subscription" "api-key:claude:extra"))
+      (with-setting-variable (bad)
+        (signals ch:invalid-backend-setting (ch:backend-setting))))))
+
+(test a-setting-string-makes-no-new-keyword
+  (signals ch:invalid-backend-setting (ch:backend-setting "subscription:zzqq-no-such-vendor"))
+  (signals ch:invalid-backend-setting (ch:backend-setting "zzqq-no-such-kind:claude"))
+  (is (null (find-symbol "ZZQQ-NO-SUCH-VENDOR" :keyword)))
+  (is (null (find-symbol "ZZQQ-NO-SUCH-KIND" :keyword))))
+
+(test an-api-key-setting-from-the-environment-still-needs-consent
+  "A value of PRAXEON_AGENT_BACKEND left in a shell profile or CI cannot start per-token billing:
+read from the environment, an API-key setting still asks for consent. Passed in code, it does not."
+  #-win32
+  (with-record (record)
+    (let ((keys '(:claude "sk-test-key")))
+      (with-setting-variable ("api-key:claude")
+        (let ((only (ch:backend-candidates :api-keys keys)))
+          (is (equal '("claude-api-key") (%names only)))
+          (is (getf (first only) :consent-needed)))
+        (signals ch:billing-consent-required
+          (ch:choose-backend :api-keys keys :commands (%commands record)))
+        (is (equal "claude-api-key"
+                   (ab:backend-name (ch:choose-backend :api-keys keys :commands (%commands record)
+                                                       :consent (lambda (v) (eq v :claude)))))))
+      (is (not (getf (first (ch:backend-candidates :setting "api-key:claude" :api-keys keys))
+                     :consent-needed))))))
+
+(test a-consent-function-that-signals-stops-the-choice
+  (with-record (record)
+    (signals simple-error
+      (ch:choose-backend :setting :auto :api-keys '(:claude "sk-test-key")
+                         :commands (%commands record :claude "ok" :codex "logged-out")
+                         :skip '("claude")
+                         :consent (lambda (vendor) (declare (ignore vendor))
+                                    (error "the consent store could not be read"))))))
+
+(test a-backend-whose-status-is-unknown-or-times-out-is-passed-over
+  (with-record (record)
+    (dolist (mode '("status-junk" "status-hang"))
+      (let ((ab:*status-seconds* 1))
+        (multiple-value-bind (chosen events)
+            (%events-of (lambda () (ch:choose-backend :setting :auto
+                                                      :commands (%commands record :claude mode))))
+          (is (equal "codex" (ab:backend-name chosen)) "~A" mode)
+          (is (eq :unknown (evt:event-get (first (%of-type :backend-state events)) :state)) "~A" mode)
+          (is (equal "claude" (evt:event-get (first (%of-type :backend-fallback events)) :from))))))))
+
+(test a-claude-cli-signed-in-to-an-account-billed-per-token-is-not-a-subscription
+  (with-record (record)
+    (let ((found (first (ch:detect-backends :vendors '(:claude)
+                                            :commands (%commands record :claude "console")))))
+      (is (eq :logged-out (ch:detection-state found)))
+      (is (search "billed per token" (ch:detection-note found))))
+    (is (equal "codex" (ab:backend-name
+                        (ch:choose-backend :setting :auto
+                                           :commands (%commands record :claude "console")))))))
+
+(test the-summary-follows-the-setting
+  (with-record (record)
+    (let ((found (ch:detect-backends :commands (%commands record))))
+      (is (equal "Claude Code will be used." (ch:detection-summary found :setting :auto)))
+      (is (equal "Codex will be used." (ch:detection-summary found :setting "subscription:codex")))
+      (is (equal "Claude Code's API key will be used."
+                 (ch:detection-summary found :setting "api-key:claude"))))))
+
+(test a-codex-turn-at-its-usage-limit-emits-the-state
+  (let* ((record (%fresh-record))
+         (session (ab:open-session (%codex "limit" record))))
+    (unwind-protect
+         (multiple-value-bind (value events)
+             (%events-of (lambda () (handler-case (ab:send-turn session "x")
+                                      (ab:backend-usage-limit () :limited))))
+           (is (eq :limited value))
+           (let ((state (first (%of-type :backend-state events))))
+             (is (eq :usage-limit (evt:event-get state :state)))
+             (is (equal "codex" (evt:event-get state :backend)))
+             (is (eql (+ 1800000000 2208988800) (evt:event-get state :resets-at)))))
+      (ab:close-session session)
+      (ignore-errors (delete-file record)))))

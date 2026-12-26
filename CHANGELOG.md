@@ -80,25 +80,37 @@ its tag.
   for consent before per-token billing** (part of #1546).
   - `backend-setting` reads the setting from code, or from the environment variable
     `PRAXEON_AGENT_BACKEND`: `subscription:claude`, `subscription:codex`, `api-key:claude` or
-    `auto`, or a plist `(:kind :subscription :vendor :claude)`. A kind or vendor praxeon does not
-    have signals `invalid-backend-setting`. `make-backend-for` makes the backend a setting names,
-    named `claude`, `codex` or `claude-api-key`.
+    `auto`, or a plist `(:kind :subscription :vendor :claude)`. Whitespace around the value is
+    ignored, and an empty value is `auto`. A kind or vendor praxeon does not have signals
+    `invalid-backend-setting`, whose `invalid-backend-setting-setting` is the value given.
+    `make-backend-for` makes the backend a setting names, named `claude`, `codex` or
+    `claude-api-key`. `+vendors+` lists the vendors, their titles and their kinds.
   - `detect-backends` returns a `detection` for Claude Code and for Codex: `detection-state` is
     `:ready`, `:logged-out`, `:not-installed` or `:unknown`, and `detection-sentence` says it in
-    words an app can show, such as "Codex is installed but not signed in."
-    `detection-summary` gives one sentence for all of them. Detection runs each CLI's
-    `backend-status`, so it reads only whether the user is signed in.
+    words an app can show, such as "Codex is installed but not signed in." `detection-note` is
+    the backend's advice, such as how to sign in, and `detection-version` the CLI's version.
+    `detection-summary` gives one sentence for all of them, naming the CLI `choose-backend` would
+    use for the setting. Detection runs each CLI's `backend-status`, so it reads only whether the
+    user is signed in.
   - `choose-backend` tries, in order: the backend the setting names, each vendor's subscription
     CLI (Claude Code, then Codex), then each API key in `:api-keys`. It returns the first that is
-    ready. Before it chooses an API key the setting did not name, it signals
-    `billing-consent-required`, unless `:consent` returns true for that vendor or a handler
-    invokes the restart `give-billing-consent`. `:skip` passes over backends by name, such as a
-    subscription at its usage limit. `backend-candidates` gives the order without checking
-    anything. `first-ready-backend`, which keeps the app's own order, is unchanged.
-  - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks and
-    when a turn on any backend finds the user signed out or at a usage limit (with
-    `:resets-at`), and `:backend-fallback`, with `:from`, `:to` and `:billing`, when the backend
-    chosen is not the first in the order.
+    ready. Before it chooses an API key, it signals `billing-consent-required`, whose
+    `billing-consent-required-vendor` is the vendor, unless the app named that key in code,
+    `:consent` returns true for that vendor, or a handler invokes the restart
+    `give-billing-consent`. An API-key setting read from `PRAXEON_AGENT_BACKEND` still needs
+    consent, so a value left in a shell profile or CI job does not start per-token billing.
+    `:skip` passes over backends by name, such as a subscription at its usage limit.
+    `backend-candidates` gives the order without checking anything. `first-ready-backend`, which
+    keeps the app's own order, is unchanged.
+  - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks, and,
+    from a new `send-turn` `:around` method in `praxeon/agent-backend`'s protocol, when a turn on
+    any backend finds the user signed out or at a usage limit (with `:resets-at`); and
+    `:backend-fallback`, with `:from`, `:to` and `:billing`, when the backend chosen is not the
+    first in the order.
+  - `backend-status` of a Claude backend with `:auth :subscription` now reports `:logged-out`,
+    with a note saying so, when the CLI is signed in but not to a Claude subscription, such as to
+    a Console account billed per token: `auth status` reports an `authMethod` other than
+    `claude.ai`. Before, any sign-in reported `:ready`.
 
 - **`praxeon/licences` checks the offline service against `praxeon/docs/licence-policy.md`**
   (#1464). `scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp` takes
