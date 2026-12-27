@@ -58,8 +58,12 @@ its tag.
     words. Consent is asked when a session opens; one already open is not closed if the user
     withdraws it.
   - An app's own `agent-backend` class used after the first in the list needs both consents unless
-    it defines `praxeon/agent-backend:backend-vendor` and `backend-billed-p`. New function
+    it defines `praxeon/agent-backend:backend-vendor` and `backend-billed-p`. The default vendor is
+    the backend object itself, which is then what `:vendor-consent` is given. New function
     `praxeon/agent-backend/choice:require-move-consent`.
+  - The first backend in the list needs no consent, even when it is billed per token. An app that
+    puts the API-key backend named by `PRAXEON_AGENT_BACKEND` first gets the user's agreement
+    itself, for example by calling `choose-backend` and passing the backend it returns.
   - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`), `:max-sessions`,
     `:turn-seconds`, and `:session-options`, a plist for `praxeon/agent-backend:open-session`
     with keys `:directory`, `:mcp-servers`, `:allowed-tools`, `:model` and `:max-turns`. New
