@@ -94,6 +94,43 @@ its tag.
 
 ### Added
 
+- **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
+  reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
+  for consent before per-token billing** (part of #1546).
+  - `backend-setting` reads the setting from code, or from the environment variable
+    `PRAXEON_AGENT_BACKEND`: `subscription:claude`, `subscription:codex`, `api-key:claude` or
+    `auto`, or a plist `(:kind :subscription :vendor :claude)`. Whitespace around the value is
+    ignored, and an empty value is `auto`. A kind or vendor praxeon does not have signals
+    `invalid-backend-setting`, whose `invalid-backend-setting-setting` is the value given.
+    `make-backend-for` makes the backend a setting names, named `claude`, `codex` or
+    `claude-api-key`. `+vendors+` lists the vendors, their titles and their kinds.
+  - `detect-backends` returns a `detection` for Claude Code and for Codex: `detection-state` is
+    `:ready`, `:logged-out`, `:not-installed` or `:unknown`, and `detection-sentence` says it in
+    words an app can show, such as "Codex is installed but not signed in." `detection-note` is
+    the backend's advice, such as how to sign in, and `detection-version` the CLI's version.
+    `detection-summary` gives one sentence for all of them, naming the CLI `choose-backend` would
+    use for the setting. Detection runs each CLI's `backend-status`, so it reads only whether the
+    user is signed in.
+  - `choose-backend` tries, in order: the backend the setting names, each vendor's subscription
+    CLI (Claude Code, then Codex), then each API key in `:api-keys`. It returns the first that is
+    ready. Before it chooses an API key, it signals `billing-consent-required`, whose
+    `billing-consent-required-vendor` is the vendor, unless the app named that key in code,
+    `:consent` returns true for that vendor, or a handler invokes the restart
+    `give-billing-consent`. An API-key setting read from `PRAXEON_AGENT_BACKEND` still needs
+    consent, so a value left in a shell profile or CI job does not start per-token billing.
+    `:skip` passes over backends by name, such as a subscription at its usage limit.
+    `backend-candidates` gives the order without checking anything. `first-ready-backend`, which
+    keeps the app's own order, is unchanged.
+  - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks, and,
+    from a new `send-turn` `:around` method in `praxeon/agent-backend`'s protocol, when a turn on
+    any backend finds the user signed out or at a usage limit (with `:resets-at`); and
+    `:backend-fallback`, with `:from`, `:to` and `:billing`, when the backend chosen is not the
+    first in the order.
+  - `backend-status` of a Claude backend with `:auth :subscription` now reports `:logged-out`,
+    with a note saying so, when the CLI is signed in but not to a Claude subscription, such as to
+    a Console account billed per token: `auth status` reports an `authMethod` other than
+    `claude.ai`. Before, any sign-in reported `:ready`.
+
 - **`PRAXEON_RERANK_IMPL=llama-cpp` reranks with a local llama.cpp `llama-server` started with
   `--reranking`** (part of #1222). No key or model setting is needed. The address is
   `PRAXEON_RERANK_BASE_URL`, then `PRAXEON_LLAMA_CPP_BASE_URL`, defaulting to
@@ -188,7 +225,12 @@ its tag.
     `backend-option-unsupported`.
   - `cancel-session-turn` sends `turn/interrupt`, which keeps the session for later turns. The
     process is stopped only when the turn has not ended within `*kill-seconds*`. It cancels the
-    turn running when it is called, never a later one.
+    turn running when it is called, never a later one, and the process is stopped only while that
+    turn is still running. An error answer to the interrupt does not fail the turn as refused.
+  - When app-server exits within `*close-seconds*` of `close-session`, `close-session` also ends
+    the MCP servers it started that are still running, on Linux and macOS: they are in its process
+    group, which is sent SIGTERM and then, after `*kill-seconds*`, SIGKILL. No group is signalled
+    when app-server had already exited before the close, or did not exit in that time.
   - **`send-turn` has no time limit of its own.** A turn can be quiet for a long time while the
     model works or a tool runs. A caller that wants a limit sets
     `praxeon/agent-backend/codex:*turn-silence-seconds*`, how long a turn may go without a

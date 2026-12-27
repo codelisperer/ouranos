@@ -141,6 +141,15 @@
 ;;;;                        -- the backend reported its usage limit: STATUS and WINDOW are
 ;;;;                           the backend's own strings, and RESETS-AT is a universal time or
 ;;;;                           NIL. Enough for an app to tell the user when the limit resets
+;;;; and, for an app's settings and status line (praxeon/agent-backend/choice, #1546):
+;;;;   (:type :backend-state :backend .. :state .. [:vendor .. :kind .. :resets-at ..])
+;;;;                        -- STATE is :READY, :LOGGED-OUT, :NOT-INSTALLED or :UNKNOWN for a
+;;;;                           backend CHOOSE-BACKEND checked, with its VENDOR and KIND; or
+;;;;                           :LOGGED-OUT or :USAGE-LIMIT, with RESETS-AT a universal time or
+;;;;                           NIL, when a turn found the user signed out or at a usage limit
+;;;;   (:type :backend-fallback :from .. :to .. :billing ..)
+;;;;                        -- CHOOSE-BACKEND chose TO, not FROM, the first backend in the
+;;;;                           order; BILLING is true when TO is an API key billed per token
 ;;;; Additional event types may appear over time; a renderer should ignore any it
 ;;;; does not recognize.
 

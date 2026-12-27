@@ -22,6 +22,7 @@
 ;;;;   logged-out    `auth status' says loggedIn false, and a turn gets the result the CLI gives
 ;;;;                 when it is not signed in: no init, is_error, no status, and "/login" in the text
 ;;;;   status-junk   `auth status' writes something that is not JSON
+;;;;   console       `auth status' says loggedIn true with an authMethod other than claude.ai
 ;;;;   slow-text     on the subscription, as subscription: a text delta "Drafting", then 2 seconds
 ;;;;                 with nothing written, then the answer "slow answer N: TEXT" (#1546)
 ;;;;   fail-once     on the subscription: the first turn of all the processes that share
@@ -60,6 +61,9 @@
   (record "auth-status ANTHROPIC_API_KEY=~A" (or (sb-ext:posix-getenv "ANTHROPIC_API_KEY") "none"))
   (write-line (cond ((equal *mode* "logged-out") "{\"loggedIn\": false, \"authMethod\": \"none\"}")
                     ((equal *mode* "status-junk") "Error: something went wrong")
+                    ;; The value a Console sign-in reports was not measured; any value other
+                    ;; than "claude.ai" is a sign-in that is not to a subscription.
+                    ((equal *mode* "console") "{\"loggedIn\": true, \"authMethod\": \"console\"}")
                     (t "{\"loggedIn\": true, \"authMethod\": \"claude.ai\", \"email\": \"someone@example.invalid\"}")))
   (finish-output)
   (sb-ext:exit :code 0))

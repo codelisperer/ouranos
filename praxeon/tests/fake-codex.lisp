@@ -8,7 +8,8 @@
 ;;;; It appends to RECORD-FILE "args" with each argument on its own line prefixed "arg ", its
 ;;;; process id as "pid N", "env" lines for the variables that matter to the tests, "call METHOD"
 ;;;; for each request, "thread PARAMS" with thread/start's params as JSON, "turn N TEXT" for each
-;;;; turn, and "eof" when stdin ends.
+;;;; turn, "listed NAME STATUS" for each server mcpServerStatus/list reports, and "eof" when stdin
+;;;; ends.
 ;;;;
 ;;;; Its pretend user configuration names two MCP servers, "user-one" and "user-two", and sets a
 ;;;; custom model provider as the default, so a thread started without modelProvider reports
@@ -43,6 +44,8 @@
 ;;;;   hang           a turn starts and then nothing is written until turn/interrupt, which ends
 ;;;;                  it as "interrupted"
 ;;;;   deaf           as hang, but turn/interrupt is ignored
+;;;;   interrupt-null-error  as hang, but turn/interrupt is answered with an error whose id is
+;;;;                  null before the turn ends as "interrupted"
 ;;;;   exit           exits with status 1 when a turn starts
 ;;;;   silent         reads requests and answers none
 ;;;;   no-version     --version exits with status 1
@@ -124,14 +127,17 @@
                              "items" (if text (turn-items n text) (vector))
                              (and error (list "error" error))))))
 
-(defun wait-for-interrupt (n honour)
-  "Read until turn/interrupt; with HONOUR, end the turn as interrupted."
+(defun wait-for-interrupt (n honour &key null-error)
+  "Read until turn/interrupt; with HONOUR, end the turn as interrupted. With NULL-ERROR, the
+interrupt is answered with an error whose id is null."
   (loop for line = (read-line *standard-input* nil)
         while line
         do (let ((m (parse line)))
              (record "call ~A" (get* m "method"))
              (when (equal (get* m "method") "turn/interrupt")
-               (answer (get* m "id") (obj))
+               (if null-error
+                   (send (obj "jsonrpc" "2.0" "id" nil "error" (obj "code" -32700 "message" "parse error")))
+                   (answer (get* m "id") (obj)))
                (when honour (complete n "interrupted") (return))))
         finally (record "eof") (sb-ext:exit :code 0)))
 
@@ -147,6 +153,12 @@
       (return-from run-turn))
     (when (equal *mode* "early-complete")
       (complete n "failed" :error (obj "message" "401 Unauthorized" "codexErrorInfo" "unauthorized")))
+    (when (equal *mode* "started-first")
+      ;; turn/started before turn/start's answer, with time for a cancel to come in between.
+      (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
+      (sleep 1.5)
+      (loop while (listen *standard-input*)
+            do (record "before the answer ~A" (get* (parse (read-line *standard-input*)) "method"))))
     (answer id (obj "turn" (obj "id" (format nil "turn-~D" n) "status" "inProgress" "items" (vector))))
     (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
     (cond
@@ -171,6 +183,8 @@
        (complete n "completed" :text answer-text))
       ((equal *mode* "hang") (wait-for-interrupt n t))
       ((equal *mode* "deaf") (wait-for-interrupt n nil))
+      ((equal *mode* "interrupt-null-error") (wait-for-interrupt n t :null-error t))
+      ((equal *mode* "started-first") (wait-for-interrupt n t))
       ((equal *mode* "late-server")
        (notify "mcpServer/startupStatus/updated" (obj "name" "user-hidden" "status" "starting"))
        (complete n "completed" :text answer-text))
@@ -273,6 +287,8 @@
                ((equal method "mcpServerStatus/list")
                 (let ((names (append '("user-one" "user-two") (reverse *added*)
                                      (and (equal *mode* "hidden-server") '("user-hidden")))))
+                  (dolist (name names)
+                    (record "listed ~A ~A" name (if (member name *disabled* :test #'equal) "disabled" "connected")))
                   (answer id (obj "data" (coerce (loop for name in names
                                                        collect (obj "name" name
                                                                     "runtimeStatus" (if (member name *disabled* :test #'equal)

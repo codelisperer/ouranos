@@ -87,3 +87,23 @@
   (:export #:codex-backend #:make-codex-backend #:codex-session
            #:+disabled-features+ #:*open-seconds* #:*turn-silence-seconds*
            #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))
+
+(cl:defpackage #:praxeon/agent-backend/choice
+  (:use #:cl)
+  (:import-from #:praxeon/agent-backend
+                #:backend-name #:backend-status #:status-state #:status-version #:status-note
+                #:backend-error #:no-backend-ready)
+  (:import-from #:praxeon/agent-backend/claude #:make-claude-backend)
+  (:import-from #:praxeon/agent-backend/codex #:make-codex-backend)
+  (:local-nicknames (#:evt #:praxeon/event))
+  (:documentation
+   "Which agent backend an app runs on (#1546): one setting names it, DETECT-BACKENDS reports
+    which vendor CLIs are installed and signed in, and CHOOSE-BACKEND tries the backends in the
+    framework's order and does not start per-token billing without the user's consent. See
+    choice.lisp's header.")
+  (:export #:+vendors+ #:+setting-variable+ #:backend-setting #:make-backend-for
+           #:invalid-backend-setting #:invalid-backend-setting-setting
+           #:detection #:detect-backends #:detection-vendor #:detection-title #:detection-state
+           #:detection-version #:detection-sentence #:detection-note #:detection-summary
+           #:backend-candidates #:choose-backend
+           #:billing-consent-required #:billing-consent-required-vendor #:give-billing-consent))
