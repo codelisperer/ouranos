@@ -94,6 +94,10 @@ its tag.
 
 ### Added
 
+- **`aion/evp:verify-rs256` and `aion/evp:verify-es256`** (part of #1505): check a signature with
+  OpenSSL, given a public key as a JSON Web Key carries it (`n` and `e`, or `x` and `y`, as octets).
+  They return `T` or `NIL`, and signal `aion/evp:key-refused` for a key that must not be used, such
+  as an RSA key shorter than 2048 bits. They are the first step of OpenID Connect sign-in.
 - **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
   reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
   for consent before per-token billing** (part of #1546).

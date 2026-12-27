@@ -1089,10 +1089,10 @@
   :components ((:file "tests/random/openssl-tests"))
   :perform (test-op (o c) (uiop:symbol-call :aion/random/openssl/tests :run-tests)))
 
-;;; --- evp: SHA-256 computed by the system's OpenSSL, for checks that are security decisions ---
+;;; --- evp: SHA-256 and signature checks by the system's OpenSSL, for checks that are security decisions ---
 
 (defsystem "aion/evp"
-  :description "SHA-256 computed by the system's OpenSSL 3 libcrypto through its EVP interface, so a hash used for a security decision is inside a FIPS 140-3 boundary (#1458, #1463)."
+  :description "SHA-256, and the check of RS256 and ES256 signatures, by the system's OpenSSL 3 libcrypto through its EVP interface, so a hash or a signature used for a security decision is inside a FIPS 140-3 boundary (#1458, #1463, #1505)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
@@ -1107,7 +1107,7 @@
   :in-order-to ((test-op (test-op "aion/evp/tests"))))
 
 (defsystem "aion/evp/tests"
-  :description "Tests for aion/evp: the published SHA-256 vectors, agreement with Ironclad, files read in blocks, and a missing library. libcrypto is required on Linux."
+  :description "Tests for aion/evp: the published SHA-256 vectors, the RS256 and ES256 examples of RFC 7515, agreement with Ironclad, files read in blocks, and a missing library. libcrypto is required on Linux."
   ;; ironclad only as a second implementation to compare against; aion/evp never uses it.
   ;; sb-posix, on Unix, to set AION_LIBCRYPTO for the test that reads it.
   :depends-on ("aion/evp" "ironclad" "fiveam" (:feature (:not :win32) "sb-posix"))
