@@ -12,6 +12,8 @@ its tag.
 
 ## Unreleased
 
+## v0.1.9 — 2026-12-27
+
 ### An app may have to act
 
 - **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
