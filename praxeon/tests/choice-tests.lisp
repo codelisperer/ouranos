@@ -245,7 +245,10 @@ read from the environment, an API-key setting still asks for consent. Passed in 
                    (ab:backend-name (ch:choose-backend :api-keys keys :commands (%commands record)
                                                        :consent (lambda (v) (eq v :claude))))))
         (is (equal "Claude Code's API key will be used once you agree to per-token billing."
-                   (ch:detection-summary '())))))))
+                   (ch:detection-summary '() :api-keys keys)))
+        ;; An explicit NIL reads the environment too, so it needs consent too.
+        (is (equal "Claude Code's API key will be used once you agree to per-token billing."
+                   (ch:detection-summary '() :setting nil :api-keys keys)))))))
 
 (test a-consent-function-that-signals-stops-the-choice
   (with-record (record)
@@ -283,7 +286,8 @@ read from the environment, an API-key setting still asks for consent. Passed in 
       (is (equal "Claude Code will be used." (ch:detection-summary found :setting :auto)))
       (is (equal "Codex will be used." (ch:detection-summary found :setting "subscription:codex")))
       (is (equal "Claude Code's API key will be used."
-                 (ch:detection-summary found :setting "api-key:claude"))))))
+                 (ch:detection-summary found :setting "api-key:claude"
+                                             :api-keys '(:claude "sk-test-key")))))))
 
 (test a-codex-turn-at-its-usage-limit-emits-the-state
   (let* ((record (%fresh-record))
@@ -369,7 +373,7 @@ read from the environment, an API-key setting still asks for consent. Passed in 
       (destructuring-bind (vendor kind state detail)
           (choose "api-key:claude" (%commands record) :consent (constantly t))
         (is (equal '(:claude :api-key :logged-out) (list vendor kind state)))
-        (is (search "Claude Code has no API key." detail)))
+        (is (equal "Claude Code has no API key." detail)))
       ;; Once it is set up, the same call makes the change.
       (is (equal "codex" (choose "subscription:codex" (%commands record))))
       (is (equal "claude-api-key" (choose "api-key:claude" (%commands record)
@@ -391,4 +395,29 @@ read from the environment, an API-key setting still asks for consent. Passed in 
       (is (equal "Codex will be used once you agree to use it instead of Claude Code."
                  (ch:detection-summary codex-only :setting :auto)))
       (is (equal "Codex is not installed. Set it up, or choose an API key instead."
-                 (ch:detection-summary neither :setting "subscription:codex"))))))
+                 (ch:detection-summary neither :setting "subscription:codex")))
+      ;; The vendor the setting names was not asked about, so only CHOOSE-BACKEND can tell.
+      (is (equal "Codex will be used if it is set up."
+                 (ch:detection-summary (remove :codex claude-only :key #'ch:detection-vendor)
+                                       :setting "subscription:codex")))
+      (is (equal "Claude Code has no API key. Enter one to use it."
+                 (ch:detection-summary claude-only :setting "api-key:claude")))
+      (is (equal "Claude Code is not installed. Install it to use its API key."
+                 (ch:detection-summary codex-only :setting "api-key:claude"
+                                                  :api-keys '(:claude "sk-test-key")))))))
+
+(test billing-consent-alone-does-not-move-a-codex-user-to-a-claude-api-key
+  "The setting names Codex, and both subscriptions are passed over, as at their usage limits, so
+the order reaches Claude's API key: another vendor, and per-token billing."
+  (with-record (record)
+    (let ((commands (%commands record)))
+      (flet ((choose (&rest more)
+               (ab:backend-name (apply #'ch:choose-backend :setting "subscription:codex"
+                                                           :commands commands
+                                                           :api-keys '(:claude "sk-test-key")
+                                                           :skip '("codex" "claude") more)))
+             (codex-to-claude (from to) (and (eq from :codex) (eq to :claude))))
+        (signals ch:vendor-change-consent-required (choose :consent (constantly t)))
+        (signals ch:billing-consent-required (choose :vendor-consent #'codex-to-claude))
+        (is (equal "claude-api-key" (choose :consent (lambda (vendor) (eq vendor :claude))
+                                            :vendor-consent #'codex-to-claude)))))))
