@@ -950,6 +950,10 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
 
 ### A provider on this machine: no redirects and no proxy
 
+Write an IPv6 address in a base URL in brackets, `http://[::1]:11434/v1`, and an international host
+by its `xn--` name. A provider made with a URL whose host cannot be told signals an error, whether or
+not `PRAXEON_OFFLINE` is on. `praxeon/llm:check-provider-url` makes that check for an app's own URL.
+
 A provider whose endpoint is loopback (`localhost`, `127.0.0.0/8`, `::1`, decided from the URL's
 text by `praxeon/llm:endpoint-loopback-p`, with no DNS lookup) sends every request so that it
 stays on this machine (#1341):

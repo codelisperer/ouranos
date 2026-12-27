@@ -135,10 +135,11 @@ is not a loopback endpoint, so a check that requires one refuses it."
   "The review of #1600. Splitting an authority by hand and QURI, which a request's URL is parsed
 with, disagree about these. An address in brackets, a user name and capitals are read alike, and
 are accepted. A sweep over generated authorities checks the property itself: what is accepted has
-the host the client reads."
+the host the request goes to, read from the URL as FETCH-PUBLIC writes it out again before it
+connects. PARSE-ENDPOINT compares with URL-HOST, so comparing with that here would prove nothing."
   (dolist (bad '("http://::1:/" "http://::1:" "http://::1/" "http://0::1:80/"
                  "https://localhost@::1:" "https://@0::1:" "https://[localhost@localhost"
-                 "https://[evil.com@localhost/" "https://[@127.0.0.1"
+                 "https://[evil.com@localhost/" "https://[@127.0.0.1" "https://bücher.example/v1"
                  "https://[[127.0.0.1]" "https://[::1[]"))
     (signals error (llm:parse-endpoint bad) "~A" bad))
   (loop for (url host) in '(("http://[::1]:9000/x" "::1") ("https://user@LocalHost:80/" "localhost")
@@ -151,7 +152,9 @@ the host the client reads."
                       (endpoint (ignore-errors (llm:parse-endpoint url))))
                  (when endpoint
                    (incf accepted)
-                   (unless (equalp (llm:endpoint-host endpoint) (aion/http-client:url-host url))
+                   (unless (equal (%endpoint-list endpoint)
+                                  (ignore-errors
+                                   (%quri-endpoint-list (aion/http-client::%encoded-url url))))
                      (push url differing))))
                (when (plusp depth)
                  (loop for token across tokens
@@ -159,3 +162,10 @@ the host the client reads."
       (sweep 3 ""))
     (is (null differing) "~S" differing)
     (is (< 300 accepted) "the sweep reached accepted URLs: ~D" accepted)))
+
+(test parse-endpoint-leaves-secrets-out-of-its-error
+  (let ((text (handler-case (progn (llm:parse-endpoint "http://me:pass-word@::1:80/v1?key=sec-ret") "")
+                (error (e) (princ-to-string e)))))
+    (is (search "<hidden>@::1:80/v1" text) "~A" text)
+    (is (null (search "pass-word" text)))
+    (is (null (search "sec-ret" text)))))

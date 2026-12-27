@@ -372,6 +372,20 @@ names none)."
   (host "" :type string)
   (port 0 :type (integer 1 65535)))
 
+(defun %url-without-secrets (url)
+  "URL for an error message: without its query and fragment, and with everything between the scheme
+and the last @ replaced by <hidden>, because a password or a key may be there. Anything that is not
+a string is returned as it is."
+  (if (not (stringp url))
+      url
+      (let* ((shown (subseq url 0 (position-if (lambda (c) (find c "?#")) url)))
+             (sep (search "://" shown))
+             (start (if sep (+ sep 3) 0))
+             (at (position #\@ shown :from-end t)))
+        (if (and at (>= at start))
+            (concatenate 'string (subseq shown 0 start) "<hidden>" (subseq shown at))
+            shown))))
+
 (defun parse-endpoint (url)
   "The ENDPOINT of URL, an http or https URL such as a provider's base URL. Signals an error when
 URL is not one, has no host, or names a port that is not a whole number from 1 to 65535. It also
@@ -384,7 +398,8 @@ reads too, because that is the host a request connects to. Some clients treat a 
 \"http://evil.com\\@127.0.0.1/\" goes to evil.com there, while reading the text after the @ as
 the host would call it a loopback address."
   (flet ((refuse (why)
-           (error "praxeon/llm: ~S is not an http or https URL with a host: ~A." url why)))
+           (error "praxeon/llm: ~S is not an http or https URL with a host: ~A."
+                  (%url-without-secrets url) why)))
     (unless (stringp url) (refuse "it is not a string"))
     (let* ((sep (or (search "://" url) (refuse "it has no scheme")))
            (scheme (string-downcase (subseq url 0 sep)))
@@ -848,9 +863,12 @@ is written once.
 
 WHILE PRAXEON_OFFLINE IS ON (#1459), this first calls CHECK-OFFLINE-URL, which signals
 OFFLINE-HOST-REFUSED for a host that is not allowed, and a request to an allowed host that is not
-loopback is made with :FOLLOW-REDIRECTS 0 too, so it reaches only the host that was checked."
+loopback is made with :FOLLOW-REDIRECTS 0 too, so it reaches only the host that was checked.
+
+Signals PARSE-ENDPOINT's error for a URL it refuses. Whether such a URL is on this machine is not
+known, so sending it as if it were not would drop the two rules above without a word."
   (check-offline-url url)
-  (cond ((endpoint-loopback-p (ignore-errors (parse-endpoint url)))
+  (cond ((endpoint-loopback-p (parse-endpoint url))
          (list :stay-local t :follow-redirects 0))
         ;; While offline, a request reaches only the host CHECK-OFFLINE-URL allowed (#1459).
         ((offline-p) (list :stay-local stay-local :follow-redirects 0))
@@ -2912,21 +2930,30 @@ no name is resolved."
                     :url url :host (endpoint-host endpoint) :reason :proxy)))))
   url)
 
-(defun %check-offline-provider (p)
-  "CHECK-OFFLINE-URL for where provider P sends, when PRAXEON_OFFLINE is on (#1459). A provider
-that does not send over HTTP, such as one that runs in this process, is not checked (PROVIDER-URL's
-second value). One that does is checked even when its URL is NIL, so CHECK-OFFLINE-URL refuses a
+(defun check-provider-url (url)
+  "The check a provider's URL gets when the provider is made: CHECK-OFFLINE-URL, and then, for a
+URL that is given, PARSE-ENDPOINT, whose error is signalled whether or not PRAXEON_OFFLINE is on.
+So a URL whose host cannot be told, such as \"http://::1:11434/v1\" without brackets, is refused
+where it was written and not at the first request (#1459). NIL passes while PRAXEON_OFFLINE is off.
+Returns URL."
+  (check-offline-url url)
+  (when url (parse-endpoint url))
+  url)
+
+(defun %check-provider (p)
+  "CHECK-PROVIDER-URL for where provider P sends (#1459). A provider that does not send over HTTP,
+such as one that runs in this process, is not checked (PROVIDER-URL's second value). One that does
+is checked even when its URL is NIL, so that while PRAXEON_OFFLINE is on CHECK-OFFLINE-URL refuses a
 missing URL as :UNPARSEABLE, as it refuses one that does not parse."
-  (when (offline-p)
-    (multiple-value-bind (url http) (provider-url p)
-      (when http (check-offline-url url))))
+  (multiple-value-bind (url http) (provider-url p)
+    (when http (check-provider-url url)))
   p)
 
 ;;; Each kind of provider is checked when it is made, after every INITIALIZE-INSTANCE method has
 ;;; filled in its URL: an :AROUND method on the base class runs outside the subclasses' :AFTER
 ;;; methods, which is where OPENAI-CONNECTION sets its base URL (#1459).
 (defmethod initialize-instance :around ((p provider) &key)
-  (%check-offline-provider (call-next-method)))
+  (%check-provider (call-next-method)))
 
 (defun %setting-or-default (impl setting found default variables)
   "FOUND, a setting read for backend IMPL, or else DEFAULT, or else signal
