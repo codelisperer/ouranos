@@ -7,7 +7,7 @@
                     (#:log #:aion/log)
                     (#:session #:hyperion/session)
                     (#:http #:hyperion/http)
-                    (#:hoauth #:hyperion/oauth))
+                    (#:forwarding #:hyperion/forwarding))
   (:documentation
    "The three routes an app mounts to sign its users in through an OpenID Connect provider, such as
 Keycloak or Microsoft Entra ID: one that starts the sign-in, one the browser comes back to, and one
@@ -178,7 +178,7 @@ provider's POST-SIGN-OUT-URI when that is set and registered."
         (if url
             ;; A page, not a redirect: form-action 'self' would block a redirect that follows a
             ;; form POST to another site, and show nothing (#1181).
-            (hoauth:forwarding-response url :link-text "Continue to finish signing out")
+            (forwarding:forwarding-response url :link-text "Continue to finish signing out")
             (list 303 (list :location after :cache-control "no-store") '("")))))))
 
 ;;; --- checks for route handlers ---------------------------------------------------------

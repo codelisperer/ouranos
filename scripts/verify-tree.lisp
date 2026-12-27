@@ -203,7 +203,7 @@
     ;; prefix, and the backend's state.
     :praxeon/assistant
     ;; The MCP client and its OAuth sign-in (#527).
-    :praxeon/mcp :aion/oauth :hyperion/oauth :aion/oidc :hyperion/oidc
+    :praxeon/mcp :aion/oauth :hyperion/forwarding :hyperion/oauth :aion/oidc :hyperion/oidc
     ;; OpenTelemetry spans from the event stream (#1225).
     :praxeon/trace
     ;; Agent evaluations and their example dataset (#1224).

@@ -810,6 +810,85 @@ column and tables in `docs/migrations.md` section 5, or `:ensure t`.
 - `email-history` returns the recorded confirmations and changes, with the actor, oldest first.
   `prune-email-tokens` deletes expired tokens; run it from a scheduled job.
 
+## Signing in with an organization's provider (`hyperion/oidc`, #1505)
+
+`hyperion/oidc` signs an app's own users in through an OpenID Connect provider, such as Keycloak or
+Microsoft Entra ID. (`hyperion/oauth` is the other direction: a user who is already signed in connects
+an account on another service.)
+
+```lisp
+(defparameter *provider*
+  (aion/oidc:make-provider :issuer "https://sso.example/realms/staff"
+                           :client-id "reports"
+                           :client-secret (uiop:getenv "SSO_SECRET")
+                           :redirect-uri "https://reports.example/signed-in"
+                           :post-sign-out-uri "https://reports.example/"))
+
+(defun who-may-sign-in (env identity)
+  (declare (ignore env))
+  (let ((user (find-or-create-user (aion/oidc:identity-subject identity)
+                                   (aion/oidc:identity-claim identity "name"))))
+    ;; What the session keeps, and whether this user may sign in.
+    (values (list :user-id (user-id user)) (user-active-p user))))
+
+;; GET  /sign-in     (hyperion/oidc:sign-in-handler *provider*)
+;; GET  /signed-in   (hyperion/oidc:sign-in-return-handler *provider* *store* :session-data #'who-may-sign-in)
+;; POST /sign-out    (hyperion/oidc:sign-out-handler *provider* *store*)
+```
+
+All three run inside `wrap-session`, and `*store*` is the store given to it. Put `wrap-csrf` around the
+sign-out route. A link to `/sign-in?return_to=/reports` comes back to `/reports` after the sign-in; a
+`return_to` that is not a path on this site is ignored.
+
+- **`:session-data` decides who may sign in.** It gets the checked identity and returns two values: a
+  plist for the session, and true to allow the user. Without the second value the user gets a 403.
+- **Link your own user record to the issuer and the subject**, not to an email address. An address can be
+  changed at the provider and given to someone else.
+- **Every sign-in gets a new session id**, and when another user was signed in, that user's session data is
+  dropped.
+- **The session cookie must be `SameSite=Lax`**, which is the default. With `Strict` the browser does not
+  send it on the way back from the provider, and every sign-in is refused.
+- **The session store holds the ID token**, for the sign-out, and for a few minutes the PKCE verifier of a
+  sign-in that has started. With a store in a database, treat its table as holding credentials.
+- There is no refresh of tokens: when the session ends, the user signs in again, which the provider often
+  answers without asking for a password.
+
+Checks for route handlers read what the provider said at sign-in; a change there is seen at the next one:
+
+```lisp
+(hyperion/oidc:has-role-p env "auditor")        ; Entra ID's `roles', or Keycloak's realm roles
+(hyperion/oidc:in-group-p env "/staff")         ; Keycloak: a path or a name. Entra ID: a group's id
+(hyperion/oidc:in-organization-p env "acme")    ; Keycloak organizations
+(hyperion/oidc:wrap-require #'reports (lambda (env) (hyperion/oidc:has-role-p env "auditor")))
+```
+
+`wrap-require` answers 401 to someone who is not signed in and 403 to someone the rule refuses.
+
+**From the environment.** `(aion/oidc:provider-from-environment)` reads `OIDC_ISSUER`, `OIDC_CLIENT_ID`,
+`OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` and `OIDC_POST_SIGN_OUT_URI`. It returns NIL when the first four
+are all unset, so an app can leave this sign-in off, and signals when only some of the required ones are
+set.
+
+**When a sign-in fails**, the user gets a short page, or what `:on-failure` returns, and the log gets a
+warning with the reason. The condition is `aion/oidc:sign-in-refused`. Its reason is a keyword its
+documentation lists, and it keeps the provider's error code and Entra ID's `AADSTS` number. It never holds
+a token, a code or a secret. Call `(aion/oidc:discover *provider*)` when the app starts to find a wrong
+issuer before a user does.
+
+What is checked: the signature, with RS256 or ES256 and a key the provider publishes, by the system's
+OpenSSL 3, which must be installed; `iss`, `aud`, `azp`, `exp`, `iat`, `nbf` and `nonce`; and that the
+browser that comes back is the one that started. `private_key_jwt` is not supported.
+
+**Microsoft Entra ID.**
+- `(aion/oidc:entra-issuer "<directory id>")` builds the issuer. `common` and `organizations` are refused,
+  because they would let any Microsoft account in.
+- An `http` redirect URI is accepted only for `localhost`.
+- A wrong redirect URI is reported only after the person has signed in, on Microsoft's own page, so it
+  cannot be found at startup.
+- For a user in more than about 200 groups the list is left out of the token. The second value of
+  `aion/oidc:identity-groups` is then true, and `in-group-p` is false for every group. Have Entra ID send
+  only the groups assigned to the app, or use app roles.
+
 ## Request logging (`hyperion/logging`)
 
 `server:start` wraps your app in request logging by default (`:log nil` opts out). Each

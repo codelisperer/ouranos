@@ -729,11 +729,19 @@
 
 ;;; The routes an app mounts for aion/oauth sign-ins (#527): the page the browser returns to, and
 ;;; the app's client ID metadata document.
+(defsystem "hyperion/forwarding"
+  :description "A page that sends the browser on to another site, for the answer to a form POST (#1181)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ()
+  :components ((:file "src/forwarding"))
+  :in-order-to ((test-op (test-op "hyperion/oauth/tests"))))
+
 (defsystem "hyperion/oauth"
   :description "The routes an app mounts for aion/oauth sign-ins: the return page and the client metadata document (#527)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion" "aion/oauth")
+  :depends-on ("hyperion" "hyperion/forwarding" "aion/oauth")
   :components ((:file "src/oauth"))
   :in-order-to ((test-op (test-op "hyperion/oauth/tests"))))
 
@@ -748,8 +756,7 @@
   :description "The routes that sign an app's own users in through an OpenID Connect provider, and checks of their roles and groups (#1505)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  ;; hyperion/oauth for FORWARDING-RESPONSE.
-  :depends-on ("hyperion" "hyperion/oauth" "aion/oidc" "aion/secret" "aion/log")
+  :depends-on ("hyperion" "hyperion/forwarding" "aion/oidc" "aion/secret" "aion/log")
   :components ((:file "src/oidc"))
   :in-order-to ((test-op (test-op "hyperion/oidc/tests"))))
 
