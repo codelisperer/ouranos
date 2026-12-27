@@ -426,6 +426,17 @@ its tag.
 
 ### Fixed
 
+- **The Codex backend sends no SIGKILL to a process group it has already seen empty, and a cancel
+  still interrupts a turn when turn/start's answer has no turn id** (part of #1546). After
+  `close-session` sends SIGTERM to the group app-server leaves behind, it stops as soon as the
+  group has no member, so an id given to a new group during the wait is not killed. When
+  turn/started gives the turn id and turn/start's answer then has none, the id is kept, so
+  `cancel-session-turn` sends turn/interrupt and the session stays open instead of being ended.
+- **`praxeon/agent-backend/choice:detection-summary` says that consent comes first for an API-key
+  setting read from `PRAXEON_AGENT_BACKEND`** (#1594): "Claude Code's API key will be used once
+  you agree to per-token billing." Before, it said the key would be used, while `choose-backend`
+  still waited for consent.
+
 - **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
   (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
   checking its signature. Twice, the kernel killed a test's browser with `load code signature

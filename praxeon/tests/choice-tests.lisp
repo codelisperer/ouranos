@@ -200,6 +200,7 @@
   `(progn ,value ,@body))
 
 (test the-setting-from-the-environment-unset-empty-padded-or-malformed
+  #+win32 (skip "these tests set PRAXEON_AGENT_BACKEND in this process, which they do only on Unix")
   #-win32
   (progn
     (with-setting-variable (nil)
@@ -224,6 +225,9 @@
 (test an-api-key-setting-from-the-environment-still-needs-consent
   "A value of PRAXEON_AGENT_BACKEND left in a shell profile or CI cannot start per-token billing:
 read from the environment, an API-key setting still asks for consent. Passed in code, it does not."
+  (is (not (getf (first (ch:backend-candidates :setting "api-key:claude" :api-keys '(:claude "sk-test-key")))
+                 :consent-needed)))
+  #+win32 (skip "these tests set PRAXEON_AGENT_BACKEND in this process, which they do only on Unix")
   #-win32
   (with-record (record)
     (let ((keys '(:claude "sk-test-key")))
@@ -235,9 +239,9 @@ read from the environment, an API-key setting still asks for consent. Passed in 
           (ch:choose-backend :api-keys keys :commands (%commands record)))
         (is (equal "claude-api-key"
                    (ab:backend-name (ch:choose-backend :api-keys keys :commands (%commands record)
-                                                       :consent (lambda (v) (eq v :claude)))))))
-      (is (not (getf (first (ch:backend-candidates :setting "api-key:claude" :api-keys keys))
-                     :consent-needed))))))
+                                                       :consent (lambda (v) (eq v :claude))))))
+        (is (equal "Claude Code's API key will be used once you agree to per-token billing."
+                   (ch:detection-summary '())))))))
 
 (test a-consent-function-that-signals-stops-the-choice
   (with-record (record)
@@ -291,3 +295,11 @@ read from the environment, an API-key setting still asks for consent. Passed in 
              (is (eql (+ 1800000000 2208988800) (evt:event-get state :resets-at)))))
       (ab:close-session session)
       (ignore-errors (delete-file record)))))
+
+;;; --- second review of #1591 -----------------------------------------------------------------
+
+(test a-claude-sign-in-that-does-not-say-its-method-is-unknown
+  (with-record (record)
+    (let ((found (first (ch:detect-backends :vendors '(:claude)
+                                            :commands (%commands record :claude "no-method")))))
+      (is (eq :unknown (ch:detection-state found))))))

@@ -159,15 +159,20 @@ credential, and takes up to *STATUS-SECONDS* for each program it runs."
                                      :sentence (%sentence (%title vendor) state)
                                      :note (status-note status)))))
 
-(defun detection-summary (detections &key setting)
+(defun detection-summary (detections &key (setting nil given))
   "One sentence for DETECTIONS as a whole: the CLI CHOOSE-BACKEND would use, or that none is
 signed in and an API key is needed. The CLIs are taken in CHOOSE-BACKEND's order for SETTING, read
 from the environment when not given, so the vendor a subscription setting names comes first. For a
-setting that names an API key, the sentence says that key will be used."
+setting that names an API key, the sentence says that key will be used; when that setting is read
+from PRAXEON_AGENT_BACKEND, it adds that the user's consent to per-token billing comes first, as
+CHOOSE-BACKEND requires."
   (let* ((setting (if setting (backend-setting setting) (backend-setting)))
          (named (getf setting :vendor)))
     (if (eq (getf setting :kind) :api-key)
-        (format nil "~A's API key will be used." (%title named))
+        (format nil (if (and given setting)
+                        "~A's API key will be used."
+                        "~A's API key will be used once you agree to per-token billing.")
+                (%title named))
         (let ((ready (or (find-if (lambda (d) (and (eq (detection-vendor d) named)
                                                    (eq (detection-state d) :ready)))
                                   detections)

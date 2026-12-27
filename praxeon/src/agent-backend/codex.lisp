@@ -657,9 +657,11 @@ be, and the session ends.")
                    (refuse (format nil "codex ~A a ~A item, which this backend turns off"
                                    verb (%get item "type")))))
                (take-turn-id (turn-id)
-                 (sb-thread:with-mutex ((%session-state-lock session))
-                   (setf (%session-turn-id session) turn-id))
-                 (when (cancelled-p) (%interrupt session turn-id))))
+                 ;; An answer with no turn id keeps the id turn/started gave.
+                 (let ((known (sb-thread:with-mutex ((%session-state-lock session))
+                                (when turn-id (setf (%session-turn-id session) turn-id))
+                                (%session-turn-id session))))
+                   (when (cancelled-p) (%interrupt session known)))))
         (let ((handler
                 (lambda (message)
                   (let ((method (%get message "method"))
@@ -835,6 +837,12 @@ The process is stopped after the lock is released, so the reader is not held up 
           do (sleep 0.05))
     (not (running-p))))
 
+#-win32
+(defun %group-signal (pid signal)
+  "Send SIGNAL to process group PID. True when some process received it; SIGNAL 0 asks only
+whether the group has a member."
+  (ignore-errors (sb-posix:killpg pid signal) t))
+
 (defun %stop-exited-group (pid)
   "Ask the processes left in process group PID to stop, and kill them if they have not within
 *KILL-SECONDS*. For after app-server, the group's leader, has exited and been reaped: its MCP
@@ -843,19 +851,21 @@ so while any of them is alive the id is still theirs. Once the group is empty th
 nothing, unless in the meantime the id was given to a new process that made itself a group
 leader; that is the only process this could reach by mistake. A group whose members have exited
 but not been collected by their parent still answers, so where nothing reaps orphans, as under a
-container's first process, this waits the whole *KILL-SECONDS*. On Windows, which has no process
+container's first process, this waits the whole *KILL-SECONDS*. Once the group has been seen
+empty, nothing more is sent, so an id given to a new group during the wait is not killed. On Windows, which has no process
 groups, this does nothing: taskkill /t needs the parent, which has exited."
   (declare (ignorable pid))
   #-win32
-  (flet ((group-p () (ignore-errors (sb-posix:killpg pid 0) t)))
+  (flet ((group-p () (%group-signal pid 0)))
     (when (group-p)
-      (ignore-errors (sb-posix:killpg pid sb-posix:sigterm))
+      (%group-signal pid sb-posix:sigterm)
       (loop with deadline = (+ (get-internal-real-time)
                                (round (* *kill-seconds* internal-time-units-per-second)))
-            while (and (group-p) (< (get-internal-real-time) deadline))
-            do (sleep 0.05))
-      (when (group-p)
-        (ignore-errors (sb-posix:killpg pid sb-posix:sigkill))))))
+            do (cond ((not (group-p)) (return))
+                     ((>= (get-internal-real-time) deadline)
+                      (%group-signal pid sb-posix:sigkill)
+                      (return))
+                     (t (sleep 0.05)))))))
 
 (defmethod close-session ((session codex-session))
   "Close app-server's input, wait up to *CLOSE-SECONDS* for it to exit, and end the session. When
