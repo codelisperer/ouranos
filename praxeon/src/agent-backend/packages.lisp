@@ -25,7 +25,7 @@
     and PRAXEON/AGENT-BACKEND/CODEX, OpenAI's `codex app-server'.")
   (:export
    ;; the protocol
-   #:agent-backend #:backend-name
+   #:agent-backend #:backend-name #:backend-vendor #:backend-billed-p
    #:backend-status #:status #:make-status #:status-state #:status-version #:status-note
    #:*status-seconds* #:*kill-seconds*
    #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
@@ -49,6 +49,7 @@
 (cl:defpackage #:praxeon/agent-backend/claude
   (:use #:cl)
   (:import-from #:praxeon/agent-backend
+                #:backend-vendor #:backend-billed-p
                 #:agent-backend #:backend-name #:backend-status #:status #:make-status
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
                 #:make-turn-result #:backend-not-installed #:backend-not-logged-in
@@ -70,6 +71,7 @@
 (cl:defpackage #:praxeon/agent-backend/codex
   (:use #:cl)
   (:import-from #:praxeon/agent-backend
+                #:backend-vendor #:backend-billed-p
                 #:agent-backend #:backend-name #:backend-status #:status #:make-status
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
                 #:make-turn-result #:backend-error #:backend-not-installed #:backend-not-logged-in
@@ -91,6 +93,7 @@
 (cl:defpackage #:praxeon/agent-backend/choice
   (:use #:cl)
   (:import-from #:praxeon/agent-backend
+                #:backend-vendor #:backend-billed-p
                 #:backend-name #:backend-status #:status-state #:status-version #:status-note
                 #:backend-error #:no-backend-ready)
   (:import-from #:praxeon/agent-backend/claude #:make-claude-backend)
@@ -105,7 +108,7 @@
            #:invalid-backend-setting #:invalid-backend-setting-setting
            #:detection #:detect-backends #:detection-vendor #:detection-title #:detection-state
            #:detection-version #:detection-sentence #:detection-note #:detection-summary
-           #:backend-candidates #:choose-backend
+           #:backend-candidates #:choose-backend #:require-move-consent
            #:billing-consent-required #:billing-consent-required-vendor #:give-billing-consent
            #:vendor-change-consent-required #:vendor-change-consent-required-from
            #:vendor-change-consent-required-to #:give-vendor-change-consent

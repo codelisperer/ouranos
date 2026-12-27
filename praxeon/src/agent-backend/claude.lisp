@@ -52,6 +52,11 @@ See this file's header for how the CLI is held to the credential AUTH names."
     (error "make-claude-backend: :auth :subscription runs on the user's login; do not give :api-key"))
   (make-instance 'claude-backend :command command :auth auth :api-key api-key :name name))
 
+(defmethod backend-vendor ((backend claude-backend)) :claude)
+
+(defmethod backend-billed-p ((backend claude-backend))
+  (eq (claude-backend-auth backend) :api-key))
+
 (defun %expected-key-source (backend)
   "The apiKeySource the CLI must report for BACKEND's AUTH."
   (ecase (claude-backend-auth backend)

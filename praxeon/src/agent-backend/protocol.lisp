@@ -6,6 +6,18 @@
   ((name :initarg :name :initform "backend" :reader backend-name))
   (:documentation "An agent whose loop runs in another process. See the package documentation."))
 
+(defgeneric backend-vendor (backend)
+  (:documentation "Whose account BACKEND runs on, such as :CLAUDE. PRAXEON/AGENT-BACKEND/CHOICE asks
+for the user's consent before it moves from one vendor to another. A backend class that does not
+say has its own name as its vendor, so moving to it needs consent.")
+  (:method ((backend agent-backend)) (backend-name backend)))
+
+(defgeneric backend-billed-p (backend)
+  (:documentation "Whether BACKEND's use is billed per token. PRAXEON/AGENT-BACKEND/CHOICE asks for
+the user's consent before it falls back to such a backend. A backend class that does not say is
+taken to be billed, so falling back to it needs consent.")
+  (:method ((backend agent-backend)) t))
+
 (defstruct (status (:constructor make-status (state &key version note)))
   "What BACKEND-STATUS found. STATE is :NOT-INSTALLED, :LOGGED-OUT (installed, with no
 credentials for the way the backend is set to run), :READY or :UNKNOWN. VERSION is the
@@ -132,7 +144,8 @@ name with its STATUS, in the order the app gave."))
 (defun first-ready-backend (backends)
   "The first of BACKENDS, in the app's order, whose status is :READY, and that status. Signals
 NO-BACKEND-READY when there is none. Praxeon does not reorder BACKENDS: moving from a
-subscription to an API key changes who pays, so the order is the app's and the user's."
+subscription to an API key changes who pays, so the order is the app's and the user's. It asks for
+no consent either; PRAXEON/AGENT-BACKEND/CHOICE:CHOOSE-BACKEND does."
   (let ((statuses '()))
     (dolist (backend backends)
       (let ((status (backend-status backend)))
