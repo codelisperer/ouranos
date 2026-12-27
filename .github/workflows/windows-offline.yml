@@ -93,7 +93,12 @@ jobs:
         run: |
           $shells = 'pwsh', 'powershell', 'cmd', 'bash', 'sh', 'git', 'curl', 'tar', 'msiexec', 'sbcl'
           Get-Process | Where-Object { $_.Path -and $_.ProcessName -notin $shells } | Select-Object -ExpandProperty Path -Unique |
-            ForEach-Object { New-NetFirewallRule -DisplayName "runner: $_" -Direction Outbound -Action Allow -Program $_ | Out-Null; "allowed: $_" }
+            ForEach-Object {
+              $program = $_
+              # The firewall refuses a rule for some paths. That program stays blocked.
+              try { New-NetFirewallRule -DisplayName "runner: $program" -Direction Outbound -Action Allow -Program $program -ErrorAction Stop | Out-Null; "allowed: $program" }
+              catch { "not allowed: ${program}: $_" }
+            }
           Set-NetFirewallProfile -All -Enabled True -DefaultOutboundAction Block
 
       - name: Check that a download fails
