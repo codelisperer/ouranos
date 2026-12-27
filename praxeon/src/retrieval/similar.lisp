@@ -206,7 +206,7 @@ chunk written before the re-encode, still in the text form, is read too
            (ids (mapcar #'cdr kept))
            (rows (and ids
                       (rc::%fetch store
-                                  (list :select (append rc::+passage-columns+ '(:id))
+                                  (list :select rc::+passage-columns+
                                         :from (list (store-table store))
                                         :where (corpus-where corpus (list :in :id ids)))))))
       (mapcar (lambda (entry)
@@ -223,8 +223,8 @@ first, with their ID and DISTANCE."
   (let ((q:*warn-unindexed-vector-distance* nil)) ; the exact scan is the design
     (rc::%fetch (corpus-store corpus)
                 (list :select (append rc::+passage-columns+
-                                      (list :id (list :as (list :<=> :embedding vector-text)
-                                                      :distance)))
+                                      (list (list :as (list :<=> :embedding vector-text)
+                                                  :distance)))
                       :from (list (store-table (corpus-store corpus)))
                       :where (corpus-where corpus
                                            (list := :embedding_deriver deriver)

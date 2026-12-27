@@ -19,23 +19,27 @@ report gives the offset where they part, never the text."))
 (defclass llama-server-tokenizer (rc:model-tokenizer)
   ((base-url :initarg :base-url :reader tokenizer-base-url)
    (id :initarg :id :reader rc:model-tokenizer-id)
-   (stay-local :initarg :stay-local :initform nil :reader tokenizer-stay-local))
+   (stay-local :initarg :stay-local :initform nil :reader tokenizer-stay-local)
+   (api-key :initarg :api-key :initform nil :reader tokenizer-api-key))
   (:documentation "The tokens of the model llama-server at BASE-URL has loaded, from its POST
 /tokenize. ID names that model, for STRUCTURE-CHUNKER's id; the server does not report it in
 the reply, so the app says which model it started the server with. STAY-LOCAL is passed to the
-request, as with an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
+request, as with an embedding provider's PROVIDER-STAY-LOCAL (#1293). API-KEY is sent as a Bearer
+token when set: a llama-server started with --api-key or --api-key-file answers /tokenize only with
+one of its keys (#1517)."))
 
 ;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is.
 (defmethod initialize-instance :after ((tokenizer llama-server-tokenizer) &key)
   (llm:check-offline-url (tokenizer-base-url tokenizer)))
 
-(defun make-llama-server-tokenizer (base-url id &key stay-local)
+(defun make-llama-server-tokenizer (base-url id &key stay-local api-key)
   "A LLAMA-SERVER-TOKENIZER for the server at BASE-URL, for example \"http://127.0.0.1:8080\",
-whose model is named ID."
+whose model is named ID. API-KEY is one of the server's keys, when it was started with any."
   (check-type base-url string)
   (check-type id string)
   (make-instance 'llama-server-tokenizer
-                 :base-url (string-right-trim "/" base-url) :id id :stay-local stay-local))
+                 :base-url (string-right-trim "/" base-url) :id id :stay-local stay-local
+                 :api-key api-key))
 
 (defgeneric tokenize-post (tokenizer body)
   (:documentation "Send BODY, a JSON string, to TOKENIZER's /tokenize and return the reply's
@@ -49,12 +53,16 @@ body as a string. The transport, as a generic function so a test can answer in i
   ;; loopback URL it uses no proxy and follows no redirect, and with STAY-LOCAL a redirect off
   ;; the machine signals STAY-LOCAL-REFUSED.
   (let ((url (%tokenize-url tokenizer))
-        (stay-local (tokenizer-stay-local tokenizer)))
+        (stay-local (tokenizer-stay-local tokenizer))
+        (api-key (tokenizer-api-key tokenizer)))
     (handler-case
         (http:response-body
          (http:send-request
           (apply #'http:make-request :method :post :url url
-                                     :headers '(("content-type" . "application/json"))
+                                     :headers (append '(("content-type" . "application/json"))
+                                                     (when api-key
+                                                       (list (cons "authorization"
+                                                                   (format nil "Bearer ~A" api-key)))))
                                      :content body
                                      :connect-timeout llm:*connect-timeout*
                                      :read-timeout llm:*read-timeout*

@@ -1,0 +1,579 @@
+;;;; service-tests.lisp --- the offline question-answering service, end to end (#1517).
+;;;;
+;;;; One stand-in server on loopback plays every server the deployment runs: a llama-server for
+;;;; chat, embeddings and /tokenize, a Text Embeddings Inference reranker, and Apache Tika. The
+;;;; database is a real Postgres, named by MNEMOSYNE_TEST_PG_URL; RUN-TESTS prints the coverage
+;;;; line scripts/verify-tree.lisp requires, so a run without a database does not read as a pass.
+;;;; The service is driven over HTTP, through its own server.
+
+(cl:defpackage #:praxeon/service/tests
+  (:use #:cl #:fiveam)
+  (:local-nicknames (#:service #:praxeon/service)
+                    (#:srv #:hyperion/server)
+                    (#:http #:aion/http-client)
+                    (#:th #:aion/test-http)
+                    (#:conn #:mnemosyne/conn)
+                    (#:url #:mnemosyne/url)
+                    (#:mig #:mnemosyne/migrate)
+                    (#:log #:aion/log)
+                    (#:jzon #:com.inuoe.jzon))
+  (:export #:run-tests))
+
+(cl:in-package #:praxeon/service/tests)
+
+(def-suite service :description "The offline question-answering service (#1517).")
+(def-suite with-database :in service :description "The tests that need Postgres.")
+(def-suite without-database :in service :description "The tests that need no database.")
+
+(defun %pg-url () (uiop:getenvp "MNEMOSYNE_TEST_PG_URL"))
+
+(defun run-tests ()
+  (let ((offline (run 'without-database))
+        (database (run 'with-database)))
+    (explain! (append offline database))
+    (if (%pg-url)
+        (format t "~&BACKEND-CHECKS postgres ~D~%"
+                (count-if-not (lambda (r) (typep r 'fiveam::test-skipped)) database))
+        (format t "~&BACKEND-CHECKS postgres SKIPPED (MNEMOSYNE_TEST_PG_URL is not set)~%"))
+    (finish-output)
+    (and (results-status offline) (results-status database))))
+
+;;; --- the environment --------------------------------------------------------------------
+
+(defparameter +settings+
+  '("PRAXEON_OFFLINE" "PRAXEON_OFFLINE_HOSTS" "PRAXEON_FIPS" "PRAXEON_MODEL_MANIFEST"
+    "PRAXEON_MODEL_DIR" "PRAXEON_LLM_IMPL" "PRAXEON_LLAMA_CPP_MODEL" "PRAXEON_LLAMA_CPP_BASE_URL"
+    "PRAXEON_LLAMA_CPP_API_KEY" "PRAXEON_LLM_BASE_URL" "PRAXEON_LLM_MODEL" "PRAXEON_LLM_API_KEY"
+    "PRAXEON_EMBED_IMPL" "PRAXEON_EMBED_BASE_URL" "PRAXEON_EMBED_API_KEY" "PRAXEON_EMBED_MODEL"
+    "PRAXEON_LLAMA_CPP_EMBED_MODEL" "PRAXEON_EMBED_DIMENSIONS" "PRAXEON_RERANK_IMPL"
+    "PRAXEON_RERANK_BASE_URL" "PRAXEON_TEI_BASE_URL" "PRAXEON_TIKA_BASE_URL"
+    "PRAXEON_TOKENIZER_BASE_URL" "PRAXEON_CHUNK_TOKENS" "PRAXEON_SERVICE_CONCURRENCY"
+    "PRAXEON_SERVICE_HOST" "PRAXEON_SERVICE_PORT" "PRAXEON_SERVICE_PASSAGES"
+    "PRAXEON_SERVICE_ANSWER_TOKENS" "PRAXEON_SERVICE_TIMEOUT_SECONDS"
+    "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" "DATABASE_URL" "HYPERION_ORIGINS")
+  "Every setting the service reads. WITH-SETTINGS unsets the ones a test does not give, so that a
+developer's own environment cannot decide a test.")
+
+(defun %call-with-settings (settings thunk)
+  (let ((old (mapcar (lambda (name) (cons name (uiop:getenv name))) +settings+)))
+    (flet ((put (name value)
+             (if value (sb-posix:setenv name value 1) (sb-posix:unsetenv name))))
+      (unwind-protect
+           (progn
+             (loop for name in +settings+
+                   do (put name (cdr (assoc name settings :test #'string=))))
+             (funcall thunk))
+        (loop for (name . value) in old do (put name value))))))
+
+(defmacro with-settings ((settings) &body body)
+  "Run BODY with the settings in SETTINGS, an alist, and no others."
+  `(%call-with-settings ,settings (lambda () ,@body)))
+
+(defun %with (settings &rest changes)
+  "SETTINGS with each name in CHANGES, a plist, given its value; NIL unsets it."
+  (append (loop for (name value) on changes by #'cddr collect (cons name value)) settings))
+
+;;; --- the stand-in servers ---------------------------------------------------------------
+
+(defun %json (&rest pairs)
+  (let ((object (make-hash-table :test #'equal)))
+    (loop for (k v) on pairs by #'cddr do (setf (gethash k object) v))
+    object))
+
+(defun %count-of (word text)
+  (loop with start = 0
+        for at = (search word text :start2 start :test #'char-equal)
+        while at count t do (setf start (1+ at))))
+
+(defun %embedding (text)
+  "Four numbers: how often TEXT mentions payouts, refunds and privacy, and a constant, so that no
+vector is zero."
+  (vector (float (%count-of "payout" text)) (float (%count-of "refund" text))
+          (float (%count-of "privacy" text)) 0.1))
+
+(defun %pieces (text)
+  "TEXT as one token for each word, each with the white space before it, as a tokenizer does."
+  (let ((pieces '()) (start 0))
+    (loop for i from 1 below (length text)
+          when (and (find (char text i) '(#\Space #\Newline))
+                    (not (find (char text (1- i)) '(#\Space #\Newline))))
+            do (push (subseq text start i) pieces) (setf start i))
+    (push (subseq text start) pieces)
+    (coerce (nreverse pieces) 'vector)))
+
+(defun %chat-answer (prompt)
+  "What the stand-in chat model says: it finds the passage about payouts in the prompt it was sent
+and cites its number. It knows nothing of its own, so the answer is right only when the service
+retrieved that passage and put it in the prompt."
+  (let ((at (search "first business day" prompt)))
+    (if (null at)
+        "The passages do not say."
+        (let ((open (position #\[ prompt :end at :from-end t)))
+          (format nil "It is sent on the first business day ~A."
+                  (subseq prompt open (1+ (position #\] prompt :start open))))))))
+
+(defun %stand-in (requests &key chat-status before-chat)
+  "The handler. It pushes each request onto REQUESTS's car. CHAT-STATUS, when given, is the status
+every chat request gets, and BEFORE-CHAT is called before one is answered."
+  (lambda (request stream)
+    (sb-ext:atomic-push request (car requests))
+    (let ((path (th:request-path request)))
+      (labels ((reply (object &optional (status 200))
+                 (th:write-response stream status '(("Content-Type" . "application/json"))
+                                    (jzon:stringify object)))
+               (body () (jzon:parse (th:request-body-string request))))
+        (cond
+          ((string= path "/v1/embeddings")
+           (let ((input (gethash "input" (body))))
+             (reply (%json "data" (coerce (loop for text across (if (stringp input) (vector input) input)
+                                                for i from 0
+                                                collect (%json "index" i "embedding" (%embedding text)))
+                                          'vector)))))
+          ((string= path "/tokenize")
+           (reply (%json "tokens" (map 'vector (lambda (p) (%json "id" 1 "piece" p))
+                                       (%pieces (gethash "content" (body)))))))
+          ((string= path "/v1/chat/completions")
+           (when before-chat (funcall before-chat))
+           (if chat-status
+               (reply (%json "error" "SECRET from the model server") chat-status)
+               (let ((prompt (gethash "content" (elt (gethash "messages" (body)) 1))))
+                 (reply (%json "choices" (vector (%json "finish_reason" "stop"
+                                                        "message" (%json "role" "assistant"
+                                                                         "content" (%chat-answer prompt))))
+                               "usage" (%json "prompt_tokens" 100 "completion_tokens" 9))))))
+          ((string= path "/rerank")
+           ;; It scores a text by the payouts it mentions.
+           (reply (coerce (loop for text across (gethash "texts" (body))
+                                for i from 0
+                                collect (%json "index" i "score" (float (%count-of "payout" text))))
+                          'vector)))
+          ((string= path "/rmeta/html")
+           ;; The document's bytes are the XHTML Tika would have made of it.
+           (let ((text (th:request-body-string request)))
+             (if (search "encrypted" text)
+                 (reply (%json "error" "SECRET") 422)
+                 (reply (vector (%json "X-TIKA:content" text))))))
+          (t (reply (%json "error" "no such path") 404)))))))
+
+(defparameter +handbook+
+  "<html><body><h1>Payouts</h1><p>A payout is sent on the first business day of the month.</p><h1>Refunds</h1><p>A refund is issued within thirty days of the request that asked for it.</p><h1>Privacy</h1><p>Privacy matters to us, so we never sell the data you give us.</p></body></html>")
+
+;;; --- the service under test -------------------------------------------------------------
+
+(defun %table-name ()
+  (string-downcase (format nil "praxeon_service_~36R_~36R" (sb-posix:getpid)
+                           (random (expt 2 32) (make-random-state t)))))
+
+(defun %settings-for (server)
+  "The settings of a service whose every server is SERVER."
+  (let ((base (string-right-trim "/" (th:server-url server ""))))
+    (list (cons "PRAXEON_OFFLINE" "1")
+          (cons "PRAXEON_LLM_IMPL" "llama-cpp")
+          (cons "PRAXEON_LLAMA_CPP_MODEL" "local-chat")
+          (cons "PRAXEON_LLAMA_CPP_BASE_URL" (concatenate 'string base "/v1"))
+          (cons "PRAXEON_LLAMA_CPP_API_KEY" "local-key")
+          (cons "PRAXEON_EMBED_IMPL" "llama-cpp")
+          (cons "PRAXEON_LLAMA_CPP_EMBED_MODEL" "local-embed")
+          (cons "PRAXEON_EMBED_DIMENSIONS" "4")
+          (cons "PRAXEON_RERANK_IMPL" "tei")
+          (cons "PRAXEON_TEI_BASE_URL" base)
+          (cons "PRAXEON_TIKA_BASE_URL" base)
+          (cons "PRAXEON_CHUNK_TOKENS" "20")
+          (cons "DATABASE_URL" (%pg-url)))))
+
+(defun %drop-tables (table)
+  (conn:with-connection (c (url:backend-from-url (%pg-url)))
+    (dolist (suffix '("" "_terms" "_corpora"))
+      (ignore-errors (conn:exec c (format nil "DROP TABLE IF EXISTS ~A~A" table suffix))))))
+
+(defun %ensure-extension ()
+  "The service never creates the extension. The test's role is privileged, so it plays the
+cluster's administrator here."
+  (conn:with-connection (c (url:backend-from-url (%pg-url))) (mig:require-extension c "vector")))
+
+(defun %refusal (settings &key (function 'service:start-service) (table (%table-name)))
+  "The code and the reason FUNCTION refuses to start with under SETTINGS, or :STARTED."
+  (with-settings (settings)
+    (handler-case
+        (let ((service (let ((*standard-output* (make-broadcast-stream)))
+                         (if (eq function 'service:start-service)
+                             (service:start-service :table table)
+                             (funcall function table)))))
+          (service:stop-service service)
+          :started)
+      (service:startup-refused (c)
+        (values (service:startup-refused-code c) (service:startup-refused-reason c))))))
+
+(defun %call-with-service (function &key changes stand-in)
+  "Call FUNCTION with the base URL of a running service and the cons its stand-in server records
+requests in. The service is made by the checks after the model manifest's, which need libcrypto
+and have tests of their own."
+  (%ensure-extension)
+  (let ((requests (list nil)) (table (%table-name)))
+    (th:with-server (server (apply #'%stand-in requests stand-in))
+      (unwind-protect
+           (hyperion/test-ports:call-with-port
+            (lambda (port)
+              (with-settings ((apply #'%with (%settings-for server)
+                                     "PRAXEON_SERVICE_PORT" (princ-to-string port) changes))
+                (let* ((service (praxeon/service::%assemble table))
+                       (handler nil))
+                  (unwind-protect
+                       (progn
+                         (setf handler (srv:start (service:service-app service)
+                                                  :server :uv :port port :log nil
+                                                  :workers (+ 2 (praxeon/service::service-concurrency service))
+                                                  :request-guard :none))
+                         (funcall function (format nil "http://127.0.0.1:~D" port) requests))
+                    (when handler (srv:stop handler))
+                    (service:stop-service service))))))
+        (%drop-tables table)))))
+
+(defmacro with-service ((base requests &rest options) &body body)
+  `(if (%pg-url)
+       (%call-with-service (lambda (,base ,requests) (declare (ignorable ,requests)) ,@body) ,@options)
+       (skip "MNEMOSYNE_TEST_PG_URL is not set -- this says nothing about the service")))
+
+(defun %call (method url &key content (type "application/json") headers)
+  "The status and the parsed JSON body of the reply."
+  (let ((response (http:send-request
+                   (http:make-request :method method :url url
+                                      :headers (append headers (list (cons "content-type" type)))
+                                      :content content :read-timeout 60)
+                   '())))
+    (values (http:response-status response)
+            (let ((body (http:response-body response)))
+              (ignore-errors (jzon:parse (if (stringp body) body
+                                             (sb-ext:octets-to-string body :external-format :utf-8))))))))
+
+(defun %ingest (base document text &key (query ""))
+  (%call :post (format nil "~A/ingest?document=~A~A" base document query)
+         :type "application/pdf"
+         :content (sb-ext:string-to-octets text :external-format :utf-8)))
+
+(defun %ask (base question)
+  (%call :post (concatenate 'string base "/ask") :content (jzon:stringify (%json "question" question))))
+
+(defun %get (object &rest keys)
+  (reduce (lambda (o k) (gethash k o)) keys :initial-value object))
+
+(defun %to (path requests)
+  (remove path (car requests) :key #'th:request-path :test-not #'string=))
+
+;;; --- a document in, an answer out -------------------------------------------------------
+
+(def-test a-question-is-answered-from-an-ingested-document (:suite with-database)
+  (with-service (base requests)
+    (multiple-value-bind (status reply) (%ingest base "handbook" +handbook+ :query "&name=handbook.pdf")
+      (is (= 200 status))
+      (is (string= "handbook" (%get reply "document")))
+      (is (string= "added" (%get reply "result")))
+      (is (= 3 (%get reply "embedded")) "one chunk under each heading"))
+    (is (string= "application/pdf" (th:request-header (first (%to "/rmeta/html" requests)) "Content-Type"))
+        "Tika is told the type the caller gave")
+    (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
+      (is (= 200 status))
+      (is (string= "It is sent on the first business day [1]." (%get reply "answer")))
+      (is (eq nil (%get reply "truncated")))
+      (is (eq t (%get reply "searched_everything")))
+      (let* ((chunks (%get reply "chunks"))
+             (first (elt chunks 0))
+             (ids (map 'list (lambda (c) (%get c "id")) chunks)))
+        (is (= 3 (length chunks)) "every passage the model was given is listed")
+        (is (= 3 (length (remove-duplicates ids :test #'equal))))
+        (is (every #'stringp ids))
+        (is (string= "handbook" (%get first "document")))
+        (is (string= "Payouts" (%get first "locator")))
+        (is (search "first business day" (%get first "text")))
+        (is (equal '(t nil nil) (map 'list (lambda (c) (%get c "cited")) chunks))
+            "only the passage the answer cites is marked")
+        ;; The id is the chunk's own in the store, not a number made for this reply.
+        (multiple-value-bind (status again) (%ask base "Tell me about a refund and a payout")
+          (is (= 200 status))
+          (is (null (set-exclusive-or ids (map 'list (lambda (c) (%get c "id")) (%get again "chunks"))
+                                      :test #'equal))))))
+    (is (= 2 (length (%to "/rerank" requests))) "each question's passages were reranked")
+    (is (every (lambda (r) (equal "Bearer local-key" (th:request-header r "Authorization")))
+               (append (%to "/tokenize" requests) (%to "/v1/embeddings" requests)
+                       (%to "/v1/chat/completions" requests)))
+        "every llama-server request carries the key, /tokenize's too")))
+
+(def-test ingesting-a-document-again-replaces-it (:suite with-database)
+  (with-service (base requests)
+    (%ingest base "handbook" +handbook+)
+    (multiple-value-bind (status reply) (%ingest base "handbook" +handbook+)
+      (is (= 200 status))
+      (is (string= "unchanged" (%get reply "result")))
+      (is (= 0 (%get reply "embedded")) "an unchanged document is not embedded again"))
+    (is (string= "replaced"
+                 (%get (nth-value 1 (%ingest base "handbook"
+                                             "<html><body><p>Only a refund policy now.</p></body></html>"))
+                       "result")))
+    (let ((chunks (%get (nth-value 1 (%ask base "When is my payout sent?")) "chunks")))
+      (is (= 1 (length chunks)) "the old chunks are gone")
+      (is (string= "Only a refund policy now." (%get (elt chunks 0) "text"))))))
+
+(def-test with-nothing-ingested-the-model-is-not-asked (:suite with-database)
+  (with-service (base requests)
+    (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
+      (is (= 200 status))
+      (is (eq 'null (%get reply "answer")))
+      (is (= 0 (length (%get reply "chunks")))))
+    (is (null (%to "/v1/chat/completions" requests)))))
+
+;;; --- requests it refuses ----------------------------------------------------------------
+
+(defun %is-error (status code expression-status reply)
+  (is (= status expression-status))
+  (is (equal code (and (hash-table-p reply) (gethash "error" reply)))))
+
+(defmacro is-error ((status code) form)
+  `(multiple-value-bind (s r) ,form (%is-error ,status ,code s r)))
+
+(def-test a-bad-request-is-refused-with-the-reason (:suite with-database)
+  (with-service (base requests :changes '("PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" "2000"))
+    (let ((ask (concatenate 'string base "/ask")))
+      (is-error (400 "document_missing")
+                (%call :post (concatenate 'string base "/ingest") :content "x" :type "text/plain"))
+      (is-error (400 "body_missing") (%ingest base "d" ""))
+      (is-error (413 "document_too_large") (%ingest base "d" (make-string 2001 :initial-element #\a)))
+      (is-error (422 "document_unreadable") (%ingest base "d" "encrypted"))
+      (is-error (422 "document_has_no_text") (%ingest base "d" "<html><body><p> </p></body></html>"))
+      (is-error (400 "question_missing") (%call :post ask :content "not json"))
+      (is-error (400 "question_missing") (%call :post ask :content "[1]"))
+      (is-error (400 "question_missing") (%call :post ask :content "{\"question\": \"  \"}"))
+      (is (= 405 (%call :get ask)))
+      (is (= 404 (%call :get (concatenate 'string base "/nothing")))))
+    (is (= 0 (length (%get (nth-value 1 (%ask base "anything")) "chunks")))
+        "no refused document was stored")))
+
+(def-test a-web-page-on-another-origin-is-refused (:suite with-database)
+  "The service does not authenticate its callers, so a page the operator visits must not reach it."
+  (with-service (base requests)
+    (is (= 403 (%call :post (concatenate 'string base "/ask") :content "{\"question\": \"x\"}"
+                      :headers '(("origin" . "https://page.example.invalid")))))
+    (is (= 403 (%call :post (concatenate 'string base "/ask") :content "{\"question\": \"x\"}"
+                      :headers '(("host" . "page.example.invalid"))))
+        "nor one that rebinds its own name to this address")
+    (is (= 403 (%call :post (concatenate 'string base "/ask") :content "{\"question\": \"x\"}"
+                      :headers '(("sec-fetch-site" . "cross-site"))))
+        "nor one whose browser says so without an Origin")
+    (is (= 200 (%call :post (concatenate 'string base "/ask") :content "{\"question\": \"x\"}"))
+        "a program, which sends neither header, is let in")
+    (is (= 200 (%call :get (concatenate 'string base "/healthz")
+                      :headers '(("host" . "10.0.0.7:8080"))))
+        "a platform's prober sends the container's address")))
+
+(def-test a-model-server-that-fails-is-a-502-and-its-reply-is-not-repeated (:suite with-database)
+  (with-service (base requests :stand-in '(:chat-status 500))
+    (%ingest base "handbook" +handbook+)
+    (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
+      (%is-error 502 "model_server_failed" status reply)
+      (is (null (search "SECRET" (jzon:stringify reply)))))))
+
+(def-test when-every-slot-is-taken-a-request-is-refused-and-health-still-answers (:suite with-database)
+  (let ((asked (sb-thread:make-semaphore)) (go-on (sb-thread:make-semaphore)))
+    (with-service (base requests
+                   :changes '("PRAXEON_SERVICE_CONCURRENCY" "1")
+                   :stand-in (list :before-chat
+                                   (lambda ()
+                                     (sb-thread:signal-semaphore asked)
+                                     (sb-thread:wait-on-semaphore go-on :timeout 60))))
+      (%ingest base "handbook" +handbook+)
+      (let ((first (sb-thread:make-thread (lambda () (%ask base "When is my payout sent?")))))
+        (is-true (sb-thread:wait-on-semaphore asked :timeout 60))
+        (is-error (503 "busy") (%ask base "And my refund?"))
+        (is (= 200 (%call :get (concatenate 'string base "/healthz"))))
+        (is (= 200 (%call :get (concatenate 'string base "/readyz"))))
+        (sb-thread:signal-semaphore go-on)
+        (is (= 200 (sb-thread:join-thread first :timeout 60)) "the request being worked on finished")))))
+
+(def-test the-log-holds-no-question-answer-or-document-text (:suite with-database)
+  (let ((out (make-string-output-stream)))
+    (unwind-protect
+         (with-service (base requests)
+           (log:setup :env :prod :level :debug :stream out)
+           (%ingest base "handbook" +handbook+)
+           (%ask base "When is my payout sent?"))
+      (log:setup :env :dev))
+    (when (%pg-url)
+      (let ((written (get-output-stream-string out)))
+        (is (search "document ingested" written))
+        (is (search "question answered" written))
+        (is (null (search "payout" written :test #'char-equal)))
+        (is (null (search "business day" written)))))))
+
+;;; --- health -----------------------------------------------------------------------------
+
+(def-test readyz-says-when-the-database-stops-answering (:suite with-database)
+  (if (not (%pg-url))
+      (skip "MNEMOSYNE_TEST_PG_URL is not set -- this says nothing about the service")
+      (progn
+        (%ensure-extension)
+        (let ((requests (list nil)) (table (%table-name)))
+          (th:with-server (server (%stand-in requests))
+            (unwind-protect
+                 (with-settings ((%settings-for server))
+                   (let* ((service (praxeon/service::%assemble table))
+                          (app (service:service-app service))
+                          (env (list :request-method :get :path-info "/readyz"
+                                     :headers (make-hash-table :test #'equal))))
+                     (is (= 200 (first (funcall app env))))
+                     ;; A closed pool stands in for a database that stopped answering.
+                     (service:stop-service service)
+                     (is (= 503 (first (funcall app env))))
+                     (is (= 200 (first (funcall app (list* :path-info "/healthz" env))))
+                         "the process itself is still well")))
+              (%drop-tables table)))))))
+
+;;; --- refusing to start ------------------------------------------------------------------
+
+(defun %write-models (dir)
+  "One model file and its manifest in DIR. Returns the manifest's path."
+  (let ((octets (sb-ext:string-to-octets "chat-weights"))
+        (manifest (merge-pathnames "manifest.sexp" dir)))
+    (with-open-file (out (merge-pathnames "chat.gguf" dir) :direction :output
+                                                           :element-type '(unsigned-byte 8))
+      (write-sequence octets out))
+    (with-open-file (out manifest :direction :output)
+      (format out "(:model-manifest (:model :role :chat :model-id \"local-chat\" :path \"chat.gguf\" :size ~D :sha256 ~S :source \"https://example.invalid/m\" :revision \"0123abcd\" :licence \"Apache-2.0\" :origin \"Example developer, US\" :origin-record \"docs/models/m.md\"))"
+              (length octets)
+              (ironclad:byte-array-to-hex-string (ironclad:digest-sequence :sha256 octets))))
+    manifest))
+
+(defun %call-with-models (function)
+  (let ((dir (uiop:ensure-directory-pathname
+              (merge-pathnames (format nil "praxeon-service-~36R/" (random (expt 36 10) (make-random-state t)))
+                               (uiop:temporary-directory)))))
+    (ensure-directories-exist dir)
+    (unwind-protect (funcall function dir (%write-models dir))
+      (uiop:delete-directory-tree dir :validate t))))
+
+(def-test it-refuses-to-start-without-offline-mode (:suite without-database)
+  (th:with-server (server (%stand-in (list nil)))
+    (multiple-value-bind (code reason) (%refusal (%with (%settings-for server) "PRAXEON_OFFLINE" nil))
+      (is (eql 2 code))
+      (is (search "PRAXEON_OFFLINE=1" reason)))))
+
+(def-test it-refuses-to-start-on-a-misspelt-fips-setting (:suite without-database)
+  (th:with-server (server (%stand-in (list nil)))
+    (multiple-value-bind (code reason) (%refusal (%with (%settings-for server) "PRAXEON_FIPS" "required"))
+      (is (eql 6 code))
+      (is (search "PRAXEON_FIPS" reason)))))
+
+(def-test it-refuses-to-start-without-a-model-manifest (:suite without-database)
+  (th:with-server (server (%stand-in (list nil)))
+    (multiple-value-bind (code reason) (%refusal (%settings-for server))
+      (is (eql 3 code))
+      (is (search "PRAXEON_MODEL_MANIFEST" reason)))))
+
+(def-test it-refuses-to-start-when-a-server-is-not-usable (:suite without-database)
+  "Each server's host is checked, and each setting is named. These checks come after the model
+manifest's, so they are called past it."
+  (th:with-server (server (%stand-in (list nil)))
+    (flet ((refusal (&rest changes)
+             (multiple-value-list
+              (%refusal (apply #'%with (%settings-for server) changes)
+                        :function 'praxeon/service::%assemble))))
+      (loop for (name kind) in '(("PRAXEON_LLAMA_CPP_BASE_URL" "chat provider")
+                                 ("PRAXEON_EMBED_BASE_URL" "embedding provider")
+                                 ("PRAXEON_TEI_BASE_URL" "reranker")
+                                 ("PRAXEON_TIKA_BASE_URL" "Tika parser")
+                                 ("PRAXEON_TOKENIZER_BASE_URL" "tokenizer"))
+            do (destructuring-bind (code reason) (refusal name "http://elsewhere.example.invalid:8080")
+                 (is (eql 4 code) "~A at a host that is not allowed" name)
+                 (is (search kind reason) "~A" reason)))
+      (is (eql 5 (first (refusal "PRAXEON_LLAMA_CPP_MODEL" nil))) "no chat model is named")
+      (is (eql 5 (first (refusal "PRAXEON_EMBED_IMPL" nil))) "no embedding provider is named")
+      (loop for (name value) in '(("PRAXEON_TIKA_BASE_URL" nil) ("PRAXEON_SERVICE_PORT" "eighty")
+                                  ("PRAXEON_SERVICE_CONCURRENCY" "0"))
+            do (destructuring-bind (code reason) (refusal name value)
+                 (is (eql 8 code) "~A as ~S" name value)
+                 (is (search name reason))))
+      (destructuring-bind (code reason) (refusal "PRAXEON_SERVICE_HOST" "0.0.0.0")
+        (is (eql 8 code))
+        (is (search "HYPERION_ORIGINS" reason))))))
+
+(def-test it-refuses-to-start-without-a-database (:suite without-database)
+  (th:with-server (server (%stand-in (list nil)))
+    (flet ((refusal (database-url)
+             (multiple-value-list (%refusal (%with (%settings-for server) "DATABASE_URL" database-url)
+                                            :function 'praxeon/service::%assemble))))
+      (dolist (database-url (list nil "not a url" "sqlite://:memory:"
+                                  ;; Port 1 on loopback: nothing listens there.
+                                  "postgres://u:hidden-password@127.0.0.1:1/none?sslmode=disable"))
+        (destructuring-bind (code reason) (refusal database-url)
+          (is (eql 7 code) "~A" database-url)
+          (is (search "DATABASE_URL" reason))
+          (is (null (search "hidden-password" reason))))))))
+
+(def-test it-refuses-a-database-filled-by-a-model-of-another-width (:suite with-database)
+  (if (not (%pg-url))
+      (skip "MNEMOSYNE_TEST_PG_URL is not set -- this says nothing about the service")
+      (let ((table (%table-name)))
+        (%ensure-extension)
+        (th:with-server (server (%stand-in (list nil)))
+          (flet ((start (width)
+                   (multiple-value-list
+                    (%refusal (%with (%settings-for server) "PRAXEON_EMBED_DIMENSIONS" width)
+                              :function 'praxeon/service::%assemble :table table))))
+            (unwind-protect
+                 (progn
+                   (is (equal '(:started) (start "4")))
+                   (destructuring-bind (code reason) (start "5")
+                     (is (eql 7 code))
+                     (is (search "are vector(4)" reason)))
+                   (is (equal '(:started) (start "4")) "and the refusal changed nothing"))
+              (%drop-tables table)))))))
+
+(def-test the-model-files-decide-whether-it-starts (:suite with-database)
+  (cond
+    ((not (%pg-url)) (skip "MNEMOSYNE_TEST_PG_URL is not set -- this says nothing about the service"))
+    ((not (or (member :linux *features*)
+              (handler-case (aion/evp:libcrypto-version) (aion/evp:evp-unavailable () nil))))
+     (skip "libcrypto (OpenSSL 3) is not installed on this host, so no model file can be hashed"))
+    (t
+     (%ensure-extension)
+     (%call-with-models
+      (lambda (dir manifest)
+        (let ((table (%table-name)))
+          (th:with-server (server (%stand-in (list nil)))
+            (let ((settings (%with (%settings-for server)
+                                   "PRAXEON_MODEL_MANIFEST" (uiop:native-namestring manifest))))
+              (unwind-protect
+                   (progn
+                     (is (eq :started (%refusal settings :table table)))
+                     ;; One octet more in the model file, and it is not the file that was reviewed.
+                     (with-open-file (out (merge-pathnames "chat.gguf" dir)
+                                          :direction :output :if-exists :append
+                                          :element-type '(unsigned-byte 8))
+                       (write-byte 120 out))
+                     (is (eql 3 (%refusal settings :table table))))
+                (%drop-tables table))))))))))
+
+(def-test a-port-that-is-taken-is-a-refusal-naming-the-setting (:suite with-database)
+  (if (not (%pg-url))
+      (skip "MNEMOSYNE_TEST_PG_URL is not set -- this says nothing about the service")
+      (let ((table (%table-name)))
+        (%ensure-extension)
+        (th:with-server (server (%stand-in (list nil)))
+          (unwind-protect
+               ;; The stand-in server is what holds the port.
+               (with-settings ((%with (%settings-for server) "PRAXEON_SERVICE_PORT"
+                                      (princ-to-string (th:server-port server))))
+                 (let ((service (praxeon/service::%assemble table)))
+                   (unwind-protect
+                        (handler-case (progn (service:serve service) (fail "it served"))
+                          (service:startup-refused (c)
+                            (is (eql 8 (service:startup-refused-code c)))
+                            (is (search "PRAXEON_SERVICE_PORT" (service:startup-refused-reason c)))))
+                     (service:stop-service service))))
+            (%drop-tables table))))))
+
+;;; --- citations --------------------------------------------------------------------------
+
+(def-test citations-are-read-from-the-answer (:suite without-database)
+  (is (equal '(1 3) (service:cited-numbers "Yes [3]. Also [1, 3]." 3)))
+  (is (equal '(2) (service:cited-numbers "a [2] b [9] c [0] d [x] e [] f [2" 3))
+      "a number that is no passage, and brackets that are not a citation, are left out")
+  (is (equal '() (service:cited-numbers "" 3))))

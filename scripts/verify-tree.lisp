@@ -404,6 +404,8 @@ decision someone made, not an accident -- which is the difference that matters."
     ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
     ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
     ;; built on, declares no server and is in +SYSTEMS+.
+    ;; The offline question-answering service (#1517): a program that serves on server-uv.
+    :praxeon/service
     :praxeon/examples/ouranos-ide)
   "The libuv-backed systems. Absent from +SYSTEMS+ because they need
 scripts/build-libuv.lisp to have run first, so on a machine without it their absence is
@@ -436,6 +438,8 @@ not evidence of anything.")
     ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
     ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in
     ;; +TEST-SYSTEMS+.
+    ;; The offline service's suite (#1517). It needs Postgres as well as libuv.
+    :praxeon/service/tests
     :praxeon/examples/ouranos-ide/tests)
   "Their suites -- real checks over a real libuv, verified by nothing automatic until CI.")
 
@@ -990,6 +994,7 @@ it, hades/credentials/tests on Windows, macOS and Linux.")
     (:praxeon/results-db/tests "postgres")
     (:praxeon/persona-db/tests "postgres")
     (:praxeon/retrieval/tests "postgres")
+    (:praxeon/service/tests "postgres")
     (:hyperion/list-db/tests "postgres")
     (:hyperion/notifications-db/tests "postgres"))
   "Each suite that must print a BACKEND-CHECKS line for a backend, as (SUITE BACKEND &key HOSTS),
