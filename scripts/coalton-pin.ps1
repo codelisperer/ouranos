@@ -9,6 +9,8 @@
 # Exits 0 when the checkout at $env:COALTON_DIR (default ~/common-lisp/coalton) is at the
 # pinned commit, and coalton.pin's `commit` and `tree` lines are the full id and the tree of the
 # commit `sha` names (#1462), so the three lines cannot drift apart when the pin is bumped.
+# For a Coalton extracted from its archive, with no .git (an offline build, #1469), it exits 0 when
+# the files hash to the `tree` line, as scripts/tree-id.ps1 computes it.
 # Otherwise prints what it found and says to run scripts/setup.ps1, and exits 1.
 # Warns, without failing, when the checkout's origin differs from the pin's repo line, as
 # scripts/setup.ps1 does.
@@ -48,6 +50,16 @@ if (-not $Ref) { Fail "no 'sha' line in $PinFile." }
 if (-not $Repo) { $Repo = 'https://github.com/coalton-lang/coalton' }
 $Dir = if ($env:COALTON_DIR) { $env:COALTON_DIR } else { Join-Path $HOME 'common-lisp\coalton' }
 
+if (-not (Test-Path (Join-Path $Dir '.git')) -and (Test-Path -LiteralPath $Dir) -and $Tree) {
+  $have = & {
+    $ErrorActionPreference = 'Continue'
+    $t = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'tree-id.ps1') -Dir $Dir -Pin $PinFile
+    if ($LASTEXITCODE -eq 0 -and $t) { ([string]($t | Select-Object -Last 1)).Trim() } else { 'nothing' }
+  }
+  if ($have -ne $Tree) { Fail "Coalton at $Dir has no git history and its files hash to $have, not the pinned tree $Tree. $Fix" }
+  Write-Host "==> Coalton at $Dir is the pinned $Ref (from its archive: tree $Tree)." -ForegroundColor Blue
+  exit 0
+}
 if (-not (Test-Path (Join-Path $Dir '.git'))) { Fail "Coalton is not checked out at $Dir. $Fix" }
 
 $origin = & {

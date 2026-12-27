@@ -100,7 +100,9 @@ Skipped when this image has no Quicklisp, because the file is only ever loaded b
         (skip "no Quicklisp in this image")
         (let* ((dir (%fresh-tree))
                (ql-home (merge-pathnames "quicklisp/" dir))
-               (sources (merge-pathnames "sources/" dir))
+               ;; A native name with brackets in it, which a Lisp namestring would read as a
+               ;; pattern: the setting is a native path, not a Lisp one.
+               (sources (merge-pathnames (uiop:parse-native-namestring "sources [1]/") dir))
                (archive (coerce #(31 139 8 0 7 7 7) '(vector (unsigned-byte 8))))
                (archive-url "http://beta.quicklisp.org/archive/proj/2024-01-01/proj-1.tgz")
                (calls '())
@@ -128,6 +130,7 @@ Skipped when this image has no Quicklisp, because the file is only ever loaded b
                                           (find-symbol "*QUICKLISP-HTTP-FETCH*" "OURANOS-SOURCES-DIR"))))
                           (and saved (list saved))))
               (list (list (cons "http" stand-in)) ql-home stand-in)
+            (is (search "[1]" (uiop:native-namestring sources)) "the fixture's directory name has brackets")
             (load (merge-pathnames "quicklisp-sources-dir.lisp" *scripts*))
             (let ((fetch (cdr (assoc "http" (symbol-value table) :test #'equal)))
                   (out (merge-pathnames "out/" dir)))
@@ -220,3 +223,54 @@ checkout, it leaves the checkout's own .git out and gives the commit's tree too.
           (is (string= tree (%tree-hash-of repo)) "the checkout, .git left out, hashes to the same tree")
           (%write-octets (merge-pathnames "src/a.lisp" out) (sb-ext:string-to-octets (format nil "(b)~%")))
           (is (string/= tree (%tree-hash-of out)) "control: one changed byte gives another tree")))))
+
+(defun %windows-tree-id (dir &optional pin)
+  "What scripts/tree-id.ps1 prints for DIR, with the pin file PIN when given, and its exit code."
+  (multiple-value-bind (out err code)
+      (uiop:run-program (append (list "powershell" "-NoProfile" "-ExecutionPolicy" "Bypass" "-File"
+                                      (uiop:native-namestring (merge-pathnames "tree-id.ps1" *scripts*))
+                                      ;; Without its trailing backslash, which would escape the
+                                      ;; quote that closes the argument.
+                                      "-Dir" (string-right-trim "\\" (uiop:native-namestring dir)))
+                                (and pin (list "-Pin" (uiop:native-namestring pin))))
+                        :output '(:string :stripped t) :error-output nil :ignore-error-status t)
+    (declare (ignore err))
+    (values out code)))
+
+(test tree-id-on-windows-takes-the-executable-files-from-the-pin
+  "scripts/tree-id.ps1 prints, for the files of a commit extracted on Windows, the tree id git
+gives for the commit, when the pin's `executable` lines name the commit's executable files (#1469).
+Without the lines the id is another one, because Windows does not record which files are
+executable; a changed byte gives another id too; and a line naming a file that is not there fails."
+  (if (not (uiop:os-windows-p))
+      (skip "tree-id.ps1 is for the Windows offline build; tree-id.sh is tested above")
+      (let* ((root (%fresh-tree))
+             (repo (merge-pathnames "repo/" root))
+             (out (merge-pathnames "out/" root))
+             (pin (merge-pathnames "fixture.pin" root)))
+        (flet ((octets (text) (sb-ext:string-to-octets text)))
+          (%write-octets (merge-pathnames "src/a.lisp" repo) (octets (format nil "(a)~%")))
+          (%write-octets (merge-pathnames "run.sh" repo) (octets (format nil "#!/bin/sh~%")))
+          (%write-octets (merge-pathnames "crlf.txt" repo)
+                         (octets (coerce '(#\l #\i #\n #\e #\Return #\Newline) 'string)))
+          (%write-octets (merge-pathnames ".gitignore" repo) (octets (format nil "/ignored*~%")))
+          (%write-octets (merge-pathnames "ignored.c" repo) (octets (format nil "int x;~%")))
+          (%git-in repo "init" "--quiet")
+          (%git-in repo "-c" "core.autocrlf=false" "add" "--all")
+          (%git-in repo "-c" "core.autocrlf=false" "add" "--force" "ignored.c")
+          (%git-in repo "update-index" "--chmod=+x" "run.sh")
+          (%git-in repo "-c" "user.name=t" "-c" "user.email=t@t.invalid" "commit" "--quiet" "-m" "fixture")
+          ;; The commit's files, written out by git as they are in it.
+          (ensure-directories-exist out)
+          (%git-in repo "-c" "core.autocrlf=false"
+                   (format nil "--work-tree=~A" (string-right-trim "\\" (uiop:native-namestring out)))
+                   "checkout" "HEAD" "--" ".")
+          (%write-octets pin (octets (format nil "tree  whatever~%executable run.sh~%")))
+          (let ((tree (%git-in repo "rev-parse" "HEAD^{tree}")))
+            (is (string= tree (%windows-tree-id out pin)) "with the pin's executable line, the commit's tree")
+            (is (string/= tree (%windows-tree-id out)) "control: without it, another tree")
+            (%write-octets (merge-pathnames "src/a.lisp" out) (octets (format nil "(b)~%")))
+            (is (string/= tree (%windows-tree-id out pin)) "control: one changed byte gives another tree")
+            (%write-octets pin (octets (format nil "executable gone.sh~%")))
+            (multiple-value-bind (id code) (%windows-tree-id out pin)
+              (is (= 1 code) "an executable line naming no file fails: exit ~A, ~S" code id)))))))

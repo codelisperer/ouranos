@@ -18,6 +18,11 @@
 ;;;; apart. A Coalton extracted from GitHub's archive of the commit has no git history (an
 ;;;; offline build); it passes when its files hash to the `tree` line, computed the way
 ;;;; scripts/tree-id.sh computes it.
+;;;;
+;;;; coalton.pin's `executable` lines (#1469) must name the commit's executable files, no more and
+;;;; no fewer. Windows does not record which files are executable, so the tree id is computed there
+;;;; from those lines. A pin moved without them would break only the offline Windows build, which
+;;;; no gate leg runs; this check, on every leg, is what catches it.
 
 (require :asdf)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
@@ -48,6 +53,25 @@
                  (when (and end (string= name trimmed :end2 end))
                    (return (string-trim '(#\Space #\Tab) (subseq trimmed end)))))))))
 
+(defun pin-executables ()
+  "The paths coalton.pin's `executable` lines name, sorted."
+  (with-open-file (in (merge-pathnames "coalton.pin" *root*) :if-does-not-exist nil)
+    (when in
+      (sort (loop for line = (read-line in nil)
+                  while line
+                  when (uiop:string-prefix-p "executable " line)
+                    collect (string-trim '(#\Space #\Tab #\Return) (subseq line (length "executable "))))
+            #'string<))))
+
+(defun commit-executables (dir commit)
+  "The paths of the files that are executable in COMMIT, sorted, from the checkout at DIR."
+  (let ((listing (git-output "-C" (uiop:native-namestring dir) "-c" "core.quotepath=false"
+                             "ls-tree" "-r" commit)))
+    (sort (loop for line in (uiop:split-string (or listing "") :separator '(#\Newline))
+                when (uiop:string-prefix-p "100755 " line)
+                  collect (string-trim '(#\Return) (subseq line (1+ (position #\Tab line)))))
+          #'string<)))
+
 (defun git-output (&rest arguments)
   "What git prints for ARGUMENTS, stripped, or NIL when it fails or prints nothing."
   (let ((out (ignore-errors
@@ -65,7 +89,9 @@
 
 (defun files-tree (dir)
   "The git tree id of the files under DIR, as scripts/tree-id.sh computes it: added to a
-temporary index with line endings unconverted, DIR's own .git excluded. NIL when git fails."
+temporary index with line endings unconverted, DIR's own .git excluded. On Windows, where the
+files do not say which of them are executable, coalton.pin's `executable` lines do, as in
+scripts/tree-id.ps1. NIL when git fails."
   (let ((scratch (uiop:ensure-directory-pathname
                   (format nil "~Acoalton-tree-~36R/" (uiop:native-namestring (uiop:temporary-directory))
                           (random (expt 36 10) (make-random-state t))))))
@@ -75,6 +101,11 @@ temporary index with line endings unconverted, DIR's own .git excluded. NIL when
            (and (git-succeeds-p "init" "--quiet" "--bare" git-dir)
                 (git-succeeds-p "-C" work (format nil "--git-dir=~A" git-dir) "--work-tree=."
                                 "-c" "core.autocrlf=false" "-c" "core.bare=false" "add" "--all" "--force" ".")
+                (or (not (uiop:os-windows-p))
+                    (every (lambda (file)
+                             (git-succeeds-p "-C" work (format nil "--git-dir=~A" git-dir) "--work-tree=."
+                                             "-c" "core.bare=false" "update-index" "--chmod=+x" "--" file))
+                           (pin-executables)))
                 (git-output (format nil "--git-dir=~A" git-dir) "write-tree")))
       (uiop:delete-directory-tree scratch :validate t :if-does-not-exist :ignore))))
 
@@ -139,7 +170,15 @@ run there would report the enclosing checkout's HEAD; so DIR must have its own .
                       (format t "~&~18A: ~A, the ~A of ~A~%" (format nil "pin ~A line" field) declared field pin))
                      (t (format t "~&~18A: MISMATCH -- ~A, but the ~A of ~A is ~A~%"
                                 (format nil "pin ~A line" field) declared field pin (or actual "unknown"))
-                        (setf ok nil))))))
+                        (setf ok nil))))
+      ;; Only when the checkout has the commit; otherwise the lines above already failed.
+      (when commit
+        (let ((declared (pin-executables)) (actual (commit-executables dir commit)))
+          (if (equal declared actual)
+              (format t "~&pin executables   : the ~D executable file~:P of ~A~%" (length actual) pin)
+              (progn (format t "~&pin executables   : MISMATCH -- coalton.pin lists ~:[none~;~:*~{~A~^, ~}~], but the executable files of ~A are ~:[none~;~:*~{~A~^, ~}~]~%"
+                             declared pin actual)
+                     (setf ok nil)))))))
 
   ;; Behavioural probe: this commit ("Add Optional & Result instances for Foldable") is the
   ;; first where Foldable has an Optional instance. Compiling this fails on anything older,

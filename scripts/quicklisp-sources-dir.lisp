@@ -1,9 +1,9 @@
 ;;;; quicklisp-sources-dir.lisp --- Quicklisp takes its downloads from OURANOS_SOURCES_DIR (#1469)
 ;;;;
-;;;; Not run directly. When OURANOS_SOURCES_DIR is set, scripts/setup.sh copies this file into
-;;;; Quicklisp's local-init/ directory, and Quicklisp's setup.lisp loads it in every process
-;;;; that loads Quicklisp: setup.sh's own steps, bootstrap.lisp and the child processes it
-;;;; starts, and the gate.
+;;;; Not run directly. When OURANOS_SOURCES_DIR is set, scripts/setup.sh, or setup.ps1 on Windows,
+;;;; copies this file into Quicklisp's local-init/ directory, and Quicklisp's setup.lisp loads it
+;;;; in every process that loads Quicklisp: setup's own steps, bootstrap.lisp and the child
+;;;; processes it starts, and the gate.
 ;;;;
 ;;;; It replaces the function Quicklisp calls to download an http URL. While
 ;;;; OURANOS_SOURCES_DIR names a directory, the replacement copies the file with the URL's
@@ -36,9 +36,9 @@
 (defun sources-dir ()
   (let ((value (sb-ext:posix-getenv "OURANOS_SOURCES_DIR")))
     (when (and value (plusp (length value)))
-      (let ((dir (if (char= (char value (1- (length value))) #\/)
-                     value
-                     (concatenate 'string value "/"))))
+      ;; A native name, not a Lisp one: a Windows directory name may hold [ or ^, which a Lisp
+      ;; namestring reads as part of a pattern or as an escape.
+      (let ((dir (sb-ext:parse-native-namestring value nil *default-pathname-defaults* :as-directory t)))
         (or (probe-file dir)
             (error "OURANOS_SOURCES_DIR names ~A, which is not a directory." value))))))
 

@@ -27,6 +27,12 @@
 
   Idempotent: anything already present at the right version is left alone.
 
+  A setup with no network (#1469): when the environment variable OURANOS_SOURCES_DIR names a
+  directory, setup takes every file it would download from there, by the file's own name, and
+  downloads nothing. A file that is not there stops setup with a message naming it, and each
+  file is checked against its pin as a download is. Fill the directory on a Windows machine with
+  network, with scripts/offline-sources.lisp.
+
 .PARAMETER Check
   Report only; exit 1 if something is missing. Installs nothing.
 
@@ -59,6 +65,8 @@
   .\scripts\setup.ps1 -SbclMsi $HOME\Downloads\sbcl-2.6.11-x86-64-windows-binary.msi
 .EXAMPLE
   .\scripts\setup.ps1 -UseInstalledSbcl
+.EXAMPLE
+  $env:OURANOS_SOURCES_DIR = 'D:\ouranos-sources'; .\scripts\setup.ps1
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 #>
@@ -100,6 +108,34 @@ if ($SbclMsi) {
   $SbclMsi = (Resolve-Path -LiteralPath $SbclMsi).ProviderPath
 }
 
+# An offline build (#1469). When OURANOS_SOURCES_DIR names a directory, every file setup would
+# download comes from it instead: Get-Url, the one function that downloads, copies the file with
+# the URL's last segment as its name. Quicklisp's own downloads go through the hook
+# scripts/quicklisp-sources-dir.lisp, and the native build scripts read the same setting. The
+# variable is set again to the full path, because those run in other directories.
+$SourcesDir = $null
+if ($env:OURANOS_SOURCES_DIR) {
+  if (-not (Test-Path -LiteralPath $env:OURANOS_SOURCES_DIR -PathType Container)) {
+    Die "OURANOS_SOURCES_DIR names $env:OURANOS_SOURCES_DIR, which is not a directory"
+  }
+  $SourcesDir = (Resolve-Path -LiteralPath $env:OURANOS_SOURCES_DIR).ProviderPath
+  $env:OURANOS_SOURCES_DIR = $SourcesDir
+}
+$Getting = if ($SourcesDir) { 'taking from OURANOS_SOURCES_DIR:' } else { 'downloading' }
+
+# Copy the file called NAME from OURANOS_SOURCES_DIR to OUTFILE, or stop naming it. The caller
+# checks the copy against its pin, as it would a download, so the directory's own file is never
+# changed or deleted.
+function Copy-FromSourcesDir($name, $outFile, $from) {
+  $source = Join-Path $SourcesDir $name
+  if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+    Die ("OURANOS_SOURCES_DIR is set, so nothing is downloaded, and $name is not in $SourcesDir" +
+      $(if ($from) { "`n       It comes from $from" }))
+  }
+  Copy-Item -LiteralPath $source -Destination $outFile -Force
+  Note "$($name): taken from OURANOS_SOURCES_DIR"
+}
+
 # --- the pins ---------------------------------------------------------------
 $Pins = @{}
 Get-Content (Join-Path $Here 'versions.env') | ForEach-Object {
@@ -127,6 +163,13 @@ if (Test-Path $pinFile) {
   }
 }
 if (-not $CoaltonRef) { Die "no 'sha' line in $pinFile" }
+# The full commit id and its tree id, which check a Coalton extracted from its archive (#1469).
+$CoaltonCommit = $null
+$CoaltonTree = $null
+foreach ($line in Get-Content $pinFile) {
+  if (-not $CoaltonCommit -and $line -match '^\s*commit\s+(\S+)') { $CoaltonCommit = $matches[1] }
+  if (-not $CoaltonTree -and $line -match '^\s*tree\s+(\S+)') { $CoaltonTree = $matches[1] }
+}
 # An optional `repo` line lets the pin name a FORK; without it we track upstream. A sha is
 # only meaningful relative to a repository, so a machine cloned from upstream and one cloned
 # from a fork can disagree about what a given sha even refers to.
@@ -140,6 +183,9 @@ if (Test-Path $pinFile) {
 $QlHome = if ($env:QUICKLISP_HOME) { $env:QUICKLISP_HOME } else { Join-Path $HOME 'quicklisp' }
 $CoaltonDir = if ($env:COALTON_DIR) { $env:COALTON_DIR } else { Join-Path $HOME 'common-lisp\coalton' }
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x86-64' }
+# Windows' own tar (Windows 10 1803 and later), by its full path. Git's tar, when it is first on
+# PATH, reads the C: of a Windows path as the name of a remote machine.
+$Tar = Join-Path ([Environment]::SystemDirectory) 'tar.exe'
 
 function Get-SbclVersion {
   $cmd = Get-Command sbcl -ErrorAction SilentlyContinue
@@ -167,6 +213,7 @@ function Get-SbclVersion {
 # go through this function.
 function Get-Url {
   param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$OutFile)
+  if ($SourcesDir) { Copy-FromSourcesDir ($Url -split '/')[-1] $OutFile $Url; return }
   # --retry-all-errors is the flag that makes --retry cover a mid-transfer close
   # (curl exit 18). Available since curl 7.71; Windows 10+ ships 8.x.
   #
@@ -202,9 +249,9 @@ function Install-Sbcl {
   } else {
     $url = "https://downloads.sourceforge.net/project/sbcl/sbcl/$SbclVersion/$msi"
     $tmp = Join-Path $env:TEMP $msi
-    $what = "what downloaded from $url"
+    $what = if ($SourcesDir) { "$msi in $SourcesDir" } else { "what downloaded from $url" }
     $discard = { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
-    Info "downloading SBCL $SbclVersion ($Arch) ..."
+    Info "$Getting SBCL $SbclVersion ($Arch) ..."
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
     # curl.exe, not Invoke-WebRequest: SourceForge answers with an HTML interstitial that
     # Invoke-WebRequest happily saves AS the .msi, and msiexec then fails with the utterly
@@ -241,7 +288,7 @@ function Install-Sbcl {
   $got = Get-Sha256Hex $tmp
   if ($got -ne $want.ToLower()) {
     & $discard
-    $which = if ($From) { "$From is not the pinned $msi. It was left where it is." } else { 'the downloaded file is not the pinned one.' }
+    $which = if ($From) { "$From is not the pinned $msi. It was left where it is." } elseif ($SourcesDir) { "$msi in $SourcesDir is not the pinned one." } else { 'the downloaded file is not the pinned one.' }
     Die ("SBCL installer checksum mismatch for $msi`n" +
       "       expected $($want.ToLower())`n" +
       "       got      $got`n" +
@@ -433,7 +480,76 @@ function Register-QuicklispInInitFile {
   }
 }
 
+# Stop unless FILE, a copy of the file called NAME, has the SHA-256 WANT, which comes from SOURCE.
+function Assert-Sha256($file, $want, $name, $source) {
+  if (-not $want) { Die "$source gives no SHA-256 for $name, so it cannot be checked; refusing to use it" }
+  $got = Get-Sha256Hex $file
+  if ($got -ne $want.ToLower()) {
+    Die ("$name checksum mismatch`n" +
+      "       expected $($want.ToLower())   ($source)`n" +
+      "       got      $got`n" +
+      "       It was not used.")
+  }
+}
+
+# Quicklisp without its installer, which downloads the client (#1469), as setup.sh does it.
+# quicklisp.lisp unpacks quicklisp.tar into the Quicklisp directory and puts setup.lisp, asdf.lisp
+# and client-info.sexp beside it; this does the same from OURANOS_SOURCES_DIR. client-info.sexp is
+# checked against its pin, and the other three files against the SHA-256 it gives for each.
+# Creating dists\ stops setup.lisp from installing the newest dist the first time it loads;
+# Set-QlDist installs the pinned one.
+function Install-QuicklispOffline {
+  Info "installing Quicklisp client $($Pins['QUICKLISP_CLIENT_VERSION']) from OURANOS_SOURCES_DIR -> $QlHome"
+  $stage = Join-Path $env:TEMP ('ouranos-quicklisp-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $stage | Out-Null
+  try {
+    $info = Join-Path $stage 'client-info.sexp'
+    Copy-FromSourcesDir 'client-info.sexp' $info
+    Assert-Sha256 $info $Pins['QUICKLISP_CLIENT_INFO_SHA256'] 'client-info.sexp' 'scripts/versions.env'
+    $form = '(let ((info (with-open-file (in "' + ($info -replace '\\', '/') + '") (let ((*read-eval* nil)) (read in))))) ' +
+      '(dolist (key (quote (:client-tar :setup :asdf))) (let* ((part (getf info key)) (url (getf part :url))) ' +
+      '(format t "~&CLIENT-FILE ~A ~A~%" (subseq url (1+ (position #\/ url :from-end t))) (getf part :sha256)))))'
+    $files = @(Get-SbclFormOutput -Form $form | Where-Object { $_ -match '^CLIENT-FILE \S+ \S+$' })
+    if ($files.Count -ne 3) { Die "could not read the three file names and SHA-256s from Quicklisp's client-info.sexp" }
+    foreach ($line in $files) {
+      $null, $name, $sha = $line -split ' '
+      Copy-FromSourcesDir $name (Join-Path $stage $name)
+      Assert-Sha256 (Join-Path $stage $name) $sha $name 'client-info.sexp'
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $QlHome 'dists') | Out-Null
+    & $Tar -xf (Join-Path $stage 'quicklisp.tar') -C $QlHome
+    if ($LASTEXITCODE -ne 0) { Die "unpacking quicklisp.tar failed (tar exit $LASTEXITCODE)" }
+    foreach ($name in 'setup.lisp', 'asdf.lisp', 'client-info.sexp') { Copy-Item (Join-Path $stage $name) $QlHome -Force }
+  } finally { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
+  Install-QuicklispHook
+  Register-QuicklispInInitFile
+}
+
+# Put scripts/quicklisp-sources-dir.lisp into Quicklisp's local-init\, which every process that
+# loads Quicklisp loads. While OURANOS_SOURCES_DIR is set it gives Quicklisp each file from there
+# and checks each release archive against releases.txt. While it is unset, Quicklisp downloads as
+# before.
+function Install-QuicklispHook {
+  $dir = Join-Path $QlHome 'local-init'
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Copy-Item (Join-Path $Here 'quicklisp-sources-dir.lisp') (Join-Path $dir 'ouranos-sources-dir.lisp') -Force
+  Note "Quicklisp takes its downloads from OURANOS_SOURCES_DIR ($dir\ouranos-sources-dir.lisp)"
+}
+
+# Check the pinned dist's three index files in OURANOS_SOURCES_DIR before Quicklisp reads them.
+function Assert-QuicklispIndexFiles {
+  foreach ($pair in @(@('distinfo.txt', 'QUICKLISP_DISTINFO_SHA256'), @('releases.txt', 'QUICKLISP_RELEASES_SHA256'),
+                      @('systems.txt', 'QUICKLISP_SYSTEMS_SHA256'))) {
+    $copy = Join-Path $env:TEMP ('ouranos-' + [guid]::NewGuid().ToString('N') + '.txt')
+    try {
+      Copy-FromSourcesDir $pair[0] $copy
+      Assert-Sha256 $copy $Pins[$pair[1]] $pair[0] "$($pair[1]) in scripts/versions.env"
+    } finally { Remove-Item $copy -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 function Install-Quicklisp {
+  if ($SourcesDir) { Install-QuicklispOffline; return }
   Info "installing Quicklisp -> $QlHome"
   $tmp = Join-Path $env:TEMP 'quicklisp.lisp'
   # Was Invoke-WebRequest with NO retry of any kind -- a second hole, and a worse one:
@@ -475,6 +591,7 @@ function Set-QlDist {
   $current = Get-QlDist
   if ($current -eq $QlDist) { Note "Quicklisp dist $current (pinned)"; return }
   Info "pinning Quicklisp dist $current -> $QlDist"
+  if ($SourcesDir) { Assert-QuicklispIndexFiles }
   $setup = Join-Path $QlHome 'setup.lisp'
   $rc = Invoke-SbclForm -PreLoad $setup `
     -Form "(ql-dist:install-dist `"http://beta.quicklisp.org/dist/quicklisp/$QlDist/distinfo.txt`" :replace t :prompt nil)"
@@ -494,13 +611,65 @@ function Resolve-GitCommit($dir, $rev) {
   return ([string]$out).Trim()
 }
 
+# The git tree id of the files in DIR, a Coalton with no git history, or '' when it cannot be
+# computed. coalton.pin's `executable` lines say which files are executable (scripts/tree-id.ps1).
+# Run as its own process: the script ends with `exit', and its messages go to stderr.
+function Get-CoaltonTree($dir) {
+  $ErrorActionPreference = 'Continue'
+  $exe = (Get-Process -Id $PID).Path
+  $out = & $exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'tree-id.ps1') -Dir $dir -Pin $pinFile
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return '' }
+  return ([string]($out | Select-Object -Last 1)).Trim()
+}
+
+# Offline, Coalton comes from GitHub's archive of the pinned commit, not from a git clone, as in
+# setup.sh (#1462). It is extracted beside $CoaltonDir and accepted only if its files hash to
+# coalton.pin's tree id, so a file of the right name with other contents is refused.
+function Install-CoaltonOffline {
+  if (-not $CoaltonCommit -or -not $CoaltonTree) {
+    Die "coalton.pin has no 'commit' or no 'tree' line, which an offline build needs to check Coalton's archive"
+  }
+  if (Test-Path -LiteralPath $CoaltonDir) {
+    $have = Get-CoaltonTree $CoaltonDir
+    if ($have -eq $CoaltonTree) { Note "Coalton already at the pinned $CoaltonRef (tree $CoaltonTree)"; return }
+    Die ("$CoaltonDir exists and is not the pinned Coalton $CoaltonRef`n" +
+      "       its files hash to $(if ($have) { $have } else { 'nothing' }), and the pin's tree is $CoaltonTree`n" +
+      "       Offline, setup does not replace it. Move it aside and run setup again.")
+  }
+  $name = "coalton-$CoaltonCommit.tar.gz"
+  $unpack = "$CoaltonDir.partial"
+  if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $unpack | Out-Null
+  try {
+    $archive = Join-Path $unpack $name
+    Copy-FromSourcesDir $name $archive "$CoaltonRepo/archive/$CoaltonCommit.tar.gz"
+    & $Tar -xzf $archive -C $unpack
+    if ($LASTEXITCODE -ne 0) { Die "$name in $SourcesDir does not extract (tar exit $LASTEXITCODE)" }
+    $top = Join-Path $unpack "coalton-$CoaltonCommit"
+    if (-not (Test-Path -LiteralPath $top)) { Die "$name in $SourcesDir does not hold the directory coalton-$CoaltonCommit" }
+    $have = Get-CoaltonTree $top
+    if ($have -ne $CoaltonTree) {
+      Die ("the files in $name hash to the tree $(if ($have) { $have } else { '(not computed)' }), and coalton.pin's tree is $CoaltonTree`n" +
+        "       So it is not Coalton at $CoaltonRef. It was not used.")
+    }
+    Move-Item -LiteralPath $top -Destination $CoaltonDir
+  } finally { Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue }
+  Note "Coalton $($CoaltonRef): the archive's files hash to the pinned tree $CoaltonTree"
+}
+
 function Install-Coalton {
+  # A checkout already at the pin needs nothing, offline or not; the branch below reads it.
+  if ($SourcesDir -and -not (Test-Path (Join-Path $CoaltonDir '.git'))) { Install-CoaltonOffline; return }
   if (Test-Path (Join-Path $CoaltonDir '.git')) {
     # coalton.pin carries a SHORT sha, so compare RESOLVED commit ids -- a string compare
     # against HEAD's full sha never matches and would re-checkout on every run.
     $current = Resolve-GitCommit $CoaltonDir 'HEAD'
     $want = Resolve-GitCommit $CoaltonDir $CoaltonRef
     if ($want -and $current -eq $want) { Note "Coalton already at the pinned $CoaltonRef"; return }
+    if ($SourcesDir) {
+      Die ("the Coalton checkout at $CoaltonDir is not at the pinned $CoaltonRef, and OURANOS_SOURCES_DIR is set, so nothing is fetched.`n" +
+        "       Move it aside and run setup again; setup then extracts Coalton from its archive.")
+    }
     Info "fetching Coalton -> $CoaltonRef"
     & git -C $CoaltonDir fetch --quiet origin
   } else {
@@ -529,7 +698,10 @@ function Install-CoaltonDeps {
   $setup = Join-Path $QlHome 'setup.lisp'
   $rc = Invoke-SbclForm -PreLoad $setup `
     -Form "(progn (asdf:load-asd `"$asd`") (ql:quickload (asdf:system-depends-on (asdf:find-system `"coalton-compiler`")) :silent t))"
-  if ($rc -ne 0) { Die "installing the Quicklisp releases Coalton depends on failed (sbcl exit $rc)" }
+  if ($rc -ne 0) {
+    Die ("installing the Quicklisp releases Coalton depends on failed (sbcl exit $rc)" +
+      $(if ($SourcesDir) { "`n       SBCL's message above says why; for a file missing from $SourcesDir it names the file." }))
+  }
   Note "Coalton's Quicklisp dependencies are installed"
 }
 
@@ -699,7 +871,7 @@ function Install-Sqlite {
   $want = Get-SqliteSha
   if (-not $want) { Die "versions.env: no SQLITE_SHA256 for $Arch" }
   $zip = Join-Path $env:TEMP "sqlite-dll-$SqliteVersion-$Arch.zip"
-  Info "downloading SQLite $SqliteVersion ($Arch) ..."
+  Info "$Getting SQLite $SqliteVersion ($Arch) ..."
   try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
   # Through Get-Url (#275). This was a separate curl.exe call without --retry-all-errors
   # or --ssl-revoke-best-effort, and it is the download that failed on the runner.
@@ -866,7 +1038,7 @@ function Install-LibuvPrebuilt {
     Note "libuv $($Prebuilt.Version) already in $Vendor (its BUILT-FROM names libuv.pin's release)"
     return
   }
-  Info "downloading the prebuilt libuv $($Prebuilt.Version) for windows-$($Prebuilt.Arch) (no MSVC Build Tools; pinned in libuv-prebuilt.pin)"
+  Info "$Getting the prebuilt libuv $($Prebuilt.Version) for windows-$($Prebuilt.Arch) (no MSVC Build Tools; pinned in libuv-prebuilt.pin)"
   New-Item -ItemType Directory -Force -Path $lib | Out-Null
   $tmp = "$dll.download"
   Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
@@ -918,6 +1090,7 @@ function Build-Libuv {
 
 # --- report / act -----------------------------------------------------------
 Info "Ouranos setup on Windows ($Arch) -- pins: SBCL $SbclVersion, QL dist $QlDist, SQLite $SqliteVersion, Coalton $CoaltonRef"
+if ($SourcesDir) { Note "offline: every file comes from OURANOS_SOURCES_DIR=$SourcesDir, and nothing is downloaded" }
 
 if ($Check) {
   $missing = 0
@@ -953,6 +1126,10 @@ if ($Check) {
     elseif (-not $want) { Miss "Coalton pin $CoaltonRef not present in $CoaltonDir" '.\scripts\setup.ps1   (fetches; or the remote is wrong)' }
     elseif (-not $head) { Miss "Coalton checkout at $CoaltonDir has no readable HEAD" '.\scripts\setup.ps1' }
     else { Miss "Coalton is at $($head.Substring(0,8)), pin says $CoaltonRef" '.\scripts\setup.ps1' }
+  }
+  elseif ((Test-Path -LiteralPath $CoaltonDir) -and $CoaltonTree -and (Get-CoaltonTree $CoaltonDir) -eq $CoaltonTree) {
+    # Installed from the archive (offline, #1469): no git history, so the files are hashed.
+    Pass "Coalton at $CoaltonDir (pinned $CoaltonRef, from its archive: tree $CoaltonTree)"
   }
   else { Miss 'Coalton checkout' '.\scripts\setup.ps1' }
   Write-Host "      (deep check -- which Coalton actually LOADS: sbcl --script scripts/check-coalton.lisp)" -ForegroundColor DarkGray
@@ -1117,6 +1294,7 @@ elseif ($SbclMsi) { Note "SBCL $v present, the pinned version -- $SbclMsi was no
 else { Note "SBCL $v present" }
 Export-SbclEnv
 if (-not (Test-Path (Join-Path $QlHome 'setup.lisp'))) { Install-Quicklisp }
+elseif ($SourcesDir) { Install-QuicklispHook }
 Set-QlDist
 Install-Coalton
 Install-CoaltonDeps

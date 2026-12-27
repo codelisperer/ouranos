@@ -214,6 +214,13 @@ function Get-SdkUrls {
     "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$Sdk")
 }
 
+# In an offline build (#1469) the .nupkg comes from the directory OURANOS_SOURCES_DIR names, and
+# nothing is downloaded. $null when the setting is empty.
+function Get-SdkSourcesFile {
+  if (-not $env:OURANOS_SOURCES_DIR) { return $null }
+  return (Join-Path $env:OURANOS_SOURCES_DIR "microsoft.web.webview2.$Sdk.nupkg")
+}
+
 function Test-NugetReachable {
   Get-Tls12
   try {
@@ -238,7 +245,16 @@ function Get-WebView2Sdk {
   $zip = Join-Path $SdkDir 'webview2.zip'      # .zip: Expand-Archive rejects .nupkg
   Get-Tls12
   $got = $null; $err = $null
-  foreach ($url in Get-SdkUrls) {
+  $offline = Get-SdkSourcesFile
+  if ($offline) {
+    if (-not (Test-Path -LiteralPath $offline -PathType Leaf)) {
+      Die "OURANOS_SOURCES_DIR is set, so nothing is downloaded, and $(Split-Path -Leaf $offline) is not in $env:OURANOS_SOURCES_DIR"
+    }
+    Copy-Item -LiteralPath $offline -Destination $zip -Force
+    Note "$(Split-Path -Leaf $offline): taken from OURANOS_SOURCES_DIR"
+    $got = $offline
+  }
+  foreach ($url in $(if (-not $offline) { Get-SdkUrls })) {
     try {
       Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -MaximumRedirection 5
       $got = $url; break
@@ -327,7 +343,12 @@ function Invoke-Doctor {
   if (Test-SdkCurrent) {
     Add-Check "WebView2 SDK headers" 'PASS' ".webview2-sdk (pinned $Sdk, sha256 checked)" ''
   } else {
-    if (Test-NugetReachable) { Add-Check 'WebView2 SDK headers' 'PASS' "absent, or from another pin; will be fetched from NuGet on build (pinned $Sdk)" '' }
+    $offline = Get-SdkSourcesFile
+    if ($offline) {
+      if (Test-Path -LiteralPath $offline -PathType Leaf) { Add-Check 'WebView2 SDK headers' 'PASS' "absent, or from another pin; will be taken from OURANOS_SOURCES_DIR on build (pinned $Sdk)" '' }
+      else { Add-Check 'WebView2 SDK headers' 'FAIL' "absent, OURANOS_SOURCES_DIR is set, and $(Split-Path -Leaf $offline) is not in $env:OURANOS_SOURCES_DIR" 'fill the directory with scripts/offline-sources.lisp' }
+    }
+    elseif (Test-NugetReachable) { Add-Check 'WebView2 SDK headers' 'PASS' "absent, or from another pin; will be fetched from NuGet on build (pinned $Sdk)" '' }
     else { Add-Check 'WebView2 SDK headers' 'FAIL' 'absent and nuget.org is unreachable' "fetch Microsoft.Web.WebView2 $Sdk elsewhere and Expand-Archive it into $SdkDir" }
   }
 

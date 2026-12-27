@@ -94,6 +94,19 @@ its tag.
 
 ### Added
 
+- **`scripts/setup.ps1` sets up a Windows machine with no network** (part of #1469). When the
+  environment variable `OURANOS_SOURCES_DIR` names a directory, `setup.ps1`, Quicklisp, `bootstrap.lisp`,
+  the native builds and `hyperion/hyperion-view/build.ps1` take every file from it and download
+  nothing, as `setup.sh` already did on Linux. A missing file is named, with the directory, and each
+  file is checked against its pin.
+  - `scripts/offline-sources.lisp` now runs on Windows too, and fills the directory with what a
+    Windows machine needs. A directory filled on Linux does not serve Windows, or the reverse.
+  - `coalton.pin` has `executable` lines, which name the pinned commit's executable files, because
+    Windows does not record that and Coalton's tree id depends on it. When you move the pin, update
+    them; `scripts/check-coalton.lisp` fails when they are wrong.
+  - `setup.ps1 -Check` and `scripts/coalton-pin.ps1` accept a Coalton extracted from its archive.
+  - The workflow `windows offline build` does the whole setup on a runner whose network is blocked.
+
 - **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
   reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
   for consent before per-token billing** (part of #1546).
