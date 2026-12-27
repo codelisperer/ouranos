@@ -52,7 +52,12 @@ ChatGPT sign-in, so it has no API-key kind (see codex.lisp's header).")
 
 (defun %vendor (vendor) (assoc vendor +vendors+))
 
-(defun %title (vendor) (or (getf (cdr (%vendor vendor)) :title) (princ-to-string vendor)))
+(defun %title (vendor)
+  "The name an app shows for VENDOR. A backend that names no vendor is its own (BACKEND-VENDOR), and
+is shown by its name."
+  (cond ((getf (cdr (%vendor vendor)) :title))
+        ((typep vendor 'agent-backend) (backend-name vendor))
+        (t (princ-to-string vendor))))
 
 (define-condition invalid-backend-setting (backend-error)
   ((setting :initarg :setting :reader invalid-backend-setting-setting))
