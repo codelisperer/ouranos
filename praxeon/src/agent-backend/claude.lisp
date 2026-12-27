@@ -123,7 +123,7 @@ tell. :READY otherwise."
 ;;; --- a session ------------------------------------------------------------------------------
 
 (defclass claude-session ()
-  ((backend :initarg :backend :reader %session-backend)
+  ((backend :initarg :backend :reader %session-backend :reader session-backend)
    (process :initarg :process :accessor %session-process)
    (directory :initarg :directory :reader %session-directory)
    (made-directory :initarg :made-directory :reader %session-made-directory)

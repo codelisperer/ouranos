@@ -90,7 +90,9 @@ praxeon refuses to send to a host that is not loopback and not named in `PRAXEON
 (#1459). That covers every model provider, the Tika parser, the llama-server tokenizer, web search,
 both web-page readers, the OTLP trace exporter and the MCP client, and a test fails on any new
 call in `praxeon/src` that sends without the check. The user guide's section on offline mode lists
-them. One path is not covered: the `aion/oauth` broker behind an MCP connection's OAuth token
+them. No vendor's command-line agent is started either, for a turn or a status check, because praxeon
+cannot see where it connects. An MCP server the app runs over stdio is a program of the app's choosing,
+and praxeon does not check where it connects. One path is not covered: the `aion/oauth` broker behind an MCP connection's OAuth token
 source sends to its authorization server without reading the setting. So the deployment's egress
 rules, such as a Kubernetes NetworkPolicy or a firewall, still block outbound traffic from the
 service. The setting makes a misconfigured URL fail at startup. The egress rules are what keep

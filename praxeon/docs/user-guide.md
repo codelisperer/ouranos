@@ -757,6 +757,28 @@ Praxeon's other code that sends requests makes the same check, with the same all
 - In `praxeon/mcp`, `make-connection` checks a `:url`. The client checks it again before each
   request, before it asks for a token.
 
+**No vendor's command-line agent runs while offline mode is on.** The Claude Code and Codex CLIs send
+each turn to their vendor, and praxeon cannot see or limit where they connect. So
+`PRAXEON_OFFLINE_HOSTS` does not let one run. This holds for a subscription and for an API key, and for
+a backend the app opens itself as well as one `choose-backend` picks:
+
+- `praxeon/agent-backend:open-session` signals `backend-offline-refused` before any process starts. It
+  is a different condition from `backend-not-logged-in`.
+- A session opened before offline mode was turned on signals it at its next turn. Nothing is sent, and
+  the session is closed.
+- `backend-status` runs nothing and answers `:offline`. A status check starts the CLI too, and the CLI
+  may contact its vendor then.
+- `choose-backend`, `first-ready-backend` and `detection-summary` say that offline mode is why.
+- `praxeon/claude-code`'s hook does not start the `claude` CLI to summarise a tool's output, and
+  passes the output through unchanged.
+
+A backend an app writes is refused too, unless it defines a method on `backend-works-offline-p` that
+returns true. Its session then answers `session-backend` with the backend, so that a turn can be
+checked. Do this only for a backend that sends nothing to a host that is not allowed.
+
+Praxeon does start the program an app names for an MCP server over stdio (a `:command` in
+`praxeon/mcp`). It cannot see where that program connects, so check each one yourself.
+
 A test sweeps `praxeon/src` for calls to `aion/http-client`'s `send-request`, `fetch-public` and
 `open-response-stream`, and fails on one that is not checked, so a new caller has to make the
 check too.
