@@ -185,7 +185,12 @@ the first vendor in the order, it says only that the vendor will be used if it i
          (title (%title first-vendor))
          (preferred (find first-vendor detections :key #'detection-vendor))
          (state (and preferred (detection-state preferred)))
-         (ready (find :ready detections :key #'detection-state)))
+         (ready (find :ready detections :key #'detection-state))
+         (keyed (loop for (vendor . properties) in +vendors+
+                      when (and (member :api-key (getf properties :kinds))
+                                (not (member (getf api-keys vendor) '(nil "") :test #'equal)))
+                        return vendor))
+         (keyed-detection (find keyed detections :key #'detection-vendor)))
     (cond ((eq (getf parsed :kind) :api-key)
            (cond ((eq state :not-installed)
                   (format nil "~A Install it to use its API key." (detection-sentence preferred)))
@@ -201,6 +206,11 @@ the first vendor in the order, it says only that the vendor will be used if it i
                    (detection-sentence preferred) (and ready (detection-title ready))))
           (ready (format nil "~A will be used once you agree to use it instead of ~A."
                          (detection-title ready) title))
+          ((and keyed keyed-detection (eq (detection-state keyed-detection) :not-installed))
+           (format nil "No signed-in CLI was found. Install ~A to use its API key." (%title keyed)))
+          (keyed
+           (format nil "No signed-in CLI was found. ~A's API key will be used once you agree to per-token billing."
+                   (%title keyed)))
           (t "No signed-in CLI was found. Sign in to one, or enter an API key."))))
 
 ;;; --- the order, and consent to billing --------------------------------------------------------
@@ -216,8 +226,8 @@ from a handler once the user has agreed."))
   ((from :initarg :from :reader vendor-change-consent-required-from)
    (to :initarg :to :reader vendor-change-consent-required-to))
   (:documentation "CHOOSE-BACKEND would move from vendor FROM to vendor TO, on its subscription or its
-API key, without the user's consent to the change. BACKEND is the name of TO's backend. To go on, record the user's
-consent and call CHOOSE-BACKEND again with VENDOR-CONSENT, or invoke the restart
+API key, without the user's consent to the change. BACKEND is the name of TO's backend. To go on,
+record the user's consent and call CHOOSE-BACKEND again with VENDOR-CONSENT, or invoke the restart
 GIVE-VENDOR-CHANGE-CONSENT from a handler once the user has agreed."))
 
 (define-condition backend-setup-required (backend-error)
