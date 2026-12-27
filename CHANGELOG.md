@@ -12,6 +12,8 @@ its tag.
 
 ## Unreleased
 
+## v0.1.9 — 2026-12-27
+
 ### An app may have to act
 
 - **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
@@ -47,6 +49,17 @@ its tag.
   - `close-backend-sessions` ends every open session and every session still opening on the
     thread that calls it, stops the reaper and waits for it to end, and turns started after it
     fail, for an app that is stopping.
+  - With a list in `:backend`, a turn moves from the first backend to another vendor's, or to one
+    billed per token, only with that user's consent, by the rule `choose-backend` has. Give
+    `:vendor-consent`, called with the user's key and the vendors from and to, and `:consent`,
+    called with the user's key and the vendor. With neither, such a turn fails with
+    `praxeon/agent-backend/choice:vendor-change-consent-required` or `billing-consent-required`,
+    and the status route answers `"vendor-consent-needed"` or `"billing-consent-needed"`, two new
+    words. Consent is asked when a session opens; one already open is not closed if the user
+    withdraws it.
+  - An app's own `agent-backend` class used after the first in the list needs both consents unless
+    it defines `praxeon/agent-backend:backend-vendor` and `backend-billed-p`. New function
+    `praxeon/agent-backend/choice:require-move-consent`.
   - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`), `:max-sessions`,
     `:turn-seconds`, and `:session-options`, a plist for `praxeon/agent-backend:open-session`
     with keys `:directory`, `:mcp-servers`, `:allowed-tools`, `:model` and `:max-turns`. New
