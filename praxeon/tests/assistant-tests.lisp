@@ -1125,10 +1125,28 @@ out of the first backend before the next one opens, and the second backend is no
 (test a-backend-that-names-no-vendor-or-billing-needs-consent
   "The classes in this file from before the rule say neither, and an app's own may not."
   (let ((b (make-instance '%fake-backend :name "own")))
-    (is (equal "own" (ab:backend-vendor b)))
+    (is (eq b (ab:backend-vendor b)))
     (is (ab:backend-billed-p b))
     (signals choice:vendor-change-consent-required
       (choice:require-move-consent (%listed "a" :claude) b))))
+
+(defclass %unbilled-backend (ab:agent-backend) ()
+  (:documentation "An app's own backend that says it is not billed and names no vendor."))
+(defmethod ab:backend-billed-p ((b %unbilled-backend)) nil)
+
+(test two-backends-that-name-no-vendor-are-two-vendors
+  "Neither has a name either, so both are called \"backend\"."
+  (let ((second (make-instance '%unbilled-backend)))
+    (dolist (first (list (make-instance '%fake-backend) (make-instance '%unbilled-backend)))
+      (is (equal (ab:backend-name first) (ab:backend-name second)))
+      (handler-case (progn (choice:require-move-consent first second)
+                           (fail "it moved without consent"))
+        (choice:vendor-change-consent-required (c)
+          (is (search "the user has not agreed to use backend instead of backend"
+                      (princ-to-string c)))))
+      (is (eq second (choice:require-move-consent
+                      first second :vendor-consent (lambda (from to)
+                                                     (and (eq from first) (eq to second)))))))))
 
 (consent-test a-consent-function-that-signals-is-not-a-consent
   "The turn fails, and the status says unknown."
