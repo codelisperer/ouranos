@@ -707,7 +707,8 @@ run on the machine this was written on, so check them against your llama.cpp rel
 - `--api-key-file <path>`, so a request needs one of the keys in that file. Without it,
   llama-server answers any request that reaches it. Use the file rather than `--api-key`, which
   puts the key on the command line, where other users of the machine can read it in the process
-  list;
+  list. llama-server's `/tokenize` needs the key too: give it to
+  `praxeon/retrieval:make-llama-server-tokenizer` as `:api-key`;
 - `-m <path>`, a fixed path to a model file you have checked;
 - a build without `GGML_RPC`.
 
@@ -739,7 +740,8 @@ host and the setting. Its `offline-host-refused-reason` says why:
   made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
-environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
+environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a
+missing or mistyped base URL fails at startup, not on
 the first request. It runs again for each request, which catches a provider made before
 `PRAXEON_OFFLINE` was turned on. While offline, a request to an allowed host follows no redirect,
 so it reaches only the host that was checked. The refusal is not a `provider-request-failed`, so
@@ -776,6 +778,66 @@ The setting covers what praxeon sends. An offline deployment pairs it with:
   as an embedding or rerank server built on Hugging Face libraries;
 - `RAGAS_DO_NOT_TRACK=true` for an evaluation job that runs Ragas, which otherwise sends usage
   data.
+
+### An offline question-answering service (`praxeon/service`)
+
+`praxeon/service` is a program that answers questions from a deployment's own documents with local
+components only (#1517). [`deploy/praxeon-service`](../../deploy/praxeon-service/README.md) builds it
+into a container image. It runs only with `PRAXEON_OFFLINE` on. To run it from a REPL, set the
+settings below, load the system and call `(praxeon/service:serve (praxeon/service:start-service))`.
+
+| Request | What it does |
+|---|---|
+| `POST /ingest?document=ID` | Takes the body's bytes as one document. Tika reads it, and it is cut into chunks by its headings, embedded and indexed. `&name=` gives Tika the file's name, and `&locale=` the document's language (`en` by default). Sending the same id again replaces the document. |
+| `POST /ask` | Takes `{"question": "...", "locale": "en"}`; `locale` is optional. |
+| `GET /healthz` | 200 when the process answers. |
+| `GET /readyz` | 200 when the database answers too; 503 when it does not, or when the service is stopping. |
+
+```sh
+curl -H 'Content-Type: application/pdf' --data-binary @handbook.pdf \
+  'http://127.0.0.1:8080/ingest?document=handbook'
+# {"document":"handbook","result":"added","embedded":2}
+
+curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
+# {"answer":"It is sent on the first business day [1].","truncated":false,"searched_everything":true,
+#  "chunks":[{"id":"e23a95...","document":"handbook","locator":"Payouts","text":"...","cited":true}, ...]}
+```
+
+- `result` is `added`, `replaced` or `unchanged`. `embedded` is how many chunks were embedded. If the
+  embedding server fails, the document is stored and the reply is an error; sending it again embeds
+  what is missing.
+- `chunks` lists every passage the model was given, and `cited` marks those the answer names. When
+  nothing is found the model is not asked, `answer` is null and `chunks` is empty.
+- `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
+  is false while some chunk is not indexed yet.
+- An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
+  503 `busy`.
+
+**The service does not authenticate its callers.** It listens on loopback until told otherwise, and
+an authenticating proxy belongs in front of it. It answers only requests addressed to one of its
+names, and refuses any request a web page sends (one with an `Origin` or `Sec-Fetch-Site` header), so
+a page open on a machine that can reach it cannot use it. The two health paths answer anyone.
+
+| Setting | Default | |
+|---|---|---|
+| `DATABASE_URL` | required | A Postgres URL. The database needs the `vector` extension. The tables are made when absent. This host is not checked against `PRAXEON_OFFLINE_HOSTS`. |
+| `PRAXEON_MODEL_MANIFEST` | required | See "Model files checked at startup" below. |
+| `PRAXEON_LLM_*`, `PRAXEON_EMBED_*` | required | The chat and embedding providers. |
+| `PRAXEON_RERANK_*` | none | A reranker, used when set. |
+| `PRAXEON_TIKA_BASE_URL` | required | |
+| `PRAXEON_TOKENIZER_BASE_URL` | the embedding server's | The llama-server whose tokenizer measures chunks. |
+| `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
+| `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |
+| `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
+| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Requests worked on at once. Each has its own database connection. |
+| `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
+| `PRAXEON_SERVICE_ANSWER_TOKENS` | 1024 | |
+| `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
+| `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | |
+| `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` | 20 | How long SIGTERM waits for requests in progress, after 5 seconds in which it still accepts. |
+
+A setting that is missing or wrong stops the program before it listens, with an exit code the image's
+README lists.
 
 ### Model files checked at startup (`praxeon/models`)
 

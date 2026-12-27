@@ -32,6 +32,12 @@
 ;;;; condition praxeon/docs/fips.md lists for the system OpenSSL to count as the validated
 ;;;; module. From then on aion/random draws from RAND_bytes.
 ;;;;
+;;;; DEPENDENCIES. It serves on hyperion/server-uv and does not load hyperion itself. hyperion would
+;;;; bring its HTML, JavaScript and Markdown layers and about thirty libraries into an image that
+;;;; answers four paths with JSON, and each library in that image is reviewed for its licence
+;;;; (praxeon/docs/licence-policy.md) and scanned. So the few lines of routing, the check on who
+;;;; may call and the shutdown on SIGTERM are here.
+;;;;
 ;;;; LOGGING. Counts, ids and durations, never a document's text, a question or an answer. A
 ;;;; failed request logs the condition's type only, because a condition's report can quote a
 ;;;; server's reply.
@@ -50,16 +56,12 @@
                     (#:conn #:mnemosyne/conn)
                     (#:url #:mnemosyne/url)
                     (#:be #:mnemosyne/backend)
-                    (#:srv #:hyperion/server)
                     (#:uv #:hyperion/server-uv)
-                    (#:http #:hyperion/http)
-                    (#:router #:hyperion/router)
-                    (#:csrf #:hyperion/csrf)
                     (#:jzon #:com.inuoe.jzon))
   (:documentation "Question answering over a deployment's own documents, with local components
 only (#1517): START-SERVICE makes the startup checks, SERVICE-APP is the HTTP interface, and MAIN
 is the executable's entry point.")
-  (:export #:main #:serve
+  (:export #:main #:serve #:listen-on #:*drain-seconds*
            #:service #:start-service #:stop-service #:service-app
            #:startup-refused #:startup-refused-code #:startup-refused-reason
            #:cited-numbers))
@@ -124,7 +126,9 @@ misspelt value must not turn the check off."
    (max-document-octets :initarg :max-document-octets :reader service-max-document-octets)
    (host :initarg :host :reader service-host)
    (port :initarg :port :reader service-port)
-   (origins :initarg :origins :reader service-origins))
+   (names :initarg :names :reader service-names)
+   (drain-timeout :initarg :drain-timeout :reader service-drain-timeout)
+   (draining :initform nil :accessor service-draining))
   (:documentation "A service whose startup checks have passed. START-SERVICE makes one and
 STOP-SERVICE closes its database connections."))
 
@@ -226,17 +230,19 @@ that are absent are created; an embedding column of another width is not changed
                (rt:embedding-width-changed-stored c) (rt:embedding-width-changed-configured c)))
     (error (c) (%refuse 7 "the database DATABASE_URL names cannot be used: ~A" c))))
 
-(defun %origins (host port)
-  "The origins the service is reached by: HYPERION_ORIGINS, and the ones HOST and PORT give."
-  (let ((origins (append (handler-case (srv:origins-setting)
-                           (error (c) (%refuse 8 "HYPERION_ORIGINS: ~A" c)))
-                         (cond ((srv:loopback-host-p host)
-                                (list (format nil "http://127.0.0.1:~D" port)
-                                      (format nil "http://localhost:~D" port)))
-                               ((member host '("0.0.0.0" "::") :test #'string=) '())
-                               (t (list (format nil "http://~A:~D" host port)))))))
-    (or origins
-        (%refuse 8 "PRAXEON_SERVICE_HOST is ~A, every interface, so the names the service is reached by cannot be worked out. Set HYPERION_ORIGINS to them, for example http://praxeon:~D." host port))))
+(defun %every-interface-p (host) (member host '("0.0.0.0" "::") :test #'string=))
+
+(defun %names (host)
+  "The host names a request may address the service by: those in PRAXEON_SERVICE_NAMES, a
+comma-separated list without ports, the loopback ones, and HOST, the address it listens on."
+  (let ((listed (loop for name in (uiop:split-string (or (uiop:getenvp "PRAXEON_SERVICE_NAMES") "")
+                                                     :separator '(#\,))
+                      for trimmed = (string-downcase (string-trim '(#\Space #\Tab) name))
+                      when (plusp (length trimmed)) collect trimmed)))
+    (when (and (null listed) (%every-interface-p host))
+      (%refuse 8 "PRAXEON_SERVICE_HOST is ~A, every interface, so the names the service is reached by cannot be worked out. Set PRAXEON_SERVICE_NAMES to them, separated by commas, for example praxeon,praxeon.rag.svc.cluster.local." host))
+    (append listed (list "localhost" "127.0.0.1" "::1")
+            (unless (%every-interface-p host) (list (string-downcase host))))))
 
 (defun %assemble (table)
   "The checks from the providers on, and the SERVICE they make."
@@ -260,7 +266,9 @@ that are absent are created; an embedding column of another width is not changed
                    :timeout (%positive-integer-setting "PRAXEON_SERVICE_TIMEOUT_SECONDS" 600)
                    :max-document-octets (%positive-integer-setting
                                          "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" (* 50 1024 1024))
-                   :host host :port port :origins (%origins host port)
+                   :host host :port port :names (%names host)
+                   :drain-timeout (%positive-integer-setting
+                                   "PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS" 20)
                    ;; One connection for each request being worked on, and one for /readyz.
                    :pool (conn:make-pool (%database-backend) :size (1+ concurrency)
                                                              :checkout-timeout 5)))
@@ -298,7 +306,8 @@ TABLE. Signals STARTUP-REFUSED at the first check that fails. Nothing listens ye
 
 (defun %reply (status object &rest headers)
   (list status
-        (list* :content-type "application/json; charset=utf-8" :cache-control "no-store" headers)
+        (list* :content-type "application/json; charset=utf-8" :cache-control "no-store"
+               :x-content-type-options "nosniff" headers)
         (list (jzon:stringify object))))
 
 (define-condition request-refused (error)
@@ -349,11 +358,22 @@ the status that says whose it is. WHAT names the operation in the log."
 (defun %milliseconds-since (start)
   (round (* 1000 (- (get-internal-real-time) start)) internal-time-units-per-second))
 
-;;; --- POST /ingest -----------------------------------------------------------------------
+;;; --- requests ---------------------------------------------------------------------------
 
-(defun %body-octets (env limit)
-  "The request's body as octets. Refuses one longer than LIMIT, by the octets read and not by the
-length the client declared."
+(defun %header (env name)
+  "The value of the header NAME, in lower case, or NIL."
+  (let ((headers (getf env :headers))) (and headers (gethash name headers))))
+
+(defun %parameter (env name)
+  "The query parameter NAME, or NIL when it is absent or empty."
+  (let ((value (cdr (assoc name (handler-case (quri:url-decode-params (or (getf env :query-string) ""))
+                                  (error () (%refuse-request 400 "query_malformed" "The query string could not be read.")))
+                           :test #'equal))))
+    (and (stringp value) (plusp (length value)) value)))
+
+(defun %body-octets (env limit code message)
+  "The request's body as octets. One longer than LIMIT, by the octets read and not by the length
+the client declared, is refused with CODE and MESSAGE."
   (let ((stream (getf env :raw-body))
         (chunks '()) (total 0))
     (when stream
@@ -362,13 +382,14 @@ length the client declared."
                (n (read-sequence buffer stream)))
           (when (zerop n) (return))
           (incf total n)
-          (when (> total limit)
-            (%refuse-request 413 "document_too_large" "The document is larger than PRAXEON_SERVICE_MAX_DOCUMENT_BYTES allows."))
+          (when (> total limit) (%refuse-request 413 code message))
           (push (cons buffer n) chunks))))
     (let ((octets (make-array total :element-type '(unsigned-byte 8))) (at 0))
       (loop for (buffer . n) in (nreverse chunks)
             do (replace octets buffer :start1 at :end2 n) (incf at n))
       octets)))
+
+;;; --- POST /ingest -----------------------------------------------------------------------
 
 (defun %parse (service octets content-type name)
   "The text of the document in OCTETS. A document Tika answered about but could not read is the
@@ -387,11 +408,6 @@ caller's to fix; Tika not answering is not."
       (%refuse-request 422 "document_has_no_text" "No text was found in the document. A scanned document needs optical character recognition first."))
     text))
 
-(defun %parameter (env name)
-  "The query parameter NAME, or NIL when it is absent or empty."
-  (let ((value (http:query-param env name)))
-    (and value (plusp (length value)) value)))
-
 (defun %outcome (report)
   "What a sync did to the document. REPORT counts sections, and a document is one."
   (cond ((plusp (rt:sync-report-added report)) "added")
@@ -405,10 +421,11 @@ document that has not changed."
   (let* ((start (get-internal-real-time))
          (document (or (%parameter env "document")
                        (%refuse-request 400 "document_missing" "Name the document in the query parameter document, for example /ingest?document=handbook.")))
-         (octets (%body-octets env (service-max-document-octets service))))
+         (octets (%body-octets env (service-max-document-octets service) "document_too_large"
+                               "The document is larger than PRAXEON_SERVICE_MAX_DOCUMENT_BYTES allows.")))
     (when (zerop (length octets))
       (%refuse-request 400 "body_missing" "Send the document's bytes as the request's body."))
-    (let* ((text (%parse service octets (http:request-header env "content-type") (%parameter env "name")))
+    (let* ((text (%parse service octets (%header env "content-type") (%parameter env "name")))
            (section (rt:make-section :id "document" :document-id document
                                      :locale (or (%parameter env "locale") "en") :text text)))
       (conn:with-connection (c (service-pool service))
@@ -461,11 +478,9 @@ not a citation, and a number outside the range is left out."
 
 (defun %question (env)
   "The question in the request's JSON body, and its locale."
-  (let* ((body (handler-case (http:body-string env :max-size +question-limit+)
-                 (http:body-too-large ()
-                   (%refuse-request 413 "question_too_large" "The request's body is too large."))
-                 (error () nil)))
-         (object (http:json-object body))
+  (let* ((octets (%body-octets env +question-limit+ "question_too_large"
+                               "The request's body is too large."))
+         (object (ignore-errors (jzon:parse octets)))
          (question (and (hash-table-p object) (gethash "question" object)))
          (locale (and (hash-table-p object) (gethash "locale" object))))
     (unless (and (stringp question)
@@ -524,66 +539,116 @@ answer from, so the model is not asked and the answer is null."
 
 (defun %readyz (service)
   "Ready means that the startup checks passed, since nothing listens until they have, and that the
-database answers now."
+database answers now. A service that is stopping is not ready."
   (lambda (env)
     (declare (ignore env))
-    (handler-case (progn (conn:with-connection (c (service-pool service))
-                           (conn:query c "SELECT 1 AS one"))
-                         (%reply 200 (%object "status" "ready")))
+    (handler-case (if (service-draining service)
+                      (%reply 503 (%object "status" "stopping"))
+                      (progn (conn:with-connection (c (service-pool service))
+                               (conn:query c "SELECT 1 AS one"))
+                             (%reply 200 (%object "status" "ready"))))
       (error (c)
         (log:warn "praxeon-service: not ready" :condition (log:condition-type c))
         (%reply 503 (%object "status" "database_unavailable") :retry-after "5")))))
 
 ;;; --- the app and the server -------------------------------------------------------------
 
-(defun no-browser-headers-p (env)
-  "Whether the request has neither an Origin nor a Sec-Fetch-Site header. A program such as curl
-sends neither. A browser sends an Origin with every POST from a page on another origin, so a request
-without one is not such a page's."
-  (not (or (http:request-header env "origin") (http:request-header env "sec-fetch-site"))))
+(defun %host-name (header)
+  "The host in a Host header, in lower case and without its port or an IPv6 address's brackets."
+  (let ((header (string-downcase (string-trim " " header))))
+    (if (and (plusp (length header)) (char= #\[ (char header 0)))
+        (subseq header 1 (or (position #\] header) (length header)))
+        (subseq header 0 (or (position #\: header) (length header))))))
+
+(defun %caller-refusal (service env)
+  "Why the request may not be served, as a REQUEST-REFUSED, or NIL when it may.
+
+The service does not authenticate its callers, so a web page someone opens on a machine that can
+reach it must not be able to use it. The service has no pages of its own, so a request that a page
+sent is refused: a browser marks one with an Origin or a Sec-Fetch-Site header, and a program sends
+neither. A page that points its own domain at the service's address is refused by the Host it sends,
+which is not one of the service's names."
+  (let ((host (%header env "host"))
+        (site (%header env "sec-fetch-site")))
+    (cond ((not (and host (member (%host-name host) (service-names service) :test #'string=)))
+           (make-condition 'request-refused
+                           :status 403 :code "host_not_allowed"
+                           :message "The request's Host is not one of the service's names. PRAXEON_SERVICE_NAMES lists them."))
+          ((or (%header env "origin") (and site (string-not-equal site "none")))
+           (make-condition 'request-refused
+                           :status 403 :code "browser_request"
+                           :message "The service does not answer requests from web pages.")))))
+
+(defun %routes (service)
+  "The paths, each with its method, its handler and whether anyone may call it. The two health paths
+are open because a platform's prober sends the container's address as the Host."
+  (list (list "/healthz" :get #'%healthz :open)
+        (list "/readyz" :get (%readyz service) :open)
+        (list "/ingest" :post (%handler service :ingest #'%ingest) :guarded)
+        (list "/ask" :post (%handler service :ask #'%ask) :guarded)))
 
 (defun service-app (service)
-  "SERVICE's HTTP interface as a Ring handler. A request whose Host is not one of the service's own
-origins is refused, and so is a POST a web page on another origin sent (#304), because the service
-does not authenticate its callers. Its callers are programs, so a POST with no browser header at all
-is let past the Origin check, which would otherwise refuse it. The two health paths are not guarded:
-a platform's prober sends the container's address as the Host."
-  (let* ((routes (router:to-app
-                  (router:router
-                   (router:route :get "/healthz" #'%healthz :name :healthz)
-                   (router:route :get "/readyz" (%readyz service) :name :readyz)
-                   (router:route :post "/ingest" (%handler service :ingest #'%ingest) :name :ingest)
-                   (router:route :post "/ask" (%handler service :ask #'%ask) :name :ask))))
-         (guarded (csrf:wrap-same-origin routes :origins (service-origins service)
-                                                 :exempt (list #'no-browser-headers-p))))
+  "SERVICE's HTTP interface as a Ring handler."
+  (let ((routes (%routes service)))
     (lambda (env)
-      (if (member (getf env :path-info) '("/healthz" "/readyz") :test #'equal)
-          (funcall routes env)
-          (funcall guarded env)))))
+      (destructuring-bind (&optional path method handler access)
+          (assoc (getf env :path-info) routes :test #'equal)
+        (let ((refusal (unless (eq access :open) (%caller-refusal service env))))
+          (cond (refusal
+                 (log:warn "praxeon-service: caller refused" :reason (request-refused-code refusal))
+                 (%error-reply refusal))
+                ((null path) (%reply 404 (%object "error" "not_found" "message" "There is no such path.")))
+                ((not (eq method (getf env :request-method)))
+                 (%reply 405 (%object "error" "method_not_allowed" "message" "The path takes another method.")
+                         :allow (string method)))
+                (t (funcall handler env))))))))
+
+(defparameter *drain-seconds* 5
+  "How long after SIGTERM the service keeps accepting requests, with /readyz answering 503, so that
+whatever routes requests to it has time to stop.")
+
+(defun listen-on (service &key (port (service-port service)))
+  "Start SERVICE's HTTP server and return it. PORT 0 takes any free port."
+  ;; The server reads this on its own threads, so it is set and not bound. The octet more lets a
+  ;; document one octet over the limit reach the reply that names the setting.
+  (setf uv:*max-body-octets* (max uv:*max-body-octets* (1+ (service-max-document-octets service))))
+  (handler-case (uv:start (service-app service)
+                          :host (service-host service) :port port
+                          ;; Two threads beyond the work slots, for the health paths.
+                          :workers (+ 2 (service-concurrency service)))
+    (error (c)
+      (%refuse 8 "the server could not listen on PRAXEON_SERVICE_HOST ~A, PRAXEON_SERVICE_PORT ~D: ~A"
+               (service-host service) port c))))
+
+(defun %wait-for-signal ()
+  "Wait for SIGTERM or SIGINT and return :SIGTERM or :SIGINT. The handler only sets a variable, and
+the wait is SLEEP in a loop, because SBCL does not deliver a signal to a thread that is waiting on a
+semaphore (hyperion/docs/signals-and-shutdown.md)."
+  (let ((received nil))
+    #-win32 (loop for (signal name) in (list (list sb-unix:sigterm :sigterm) (list sb-unix:sigint :sigint))
+                  do (let ((name name))
+                       (sb-sys:enable-interrupt signal (lambda (&rest arguments)
+                                                         (declare (ignore arguments))
+                                                         (setf received name)))))
+    (loop until received do (sleep 0.1))
+    received))
 
 (defun serve (service)
-  "Serve SERVICE until SIGTERM or SIGINT. On SIGTERM /readyz answers 503, requests in progress are
-finished, and then this returns (HYPERION/SERVER:SERVE-FOREVER)."
-  ;; The server reads this on its own threads, so it is set and not bound. The octet more lets a
-  ;; document of exactly the limit through.
-  (setf uv:*max-body-octets* (max uv:*max-body-octets* (1+ (service-max-document-octets service))))
-  (let ((listening nil))
-    (handler-bind ((error (lambda (c)
-                            (unless listening
-                              (%refuse 8 "the server could not listen on PRAXEON_SERVICE_HOST ~A, PRAXEON_SERVICE_PORT ~D: ~A"
-                                       (service-host service) (service-port service) c)))))
-      (srv:serve-forever (service-app service)
-                         :server :uv :host (service-host service) :port (service-port service)
-                         ;; Two threads beyond the work slots, for the health paths.
-                         :workers (+ 2 (service-concurrency service))
-                         :readiness-path "/readyz"
-                         :request-guard :none ; SERVICE-APP has its own
-                         :banner nil
-                         :on-ready (lambda (session)
-                                     (declare (ignore session))
-                                     (setf listening t)
-                                     (%say "listening on ~A port ~D"
-                                           (service-host service) (service-port service)))))))
+  "Serve SERVICE until SIGTERM or SIGINT, then stop. On SIGTERM it first keeps accepting for
+*DRAIN-SECONDS* with /readyz answering 503, then waits up to PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS
+for the requests in progress. Keep the sum below the platform's own limit, often 30 seconds."
+  (let ((server (listen-on service)) (drain 0))
+    (unwind-protect
+         (progn
+           (%say "listening on ~A port ~D" (service-host service) (uv:server-port server))
+           (when (eq :sigterm (%wait-for-signal))
+             (%say "SIGTERM received: finishing the requests in progress")
+             (setf (service-draining service) t
+                   drain (service-drain-timeout service))
+             (uv:begin-drain server)
+             (sleep *drain-seconds*)))
+      (uv:stop server :drain-timeout drain))
+    (%say "stopped")))
 
 (defun main ()
   "The executable's entry point: start, serve until told to stop, and exit 0. Exits with the code

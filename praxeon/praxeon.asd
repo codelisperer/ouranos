@@ -773,7 +773,8 @@
   :depends-on ("praxeon" "praxeon/models" "praxeon/retrieval" "praxeon/tika"
                "mnemosyne" "mnemosyne/postgres"
                ;; It is a program and not a library, so it chooses its HTTP server: the native one.
-               "hyperion" "hyperion/server-uv"
+               ;; Not hyperion itself: src/service.lisp says why.
+               "hyperion/server-uv" "quri"
                "aion/evp" "aion/random" "aion/random/openssl"   ; the startup FIPS check (#1540)
                "aion/log" "com.inuoe.jzon")
   :components ((:file "src/service"))
@@ -782,7 +783,7 @@
 (defsystem "praxeon/service/tests"
   :description "praxeon/service end to end: stand-in model and Tika servers on loopback, and a real Postgres (#1517)."
   :depends-on ("praxeon/service" "praxeon" "praxeon/retrieval" "mnemosyne" "mnemosyne/postgres"
-               "hyperion" "hyperion/server-uv" "hyperion/test-ports"
+               "hyperion/server-uv"
                "aion/test-http" "aion/http-client" "aion/log"
                "aion/evp"                     ; asks whether libcrypto is installed
                "ironclad"                     ; the manifests' digests, as a second implementation

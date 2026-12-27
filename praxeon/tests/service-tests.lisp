@@ -9,7 +9,7 @@
 (cl:defpackage #:praxeon/service/tests
   (:use #:cl #:fiveam)
   (:local-nicknames (#:service #:praxeon/service)
-                    (#:srv #:hyperion/server)
+                    (#:uv #:hyperion/server-uv)
                     (#:http #:aion/http-client)
                     (#:th #:aion/test-http)
                     (#:conn #:mnemosyne/conn)
@@ -50,7 +50,8 @@
     "PRAXEON_TOKENIZER_BASE_URL" "PRAXEON_CHUNK_TOKENS" "PRAXEON_SERVICE_CONCURRENCY"
     "PRAXEON_SERVICE_HOST" "PRAXEON_SERVICE_PORT" "PRAXEON_SERVICE_PASSAGES"
     "PRAXEON_SERVICE_ANSWER_TOKENS" "PRAXEON_SERVICE_TIMEOUT_SECONDS"
-    "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" "DATABASE_URL" "HYPERION_ORIGINS")
+    "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" "PRAXEON_SERVICE_NAMES"
+    "PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS" "DATABASE_URL")
   "Every setting the service reads. WITH-SETTINGS unsets the ones a test does not give, so that a
 developer's own environment cannot decide a test.")
 
@@ -212,21 +213,15 @@ and have tests of their own."
   (let ((requests (list nil)) (table (%table-name)))
     (th:with-server (server (apply #'%stand-in requests stand-in))
       (unwind-protect
-           (hyperion/test-ports:call-with-port
-            (lambda (port)
-              (with-settings ((apply #'%with (%settings-for server)
-                                     "PRAXEON_SERVICE_PORT" (princ-to-string port) changes))
-                (let* ((service (praxeon/service::%assemble table))
-                       (handler nil))
-                  (unwind-protect
-                       (progn
-                         (setf handler (srv:start (service:service-app service)
-                                                  :server :uv :port port :log nil
-                                                  :workers (+ 2 (praxeon/service::service-concurrency service))
-                                                  :request-guard :none))
-                         (funcall function (format nil "http://127.0.0.1:~D" port) requests))
-                    (when handler (srv:stop handler))
-                    (service:stop-service service))))))
+           (with-settings ((apply #'%with (%settings-for server) changes))
+             (let ((service (praxeon/service::%assemble table)) (handler nil))
+               (unwind-protect
+                    (progn
+                      (setf handler (service:listen-on service :port 0))
+                      (funcall function (format nil "http://127.0.0.1:~D" (uv:server-port handler))
+                               requests))
+                 (when handler (uv:stop handler))
+                 (service:stop-service service))))
         (%drop-tables table)))))
 
 (defmacro with-service ((base requests &rest options) &body body)
@@ -360,6 +355,9 @@ and have tests of their own."
         "nor one whose browser says so without an Origin")
     (is (= 200 (%call :post (concatenate 'string base "/ask") :content "{\"question\": \"x\"}"))
         "a program, which sends neither header, is let in")
+    (is (= 403 (%call :post (concatenate 'string base "/nothing") :content "x"
+                      :headers '(("host" . "page.example.invalid"))))
+        "and it is not told which paths there are")
     (is (= 200 (%call :get (concatenate 'string base "/healthz")
                       :headers '(("host" . "10.0.0.7:8080"))))
         "a platform's prober sends the container's address")))
@@ -492,7 +490,7 @@ manifest's, so they are called past it."
                  (is (search name reason))))
       (destructuring-bind (code reason) (refusal "PRAXEON_SERVICE_HOST" "0.0.0.0")
         (is (eql 8 code))
-        (is (search "HYPERION_ORIGINS" reason))))))
+        (is (search "PRAXEON_SERVICE_NAMES" reason))))))
 
 (def-test it-refuses-to-start-without-a-database (:suite without-database)
   (th:with-server (server (%stand-in (list nil)))
@@ -550,6 +548,16 @@ manifest's, so they are called past it."
                        (write-byte 120 out))
                      (is (eql 3 (%refusal settings :table table))))
                 (%drop-tables table))))))))))
+
+(def-test the-names-it-answers-to-are-the-ones-listed (:suite with-database)
+  (with-service (base requests :changes '("PRAXEON_SERVICE_NAMES" "praxeon, Praxeon.rag.svc.cluster.local"))
+    (flet ((status (host)
+             (%call :post (concatenate 'string base "/ask") :content "{\"question\": \"x\"}"
+                    :headers (list (cons "host" host)))))
+      (dolist (host '("praxeon:8080" "PRAXEON" "praxeon.rag.svc.cluster.local" "[::1]:8080" "localhost:1"))
+        (is (= 200 (status host)) "~A" host))
+      (dolist (host '("praxeon.example.invalid" "xpraxeon" "10.0.0.7"))
+        (is (= 403 (status host)) "~A" host)))))
 
 (def-test a-port-that-is-taken-is-a-refusal-naming-the-setting (:suite with-database)
   (if (not (%pg-url))

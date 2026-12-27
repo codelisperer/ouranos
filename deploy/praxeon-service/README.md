@@ -9,15 +9,30 @@ The same files also build the image anywhere else.
 |---|---|
 | `Dockerfile` | Two stages: a builder on UBI 9 and the runtime on UBI 9 minimal. |
 | `hardening_manifest.yaml` | Iron Bank's manifest: the image's name, tags, base images, labels, and `resources:`, every file the build reads with its URL and SHA-256. |
-| `service.lisp` | The program the image runs. |
-| `build.lisp` | Builds `service.lisp` into an executable. |
+| `build.lisp` | Builds the program, `praxeon/service` (`praxeon/src/service.lisp`), into an executable. |
+| `licences.sexp`, `licence-policy.sexp` | The reviewed licence of each component the program loads, and the rules they are checked against. |
+| `stand-in-servers.py` | Stands in for the model servers and Tika when CI checks the image. It is not in the image. |
 | `make-context.sh` | Lays out a build context the way Iron Bank does, for a build outside Iron Bank. |
 
 ## What the image runs
 
-The service itself is #1517. Until it exists, the program makes the checks the service will
-make when it starts, prints what passed, and exits 0. It refuses to start, with a message that
-names the setting to fix, when:
+A small HTTP service that answers questions from the deployment's own documents (#1517). It takes
+documents in at `POST /ingest`, answers at `POST /ask` with the id of every chunk the model was
+given, and answers a platform's probes at `GET /healthz` and `GET /readyz`. The requests, replies
+and settings are in the user guide,
+["An offline question-answering service"](../../praxeon/docs/user-guide.md#an-offline-question-answering-service-praxeonservice).
+
+It needs these, each reached over plain HTTP or the Postgres protocol inside the deployment:
+- a llama-server for the chat model and one for the embedding model;
+- Apache Tika, to read documents;
+- Postgres with the `vector` extension, for the chunks;
+- a reranker, which is optional.
+
+**It does not authenticate its callers**, so it listens on loopback until `PRAXEON_SERVICE_HOST`
+says otherwise. Put a proxy that authenticates callers and terminates TLS in front of it.
+
+It checks its settings before it listens. It refuses to start, with a message that names the
+setting to fix, when:
 
 | Exit | Cause |
 |---|---|
@@ -26,6 +41,11 @@ names the setting to fix, when:
 | 4 | A provider's URL names a host that is not loopback and not in `PRAXEON_OFFLINE_HOSTS` (#1459). |
 | 5 | A provider cannot be made for another reason, such as a missing model setting. |
 | 6 | `PRAXEON_FIPS` is on and OpenSSL is not in FIPS mode, or `PRAXEON_FIPS` is neither on (1, true, yes, on) nor off (0, false, no, off, or unset) (#1540). |
+| 7 | `DATABASE_URL` is missing or is not a Postgres URL, the database cannot be reached, or its tables are not the ones the settings need. |
+| 8 | One of the service's own settings is missing or not usable, or it cannot listen on its address. |
+
+On SIGTERM it finishes the requests in progress and exits 0. It keeps accepting for 5 seconds with
+`/readyz` answering 503, then waits up to `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` (20).
 
 At start the program prints the libcrypto it loaded, that library's version, and whether OpenSSL
 is in FIPS mode, so the log records which library the process ran on.
@@ -56,15 +76,23 @@ The image runs as user 1001. Its root filesystem can be read-only: the program w
 `/tmp`, so give it a tmpfs there:
 
 ```sh
-docker run --rm --read-only --tmpfs /tmp --network none \
+docker run --rm --read-only --tmpfs /tmp --network rag \
   -v /srv/models:/models:ro -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
+  -e PRAXEON_OFFLINE_HOSTS=llama-chat,llama-embed,tika \
   -e PRAXEON_LLM_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_MODEL=... \
+  -e PRAXEON_LLAMA_CPP_BASE_URL=http://llama-chat:8080/v1 \
   -e PRAXEON_EMBED_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_EMBED_MODEL=... \
-  praxeon-service
+  -e PRAXEON_EMBED_BASE_URL=http://llama-embed:8080/v1 -e PRAXEON_EMBED_DIMENSIONS=... \
+  -e PRAXEON_TIKA_BASE_URL=http://tika:9998 \
+  -e PRAXEON_SERVICE_HOST=0.0.0.0 -e PRAXEON_SERVICE_NAMES=praxeon \
+  -e DATABASE_URL='postgres://USER:PASSWORD@db:5432/praxeon?sslmode=disable' \
+  --name praxeon praxeon-service
 ```
 
 The bill of materials for everything the program loads is `/usr/share/praxeon/sbom.cdx.json`
-(CycloneDX, written by `bin/cons sbom`, #1461).
+(CycloneDX, written by `bin/cons sbom`, #1461). It lists the Lisp components. The one
+shared library the image adds, libuv, is `/usr/local/lib/praxeon-service/libuv.so.1`, built from the
+source `libuv.pin` names, and its licence is in `/usr/share/licenses/libuv/`.
 
 ## How it is built
 
@@ -80,7 +108,7 @@ build context under its file name. The builder stage copies them to `/sources` a
    `sbcl.pin`'s `tree` line.
 2. `scripts/setup.sh --use-installed-sbcl` installs Quicklisp and the pinned dist from the
    sources. It installs Coalton from its archive, checked against `coalton.pin`'s `tree` line.
-3. `bootstrap.lisp` builds the tree, `bin/cons sbom` writes the bill of materials, and
+3. `scripts/build-libuv.lisp` builds libuv, `bootstrap.lisp` builds the tree, `bin/cons sbom` writes the bill of materials, and
    `build.lisp` builds the program.
 
 Steps 1 to 3 run with `RUN --network=none`, so the build of the tree reads only the files in the
@@ -117,9 +145,13 @@ files. After a pin changes, rewrite the manifest's `resources:` with `--write` a
 `deploy/`, weekly, and when dispatched. It then checks the image:
 - its user is not root;
 - its bill of materials is present;
-- with a read-only root filesystem and no network, it exits 0 with a valid model manifest and
-  exits 3 without one or with a changed model file;
-- with `PRAXEON_FIPS=1` it exits 6 under the image's own OpenSSL configuration, and exits 0 under
+- with a read-only root filesystem, on a network that reaches only Postgres and
+  `stand-in-servers.py`, it starts, takes a document in, answers a question from it citing the right
+  chunk, and exits 0 on SIGTERM. The stand-in holds no model, so this checks the image and not the
+  quality of an answer;
+- it exits 3 without a model manifest or with a changed model file, 4 with a provider at a host that
+  is not allowed, and 7 without a database or with a wrong password;
+- with `PRAXEON_FIPS=1` it exits 6 under the image's own OpenSSL configuration, and serves under
   a configuration that activates the RHEL 9 FIPS provider and makes `fips=yes` the default
   property. This shows that the program accepts a process where OpenSSL's FIPS provider is active
   and `fips=yes` is the default. It does not show a FIPS-validated host (kernel `fips=1`, the RHEL

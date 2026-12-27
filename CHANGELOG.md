@@ -94,6 +94,19 @@ its tag.
 
 ### Added
 
+- **`praxeon/service`, an offline question-answering service, and the image that runs it**
+  (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
+  from the passages it finds with the id of every chunk the model was given, and answers `/healthz`
+  and `/readyz`. It uses only the deployment's own chat, embedding and rerank servers, Apache Tika
+  and Postgres, and runs only with `PRAXEON_OFFLINE` on. `deploy/praxeon-service` now builds this
+  program; before, its image made the startup checks and exited 0. The service does not
+  authenticate its callers, so it listens on loopback until `PRAXEON_SERVICE_HOST` says otherwise.
+  The settings are in the praxeon user guide, "An offline question-answering service".
+- **`praxeon/retrieval:passage-id` is the id of the chunk a passage came from**, on every search
+  function's results (part of #1517), so an answer can name the chunks it was given.
+- **`praxeon/retrieval:make-llama-server-tokenizer` takes `:api-key`** and sends it as a Bearer token
+  (part of #1517). A llama-server started with `--api-key-file` refuses `/tokenize` without one.
+  `tokenizer-api-key` reads it.
 - **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
   reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
   for consent before per-token billing** (part of #1546).
