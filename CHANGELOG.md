@@ -119,6 +119,15 @@ its tag.
     `give-billing-consent`. An API-key setting read from `PRAXEON_AGENT_BACKEND` still needs
     consent, so a value left in a shell profile or CI job does not start per-token billing.
     `:skip` passes over backends by name, such as a subscription at its usage limit.
+    Before it chooses a subscription of a vendor other than the first in the order, it signals
+    `vendor-change-consent-required` (`vendor-change-consent-required-from`,
+    `vendor-change-consent-required-to`), unless `:vendor-consent`, a function of the two vendors,
+    returns true or a handler invokes the restart `give-vendor-change-consent`. This applies with
+    the setting `auto` too, and it is separate from the consent to billing. When the backend the
+    setting names is not ready, it does not go on to another: it signals `backend-setup-required`
+    (`backend-setup-required-vendor`, `backend-setup-required-kind`,
+    `backend-setup-required-status`), whose `praxeon-error-detail` says what is missing, such as a
+    sign-in or an API key. The restart `pass-over-backend`, or `:skip`, goes on instead.
     `backend-candidates` gives the order without checking anything. `first-ready-backend`, which
     keeps the app's own order, is unchanged.
   - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks, and,

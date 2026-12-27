@@ -21,6 +21,18 @@
 ;;;; BILLING-CONSENT-REQUIRED invokes the restart GIVE-BILLING-CONSENT. With neither, the
 ;;;; condition is an error, so an app that has not asked the user stops there.
 ;;;;
+;;;; Moving from one vendor's subscription to another's needs the user's consent too, because it
+;;;; puts the user's work on a different account. It is a separate consent: VENDOR-CONSENT returns
+;;;; true for the change, or a handler of VENDOR-CHANGE-CONSENT-REQUIRED invokes the restart
+;;;; GIVE-VENDOR-CHANGE-CONSENT. The vendor moved from is the first in the order: the one the
+;;;; setting names, or, when the setting is auto, the first of +VENDORS+. Auto is included because
+;;;; a user who signs out of the first vendor would otherwise be moved to the second unasked.
+;;;;
+;;;; When the backend the setting names is not ready, CHOOSE-BACKEND does not go on to another: it
+;;;; signals BACKEND-SETUP-REQUIRED, which says what is missing, and the change to that backend
+;;;; waits until the user has set it up. To use another instead, name it in SKIP or invoke the
+;;;; restart PASS-OVER-BACKEND; the consents above still apply.
+;;;;
 ;;;; The events, for a UI (see event.lisp's list): :BACKEND-STATE for each backend CHOOSE-BACKEND
 ;;;; checks, and when a turn finds the user signed out or at a usage limit (protocol.lisp's
 ;;;; SEND-TURN :AROUND); :BACKEND-FALLBACK when the backend chosen is not the first in the order.
@@ -160,26 +172,29 @@ credential, and takes up to *STATUS-SECONDS* for each program it runs."
                                      :note (status-note status)))))
 
 (defun detection-summary (detections &key (setting nil given))
-  "One sentence for DETECTIONS as a whole: the CLI CHOOSE-BACKEND would use, or that none is
-signed in and an API key is needed. The CLIs are taken in CHOOSE-BACKEND's order for SETTING, read
-from the environment when not given, so the vendor a subscription setting names comes first. For a
-setting that names an API key, the sentence says that key will be used; when that setting is read
-from PRAXEON_AGENT_BACKEND, it adds that the user's consent to per-token billing comes first, as
-CHOOSE-BACKEND requires."
+  "One sentence or two for DETECTIONS as a whole, saying what CHOOSE-BACKEND would do with SETTING,
+read from the environment when not given: which CLI will be used, that the CLI the setting names
+must be set up first, that the user must agree to another vendor's CLI first, or that none is
+signed in. For a setting that names an API key, it says that key will be used; when that setting is
+read from PRAXEON_AGENT_BACKEND, it adds that the user's consent to per-token billing comes first."
   (let* ((setting (if setting (backend-setting setting) (backend-setting)))
-         (named (getf setting :vendor)))
-    (if (eq (getf setting :kind) :api-key)
-        (format nil (if (and given setting)
-                        "~A's API key will be used."
-                        "~A's API key will be used once you agree to per-token billing.")
-                (%title named))
-        (let ((ready (or (find-if (lambda (d) (and (eq (detection-vendor d) named)
-                                                   (eq (detection-state d) :ready)))
-                                  detections)
-                         (find :ready detections :key #'detection-state))))
-          (if ready
-              (format nil "~A will be used." (detection-title ready))
-              "No signed-in CLI was found. Sign in to one, or enter an API key.")))))
+         (named (getf setting :vendor))
+         (first-vendor (or named (first (first +vendors+))))
+         (preferred (find first-vendor detections :key #'detection-vendor))
+         (ready (find :ready detections :key #'detection-state)))
+    (cond ((eq (getf setting :kind) :api-key)
+           (format nil (if (and given setting)
+                           "~A's API key will be used."
+                           "~A's API key will be used once you agree to per-token billing.")
+                   (%title named)))
+          ((and preferred (eq (detection-state preferred) :ready))
+           (format nil "~A will be used." (detection-title preferred)))
+          ((and named preferred)
+           (format nil "~A Set it up, or choose ~:[an API key~;~:*~A~] instead."
+                   (detection-sentence preferred) (and ready (detection-title ready))))
+          (ready (format nil "~A will be used once you agree to use it instead of ~A."
+                         (detection-title ready) (%title first-vendor)))
+          (t "No signed-in CLI was found. Sign in to one, or enter an API key."))))
 
 ;;; --- the order, and consent to billing --------------------------------------------------------
 
@@ -190,12 +205,31 @@ user's consent to that billing. BACKEND is the backend's name. To go on, record 
 consent and call CHOOSE-BACKEND again with CONSENT, or invoke the restart GIVE-BILLING-CONSENT
 from a handler once the user has agreed."))
 
+(define-condition vendor-change-consent-required (backend-error)
+  ((from :initarg :from :reader vendor-change-consent-required-from)
+   (to :initarg :to :reader vendor-change-consent-required-to))
+  (:documentation "CHOOSE-BACKEND would move from vendor FROM's subscription to vendor TO's without
+the user's consent to the change. BACKEND is the name of TO's backend. To go on, record the user's
+consent and call CHOOSE-BACKEND again with VENDOR-CONSENT, or invoke the restart
+GIVE-VENDOR-CHANGE-CONSENT from a handler once the user has agreed."))
+
+(define-condition backend-setup-required (backend-error)
+  ((vendor :initarg :vendor :reader backend-setup-required-vendor)
+   (kind :initarg :kind :reader backend-setup-required-kind)
+   (status :initarg :status :reader backend-setup-required-status))
+  (:documentation "The backend the setting names is not ready: its CLI is not installed or not
+signed in, its API key is missing, or it did not say. DETAIL says which, in words an app can show,
+with the backend's advice, and STATUS is its BACKEND-STATUS. Once the user has set it up, call
+CHOOSE-BACKEND again. To use another backend instead, add this one's name, BACKEND, to SKIP, or
+invoke the restart PASS-OVER-BACKEND."))
+
 (defun backend-candidates (&key setting api-keys commands)
   "The backends CHOOSE-BACKEND tries, in order, each as a plist (:BACKEND backend :KIND kind
 :VENDOR vendor :BILLING billed-per-token :CONSENT-NEEDED consent-needed). SETTING is as
 BACKEND-SETTING takes it, read from the environment when not given. API-KEYS is a plist from
 vendor to its API key, in any form the vendor's backend takes; a vendor with no key in it has no
-API-key candidate. See this file's header for the order.
+API-key candidate. See this file's header for the order. CONSENT-NEEDED is about billing only;
+CHOOSE-BACKEND itself checks for a change of vendor, which depends on what it skips.
 
 An API-key setting passed in SETTING needs no further consent, because the app chose it in code.
 One read from PRAXEON_AGENT_BACKEND still needs it: a value left in a shell profile, an .env file
@@ -224,19 +258,71 @@ or a CI job must not start per-token billing without the app asking the user."
                         :consent-needed (and (eq k :api-key)
                                              (or from-environment (not (eq kind :api-key))))))))
 
-(defun choose-backend (&key setting api-keys commands consent skip)
+(defun %require-billing-consent (name vendor consent)
+  (unless (and consent (funcall consent vendor))
+    (restart-case
+        (error 'billing-consent-required
+               :backend name :vendor vendor
+               :detail (format nil "~A's API key is billed per token, and the user has not agreed to that"
+                               (%title vendor)))
+      (give-billing-consent ()
+        :report "The user has agreed to per-token billing; use the API key."
+        nil))))
+
+(defun %require-vendor-consent (name from to consent)
+  (unless (and consent (funcall consent from to))
+    (restart-case
+        (error 'vendor-change-consent-required
+               :backend name :from from :to to
+               :detail (format nil "the user has not agreed to change from ~A to ~A"
+                               (%title from) (%title to)))
+      (give-vendor-change-consent ()
+        :report "The user has agreed to change vendor; use the other subscription."
+        nil))))
+
+(defun %require-setup (name candidate status)
+  "Signal that the backend the setting names, CANDIDATE, is not ready."
+  (let ((title (%title (getf candidate :vendor))))
+    (restart-case
+        (error 'backend-setup-required
+               :backend name :vendor (getf candidate :vendor) :kind (getf candidate :kind)
+               :status status
+               :detail (format nil "~A~@[ ~A~]"
+                               (if (and (getf candidate :billing)
+                                        (eq (status-state status) :logged-out))
+                                   (format nil "~A has no API key." title)
+                                   (%sentence title (status-state status)))
+                               (status-note status)))
+      (pass-over-backend ()
+        :report "Go on to the next backend in the order."
+        nil))))
+
+(defun choose-backend (&key setting api-keys commands consent vendor-consent skip)
   "The first backend in the framework's order that is ready, and its candidate plist (see
 BACKEND-CANDIDATES). SETTING, API-KEYS and COMMANDS are as BACKEND-CANDIDATES takes them.
 
 CONSENT, if given, is a function of a vendor that returns true when the user has agreed to that
 vendor's per-token billing. Before choosing an API key the setting did not name, CHOOSE-BACKEND
 signals BILLING-CONSENT-REQUIRED unless CONSENT says yes; it returns normally only if a handler
-invokes the restart GIVE-BILLING-CONSENT. SKIP is a list of backend names to pass over, such as a
+invokes the restart GIVE-BILLING-CONSENT.
+
+VENDOR-CONSENT, if given, is a function of two vendors, from and to, that returns true when the
+user has agreed to change from the first one's subscription to the second's. Before such a change,
+CHOOSE-BACKEND signals VENDOR-CHANGE-CONSENT-REQUIRED unless VENDOR-CONSENT says yes or a handler
+invokes the restart GIVE-VENDOR-CHANGE-CONSENT. The vendor changed from is the first in the order,
+whether the setting names it or is auto. An API key asks for billing consent only.
+
+When the backend the setting names is not ready and not in SKIP, signals BACKEND-SETUP-REQUIRED
+instead of going on to another.
+
+SKIP is a list of backend names to pass over, such as a
 subscription that has reached its usage limit.
 
 Emits :BACKEND-STATE for each backend it checks, and :BACKEND-FALLBACK when the backend chosen is
 not the first in the order. Signals NO-BACKEND-READY when none is ready."
   (let* ((candidates (backend-candidates :setting setting :api-keys api-keys :commands commands))
+         (named-p (not (eq :auto (getf (if setting (backend-setting setting) (backend-setting)) :kind))))
+         (first-vendor (getf (first candidates) :vendor))
          (first-name (and candidates (backend-name (getf (first candidates) :backend))))
          (statuses '()))
     (dolist (candidate candidates)
@@ -249,19 +335,15 @@ not the first in the order. Signals NO-BACKEND-READY when none is ready."
                                      :state (status-state status))
             (push (cons name status) statuses)
             (when (eq (status-state status) :ready)
-              (when (and (getf candidate :consent-needed)
-                         (not (and consent (funcall consent vendor))))
-                (restart-case
-                    (error 'billing-consent-required
-                           :backend name :vendor vendor
-                           :detail (format nil "~A's API key is billed per token, and the user has not agreed to that"
-                                           (%title vendor)))
-                  (give-billing-consent ()
-                    :report "The user has agreed to per-token billing; use the API key."
-                    nil)))
+              (when (getf candidate :consent-needed)
+                (%require-billing-consent name vendor consent))
+              (when (and (eq (getf candidate :kind) :subscription) (not (eq vendor first-vendor)))
+                (%require-vendor-consent name first-vendor vendor vendor-consent))
               (unless (equal name first-name)
                 (evt:emit :backend-fallback :from first-name :to name
                                             :billing (getf candidate :billing)))
-              (return-from choose-backend (values backend candidate)))))))
+              (return-from choose-backend (values backend candidate)))
+            (when (and named-p (eq candidate (first candidates)))
+              (%require-setup name candidate status))))))
     (error 'no-backend-ready :statuses (nreverse statuses)
                              :detail "no agent backend is ready")))

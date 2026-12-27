@@ -26,6 +26,10 @@
      (unwind-protect (progn ,@body)
        (ignore-errors (delete-file ,record)))))
 
+(defun %agree (from to)
+  "A VENDOR-CONSENT that says the user has agreed to change from Claude Code to Codex."
+  (and (eq from :claude) (eq to :codex)))
+
 (defun %names (candidates)
   (mapcar (lambda (c) (ab:backend-name (getf c :backend))) candidates))
 
@@ -148,7 +152,7 @@
     (multiple-value-bind (chosen events)
         (%events-of (lambda ()
                       (ch:choose-backend :setting :auto :commands (%commands record)
-                                         :skip '("claude"))))
+                                         :skip '("claude") :vendor-consent #'%agree)))
       (is (equal "codex" (ab:backend-name chosen)))
       (let ((fallback (first (%of-type :backend-fallback events))))
         (is (equal "claude" (evt:event-get fallback :from)))
@@ -257,7 +261,7 @@ read from the environment, an API-key setting still asks for consent. Passed in 
     (dolist (mode '("status-junk" "status-hang"))
       (let ((ab:*status-seconds* 1))
         (multiple-value-bind (chosen events)
-            (%events-of (lambda () (ch:choose-backend :setting :auto
+            (%events-of (lambda () (ch:choose-backend :setting :auto :vendor-consent #'%agree
                                                       :commands (%commands record :claude mode))))
           (is (equal "codex" (ab:backend-name chosen)) "~A" mode)
           (is (eq :unknown (evt:event-get (first (%of-type :backend-state events)) :state)) "~A" mode)
@@ -270,7 +274,7 @@ read from the environment, an API-key setting still asks for consent. Passed in 
       (is (eq :logged-out (ch:detection-state found)))
       (is (search "billed per token" (ch:detection-note found))))
     (is (equal "codex" (ab:backend-name
-                        (ch:choose-backend :setting :auto
+                        (ch:choose-backend :setting :auto :vendor-consent #'%agree
                                            :commands (%commands record :claude "console")))))))
 
 (test the-summary-follows-the-setting
@@ -303,3 +307,88 @@ read from the environment, an API-key setting still asks for consent. Passed in 
     (let ((found (first (ch:detect-backends :vendors '(:claude)
                                             :commands (%commands record :claude "no-method")))))
       (is (eq :unknown (ch:detection-state found))))))
+
+;;; --- a change of vendor, and a chosen vendor that is not set up (the maintainer's ruling) ------
+
+(test changing-to-another-vendors-subscription-waits-for-the-users-consent
+  (with-record (record)
+    ;; Under auto, both when the first vendor is passed over and when it is not ready.
+    (loop for (claude skip) in '(("ok" ("claude")) ("logged-out" ()) (nil ()))
+          do (multiple-value-bind (outcome events)
+                 (%events-of
+                  (lambda ()
+                    (handler-case (ch:choose-backend :setting :auto :skip skip
+                                                     :commands (%commands record :claude claude))
+                      (ch:vendor-change-consent-required (c)
+                        (list (ch:vendor-change-consent-required-from c)
+                              (ch:vendor-change-consent-required-to c)
+                              (ab:backend-error-backend c))))))
+               (is (equal '(:claude :codex "codex") outcome))
+               (is (null (%of-type :backend-fallback events)) "no change happened before consent")))
+    ;; The other way round, when the setting names Codex.
+    (flet ((choose (&rest more)
+             (ab:backend-name (apply #'ch:choose-backend :setting "subscription:codex"
+                                                         :commands (%commands record)
+                                                         :skip '("codex") more))))
+      (signals ch:vendor-change-consent-required (choose))
+      ;; Consent to another change, or to billing, is not consent to this one.
+      (signals ch:vendor-change-consent-required (choose :vendor-consent #'%agree))
+      (signals ch:vendor-change-consent-required (choose :consent (constantly t)))
+      (is (equal "claude" (choose :vendor-consent (lambda (from to)
+                                                    (and (eq from :codex) (eq to :claude))))))
+      (is (equal "claude" (handler-bind ((ch:vendor-change-consent-required
+                                           (lambda (c) (declare (ignore c))
+                                             (invoke-restart 'ch:give-vendor-change-consent))))
+                            (choose)))))
+    ;; Consent to a change of vendor is not consent to billing.
+    (signals ch:billing-consent-required
+      (ch:choose-backend :setting :auto :skip '("claude" "codex") :commands (%commands record)
+                         :api-keys '(:claude "sk-test-key") :vendor-consent (constantly t)))))
+
+(test a-chosen-vendor-that-is-not-set-up-is-reported-and-the-change-waits
+  (with-record (record)
+    (flet ((choose (setting commands &rest more)
+             (handler-case (ab:backend-name (apply #'ch:choose-backend :setting setting
+                                                                       :commands commands more))
+               (ch:backend-setup-required (c)
+                 (list (ch:backend-setup-required-vendor c) (ch:backend-setup-required-kind c)
+                       (ab:status-state (ch:backend-setup-required-status c))
+                       (praxeon/conditions:praxeon-error-detail c))))))
+      ;; Claude Code is ready and every consent is given, but the user chose Codex: it waits.
+      (destructuring-bind (vendor kind state detail)
+          (choose "subscription:codex" (%commands record :codex "logged-out")
+                  :vendor-consent (constantly t) :consent (constantly t))
+        (is (equal '(:codex :subscription :logged-out) (list vendor kind state)))
+        (is (search "Codex is installed but not signed in." detail))
+        (is (search "codex login" detail)))
+      (destructuring-bind (vendor kind state detail)
+          (choose "subscription:codex" (%commands record :codex nil))
+        (is (equal '(:codex :subscription :not-installed) (list vendor kind state)))
+        (is (search "Codex is not installed." detail)))
+      ;; An API key chosen and not entered yet, with billing agreed to.
+      (destructuring-bind (vendor kind state detail)
+          (choose "api-key:claude" (%commands record) :consent (constantly t))
+        (is (equal '(:claude :api-key :logged-out) (list vendor kind state)))
+        (is (search "Claude Code has no API key." detail)))
+      ;; Once it is set up, the same call makes the change.
+      (is (equal "codex" (choose "subscription:codex" (%commands record))))
+      (is (equal "claude-api-key" (choose "api-key:claude" (%commands record)
+                                          :api-keys '(:claude "sk-test-key")))))
+    ;; Passing it over goes on to the next, whose consent still applies.
+    (signals ch:vendor-change-consent-required
+      (handler-bind ((ch:backend-setup-required
+                       (lambda (c) (declare (ignore c)) (invoke-restart 'ch:pass-over-backend))))
+        (ch:choose-backend :setting "subscription:codex"
+                           :commands (%commands record :codex "logged-out"))))))
+
+(test the-summary-says-what-the-choice-waits-for
+  (with-record (record)
+    (let ((claude-only (ch:detect-backends :commands (%commands record :codex "logged-out")))
+          (codex-only (ch:detect-backends :commands (%commands record :claude nil)))
+          (neither (ch:detect-backends :commands (%commands record :claude nil :codex nil))))
+      (is (equal "Codex is installed but not signed in. Set it up, or choose Claude Code instead."
+                 (ch:detection-summary claude-only :setting "subscription:codex")))
+      (is (equal "Codex will be used once you agree to use it instead of Claude Code."
+                 (ch:detection-summary codex-only :setting :auto)))
+      (is (equal "Codex is not installed. Set it up, or choose an API key instead."
+                 (ch:detection-summary neither :setting "subscription:codex"))))))
