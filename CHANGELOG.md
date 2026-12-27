@@ -96,7 +96,8 @@ its tag.
 
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
   is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
-  the URL of every request before its host is looked up, and an error from one stops the request.
+  the URL of every request before its host is looked up. A check refuses by signalling an error; its
+  return value is ignored.
 - **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
   reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
   for consent before per-token billing** (part of #1546).
@@ -422,7 +423,11 @@ its tag.
   broker's checks, so discovery, sign-in, refresh and revocation signal
   `praxeon/conditions:offline-host-refused` for a host that is neither loopback nor in
   `PRAXEON_OFFLINE_HOSTS`. Before, the broker did not read the setting. An app that avoided OAuth
-  token sources offline for this reason can use them.
+  token sources offline for this reason can use them. An authorization server at an internal address
+  also needs an `:address-policy` on the broker that permits that address.
+- **`praxeon/llm:parse-endpoint` refuses a URL whose host the HTTP client reads differently** (part of
+  #1459), and one with an IPv6 address outside brackets, such as `http://::1/`, so `check-offline-url` and the loopback checks never judge a host
+  other than the one a request would go to.
 - **`praxeon/web` refuses, with 403, a write from a page of another origin that carries only the
   app's cookies** (#1544). A request other than GET, HEAD or OPTIONS is refused when its
   `Sec-Fetch-Site` is not `same-origin` or, without that header, when its `Origin` does not name

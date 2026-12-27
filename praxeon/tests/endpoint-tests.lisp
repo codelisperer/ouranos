@@ -130,3 +130,32 @@ is not a loopback endpoint, so a check that requires one refuses it."
   (let ((p (make-instance 'scripted :script '())))
     (is (null (llm:provider-endpoint p)))
     (is (null (llm:endpoint-loopback-p (llm:provider-endpoint p))))))
+
+(test parse-endpoint-refuses-a-url-whose-host-the-http-client-reads-differently
+  "The review of #1600. Splitting an authority by hand and QURI, which a request's URL is parsed
+with, disagree about these. An address in brackets, a user name and capitals are read alike, and
+are accepted. A sweep over generated authorities checks the property itself: what is accepted has
+the host the client reads."
+  (dolist (bad '("http://::1:/" "http://::1:" "http://::1/" "http://0::1:80/"
+                 "https://localhost@::1:" "https://@0::1:" "https://[localhost@localhost"
+                 "https://[evil.com@localhost/" "https://[@127.0.0.1"
+                 "https://[[127.0.0.1]" "https://[::1[]"))
+    (signals error (llm:parse-endpoint bad) "~A" bad))
+  (loop for (url host) in '(("http://[::1]:9000/x" "::1") ("https://user@LocalHost:80/" "localhost")
+                            ("https://allowed.example" "allowed.example"))
+        do (is (equal host (llm:endpoint-host (llm:parse-endpoint url))) "~A" url))
+  (let ((tokens #("localhost" "127.0.0.1" "::1" "evil.com" ":" "@" "[" "]" "%40" "/" "?" "#" "80" "."))
+        (accepted 0) (differing '()))
+    (labels ((sweep (depth authority)
+               (let* ((url (concatenate 'string "http://" authority))
+                      (endpoint (ignore-errors (llm:parse-endpoint url))))
+                 (when endpoint
+                   (incf accepted)
+                   (unless (equalp (llm:endpoint-host endpoint) (aion/http-client:url-host url))
+                     (push url differing))))
+               (when (plusp depth)
+                 (loop for token across tokens
+                       do (sweep (1- depth) (concatenate 'string authority token))))))
+      (sweep 3 ""))
+    (is (null differing) "~S" differing)
+    (is (< 300 accepted) "the sweep reached accepted URLs: ~D" accepted)))

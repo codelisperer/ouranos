@@ -783,6 +783,8 @@ may have been processed is never sent twice."
                            (handler-case
                                (token-refused (connection-token-source connection)
                                               connection principal sent challenge)
+                             ;; As in %TOKEN: offline mode's refusal reaches the app (#1459).
+                             (cnd:offline-host-refused (c) (error c))
                              (error ()
                                ;; The source could not get a new token, say because the
                                ;; authorization server could not be reached. Its tokens are

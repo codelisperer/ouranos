@@ -65,8 +65,11 @@ seconds, bounds each connect and each read of a request, and the whole request i
 after TIMEOUT + 1 seconds (see %WITHIN). SIGN-IN-LIFETIME is how long a started sign-in waits.
 ADDRESS-POLICY and RESOLVE are passed to FETCH-PUBLIC; tests use them to allow 127.0.0.1.
 URL-CHECKS is a list of functions, each called with the URL of a request before the request is
-made and before its host is looked up, and with each issuer DISCOVER considers. One that signals an error stops the request, and the error
-reaches the caller as itself. ADD-URL-CHECK adds one to a broker already made. An app uses them to
+made and before its host is looked up, and with each issuer DISCOVER considers. A CHECK REFUSES BY
+SIGNALLING AN ERROR. ITS RETURN VALUE IS IGNORED, so a predicate that answers NIL for a URL it does
+not like refuses nothing. The error stops the request and reaches the caller as itself. The
+authorization endpoint START-SIGN-IN returns is not checked, because the user's browser goes there
+and the broker does not. ADD-URL-CHECK adds a check to a broker already made. An app uses them to
 hold the broker to a rule of its own about where it may send, such as praxeon's offline mode
 (#1459), which this system does not know about.
 
@@ -88,8 +91,9 @@ and never renewed; after that ACCESS-TOKEN signals OAUTH-ERROR until a fetch suc
 
 (defun add-url-check (broker check)
   "Call CHECK, a function or its name, with the URL of every request BROKER makes from now on, as
-its URL-CHECKS says. Adding the same one again changes nothing; give the name of a global function
-and not #'NAME, so that it is still the same one after the function is redefined. Returns BROKER."
+its URL-CHECKS says: CHECK refuses a URL by signalling an error, and its return value is ignored.
+Adding the same one again changes nothing; give the name of a global function and not #'NAME, so
+that it is still the same one after the function is redefined. Returns BROKER."
   (sb-ext:atomic-update (broker-url-checks broker) (lambda (checks) (adjoin check checks)))
   broker)
 

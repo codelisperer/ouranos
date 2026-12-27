@@ -377,7 +377,10 @@ names none)."
 URL is not one, has no host, or names a port that is not a whole number from 1 to 65535. It also
 signals for an authority that HTTP clients read in different ways: one that contains a
 backslash, whitespace, a control character or more than one @, or a host outside brackets that
-contains [ or ]. Some clients treat a backslash as the start of the path, so
+contains [, ] or a colon: an IPv6 address must be in brackets, because \"http://::1:/\" has the host
+::1 when split at its last colon, and after AION/HTTP-CLIENT:FETCH-PUBLIC has written it out again
+it is read as the host \":\" and the port 1. The host has to be the one AION/HTTP-CLIENT:URL-HOST
+reads too, because that is the host a request connects to. Some clients treat a backslash as the start of the path, so
 \"http://evil.com\\@127.0.0.1/\" goes to evil.com there, while reading the text after the @ as
 the host would call it a loopback address."
   (flet ((refuse (why)
@@ -410,10 +413,16 @@ the host would call it a loopback address."
               (let ((colon (position #\: authority :from-end t)))
                 (when (find-if (lambda (c) (find c "[]")) authority)
                   (refuse "a host outside brackets contains [ or ]"))
+                (when (and colon (< (position #\: authority) colon))
+                  (refuse "an IPv6 address has to be in brackets"))
                 (if colon
                     (values (subseq authority 0 colon) (subseq authority (1+ colon)))
                     (values authority nil))))
         (when (string= host "") (refuse "it has no host"))
+        (when (or (find #\[ host) (find #\] host))
+          (refuse "its host contains [ or ]"))
+        (unless (equalp host (http:url-host url))
+          (refuse "the HTTP client reads another host in it"))
         (let ((port (cond ((or (null port-text) (string= port-text "")) default)
                           ((and (<= (length port-text) 5) (every #'digit-char-p port-text)
                                 (<= 1 (parse-integer port-text) 65535))

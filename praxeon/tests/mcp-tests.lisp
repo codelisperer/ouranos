@@ -2776,4 +2776,18 @@ PRAXEON_OFFLINE off the host is looked up."
       (lambda ()
         (is (equal '("a") (mapcar #'mcp:tool-name
                                   (mcp:list-tools (%signed-in-oauth-client as url) :principal "u1")))
-            "an authorization server on 127.0.0.1 is allowed")))))
+            "an authorization server on 127.0.0.1 is allowed"))))
+  ;; The server refuses a good token, and the refresh would go to a host that is not allowed: the
+  ;; refusal reaches the caller. Control: with offline off the refresh is attempted.
+  (with-oauth-mcp (as fake url) (:rotate t) (:tools (%tools "a"))
+    (multiple-value-bind (client broker) (%signed-in-oauth-client as url)
+      (let* ((store (aion/oauth:broker-store broker))
+             (tokens (aion/oauth:get-token store "u1" "docs")))
+        (setf (aion/oauth:token-set-token-endpoint tokens) "https://login.example.invalid/token")
+        (aion/oauth:put-token store "u1" "docs" tokens)
+        (clrhash (aion/oauth/tests::as-access as))
+        (flet ((outcome () (%offline-outcome (lambda () (mcp:list-tools client :principal "u1")))))
+          (%call-with-offline "1"
+            (lambda () (is (equal '(:refused "login.example.invalid") (outcome)))))
+          (%call-with-offline nil
+            (lambda () (is (eq :other (first (outcome)))))))))))

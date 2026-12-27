@@ -735,8 +735,8 @@ host and the setting. Its `offline-host-refused-reason` says why:
 - `:proxy`: the host is listed but is not loopback, and `HTTPS_PROXY` or `HTTP_PROXY` is set and
   would carry the request. The request would reach the proxy, which is not on the list. Unset the
   proxy for this process.
-- `:unparseable`: the URL has no host that can be checked, or a provider that sends over HTTP was
-  made with no URL at all.
+- `:unparseable`: the URL has no host that can be checked, the HTTP client would read another host in
+  it, or a provider that sends over HTTP was made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
 environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
@@ -766,7 +766,9 @@ broker makes, including those of a sign-in the app starts, goes only to an allow
 token source before the app uses the broker, or pass
 `:url-checks '(praxeon/llm:check-offline-url)` to `aion/oauth:make-broker`. The broker's own rules
 still apply: it refuses an internal address, even an allowed one, unless the app gives it an
-`:address-policy` that permits that address.
+`:address-policy` that permits that address. Two things are not checked: the authorization page that
+the user's browser opens, and what a token source of the app's own sends. An app whose token source
+is a function over an `aion/oauth` broker passes `:url-checks` to that broker itself.
 
 The setting covers what praxeon sends. An offline deployment pairs it with:
 

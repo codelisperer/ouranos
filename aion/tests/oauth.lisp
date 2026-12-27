@@ -1114,3 +1114,10 @@ empty; that is the one check with no request after it. Control: a broker with no
     (oauth:add-url-check broker 'second-check)
     (oauth:add-url-check broker 'first-check)
     (is (equal '(second-check first-check) (oauth:broker-url-checks broker)))))
+
+(net-test a-url-check-refuses-only-by-signalling
+  "The documented rule: what a check returns is ignored."
+  (with-as (as)
+    (is (equal (as-base as)
+               (oauth:metadata-issuer (oauth:discover (%broker :url-checks (list (constantly nil)))
+                                                      (%resource as) :challenge (%challenge-of as)))))))

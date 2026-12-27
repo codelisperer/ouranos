@@ -91,7 +91,8 @@ praxeon refuses to send to a host that is not loopback and not named in `PRAXEON
 both web-page readers, the OTLP trace exporter and the MCP client, and a test fails on any new
 call in `praxeon/src` that sends without the check. The user guide's section on offline mode lists
 them. The `aion/oauth` broker behind an MCP connection's OAuth token source is held to the same
-rule. The deployment's egress rules, such as a Kubernetes NetworkPolicy or a firewall, still block
+rule from the moment the token source is made. A broker used before that is not checked, unless the
+app gave it the check itself with `:url-checks`. The deployment's egress rules, such as a Kubernetes NetworkPolicy or a firewall, still block
 outbound traffic from the service. The setting makes a misconfigured URL fail at startup. The egress rules are what keep
 traffic inside the boundary.
 
