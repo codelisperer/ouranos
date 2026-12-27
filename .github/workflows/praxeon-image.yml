@@ -118,7 +118,18 @@ jobs:
           docker run -d --name models --network praxeon \
             -v "$PWD/deploy/praxeon-service/stand-in-servers.py:/stand-in-servers.py:ro" \
             registry.access.redhat.com/ubi9/ubi:9.9 python3 -u /stand-in-servers.py >/dev/null
-          trap 'docker logs service 2>&1 | tail -30; docker logs models 2>&1 | tail -5; docker rm -f service db models >/dev/null 2>&1 || true' EXIT
+          # Without set +e, a container that is already gone would end the cleanup and fail the step.
+          cleanup() {
+            code=$?
+            set +e
+            if [ "$code" -ne 0 ]; then
+              for c in service models db; do echo "== $c"; docker logs "$c" 2>&1 | tail -30; done
+            fi
+            docker rm -f service db models >/dev/null 2>&1
+            docker network rm praxeon >/dev/null 2>&1
+            exit "$code"
+          }
+          trap cleanup EXIT
           for _ in $(seq 1 60); do
             docker exec db psql -h 127.0.0.1 -U praxeon -c 'CREATE EXTENSION IF NOT EXISTS vector' >/dev/null 2>&1 && break
             sleep 1
