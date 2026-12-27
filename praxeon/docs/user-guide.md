@@ -430,6 +430,14 @@ names is not set up (`backend-setup-required`), when it would change to another 
 (`vendor-change-consent-required`), and when it would start per-token billing
 (`billing-consent-required`). `detection-summary` says the same in a sentence an app can show.
 
+`praxeon/examples/any-backend` is a terminal chat written this way. It asks the user before an API
+key is billed and before another vendor is used:
+
+```lisp
+(asdf:load-system "praxeon/examples/any-backend")
+(praxeon/examples/any-backend:chat)   ; an empty line ends it
+```
+
 **A local model** uses the `llama-cpp` provider's settings: `PRAXEON_LLAMA_CPP_MODEL`,
 `PRAXEON_LLAMA_CPP_BASE_URL` and `PRAXEON_LLAMA_CPP_API_KEY` (see "A local llama.cpp server" in §8).
 

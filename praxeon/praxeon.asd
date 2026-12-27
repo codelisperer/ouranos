@@ -365,6 +365,14 @@
                              (:file "choice"))))
   :in-order-to ((test-op (test-op "praxeon/agent-backend/tests"))))
 
+;;; The example app that runs on any backend by its setting alone (#1546).
+(defsystem "praxeon/examples/any-backend"
+  :description "A terminal chat that runs on a subscription CLI, an API key or a local model, chosen by one setting (#1546)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/agent-backend")
+  :components ((:file "examples/any-backend/chat")))
+
 (defsystem "praxeon/agent-backend/tests"
   :description "praxeon/agent-backend against stand-ins for the Claude Code CLI, codex app-server and llama-server, run with this image's SBCL (#1534, #1546)."
   ;; log4cl, which aion/log is built on, to put the log's setup back after the test that
@@ -374,12 +382,14 @@
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
                "aion/dynamic"   ; unblock-interrupts in the threads the tests start
                "aion/test-http" ; the stand-in for llama-server
+               "praxeon/examples/any-backend"
                (:feature (:not :win32) "sb-posix"))
   :serial t
   :components ((:file "tests/agent-backend-tests")
                (:file "tests/codex-backend-tests")
                (:file "tests/choice-tests")
                (:file "tests/local-backend-tests")
+               (:file "tests/any-backend-tests")
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))

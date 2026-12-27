@@ -12,6 +12,7 @@
                     (#:cx #:praxeon/agent-backend/codex)
                     (#:ch #:praxeon/agent-backend/choice)
                     (#:lb #:praxeon/agent-backend/local)
+                    (#:ex #:praxeon/examples/any-backend)
                     (#:llm #:praxeon/llm)
                     (#:th #:aion/test-http)
                     (#:evt #:praxeon/event)

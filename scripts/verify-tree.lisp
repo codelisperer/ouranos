@@ -204,6 +204,9 @@
     :praxeon/assistant
     ;; The MCP client and its OAuth sign-in (#527).
     :praxeon/mcp :aion/oauth :hyperion/oauth
+    ;; Agents on a vendor's CLI or a local model, and the example that changes between them by
+    ;; its setting (#1534, #1546).
+    :praxeon/agent-backend :praxeon/examples/any-backend
     ;; OpenTelemetry spans from the event stream (#1225).
     :praxeon/trace
     ;; Agent evaluations and their example dataset (#1224).
