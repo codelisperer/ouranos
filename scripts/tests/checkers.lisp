@@ -156,6 +156,12 @@ per-checker list that would go stale."
     (let ((inventory (merge-pathnames "cons/src/inventory.lisp" tree)))
       (ensure-directories-exist inventory)
       (uiop:copy-file (merge-pathnames "../cons/src/inventory.lisp" *scripts*) inventory))
+    ;; check-coalton.lisp loads aion/fs through fs.lisp, which finds its files from the tree too.
+    (dolist (file '("scripts/fs.lisp" "aion/src/path/path.lisp" "aion/src/fs/packages.lisp"
+                    "aion/src/fs/delete-tree.lisp"))
+      (let ((copy (merge-pathnames file tree)))
+        (ensure-directories-exist copy)
+        (uiop:copy-file (merge-pathnames file td-root) copy)))
     target))
 
 (defun %install-root-markers (tree)

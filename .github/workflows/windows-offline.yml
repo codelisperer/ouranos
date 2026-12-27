@@ -25,6 +25,7 @@ on:
       - "libuv-prebuilt.pin"
       - "hyperion/hyperion-view/build.ps1"
       - "scripts/build-libuv.lisp"
+      - "scripts/check-coalton.lisp"
       - "scripts/offline-sources.lisp"
       - "scripts/quicklisp-sources-dir.lisp"
       - "scripts/setup.ps1"

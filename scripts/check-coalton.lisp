@@ -26,6 +26,7 @@
 
 (require :asdf)
 (load (merge-pathnames "human-path.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; how a path is printed (#168)
+(load (merge-pathnames "fs.lisp" (uiop:pathname-directory-pathname (or *load-truename* *load-pathname*))))   ; aion/fs:delete-tree (#347)
 
 (defparameter *root*
   (uiop:pathname-parent-directory-pathname
@@ -107,7 +108,9 @@ scripts/tree-id.ps1. NIL when git fails."
                                              "-c" "core.bare=false" "update-index" "--chmod=+x" "--" file))
                            (pin-executables)))
                 (git-output (format nil "--git-dir=~A" git-dir) "write-tree")))
-      (uiop:delete-directory-tree scratch :validate t :if-does-not-exist :ignore))))
+      ;; Not UIOP:DELETE-DIRECTORY-TREE: git writes its object files read-only, and Windows does
+      ;; not delete a read-only file until that is cleared, which DELETE-TREE does.
+      (aion/fs:delete-tree scratch :if-does-not-exist :ignore))))
 
 (defun git-head (dir)
   "DIR's HEAD commit when DIR is itself a git checkout, or NIL. A Coalton extracted from its
