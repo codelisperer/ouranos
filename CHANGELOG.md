@@ -90,6 +90,11 @@ its tag.
     `aion/http-client:send-request`, `fetch-public` or `open-response-stream` without the check.
   - Not covered: the `aion/oauth` broker behind `praxeon/mcp:oauth-token-source` sends to its
     authorization server without reading `PRAXEON_OFFLINE`.
+  - Not covered: the Claude Code and Codex backends in `praxeon/agent-backend`, and the `claude`
+    summarizer in `praxeon/claude-code`. With `PRAXEON_OFFLINE` on they still start the vendor's
+    command-line tool, which sends each turn to that vendor. This is also true of the Claude Code
+    backend in v0.1.8. A deployment that must keep its text on its own machines should not
+    configure either backend.
 
 - **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
   not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
