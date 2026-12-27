@@ -76,6 +76,43 @@ is NIL) and the key-value pairs in EXTRA, then an embedded document."
           (is (null (nth-value 1 (gethash "X-TIKA:content" (rt:parsed-document-metadata doc))))
               "the content is the text, not a metadata field"))))))
 
+(test (a-document-name-cannot-add-a-header-or-a-request :suite chunkers)
+  "The name is the caller's own text and goes into a header sent to Tika."
+  (multiple-value-bind (handler seen) (%tika-server 200 (%tika-reply +tika-xhtml+))
+    (aion/test-http:with-server (s handler)
+      (let ((parser (praxeon/tika:make-tika-parser (aion/test-http:server-url s "/")))
+            (octets (make-array 1 :element-type '(unsigned-byte 8)))
+            (bad (format nil "a.pdf~C~CX-Tika-Skip: 1" #\Return #\Newline)))
+        (signals cnd:deliberation-failure (rt:parse-document parser octets :name bad))
+        (signals cnd:deliberation-failure (rt:parse-document parser octets :content-type bad))
+        (is (null (car seen)) "nothing was sent")
+        (rt:parse-document parser octets :name "a\\\".pdf")
+        (is (string= "attachment; filename=\"a.pdf\""
+                     (aion/test-http:request-header (first (car seen)) "Content-Disposition"))
+            "a backslash or a quote cannot end the quoted string")))))
+
+(test (a-long-document-is-read-and-one-over-the-limit-is-refused :suite chunkers)
+  "The JSON reader's own limit on a string, 1,048,576 characters, refused any document of more."
+  (let ((long (format nil "<html><body><p>~A</p></body></html>" (make-string 1500000 :initial-element #\a))))
+    (multiple-value-bind (handler seen) (%tika-server 200 (%tika-reply long))
+      (declare (ignore seen))
+      (aion/test-http:with-server (s handler)
+        (flet ((parse () (rt:parse-document (praxeon/tika:make-tika-parser (aion/test-http:server-url s "/"))
+                                            (make-array 1 :element-type '(unsigned-byte 8)))))
+          (is (= 1500000 (length (rt:parsed-document-text (parse)))))
+          (let ((praxeon/tika:*max-reply-octets* 1000000))
+            (signals cnd:provider-request-failed (parse))))))))
+
+(test (a-document-nested-too-deeply-is-a-condition-and-not-the-end-of-the-process :suite chunkers)
+  (let ((deep (format nil "<html><body>~{~A~}x" (loop repeat 300000 collect "<div>"))))
+    (multiple-value-bind (handler seen) (%tika-server 200 (%tika-reply deep))
+      (declare (ignore seen))
+      (aion/test-http:with-server (s handler)
+        (dotimes (i 2)
+          (signals cnd:provider-request-failed
+            (rt:parse-document (praxeon/tika:make-tika-parser (aion/test-http:server-url s "/"))
+                               (make-array 1 :element-type '(unsigned-byte 8)))))))))
+
 (test (a-tika-parser-reads-a-pathname-and-sends-its-bytes :suite chunkers)
   (multiple-value-bind (handler seen) (%tika-server 200 (%tika-reply "<html><body><p>x</p></body></html>"))
     (aion/test-http:with-server (s handler)

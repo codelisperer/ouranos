@@ -18,9 +18,15 @@
                     (#:jzon #:com.inuoe.jzon))
   (:documentation "Apache Tika server as a PRAXEON/RETRIEVAL document parser (#1457).")
   (:export #:tika-parser #:make-tika-parser #:tika-base-url #:tika-stay-local #:tika-put
-           #:xhtml-text))
+           #:xhtml-text #:*max-reply-octets*))
 
 (in-package #:praxeon/tika)
+
+(defparameter *max-reply-octets* (* 32 1024 1024)
+  "The largest reply read from a Tika server. A small compressed document can hold a great deal of
+text, and the text is held several times over while it is read, so without a limit one document could
+fill the heap. 32 MiB is several thousand pages. A document whose reply is larger is refused as one
+that could not be parsed.")
 
 (defclass tika-parser (rc:document-parser)
   ((base-url :initarg :base-url :reader tika-base-url)
@@ -55,12 +61,17 @@ place."))
           (apply #'http:make-request :method :put :url url :headers headers :content octets
                                      :connect-timeout llm:*connect-timeout*
                                      :read-timeout llm:*read-timeout*
+                                     :max-body-bytes *max-reply-octets*
                                      (llm:local-request-arguments url stay-local))
           (list (http:ensure-2xx url) (llm:stay-local-redirect-interceptor url stay-local))))
       ;; Both are signalled as themselves, not as a failed request: the second is the offline
       ;; refusal (#1459), and wrapping it would put the URL it leaves out into the message.
       (http:stay-local-refused (e) (error e))
       (praxeon/conditions:offline-host-refused (e) (error e))
+      (http:response-too-large ()
+        (error 'praxeon/conditions:provider-request-failed
+               :status 200
+               :detail "the document holds more text than *MAX-REPLY-OCTETS* allows"))
       (error (e)
         (error (llm:request-failure (format nil "Tika request to ~A failed" url) e))))))
 
@@ -81,15 +92,40 @@ place."))
   "The keys under which Tika's /rmeta reply records that the document itself could not be
 parsed: before Tika 4, and from 4. An exception in an embedded document is not one of these.")
 
+(defun %refuse-control-characters (value what)
+  "Signal an error when VALUE holds a control character. VALUE goes into a request header, where a
+line break would start another header, or another request."
+  (when (and value (find-if (lambda (c) (or (< (char-code c) 32) (= 127 (char-code c)))) value))
+    (error 'praxeon/conditions:deliberation-failure
+           :detail (format nil "the document's ~A holds a control character, so it was not sent to Tika" what))))
+
+(defun %quoted (name)
+  "NAME without the two characters that would end or escape the quoted string it goes into."
+  (remove-if (lambda (c) (find c "\"\\")) name))
+
+(defun %parse-reply (thunk)
+  "What THUNK returns. A reply nested so deeply that reading it exhausts the control stack, which a
+document can cause, is a document that could not be parsed."
+  (handler-case (funcall thunk)
+    (sb-kernel::control-stack-exhausted ()
+      (error 'praxeon/conditions:provider-request-failed
+             :status 200
+             :detail "the document's structure is nested too deeply to read"))))
+
 (defmethod rc:parse-document ((parser tika-parser) content &key content-type name)
+  (%refuse-control-characters name "name")
+  (%refuse-control-characters content-type "content type")
   (let* ((headers (append '(("accept" . "application/json"))
                           (list (cons "content-type" (or content-type "application/octet-stream")))
                           (when name
                             ;; Tika reads the file name from this header to help tell the type.
                             (list (cons "content-disposition"
                                         (format nil "attachment; filename=\"~A\""
-                                                (remove #\" name)))))))
-         (reply (jzon:parse (tika-put parser "/rmeta/html" headers (%octets content))))
+                                                (%quoted name)))))))
+         ;; jzon stops at a string of 1,048,576 characters by default, and the whole
+         ;; document's text is one string. *MAX-REPLY-OCTETS* is the limit here.
+         (reply (jzon:parse (tika-put parser "/rmeta/html" headers (%octets content))
+                            :max-string-length nil))
          (first (and (vectorp reply) (plusp (length reply)) (aref reply 0))))
     (unless (hash-table-p first)
       (error 'praxeon/conditions:deliberation-failure
@@ -110,7 +146,8 @@ parsed: before Tika 4, and from 4. An exception in an embedded document is not o
       (maphash (lambda (k v)
                  (unless (member k +content-keys+ :test #'string=) (setf (gethash k metadata) v)))
                first)
-      (rc:make-parsed-document :text (xhtml-text xhtml) :metadata metadata))))
+      (rc:make-parsed-document :text (%parse-reply (lambda () (xhtml-text xhtml)))
+                               :metadata metadata))))
 
 ;;; --- XHTML to text ---------------------------------------------------------------
 

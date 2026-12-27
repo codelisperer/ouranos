@@ -61,9 +61,13 @@ floats (PRAXEON/LLM:VECTOR-OCTETS, #425); the error for a wrong width is the sam
              :detail (format nil "embedding rejected by cast: ~S" (cs:changeset-errors changeset))))
     (cs:get-change changeset :embedding)))
 
-(defun embed-pending (corpus embedder &key (batch-size 64))
+(defun embed-pending (corpus embedder &key (batch-size 64) document)
   "Embed every chunk of CORPUS that has no embedding from EMBEDDER's current model, as
 documents, in batches of BATCH-SIZE texts. Returns the number of chunks embedded.
+
+DOCUMENT, a document's id, embeds only that document's chunks. An app that embeds as it takes each
+document in passes it, because a chunk the provider fails on stays pending: without DOCUMENT the next
+call, for any document, meets the same chunk and fails too.
 
 What is embedded is the chunk's context, a blank line and its text, or the text alone when it has
 no context (#316). The embedding's fingerprint covers exactly that input, so a new context makes
@@ -96,7 +100,10 @@ batch."
                                         :from (list table)
                                         :where (apply #'corpus-where corpus
                                                       (%stale-clause deriver)
-                                                      (when last-id (list (list :> :id last-id))))
+                                                      (append
+                                                       (when document
+                                                         (list (list := :document_id document)))
+                                                       (when last-id (list (list :> :id last-id)))))
                                         :order-by '(:id)
                                         :limit batch-size)))))
           (when (null rows) (return count))

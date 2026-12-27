@@ -803,15 +803,28 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
 #  "chunks":[{"id":"e23a95...","document":"handbook","locator":"Payouts","text":"...","cited":true}, ...]}
 ```
 
-- `result` is `added`, `replaced` or `unchanged`. `embedded` is how many chunks were embedded. If the
-  embedding server fails, the document is stored and the reply is an error; sending it again embeds
-  what is missing.
+- `result` is `added`, `replaced` or `unchanged`. `embedded` is how many of the document's chunks were
+  embedded. If the embedding server fails on the document, it is stored and the reply is 502
+  `embedding_failed` with its id in `document`; sending it again embeds what is missing. Other
+  documents are not affected.
+- After the embedding model changes, each document is embedded again when it is next sent. Until then
+  `searched_everything` is false.
 - `chunks` lists every passage the model was given, and `cited` marks those the answer names. When
   nothing is found the model is not asked, `answer` is null and `chunks` is empty.
 - `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
   is false while some chunk is not indexed yet.
 - An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
-  503 `busy`.
+  503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
+  document whose text is more than 32 MiB once Tika has read it is 422 `document_unreadable`.
+
+**There is one shared set of documents.** Any caller who can reach the service can read and cite text
+from every document in it, and can replace any document by sending another under the same id. It keeps
+no record of who sent what. Do not put documents in it that some of its callers may not see.
+
+**A document can mislead the citations.** The passages are given to the model as numbered text. A
+document can hold text that looks like another numbered passage, and the model may then cite the wrong
+number, or follow an instruction in the document although it is told not to. Take documents only from
+sources the deployment trusts, and read the cited passage's `text` before relying on an answer.
 
 **The service does not authenticate its callers.** It listens on loopback until told otherwise, and
 an authenticating proxy belongs in front of it. It answers only requests addressed to one of its
@@ -833,7 +846,7 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
 | `PRAXEON_SERVICE_ANSWER_TOKENS` | 1024 | |
 | `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
-| `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | |
+| `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
 | `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` | 20 | How long SIGTERM waits for requests in progress, after 5 seconds in which it still accepts. |
 
 A setting that is missing or wrong stops the program before it listens, with an exit code the image's
@@ -1548,7 +1561,8 @@ naming the database, when it is absent.
 
 A sync makes the corpus hold exactly the sections it was given, and removes the rest in its
 scope. Unchanged sections are not touched, so running it at every boot is cheap. It needs no
-embedder. `embed-pending` embeds whatever has no embedding from the current model, which
+embedder. `embed-pending` embeds whatever has no embedding from the current model (`:document` limits
+it to one document), which
 includes everything after a model change. Syncs on one corpus run one at a time, across processes
 as well (a Postgres advisory lock; on SQLite, SQLite's own write lock). `embed-pending` and
 `contextualize-pending` take that lock only to read a batch and to write it, and call the

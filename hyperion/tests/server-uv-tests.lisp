@@ -583,6 +583,107 @@ the server never buffers the megabytes it is about to refuse."
                                                  "Content-Length: 100"))))))
       (setf srv:*max-body-octets* saved))))
 
+;;; --- the octets of requests held at once (*MAX-BUFFERED-OCTETS*) ------------
+
+(defun %until (predicate &optional (seconds 10))
+  (loop repeat (* 50 seconds) thereis (funcall predicate) do (sleep 0.02)))
+
+(defun %unfinished-post (port sent declared)
+  "A socket on which the first SENT octets of a body of DECLARED have been sent."
+  (let ((s (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (sock:socket-connect s #(127 0 0 1) port)
+    (let ((stream (sock:socket-make-stream s :input t :output t :element-type '(unsigned-byte 8)
+                                             :buffering :full :timeout 10)))
+      ;; The server may close while this writes, which is what the test looks for.
+      (ignore-errors
+       (write-sequence (sb-ext:string-to-octets
+                        (format nil "POST / HTTP/1.1~C~CHost: x~C~CContent-Length: ~D~C~C~C~C"
+                                #\Return #\Newline #\Return #\Newline declared
+                                #\Return #\Newline #\Return #\Newline))
+                       stream)
+       (write-sequence (make-array sent :element-type '(unsigned-byte 8) :initial-element 97) stream)
+       (finish-output stream))
+      (values s stream))))
+
+(test the-octets-of-unfinished-bodies-are-bounded-over-all-connections
+  "Thirty clients each send most of a body and stop. Before the bound the server held all of it, and
+enough of them ended the process."
+  (let ((body 200000) (limit 1000000) (sockets '()))
+    (let ((max-body srv:*max-body-octets*) (max-held srv:*max-buffered-octets*)
+          (overhead srv:*max-chunk-overhead-octets*)
+          (server nil))
+      (unwind-protect
+           (progn
+             (setf srv:*max-body-octets* body srv:*max-buffered-octets* limit
+                   srv:*max-chunk-overhead-octets* 1000
+                   server (srv:start (lambda (env)
+                                       (list 200 +ok+ (list (princ-to-string (getf env :content-length)))))
+                                     :port 0))
+             (let ((port (srv:server-port server)) (most 0))
+               (dotimes (i 30)
+                 (push (multiple-value-list (%unfinished-post port (- body 10) body)) sockets)
+                 (setf most (max most (srv:server-buffered-octets server))))
+               (%until (lambda () (>= (srv:server-buffered-octets server) (- limit body 65536))) 5)
+               (setf most (max most (srv:server-buffered-octets server)))
+               (is (<= most limit) "held ~D octets, over the limit of ~D" most limit)
+               (is (> most (floor limit 2)) "control: the bodies were held, ~D octets" most)
+               ;; Lower the limit under what is held, and the next request, however small, is
+               ;; refused and told so.
+               (setf srv:*max-buffered-octets* 1)
+               (is (= 503 (status-of (get* port "GET / HTTP/1.1" "Host: x"))))
+               (dolist (s sockets) (ignore-errors (sock:socket-close (first s))))
+               (setf sockets '())
+               (is-true (%until (lambda () (zerop (srv:server-buffered-octets server))))
+                        "every octet is given back: ~D left" (srv:server-buffered-octets server))
+               (is (= 200 (status-of (get* port "GET / HTTP/1.1" "Host: x"))) "and it still serves")))
+        (dolist (s sockets) (ignore-errors (sock:socket-close (first s))))
+        (when server (srv:stop server))
+        (setf srv:*max-body-octets* max-body srv:*max-buffered-octets* max-held
+              srv:*max-chunk-overhead-octets* overhead)))))
+
+(test a-body-counts-until-its-handler-returns-even-when-the-client-has-gone
+  (let* ((gate (sb-thread:make-semaphore)) (entered (sb-thread:make-semaphore))
+         (server (srv:start (lambda (env) (declare (ignore env))
+                              (sb-thread:signal-semaphore entered)
+                              (sb-thread:wait-on-semaphore gate :timeout 20)
+                              (list 200 +ok+ '("done")))
+                            :port 0 :workers 1)))
+    (unwind-protect
+         (let ((socket (%unfinished-post (srv:server-port server) 50000 50000)))
+           (is-true (sb-thread:wait-on-semaphore entered :timeout 10))
+           (is (= 50000 (srv:server-buffered-octets server)))
+           (sock:socket-close socket)
+           (sleep 0.3)
+           (is (= 50000 (srv:server-buffered-octets server)) "the handler still has the body")
+           (sb-thread:signal-semaphore gate)
+           (is-true (%until (lambda () (zerop (srv:server-buffered-octets server))))))
+      (sb-thread:signal-semaphore gate)
+      (srv:stop server))))
+
+(test a-buffer-that-grew-is-not-kept-for-the-life-of-the-connection
+  (let ((state (hyperion/server-uv::%make-conn-state)))
+    (hyperion/server-uv::%append-octets state (make-array 500000 :element-type '(unsigned-byte 8)))
+    (hyperion/server-uv::%append-octets state #(1 2 3))
+    (hyperion/server-uv::%drop-consumed state 500000)
+    (is (equalp #(1 2 3) (coerce (hyperion/server-uv::conn-state-buffer state) 'simple-vector)))
+    (is (< (array-dimension (hyperion/server-uv::conn-state-buffer state) 0) 65536))))
+
+(defun %deep (n) (if (zerop n) 0 (+ 1 (%deep (1- n)))))
+
+(test a-handler-that-exhausts-the-stack-is-a-500-and-the-server-goes-on
+  (dolist (start-args '(() (:workers 1)))
+    (let ((server (apply #'srv:start (lambda (env)
+                                       (if (string= "/deep" (getf env :path-info))
+                                           (list 200 +ok+ (list (princ-to-string (%deep 100000000))))
+                                           (list 200 +ok+ '("ok"))))
+                         :port 0 start-args)))
+      (unwind-protect
+           (let ((port (srv:server-port server)))
+             (is (= 500 (status-of (get* port "GET /deep HTTP/1.1" "Host: x"))))
+             (is (= 500 (status-of (get* port "GET /deep HTTP/1.1" "Host: x"))) "and a second time")
+             (is (= 200 (status-of (get* port "GET / HTTP/1.1" "Host: x")))))
+        (srv:stop server)))))
+
 ;;; --- the seam --------------------------------------------------------------
 
 (test dispatch-is-the-seam-it-claims-to-be

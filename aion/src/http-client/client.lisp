@@ -190,6 +190,30 @@ redirect, in which case FROM is the URL that redirected and is NIL otherwise. AD
 instead when URL's host is loopback and the request's CONNECT-ADDRESS is not. Signalled before
 anything connects, and for a redirect instead of following it or returning the 3xx."))
 
+(define-condition request-malformed (http-error) ()
+  (:documentation "A request's URL, or a header's name or value, holds a character that would end the
+line it is written on, so the text after it would be read as another header or another request.
+Signalled before anything connects. The report names the header and never its value."))
+
+(defun %ends-a-line-p (value)
+  "Whether VALUE, as it is written into a request's head, holds a CR, an LF or a NUL (RFC 9110,
+section 5.5)."
+  (find-if (lambda (c) (member (char-code c) '(0 10 13))) (princ-to-string value)))
+
+(defun %refuse-malformed (req)
+  "Signal REQUEST-MALFORMED unless REQ's URL and headers each stay on their own line. The clients that
+write the head, this one's own and dexador, write a header's value as it is given."
+  (when (%ends-a-line-p (request-url req))
+    (error 'request-malformed :detail "the request's URL holds a line break or a NUL"))
+  (dolist (header (request-headers req))
+    (when (consp header)
+      (let ((name (princ-to-string (car header))))
+        (when (or (%ends-a-line-p name) (find #\: name) (find #\Space name) (zerop (length name)))
+          (error 'request-malformed :detail (format nil "a header's name is not usable: ~S" name)))
+        (when (%ends-a-line-p (cdr header))
+          (error 'request-malformed
+                 :detail (format nil "the value of the header ~A holds a line break or a NUL" name)))))))
+
 (defun %refuse-unless-stays-local (req &optional from)
   "Signal STAY-LOCAL-REFUSED when REQ is marked :STAY-LOCAL and would go somewhere that is not
 loopback: its URL's host by LOOPBACK-HOST-P, or its CONNECT-ADDRESS. FROM is the URL that
@@ -985,6 +1009,7 @@ has no response to hand back, so it signals HTTP-ERROR directly."
   ;; Every hop comes through here, including a pinned one whose address was resolved for it, so
   ;; the :STAY-LOCAL check is repeated on what is actually about to be connected to (#1212).
   (%refuse-unless-stays-local req)
+  (%refuse-malformed req)
   (let ((limit (request-max-body-bytes req))
         (url (request-url req))
         (*%connected* nil))

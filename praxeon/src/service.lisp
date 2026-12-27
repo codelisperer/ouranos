@@ -313,16 +313,19 @@ TABLE. Signals STARTUP-REFUSED at the first check that fails. Nothing listens ye
 (define-condition request-refused (error)
   ((status :initarg :status :reader request-refused-status)
    (code :initarg :code :reader request-refused-code)
-   (message :initarg :message :reader request-refused-message))
+   (message :initarg :message :reader request-refused-message)
+   (document :initarg :document :initform nil :reader request-refused-document))
   (:documentation "A request cannot be answered. MESSAGE is for the caller, and never holds text
-from a document, a question or another server's reply."))
+from a document, a question or another server's reply. DOCUMENT, when it is not NIL, is the id the
+caller gave the document that failed."))
 
 (defun %refuse-request (status code message)
   (error 'request-refused :status status :code code :message message))
 
 (defun %error-reply (c)
   (apply #'%reply (request-refused-status c)
-         (%object "error" (request-refused-code c) "message" (request-refused-message c))
+         (apply #'%object "error" (request-refused-code c) "message" (request-refused-message c)
+                (when (request-refused-document c) (list "document" (request-refused-document c))))
          (when (= 503 (request-refused-status c)) '(:retry-after "5"))))
 
 (defun %call-with-slot (service thunk)
@@ -342,7 +345,8 @@ the status that says whose it is. WHAT names the operation in the log."
       (request-refused (c)
         (log:info "praxeon-service: request refused" :operation what :reason (request-refused-code c))
         (%error-reply c))
-      (error (c)
+      ;; An exhausted control stack is not an ERROR, and uncaught it ends the process.
+      ((or error storage-condition) (c)
         (log:warn "praxeon-service: request failed" :operation what :condition (log:condition-type c))
         (%error-reply
          (typecase c
@@ -364,11 +368,18 @@ the status that says whose it is. WHAT names the operation in the log."
   "The value of the header NAME, in lower case, or NIL."
   (let ((headers (getf env :headers))) (and headers (gethash name headers))))
 
+(defun %control-character-p (text)
+  "Whether TEXT holds a control character. An id, a file name or a locale has no use for one: a line
+break would end the header a name is sent to Tika in, and Postgres stores no NUL."
+  (find-if (lambda (c) (or (< (char-code c) 32) (= 127 (char-code c)))) text))
+
 (defun %parameter (env name)
   "The query parameter NAME, or NIL when it is absent or empty."
   (let ((value (cdr (assoc name (handler-case (quri:url-decode-params (or (getf env :query-string) ""))
                                   (error () (%refuse-request 400 "query_malformed" "The query string could not be read.")))
                            :test #'equal))))
+    (when (and (stringp value) (%control-character-p value))
+      (%refuse-request 400 "parameter_malformed" "A query parameter holds a control character."))
     (and (stringp value) (plusp (length value)) value)))
 
 (defun %body-octets (env limit code message)
@@ -395,14 +406,16 @@ the client declared, is refused with CODE and MESSAGE."
   "The text of the document in OCTETS. A document Tika answered about but could not read is the
 caller's to fix; Tika not answering is not."
   (let ((text (handler-case
-                  (rt:parsed-document-text
-                   (rt:parse-document (service-parser service) octets
-                                      :content-type content-type :name name))
+                  ;; A NUL that a character reference stood for: Postgres stores none.
+                  (remove (code-char 0)
+                          (rt:parsed-document-text
+                           (rt:parse-document (service-parser service) octets
+                                              :content-type content-type :name name)))
                 (cnd:provider-request-failed (c)
                   ;; 200 is a reply that records an exception in the document itself; Tika answers
                   ;; 422 for one it cannot parse and 415 for a type it does not take.
                   (if (member (cnd:provider-request-failed-status c) '(200 415 422))
-                      (%refuse-request 422 "document_unreadable" "The document could not be parsed. It may be encrypted, damaged or of a type Tika does not read.")
+                      (%refuse-request 422 "document_unreadable" "The document could not be parsed. It may be encrypted, damaged, of a type Tika does not read, nested too deeply, or hold more text than the service takes.")
                       (error c))))))
     (when (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
       (%refuse-request 422 "document_has_no_text" "No text was found in the document. A scanned document needs optical character recognition first."))
@@ -413,6 +426,16 @@ caller's to fix; Tika not answering is not."
   (cond ((plusp (rt:sync-report-added report)) "added")
         ((plusp (rt:sync-report-replaced report)) "replaced")
         (t "unchanged")))
+
+(defun %embed (service corpus document)
+  "Embed what DOCUMENT has pending, and nothing else, so that a chunk the embedding model fails on
+stops only its own document. A failure is reported with the document's id."
+  (handler-case (rt:embed-pending corpus (service-embedder service) :document document)
+    (cnd:praxeon-error (c)
+      (log:warn "praxeon-service: document not embedded" :document document :condition (log:condition-type c))
+      (error 'request-refused
+             :status 502 :code "embedding_failed" :document document
+             :message "The document is stored, and the embedding model failed on it, so it is found by its words and not by its meaning. Send it again to finish it."))))
 
 (defun %ingest (service env)
   "Store the document in the request's body under the id in the query parameter `document',
@@ -425,14 +448,15 @@ document that has not changed."
                                "The document is larger than PRAXEON_SERVICE_MAX_DOCUMENT_BYTES allows.")))
     (when (zerop (length octets))
       (%refuse-request 400 "body_missing" "Send the document's bytes as the request's body."))
-    (let* ((text (%parse service octets (%header env "content-type") (%parameter env "name")))
-           (section (rt:make-section :id "document" :document-id document
-                                     :locale (or (%parameter env "locale") "en") :text text)))
+    (let* ((name (%parameter env "name"))
+           (locale (or (%parameter env "locale") "en"))
+           (text (%parse service octets (%header env "content-type") name))
+           (section (rt:make-section :id "document" :document-id document :locale locale :text text)))
       (conn:with-connection (c (service-pool service))
         (let* ((corpus (%corpus service c))
                (report (rt:sync-document corpus document (list section)))
                (embedded (progn (rt:index-pending corpus)
-                                (rt:embed-pending corpus (service-embedder service)))))
+                                (%embed service corpus document))))
           (log:info "praxeon-service: document ingested"
                     :document document :octets (length octets) :embedded embedded
                     :ms (%milliseconds-since start))
@@ -486,6 +510,8 @@ not a citation, and a number outside the range is left out."
     (unless (and (stringp question)
                  (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) question))))
       (%refuse-request 400 "question_missing" "Send a JSON object with the question in \"question\"."))
+    (when (or (find (code-char 0) question) (and (stringp locale) (%control-character-p locale)))
+      (%refuse-request 400 "question_malformed" "The question holds a NUL, or the locale a control character."))
     (values question (if (and (stringp locale) (plusp (length locale))) locale "en"))))
 
 (defun %chunk-object (passage cited)

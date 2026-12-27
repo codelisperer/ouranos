@@ -38,6 +38,7 @@
            #:request-stay-local #:loopback-host-p
            #:stay-local-refused #:stay-local-refused-url #:stay-local-refused-from
            #:stay-local-refused-address
+           #:request-malformed
            #:response #:make-response #:response-p
            #:response-status #:response-headers #:response-body #:response-bytes
            #:responsep

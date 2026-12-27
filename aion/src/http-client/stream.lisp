@@ -124,6 +124,7 @@ that is not loopback. No proxy is involved here in any case: the connection is o
   ;; A :STAY-LOCAL request to a host that is not loopback is refused before RESOLVE runs, and its
   ;; resolved address is checked again below (#1212).
   (%refuse-unless-stays-local request)
+  (%refuse-malformed request)
   (let* ((watch (%make-watch))
          (*%watch* watch)
          (uri (quri:uri (request-url request)))

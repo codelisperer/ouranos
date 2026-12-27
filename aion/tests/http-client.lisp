@@ -3679,3 +3679,33 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
         "control: 127.0.0.1 is sent")
     (is (null (http:request-stay-local (http:make-request :url "http://x/")))
         "the default is NIL, so every other caller is unchanged")))
+
+;;; --- a line break in a header is refused --------------------------------------------------
+
+(test a-header-or-url-that-would-start-another-line-is-refused-before-anything-is-sent
+  "A value with CR LF in it wrote a second header, and with two of them a second request."
+  (let ((seen (list 0)))
+    (with-server (s (lambda (path head stream) (declare (ignore path head))
+                      (sb-ext:atomic-incf (car seen))
+                      (%write-response stream 200 '() "ok")))
+      (flet ((send (&key (name "x-name") (value "v") (path "/") pinned)
+               (http:send-request (http:make-request :url (concatenate 'string (%local s "/") (subseq path 1))
+                                                     :headers (list (cons name value))
+                                                     :connect-address (and pinned "127.0.0.1"))
+                                  '())))
+        (dolist (pinned '(nil t))
+          (is (= 200 (http:response-status (send :pinned pinned))) "control")
+          (dolist (bad (list (format nil "a~C~CX-Evil: 1" #\Return #\Newline) (format nil "a~Cb" #\Newline)
+                             (format nil "a~Cb" #\Return) (format nil "a~Cb" (code-char 0))))
+            (signals http:request-malformed (send :value bad :pinned pinned))
+            (signals http:request-malformed (send :name bad :pinned pinned))
+            (signals http:request-malformed (send :path (concatenate 'string "/" bad) :pinned pinned)))
+          (signals http:request-malformed (send :name "a: b" :pinned pinned))
+          (signals http:request-malformed (send :name "" :pinned pinned)))
+        (signals http:request-malformed
+          (http:open-response-stream
+           (http:make-request :url (%local s "/") :headers (list (cons "x" (format nil "a~Cb" #\Newline))))))
+        (let ((e (handler-case (send :value (format nil "secret~C" #\Newline)) (http:http-error (e) e))))
+          (is (null (search "secret" (princ-to-string e))) "the value is not in the report")
+          (is-true (search "x-name" (princ-to-string e))))
+        (is (= 2 (car seen)) "only the two controls reached the server")))))

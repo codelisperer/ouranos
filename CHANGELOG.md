@@ -92,6 +92,21 @@ its tag.
   - `praxeon/docs/fips.md` no longer tells a deployment to run `(aion/evp:fips-enabled-p)` itself
     before starting the service.
 
+- **`hyperion/server-uv` limits the octets of requests it holds over all connections**
+  (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
+  and it is never less than one largest request needs. A connection that would pass it is answered 503
+  and closed. Before, only one body was limited (`*max-body-octets*`), so enough clients that sent
+  most of a large body and stopped filled the heap and ended the process. An app that takes many large
+  uploads at once may need a larger heap or a larger limit. `server-buffered-octets` reads the count.
+- **`aion/http-client` refuses a request whose URL, or a header's name or value, holds a CR, an LF or a
+  NUL, or whose header name is empty or holds a colon or a space** (part of #1517). It signals
+  `request-malformed`, an `http-error`, before anything connects. Before, a line break in a value
+  wrote another header, or another request. An app that put text from a user in a header had this
+  problem; it now gets the condition.
+- **`praxeon/tika` refuses a document name or a content type with a control character in it**
+  (part of #1517), with `praxeon/conditions:deliberation-failure`. Before, the name went into a header
+  sent to Tika with only the double quote removed.
+
 ### Added
 
 - **`praxeon/service`, an offline question-answering service, and the image that runs it**
@@ -439,6 +454,14 @@ its tag.
 
 ### Fixed
 
+- **`praxeon/tika` reads a document with more than 1,048,576 characters of text** (part of #1517). It
+  failed with a JSON limit error. The limit is now `praxeon/tika:*max-reply-octets*`, 32 MiB.
+- **Input nested so deeply that it exhausts the control stack no longer ends the process**
+  (part of #1517). `hyperion/server-uv` answers 500 for the request, and `praxeon/tika` signals
+  `provider-request-failed` for the document.
+- **`praxeon/retrieval:embed-pending` takes `:document`**, a document's id, and then embeds only that
+  document's chunks (part of #1517). Without it, one chunk the embedding server fails on makes every
+  later call fail, for any document.
 - **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
   (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
   checking its signature. Twice, the kernel killed a test's browser with `load code signature

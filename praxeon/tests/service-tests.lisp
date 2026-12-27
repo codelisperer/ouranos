@@ -113,19 +113,25 @@ retrieved that passage and put it in the prompt."
           (format nil "It is sent on the first business day ~A."
                   (subseq prompt open (1+ (position #\] prompt :start open))))))))
 
-(defun %stand-in (requests &key chat-status before-chat)
+(defun %stand-in (requests &key chat-status before-chat embed-fails-on)
   "The handler. It pushes each request onto REQUESTS's car. CHAT-STATUS, when given, is the status
-every chat request gets, and BEFORE-CHAT is called before one is answered."
+every chat request gets, and BEFORE-CHAT is called before one is answered. An embedding request with
+EMBED-FAILS-ON in a text gets a 500."
   (lambda (request stream)
     (sb-ext:atomic-push request (car requests))
     (let ((path (th:request-path request)))
-      (labels ((reply (object &optional (status 200))
+      (block answer (labels ((reply (object &optional (status 200))
                  (th:write-response stream status '(("Content-Type" . "application/json"))
                                     (jzon:stringify object)))
                (body () (jzon:parse (th:request-body-string request))))
         (cond
           ((string= path "/v1/embeddings")
            (let ((input (gethash "input" (body))))
+             (when (and embed-fails-on
+                        (some (lambda (text) (search embed-fails-on text))
+                              (if (stringp input) (vector input) input)))
+               (reply (%json "error" "SECRET from the embedding server") 500)
+               (return-from answer))
              (reply (%json "data" (coerce (loop for text across (if (stringp input) (vector input) input)
                                                 for i from 0
                                                 collect (%json "index" i "embedding" (%embedding text)))
@@ -154,7 +160,7 @@ every chat request gets, and BEFORE-CHAT is called before one is answered."
              (if (search "encrypted" text)
                  (reply (%json "error" "SECRET") 422)
                  (reply (vector (%json "X-TIKA:content" text))))))
-          (t (reply (%json "error" "no such path") 404)))))))
+          (t (reply (%json "error" "no such path") 404))))))))
 
 (defparameter +handbook+
   "<html><body><h1>Payouts</h1><p>A payout is sent on the first business day of the month.</p><h1>Refunds</h1><p>A refund is issued within thirty days of the request that asked for it.</p><h1>Privacy</h1><p>Privacy matters to us, so we never sell the data you give us.</p></body></html>")
@@ -341,6 +347,74 @@ and have tests of their own."
       (is (= 404 (%call :get (concatenate 'string base "/nothing")))))
     (is (= 0 (length (%get (nth-value 1 (%ask base "anything")) "chunks")))
         "no refused document was stored")))
+
+(def-test a-parameter-with-a-control-character-is-refused-and-reaches-nothing (:suite with-database)
+  (with-service (base requests)
+    (dolist (query '("document=a&name=a.pdf%0d%0aX-Evil:%201" "document=a&name=%0a" "document=a%00b"
+                     "document=a&locale=en%00" "document=a%7f"))
+      (is-error (400 "parameter_malformed")
+                (%call :post (format nil "~A/ingest?~A" base query) :type "application/pdf"
+                                                                    :content (sb-ext:string-to-octets +handbook+))))
+    (is (null (%to "/rmeta/html" requests)))
+    (dolist (body (list (%json "question" (format nil "a~Cb" (code-char 0)))
+                        (%json "question" "a" "locale" (format nil "e~Cn" (code-char 0)))))
+      (is-error (400 "question_malformed")
+                (%call :post (concatenate 'string base "/ask") :content (jzon:stringify body))))
+    (is (= 200 (%ingest base "handbook" +handbook+ :query "&name=handbook.pdf")) "control")))
+
+(def-test a-document-the-embedder-fails-on-stops-no-other (:suite with-database)
+  (with-service (base requests :stand-in '(:embed-fails-on "poison"))
+    (multiple-value-bind (status reply)
+        (%ingest base "bad" "<html><body><p>This poison text is stored.</p></body></html>")
+      (%is-error 502 "embedding_failed" status reply)
+      (is (equal "bad" (%get reply "document")) "the reply names the document")
+      (is (null (search "SECRET" (%get reply "message")))))
+    (is (= 200 (%ingest base "handbook" +handbook+)) "another document is not stopped by it")
+    (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
+      (is (= 200 status))
+      (is (eq nil (%get reply "searched_everything")) "the reply says a chunk is not embedded yet"))
+    (is-error (502 "embedding_failed")
+              (%ingest base "bad" "<html><body><p>This poison text is stored.</p></body></html>"))
+    (is (= 200 (%ingest base "bad" "<html><body><p>This text is mended.</p></body></html>")))
+    (is (eq t (%get (nth-value 1 (%ask base "When is my payout sent?")) "searched_everything")))))
+
+(def-test a-document-nested-too-deeply-is-refused-and-the-service-goes-on (:suite with-database)
+  (with-service (base requests)
+    (is-error (422 "document_unreadable")
+              (%ingest base "deep" (format nil "<html><body>~{~A~}x" (loop repeat 300000 collect "<div>"))))
+    (is (= 200 (%ingest base "handbook" +handbook+)))))
+
+(def-test unfinished-uploads-do-not-fill-the-memory (:suite with-database)
+  "Clients that send most of a large document to a Host that is not allowed, and stop. The body is read
+before the Host is looked at, so the server's own bound is what holds."
+  (let ((saved uv:*max-buffered-octets*) (body 400000) (sockets '()))
+    (unwind-protect
+         (with-service (base requests :changes (list "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" (princ-to-string body)))
+           ;; The largest allowed body here is the server's default of 10 MiB, which sets the least bound.
+           (setf uv:*max-buffered-octets* 1)
+           (let ((limit (hyperion/server-uv::%buffered-limit))
+                 (port (parse-integer base :start (1+ (position #\: base :from-end t)))))
+             (dotimes (i (+ 20 (ceiling limit body)))
+               (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+                 (push s sockets)
+                 (ignore-errors
+                  (sb-bsd-sockets:socket-connect s #(127 0 0 1) port)
+                  (let ((stream (sb-bsd-sockets:socket-make-stream s :output t :element-type '(unsigned-byte 8)
+                                                                     :buffering :full :timeout 5)))
+                    (write-sequence (sb-ext:string-to-octets
+                                     (format nil "POST /ingest?document=x HTTP/1.1~C~CHost: evil.example~C~CContent-Length: ~D~C~C~C~C"
+                                             #\Return #\Newline #\Return #\Newline body
+                                             #\Return #\Newline #\Return #\Newline))
+                                    stream)
+                    (write-sequence (make-array (- body 10) :element-type '(unsigned-byte 8)) stream)
+                    (finish-output stream)))))
+             (dolist (s sockets) (ignore-errors (sb-bsd-sockets:socket-close s)))
+             (setf sockets '())
+             (is (loop repeat 100 thereis (eql 200 (ignore-errors (%ingest base "handbook" +handbook+)))
+                       do (sleep 0.1))
+                 "the service still takes a document")))
+      (dolist (s sockets) (ignore-errors (sb-bsd-sockets:socket-close s)))
+      (setf uv:*max-buffered-octets* saved))))
 
 (def-test a-web-page-on-another-origin-is-refused (:suite with-database)
   "The service does not authenticate its callers, so a page the operator visits must not reach it."
