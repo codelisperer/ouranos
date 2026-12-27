@@ -22,7 +22,8 @@
 
     Nothing in this package belongs to one vendor. Each backend lives in its own package and
     reads its vendor's output format there: PRAXEON/AGENT-BACKEND/CLAUDE, the Claude Code CLI,
-    and PRAXEON/AGENT-BACKEND/CODEX, OpenAI's `codex app-server'.")
+    and PRAXEON/AGENT-BACKEND/CODEX, OpenAI's `codex app-server'. PRAXEON/AGENT-BACKEND/LOCAL runs
+    a model on this machine behind the same protocol, with praxeon's own loop in this process.")
   (:export
    ;; the protocol
    #:agent-backend #:backend-name
@@ -88,6 +89,29 @@
            #:+disabled-features+ #:*open-seconds* #:*turn-silence-seconds*
            #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))
 
+(cl:defpackage #:praxeon/agent-backend/local
+  (:use #:cl)
+  (:import-from #:praxeon/agent-backend
+                #:agent-backend #:backend-name #:backend-status #:status-state #:status-note
+                #:make-status #:open-session #:send-turn #:cancel-session-turn #:session-id
+                #:close-session #:make-turn-result #:backend-error #:backend-not-installed
+                #:backend-not-logged-in #:backend-option-unsupported #:backend-turn-failed
+                #:*status-seconds* #:%get)
+  (:local-nicknames (#:actor #:praxeon/actor)
+                    (#:llm #:praxeon/llm)
+                    (#:mcp #:praxeon/mcp)
+                    (#:http #:aion/http-client)
+                    (#:jzon #:com.inuoe.jzon)
+                    (#:log #:aion/log)
+                    (#:cnd #:praxeon/conditions)
+                    (#:evt #:praxeon/event))
+  (:documentation
+   "A model on this machine, served by llama.cpp's llama-server, as a PRAXEON/AGENT-BACKEND
+    backend (#1546). Praxeon runs the agent's loop itself. See local.lisp's header for where the
+    model's settings come from and what is refused.")
+  (:export #:local-backend #:make-local-backend #:local-backend-provider #:local-session
+           #:*max-turns*))
+
 (cl:defpackage #:praxeon/agent-backend/choice
   (:use #:cl)
   (:import-from #:praxeon/agent-backend
@@ -95,6 +119,7 @@
                 #:backend-error #:no-backend-ready)
   (:import-from #:praxeon/agent-backend/claude #:make-claude-backend)
   (:import-from #:praxeon/agent-backend/codex #:make-codex-backend)
+  (:import-from #:praxeon/agent-backend/local #:make-local-backend)
   (:local-nicknames (#:evt #:praxeon/event))
   (:documentation
    "Which agent backend an app runs on (#1546): one setting names it, DETECT-BACKENDS reports

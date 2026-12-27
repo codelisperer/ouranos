@@ -1,0 +1,292 @@
+;;;; local.lisp --- a model on this machine as an agent backend, over llama-server (#1546)
+;;;;
+;;;; The Claude and Codex backends start a vendor's CLI, which runs the agent's loop. A local model
+;;;; server only completes messages, so here the loop is praxeon's own, PRAXEON/ACTOR:RUN-TURN, on
+;;;; the caller's thread. The app's MCP servers are started and called through PRAXEON/MCP.
+;;;;
+;;;; The model is the one llama.cpp's llama-server was started with. Its name and address are the
+;;;; ones the `llama-cpp' provider reads: PRAXEON_LLAMA_CPP_MODEL, PRAXEON_LLAMA_CPP_BASE_URL
+;;;; (http://127.0.0.1:8080/v1 by default) and PRAXEON_LLAMA_CPP_API_KEY. They are read each time
+;;;; the status is asked for and each time a session opens, so a change needs no new backend.
+;;;;
+;;;; ON THIS MACHINE ONLY. An app that offers a local model tells its user that the work stays on
+;;;; the machine, so an address that is not loopback (PRAXEON/LLM:ENDPOINT-LOOPBACK-P) is refused,
+;;;; and a request to a loopback address uses no proxy and follows no redirect
+;;;; (PRAXEON/LLM:LOCAL-REQUEST-ARGUMENTS). What the app's own MCP servers send is up to them.
+;;;;
+;;;; TOOLS. The agent is offered the tools ALLOWED-TOOLS names and no others, under the names the
+;;;; other backends use, mcp__SERVER__TOOL. An MCP server gets the environment PRAXEON/MCP gives a
+;;;; local server: a short list of ordinary variables and the ones the app names, not this
+;;;; process's whole environment.
+
+(cl:in-package #:praxeon/agent-backend/local)
+
+(defclass local-backend (agent-backend)
+  ((provider :initarg :provider :reader local-backend-provider))
+  (:documentation "A model served by llama-server on this machine, as an agent backend. Make one
+with MAKE-LOCAL-BACKEND."))
+
+(defparameter *max-turns* 20
+  "How many model calls one turn may make when OPEN-SESSION is given no MAX-TURNS.")
+
+(defun make-local-backend (&key provider (name "llama-cpp"))
+  "A backend that runs the agent on a model served by llama.cpp's llama-server on this machine
+(#1546). PROVIDER is a PRAXEON/LLM:OPENAI-COMPATIBLE to use instead of the one the environment
+describes; its address must be on this machine too. See this file's header."
+  (unless (or (null provider) (typep provider 'llm:openai-compatible))
+    (error "make-local-backend: :provider must be a praxeon/llm:openai-compatible, not ~S" provider))
+  (make-instance 'local-backend :provider provider :name name))
+
+(defun %provider (backend &optional model)
+  "The provider BACKEND's sessions use, on MODEL when it is given. Signals the provider's own
+condition when a setting is missing."
+  (let ((given (local-backend-provider backend)))
+    (cond ((null given)
+           (apply #'make-instance 'llm:openai-compatible :impl "llama-cpp" :stay-local t
+                  (and model (list :model model))))
+          ((or (null model) (equal model (llm:model-of given))) given)
+          (t (error 'backend-option-unsupported
+                    :backend (backend-name backend) :option :model
+                    :detail "the provider this backend was made with already names the model")))))
+
+(defun %server-url (provider path)
+  "PATH on PROVIDER's llama-server, beside the /v1 its base URL ends in."
+  (let ((base (string-right-trim "/" (or (llm:provider-url provider) ""))))
+    (concatenate 'string
+                 (if (uiop:string-suffix-p base "/v1") (subseq base 0 (- (length base) 3)) base)
+                 path)))
+
+(defun %addresses (host)
+  "The loopback addresses HOST stands for: itself, or for a name, such as localhost, both."
+  (if (or (find #\: host) (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
+      (list (string-trim "[]" host))
+      '("127.0.0.1" "::1")))
+
+(defun %ask (provider path)
+  "GET PATH from PROVIDER's llama-server: the HTTP status and the body, or :NO-ANSWER when nothing
+accepts the connection, or :UNKNOWN when it is accepted and not answered in *STATUS-SECONDS*. The
+connection is made to an address given with :CONNECT-ADDRESS, because aion/http-client then knows
+whether a failure came before the connection was made; for a GET sent the usual way it cannot tell."
+  (let ((url (%server-url provider path)))
+    (flet ((ask (address)
+             (handler-case
+                 (let ((response (http:send-request
+                                  (apply #'http:make-request
+                                         :method :get :url url :connect-address address
+                                         :connect-timeout *status-seconds*
+                                         :read-timeout *status-seconds*
+                                         (llm:local-request-arguments url t))
+                                  '())))
+                   (values (http:response-status response) (http:response-body response)))
+               (http:http-error (c)
+                 (cond ((http:http-error-status c))
+                       ((eq (http:http-error-phase c) :connect) :no-answer)
+                       (t :unknown)))
+               (error () :unknown))))
+      (dolist (address (%addresses (llm:endpoint-host (llm:provider-endpoint provider))) :no-answer)
+        (multiple-value-bind (answer body) (ask address)
+          (unless (eq answer :no-answer) (return (values answer body))))))))
+
+(defun %no-model-p (provider)
+  "Whether llama-server says it has no model. Started without one, it still answers /health with 200
+and then refuses every completion (measured on build 12359). NIL when the list cannot be read, for
+example because the server wants a key for it, so that alone does not make a server unready."
+  (multiple-value-bind (answer body) (%ask provider "/v1/models")
+    (and (eql answer 200)
+         (let ((models (%get (ignore-errors (jzon:parse body)) "data")))
+           (and (vectorp models) (zerop (length models)))))))
+
+(defmethod backend-status ((backend local-backend))
+  "Ask llama-server's /health and /v1/models, which run no model: :READY when it is healthy and has
+a model, :NOT-INSTALLED when nothing is listening at its address, and :UNKNOWN otherwise, such as
+while it loads its model, when no model is named, or when its address is not on this machine."
+  (let ((provider (handler-case (%provider backend)
+                    (cnd:missing-provider-setting ()
+                      (return-from backend-status
+                        (make-status :unknown :note "No local model is named. Set PRAXEON_LLAMA_CPP_MODEL.")))
+                    (cnd:praxeon-error ()
+                      (return-from backend-status
+                        (make-status :unknown :note "The local model's settings are not valid."))))))
+    (if (not (llm:endpoint-loopback-p (ignore-errors (llm:provider-endpoint provider))))
+        (make-status :unknown :note "Its address is not on this machine, so it is not a local model.")
+        (case (%ask provider "/health")
+          (200 (if (%no-model-p provider)
+                   (make-status :unknown :note "llama-server is running without a model. Start it with the model to use.")
+                   (make-status :ready)))
+          (:no-answer (make-status :not-installed :note "Start llama-server with the model to use."))
+          (503 (make-status :unknown :note "llama-server is still loading its model."))
+          (t (make-status :unknown :note "llama-server did not say that it is ready."))))))
+
+;;; --- a session ------------------------------------------------------------------------------
+
+(defclass local-session ()
+  ((backend :initarg :backend :reader %session-backend)
+   (agent :initarg :agent :reader %session-agent)
+   (clients :initarg :clients :reader %session-clients)
+   (max-turns :initarg :max-turns :reader %session-max-turns)
+   (id :initarg :id :reader %session-id)
+   (lock :initform (sb-thread:make-mutex :name "local session") :reader %session-lock)
+   (cancel :initform nil :accessor %session-cancel)
+   (closed :initform nil :accessor %session-closed))
+  (:documentation "A session on a local model: a praxeon agent, whose history is the conversation,
+and a client for each of the app's MCP servers."))
+
+(defmethod session-id ((session local-session))
+  (%session-id session))
+
+(defun %refuse-option (backend option detail)
+  (error 'backend-option-unsupported :backend (backend-name backend) :option option :detail detail))
+
+(defun %check-server (server)
+  (destructuring-bind (&key name command environment) server
+    (declare (ignore environment))
+    (unless (and (stringp name) (consp command) (every #'stringp command))
+      (error "open-session: an MCP server needs :name, a string, and :command, a list of strings"))))
+
+(defun %server-client (server directory)
+  "A client for SERVER, one of OPEN-SESSION's MCP-SERVERS. It is started when first used."
+  (destructuring-bind (&key name command environment) server
+    (mcp:make-client (mcp:make-connection :name (format nil "mcp__~A" name) :command command
+                                          :directory directory :environment environment))))
+
+(defun %grant-allowed (agent client allowed)
+  "Give AGENT the tools of CLIENT's server that ALLOWED names."
+  (let* ((connection (mcp:client-connection client))
+         (tools (remove-if-not
+                 (lambda (tool)
+                   (let ((name (mcp:tool-name tool)))
+                     ;; MEANS-NAME cuts a long name, so the uncut one is accepted too.
+                     (or (member (mcp:means-name connection name) allowed :test #'string=)
+                         (member (format nil "~A__~A" (mcp:connection-name connection) name) allowed
+                                 :test #'string=))))
+                 (mcp:list-tools client))))
+    (mcp:grant-tools agent client :tools tools :only :all)))
+
+(defmethod open-session ((backend local-backend)
+                         &key directory system-prompt append-system-prompt mcp-servers
+                              allowed-tools model json-schema resume max-turns)
+  "Options this backend does not have: JSON-SCHEMA, and RESUME, because a conversation is kept only
+in its session. There is no system prompt of its own to append to, so APPEND-SYSTEM-PROMPT is the
+system prompt. DIRECTORY is where the MCP servers run, this process's directory when NIL. Every
+server is started here, so one that cannot start ends OPEN-SESSION rather than a later turn."
+  (when (and system-prompt append-system-prompt)
+    (%refuse-option backend :append-system-prompt "give :system-prompt or :append-system-prompt, not both"))
+  (when json-schema
+    (%refuse-option backend :json-schema "a local model's session does not take a JSON schema"))
+  (when resume
+    (%refuse-option backend :resume "a local model's conversation is not kept after its session"))
+  (unless (and (listp allowed-tools) (every #'stringp allowed-tools))
+    (error "open-session: :allowed-tools must be a list of tool names"))
+  (mapc #'%check-server mcp-servers)
+  (let ((status (backend-status backend)))
+    (unless (eq (status-state status) :ready)
+      (error (if (eq (status-state status) :not-installed) 'backend-not-installed 'backend-error)
+             :backend (backend-name backend) :detail (status-note status))))
+  (let* ((provider (%provider backend model))
+         (agent (actor:make-agent :name (backend-name backend) :provider provider
+                                  :system-prompt (or system-prompt append-system-prompt "")))
+         (clients '())
+         (opened nil))
+    (unwind-protect
+         (progn
+           (dolist (server mcp-servers)
+             (let ((client (%server-client server directory)))
+               (push client clients)
+               (handler-case (%grant-allowed agent client allowed-tools)
+                 ((or mcp:mcp-error cnd:tool-error-result) ()
+                   (error 'backend-error :backend (backend-name backend)
+                                         :detail "one of the app's MCP servers did not start or did not list its tools")))))
+           (let ((session (make-instance 'local-session
+                                         :backend backend :agent agent :clients (reverse clients)
+                                         :max-turns (or max-turns *max-turns*)
+                                         :id (format nil "local-~36R"
+                                                     (random (expt 36 12) (make-random-state t))))))
+             (log:info "praxeon/agent-backend: session started" :backend (backend-name backend)
+                                                                 :servers (length clients))
+             (evt:emit :backend-session :backend (backend-name backend)
+                                        :session-id (session-id session)
+                                        :model (llm:model-of provider))
+             (setf opened t)
+             session))
+      (unless opened (mapc #'mcp:close-client clients)))))
+
+;;; --- a turn ---------------------------------------------------------------------------------
+
+(defun %fail (session reason detail)
+  (error 'backend-turn-failed :backend (backend-name (%session-backend session))
+                              :reason reason :detail detail))
+
+(defmethod send-turn ((session local-session) text)
+  (check-type text string)
+  (sb-thread:with-mutex ((%session-lock session))
+    (when (%session-closed session)
+      (%fail session :exited "the session is closed"))
+    (let ((name (backend-name (%session-backend session)))
+          (started (get-internal-real-time))
+          (cancel (actor:make-turn-cancel))
+          (observer evt:*observer*)
+          (max-turns (%session-max-turns session))
+          (steps 0) (input nil) (output nil) (cache-read nil))
+      (setf (%session-cancel session) cancel)
+      (flet ((observe (event)
+               (case (evt:event-type event)
+                 (:deliberating (incf steps))
+                 (:usage
+                  (flet ((add (total key)
+                           (let ((n (evt:event-get event key)))
+                             (if n (+ (or total 0) n) total))))
+                    (setf input (add input :input)
+                          output (add output :output)
+                          cache-read (add cache-read :cache-read)))))
+               (when observer (funcall observer event)))
+             (note (failed)
+               (log:info "praxeon/agent-backend: turn"
+                         :backend name :steps steps :error failed
+                         :ms (round (* 1000 (- (get-internal-real-time) started))
+                                    internal-time-units-per-second))))
+        (unwind-protect
+             (multiple-value-bind (answer outcome)
+                 (handler-case
+                     (evt:with-observer (#'observe)
+                       ;; NIL, so that a policy of an enclosing turn does not decide for this one.
+                       (actor:run-turn (%session-agent session) text
+                                       :max-steps max-turns :cancel cancel :on-hold nil))
+                   (cnd:provider-request-failed (c)
+                     (note t)
+                     (let ((status (cnd:provider-request-failed-status c)))
+                       (if (eql status 401)
+                           (error 'backend-not-logged-in :backend name
+                                                         :detail "llama-server refused the API key")
+                           (%fail session :api-error
+                                  (format nil "llama-server ~:[did not answer~;answered ~:*~A~]" status)))))
+                   (cnd:output-truncated ()
+                     (note t)
+                     (%fail session :error "the answer was cut off at the output limit"))
+                   (cnd:deliberation-failure ()
+                     (note t)
+                     (if (>= steps max-turns)
+                         (%fail session :max-turns "the turn used all of its model calls")
+                         (%fail session :error "the turn ended without an answer"))))
+               (note (and outcome t))
+               (when (eq outcome :cancelled)
+                 (%fail session :cancelled "the turn was cancelled"))
+               (make-turn-result :text (or answer "") :session-id (session-id session)
+                                 :input input :output output :cache-read cache-read
+                                 :steps steps))
+          (setf (%session-cancel session) nil))))))
+
+(defmethod cancel-session-turn ((session local-session))
+  "Close the connection of the model call in progress, so llama-server stops generating. A tool
+call in progress finishes first. The session stays open and can take another turn."
+  (let ((cancel (%session-cancel session)))
+    (when cancel (actor:cancel-turn cancel)))
+  session)
+
+(defmethod close-session ((session local-session))
+  "Stop the turn in progress, if there is one, and the session's MCP servers."
+  (cancel-session-turn session)
+  (sb-thread:with-mutex ((%session-lock session))
+    (unless (%session-closed session)
+      (setf (%session-closed session) t)
+      (mapc #'mcp:close-client (%session-clients session))))
+  session)

@@ -402,6 +402,45 @@ origin is refused with 403, unless it carries an `Authorization: Grant` or `Auth
 credential, as the embed surface sends. The browser sends the app's cookies with a form any site
 posts, so without this another site could start or stop a turn in the user's conversation.
 
+### One setting for the agent backend (`praxeon/agent-backend/choice`)
+
+An app can run its agent on the user's own Claude Code or Codex subscription, on an API key, or on a
+model on the user's machine, and change between them with one setting. The code that opens a session
+and sends a turn is the same for all of them.
+
+```lisp
+(let* ((backend (praxeon/agent-backend/choice:choose-backend))   ; reads PRAXEON_AGENT_BACKEND
+       (session (praxeon/agent-backend:open-session backend :append-system-prompt "Be brief.")))
+  (unwind-protect
+       (praxeon/agent-backend:turn-result-text
+        (praxeon/agent-backend:send-turn session "What is a fasl?"))
+    (praxeon/agent-backend:close-session session)))
+```
+
+| `PRAXEON_AGENT_BACKEND` | The agent runs on |
+|---|---|
+| `subscription:claude` | the Claude Code CLI, on the user's own sign-in |
+| `subscription:codex` | the Codex CLI, on the user's own ChatGPT sign-in |
+| `api-key:claude` | the Claude Code CLI, on the key the app passes in `:api-keys` |
+| `local:llama-cpp` | a model `llama-server` runs on this machine |
+| `auto`, or not set | the first subscription that is signed in, then an API key |
+
+`choose-backend` signals a condition instead of deciding for the user when the backend the setting
+names is not set up (`backend-setup-required`), when it would change to another vendor
+(`vendor-change-consent-required`), and when it would start per-token billing
+(`billing-consent-required`). `detection-summary` says the same in a sentence an app can show.
+
+**A local model** uses the `llama-cpp` provider's settings: `PRAXEON_LLAMA_CPP_MODEL`,
+`PRAXEON_LLAMA_CPP_BASE_URL` and `PRAXEON_LLAMA_CPP_API_KEY` (see "A local llama.cpp server" in §8).
+
+- Its address must be on this machine. Any other address is refused.
+- `auto` never chooses it, and it is never a fallback.
+- Praxeon runs the agent's loop itself, for at most `praxeon/agent-backend/local:*max-turns*` model
+  calls a turn (20) unless `open-session` is given `:max-turns`.
+- `open-session` refuses `:json-schema` and `:resume` for it with `backend-option-unsupported`.
+- The app's MCP servers get a short list of ordinary environment variables and the ones the app
+  names in `:environment`, not the whole environment of the app's process.
+
 ### An assistant with personas, for an app's own chat panel (`praxeon/assistant`)
 
 The opt-in system `praxeon/assistant` serves several personas, each with its own conversation per

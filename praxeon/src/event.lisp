@@ -133,9 +133,10 @@
 ;;;;                                                          as the answer (ACCEPT-TRUNCATED)
 ;;;; The agent backends in praxeon/agent-backend, whose agent loop runs in another process (#1534),
 ;;;; emit :TOOL-CALL, :TOOL-RESULT, :TEXT-DELTA and :USAGE for that process's turn, with SOURCE
-;;;; (:BACKEND backend), and two of their own:
+;;;; (:BACKEND backend); a local model's turn runs in this process and emits a turn's usual events
+;;;; (#1546). The backends also emit two of their own:
 ;;;;   (:type :backend-session :backend .. :session-id .. :model ..)
-;;;;                        -- the backend's process started a session, with the model it
+;;;;                        -- the backend started a session, with the model it
 ;;;;                           reported
 ;;;;   (:type :rate-limit   :backend .. :status .. :window .. :resets-at ..)
 ;;;;                        -- the backend reported its usage limit: STATUS and WINDOW are
