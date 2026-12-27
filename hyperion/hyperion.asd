@@ -744,6 +744,21 @@
   :components ((:file "tests/oauth-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/oauth/tests :run-tests)))
 
+(defsystem "hyperion/oidc"
+  :description "The routes that sign an app's own users in through an OpenID Connect provider, and checks of their roles and groups (#1505)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  ;; hyperion/oauth for FORWARDING-RESPONSE.
+  :depends-on ("hyperion" "hyperion/oauth" "aion/oidc" "aion/secret" "aion/log")
+  :components ((:file "src/oidc"))
+  :in-order-to ((test-op (test-op "hyperion/oidc/tests"))))
+
+(defsystem "hyperion/oidc/tests"
+  :description "Tests for hyperion/oidc, against aion/oidc's test provider."
+  :depends-on ("hyperion/oidc" "hyperion" "aion/oidc" "aion/oidc/tests" "fiveam" "quri")
+  :components ((:file "tests/oidc-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :hyperion/oidc/tests :run-tests)))
+
 ;;; Lends each request a connection from a mnemosyne pool, bound to the app's own connection
 ;;; variable (#325), so an app written against one global connection can run under
 ;;; `start :workers'. Aux system so hyperion core keeps no DB dependency (same pattern as

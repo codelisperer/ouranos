@@ -1010,6 +1010,29 @@
   :components ((:file "tests/oauth"))
   :perform (test-op (o c) (uiop:symbol-call :aion/oauth/tests :run-tests)))
 
+(defsystem "aion/oidc"
+  :description "OpenID Connect sign-in for an app's own users, without the web routes: discovery, the code flow with PKCE, and the checks of an ID token (#1505)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  ;; Every dependency is already in the tree. The digest and the signature check are OpenSSL's,
+  ;; through aion/evp, so there is no ironclad here.
+  :depends-on ("aion/evp" "aion/http-client" "aion/random" "aion/secret" "cl-base64"
+               "com.inuoe.jzon" "quri")
+  :serial t
+  :components ((:module "src/oidc"
+                :serial t
+                :components ((:file "packages")
+                             (:file "oidc"))))
+  :in-order-to ((test-op (test-op "aion/oidc/tests"))))
+
+(defsystem "aion/oidc/tests"
+  :description "Tests for aion/oidc, against a provider run in the test image. libcrypto is required on Linux."
+  ;; ironclad signs the test provider's tokens and compares digests; aion/oidc never uses it.
+  :depends-on ("aion/oidc" "aion/test-http" "ironclad" "cl-base64" "fiveam" "com.inuoe.jzon" "quri")
+  :serial t
+  :components ((:file "tests/oidc"))
+  :perform (test-op (o c) (uiop:symbol-call :aion/oidc/tests :run-tests)))
+
 (defsystem "aion/test-http"
   :description "Test support: a small HTTP/1.1 server on 127.0.0.1 that a test drives with a handler."
   :author "Bob <eternal.recursion@proton.me>"
