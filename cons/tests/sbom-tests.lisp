@@ -214,15 +214,110 @@ needed on Windows, where Ironclad's default stack buffer kills the image (#1214)
     (signals sbom:unknown-system (sbom:sbom app))))
 
 (test a-contrib-as-the-subject-is-described-once-and-referred-to-consistently
-  #+unix
   (let* ((document (sbom:sbom "sb-posix"))
          (subject (gethash "component" (gethash "metadata" document)))
          (refs (map 'list (lambda (d) (gethash "ref" d)) (gethash "dependencies" document))))
     (is (equal "sbcl-contrib:sb-posix" (gethash "bom-ref" subject)))
     (is (member "sbcl-contrib:sb-posix" refs :test #'string=))
     (is (null (member "asdf:sb-posix" refs :test #'string=)))
-    (is (null (member "sbcl-contrib:sb-posix" (sbom:sbom-components document) :test #'string=))))
-  #-unix (skip "sb-posix is a Unix contrib"))
+    (is (null (member "sbcl-contrib:sb-posix" (sbom:sbom-components document) :test #'string=)))))
+
+;;; --- more than one system (#1576) ----------------------------------------------------------
+
+(test every-system-named-is-in-the-document
+  "Two systems with different graphs: everything either one alone gives is in the document for
+both, and the second system is a component. The control is the document for the first alone, which
+has neither the second system nor its dependency."
+  (with-sbom-fixture (app dep directory)
+    (let ((other (format nil "~A-other" app))
+          (other-dep (format nil "~A-other-dep" app)))
+      (%write directory (format nil "~A.asd" app)
+              (format nil "(defsystem ~S :depends-on (~S) :components ((:file \"app\")))~%" app dep))
+      (%write directory (format nil "~A.asd" other-dep) (format nil "(defsystem ~S)~%" other-dep))
+      (%write directory (format nil "~A.asd" other)
+              (format nil "(defsystem ~S :depends-on (~S (:require \"sb-rotate-byte\")))~%" other other-dep))
+      (asdf:clear-system app)
+      (unwind-protect
+           (flet ((ref (name) (format nil "asdf:~A" name))
+                  (named (document)
+                    (map 'list (lambda (p) (gethash "value" p))
+                         (gethash "properties" (gethash "metadata" document))))
+                  (subject (document)
+                    (gethash "name" (gethash "component" (gethash "metadata" document)))))
+             (let* ((both (sbom:sbom (list app other)))
+                    (refs (sbom:sbom-components both))
+                    (first-alone (sbom:sbom app))
+                    (second-alone (sbom:sbom other)))
+               (is (equal (sort (copy-list (union (union (sbom:sbom-components first-alone)
+                                                         (sbom:sbom-components second-alone)
+                                                         :test #'string=)
+                                                  (list (ref other)) :test #'string=))
+                                #'string<)
+                          refs)
+                   "the components are both graphs' and the second system")
+               (is (equal (sort (list (ref dep) (ref other) (ref other-dep)
+                                      "sbcl-contrib:sb-rotate-byte")
+                                #'string<)
+                          refs)
+                   "and they are the ones the fixture names: ~S" refs)
+               (is (equal app (subject both)) "the first system is the subject")
+               (is (equal (list app other) (named both)) "the document says what it was made for")
+               (is (equal (list (ref dep)) (sbom:sbom-components first-alone)) "control: the first alone")
+               (is (null (named first-alone)) "one system adds no cons:system property")))
+        (asdf:clear-system other)
+        (asdf:clear-system other-dep)))))
+
+(test two-systems-of-one-asd-are-one-subject
+  "Two systems whose primary system is the same: it is the subject, and not a component as well."
+  (with-sbom-fixture (app dep directory)
+    (%write directory (format nil "~A.asd" app)
+            (format nil "(defsystem ~S)~%(defsystem ~S :depends-on (~S))~%"
+                    app (format nil "~A/extra" app) dep))
+    (asdf:clear-system app)
+    (let ((document (sbom:sbom (list app (format nil "~A/extra" app)))))
+      (is (equal app (gethash "name" (gethash "component" (gethash "metadata" document)))))
+      (is (equal (list (format nil "asdf:~A" dep)) (sbom:sbom-components document))))))
+
+(test an-unknown-second-system-is-a-condition-naming-it
+  (with-sbom-fixture (app dep directory)
+    (handler-case (progn (sbom:sbom (list app "cons-sbom-no-such-system")) (fail "no condition"))
+      (sbom:unknown-system (c)
+        (is (string= "cons-sbom-no-such-system" (sbom:unknown-system-name c)))))))
+
+;;; --- one description of a contrib (#1577) --------------------------------------------------
+
+(test a-contrib-has-sbcl-s-group-and-version-wherever-sbcl-says-its-home-is
+  "A contrib is described as part of SBCL when SBCL's home directory is known, when it is written
+with a .. in it, as the Linux installer leaves it, and when there is none, as in a saved
+executable. SBCL-HOMEDIR-PATHNAME is replaced for the test, to give each of these."
+  (with-sbom-fixture (app dep directory)
+    (%write directory (format nil "~A.asd" app)
+            (format nil "(defsystem ~S :depends-on (\"sb-rotate-byte\" (:require \"sb-cltl2\")))~%" app))
+    (asdf:clear-system app)
+    ;; Registered first, because ASDF also uses the home directory to find them.
+    (asdf:find-system "sb-rotate-byte")
+    (asdf:find-system "sb-cltl2")
+    (let* ((original #'sb-int:sbcl-homedir-pathname)
+           (home (funcall original))
+           (dotted (and home (uiop:parse-native-namestring
+                              (format nil "~Acontrib/../" (uiop:native-namestring home))))))
+      (is (not (null home)) "the SBCL that runs the tests has a home")
+      (dolist (case (list (cons "the home" home) (cons "with .." dotted) (cons "no home" nil)))
+        (sb-ext:without-package-locks
+          (unwind-protect
+               (progn
+                 (setf (fdefinition 'sb-int:sbcl-homedir-pathname)
+                       (let ((value (cdr case))) (lambda () value)))
+                 (let ((document (sbom:sbom app)))
+                   (is (equal '("sbcl-contrib:sb-cltl2" "sbcl-contrib:sb-rotate-byte")
+                              (sbom:sbom-components document))
+                       "~A: ~S" (car case) (sbom:sbom-components document))
+                   (dolist (ref '("sbcl-contrib:sb-cltl2" "sbcl-contrib:sb-rotate-byte"))
+                     (let ((entry (%component document ref)))
+                       (is (and entry (equal "sbcl-contrib" (gethash "group" entry))
+                                (equal (lisp-implementation-version) (gethash "version" entry)))
+                           "~A: ~A has SBCL's group and version" (car case) ref)))))
+            (setf (fdefinition 'sb-int:sbcl-homedir-pathname) original)))))))
 
 (test a-git-remote-is-published-only-as-a-uri-without-a-local-path-or-credentials
   (flet ((pub (r) (cons/sbom::%public-remote r)))

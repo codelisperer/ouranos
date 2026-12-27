@@ -144,11 +144,11 @@ toolchain pins and its own upstream.sexp (#716). Exit 0, or 1 under --strict wit
       (asdf:load-system "cons/sbom")))
 
 (defun sbom/handler (cmd)
-  "Write a CycloneDX bill of materials for the ASDF system named on the command line, to --output
+  "Write a CycloneDX bill of materials for the ASDF systems named on the command line, to --output
 or to standard output (#1461). Exit 0, or 1 with the reason on standard error."
-  (let ((system (first (clingon:command-arguments cmd)))
+  (let ((systems (clingon:command-arguments cmd))
         (output (clingon:getopt cmd :output)))
-    (unless system
+    (unless systems
       (format *error-output* "cons sbom: name an ASDF system, as in: cons sbom praxeon/retrieval~%")
       (uiop:quit 1))
     (handler-case
@@ -158,7 +158,7 @@ or to standard output (#1461). Exit 0, or 1 with the reason on standard error."
         (let ((json (let ((*standard-output* *error-output*))
                       (%load-sbom)
                       (with-output-to-string (s)
-                        (uiop:symbol-call :cons/sbom :write-sbom system s)))))
+                        (uiop:symbol-call :cons/sbom :write-sbom systems s)))))
           (if output
               (with-open-file (out output :direction :output :if-exists :supersede
                                           :external-format :utf-8)
@@ -262,7 +262,7 @@ or to standard output (#1461). Exit 0, or 1 with the reason on standard error."
                      #'db-url/handler (db-url-options))
          (subcommand "outdated" "is this app current with its framework release, toolchain and upstream.sexp? ([--online] [--strict])"
                      #'outdated/handler (outdated-options))
-         (subcommand "sbom" "write a CycloneDX bill of materials for an ASDF system (SYSTEM [--output FILE])"
+         (subcommand "sbom" "write a CycloneDX bill of materials for ASDF systems (SYSTEM... [--output FILE])"
                      #'sbom/handler (sbom-options))
          (subcommand "env" "list every config key this project needs, and who needs it"
                      #'env/handler (env-options))

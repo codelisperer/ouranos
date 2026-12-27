@@ -79,7 +79,7 @@ cons init my-app --template web    # scaffold a project (lib | cli | web | agent
 cons init my-app --template web --db sqlite   # ... with a database (sqlite | postgres)
 cons conform                       # install the AI-conformance pack into a project
 cons outdated [--online] [--strict]   # is this app current with its framework? (below)
-cons sbom SYSTEM [--output FILE]   # a CycloneDX bill of materials for an ASDF system (below)
+cons sbom SYSTEM... [--output FILE] # a CycloneDX bill of materials for ASDF systems (below)
 cons setup                         # write this project's ASDF (:tree) drop-in, per-OS
 cons env                           # which config keys does this project need?
 cons db-repl / cons db-url         # a database session per environment
@@ -198,6 +198,9 @@ and compiles nothing, though ASDF loads what a definition names in `:defsystem-d
 order to read it.
 - The named system's own primary system, the name of its `.asd`, is the document's subject.
 - Every other primary system it depends on, directly or not, is a component.
+- When you name several systems, as in `cons sbom my-app my-app-plugin`, the document covers all of
+  them. The first is the subject and the others are components. `metadata.properties` has a
+  `cons:system` entry for each system you named.
 - A `(:feature …)` dependency counts only when it holds on the machine that runs the command.
 
 Each component's source and checksum depend on the directory ASDF found the system in.
@@ -215,7 +218,8 @@ with the version of the SBCL that ran the command. Each component's licence is i
 document has no timestamp and no serial number, and its entries are sorted, so the same graph
 gives the same bytes.
 
-From Lisp, `(cons/sbom:sbom "SYSTEM" :models …)` returns the document as a hash table. `:models`
+From Lisp, `(cons/sbom:sbom "SYSTEM" :models …)` returns the document as a hash table; it also
+takes a list of systems. `:models`
 is a list of plists (`:name`, `:version`, `:sha256`, `:url`, `:license`), each of which becomes a
 `machine-learning-model` component.
 

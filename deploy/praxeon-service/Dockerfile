@@ -65,7 +65,7 @@ RUN --network=none set -eu \
 
 RUN --network=none ./scripts/setup.sh --use-installed-sbcl \
  && sbcl --dynamic-space-size 4096 --script bootstrap.lisp \
- && bin/cons sbom praxeon/models --output /out/sbom.cdx.json \
+ && bin/cons sbom praxeon/models aion/random/openssl --output /out/sbom.cdx.json \
  && sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp /out/praxeon-service
 
 FROM ${BASE_REGISTRY}/${BASE_IMAGE}:${BASE_TAG}

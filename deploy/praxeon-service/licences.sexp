@@ -156,19 +156,9 @@
   :licence-file "xsubseq-20170830-git/README.markdown, section License; no licence file ships"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
  ;; SBCL's contribs. SBCL's COPYING (sbcl-2.6.11): its changes are in the public domain where that
- ;; is possible, under the FreeBSD licence where not. `cons sbom' describes a contrib in one of two
- ;; ways: as a system ASDF found in a directory, with no group and no version, or, when it is under
- ;; the running SBCL's own directory, with the group "sbcl-contrib" and SBCL's version. Both are
- ;; listed.
- (:component :name "sb-bsd-sockets" :release nil
-  :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
-  :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
-  :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ ;; is possible, under the FreeBSD licence where not. `cons sbom' gives a contrib
+ ;; the group "sbcl-contrib" and SBCL's version.
  (:component :name "sb-bsd-sockets" :group "sbcl-contrib" :release "2.6.11"
-  :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
-  :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
-  :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
- (:component :name "sb-cltl2" :release nil
   :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
   :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -176,15 +166,7 @@
   :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
   :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
- (:component :name "sb-posix" :release nil
-  :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
-  :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
-  :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
  (:component :name "sb-posix" :group "sbcl-contrib" :release "2.6.11"
-  :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
-  :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
-  :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
- (:component :name "sb-rotate-byte" :release nil
   :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
   :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
