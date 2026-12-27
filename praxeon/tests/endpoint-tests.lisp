@@ -163,9 +163,20 @@ connects. PARSE-ENDPOINT compares with URL-HOST, so comparing with that here wou
     (is (null differing) "~S" differing)
     (is (< 300 accepted) "the sweep reached accepted URLs: ~D" accepted)))
 
-(test parse-endpoint-leaves-secrets-out-of-its-error
-  (let ((text (handler-case (progn (llm:parse-endpoint "http://me:pass-word@::1:80/v1?key=sec-ret") "")
-                (error (e) (princ-to-string e)))))
-    (is (search "<hidden>@::1:80/v1" text) "~A" text)
-    (is (null (search "pass-word" text)))
-    (is (null (search "sec-ret" text)))))
+(test parse-endpoint-puts-none-of-the-url-in-its-error
+  "The last check of #1600. A malformed URL can carry a secret anywhere, before or after a # or ?,
+and a key may be given in the URL's place."
+  (dolist (url '("http://me:sec-ret@::1:80/v1" "http://::1:80/v1?key=sec-ret"
+                 "http://u:pa#sec-ret@host/v1" "http://sec-ret:pa#ss@host/v1"
+                 "http://sec-ret:pa?ss@host/v1" "sk-ant-sec-ret" "sec-ret://host/v1"
+                 "http://host.example:sec-ret/v1" "http://[sec-ret/v1" "http://a@sec-ret@host/v1"))
+    (dolist (parse (list #'llm:parse-endpoint #'llm:check-provider-url
+                         (lambda (url) (llm:local-request-arguments url nil))
+                         (lambda (url) (make-instance 'llm:openai-compatible :model "m" :base-url url))))
+      (let ((text (handler-case (progn (funcall parse url) nil) (error (e) (princ-to-string e)))))
+        (is (stringp text) "~A is refused" url)
+        (is (null (search "sec-ret" (or text ""))) "~A" text))))
+  (is (search "the base URL of the openai-compatible provider"
+              (handler-case (progn (make-instance 'llm:openai-compatible :model "m" :base-url "nowhere") "")
+                (error (e) (princ-to-string e))))
+      "the error says which provider's URL it is"))

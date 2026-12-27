@@ -372,21 +372,7 @@ names none)."
   (host "" :type string)
   (port 0 :type (integer 1 65535)))
 
-(defun %url-without-secrets (url)
-  "URL for an error message: without its query and fragment, and with everything between the scheme
-and the last @ replaced by <hidden>, because a password or a key may be there. Anything that is not
-a string is returned as it is."
-  (if (not (stringp url))
-      url
-      (let* ((shown (subseq url 0 (position-if (lambda (c) (find c "?#")) url)))
-             (sep (search "://" shown))
-             (start (if sep (+ sep 3) 0))
-             (at (position #\@ shown :from-end t)))
-        (if (and at (>= at start))
-            (concatenate 'string (subseq shown 0 start) "<hidden>" (subseq shown at))
-            shown))))
-
-(defun parse-endpoint (url)
+(defun parse-endpoint (url &optional (what "the URL"))
   "The ENDPOINT of URL, an http or https URL such as a provider's base URL. Signals an error when
 URL is not one, has no host, or names a port that is not a whole number from 1 to 65535. It also
 signals for an authority that HTTP clients read in different ways: one that contains a
@@ -396,10 +382,12 @@ contains [, ] or a colon: an IPv6 address must be in brackets, because \"http://
 it is read as the host \":\" and the port 1. The host has to be the one AION/HTTP-CLIENT:URL-HOST
 reads too, because that is the host a request connects to. Some clients treat a backslash as the start of the path, so
 \"http://evil.com\\@127.0.0.1/\" goes to evil.com there, while reading the text after the @ as
-the host would call it a loopback address."
+the host would call it a loopback address.
+
+The error's text is WHAT, which says which URL this is, and the reason. It never holds any of the
+URL: a malformed one may carry a password or a key anywhere, or be a key given in the URL's place."
   (flet ((refuse (why)
-           (error "praxeon/llm: ~S is not an http or https URL with a host: ~A."
-                  (%url-without-secrets url) why)))
+           (error "praxeon/llm: ~A is not an http or https URL with a host: ~A." what why)))
     (unless (stringp url) (refuse "it is not a string"))
     (let* ((sep (or (search "://" url) (refuse "it has no scheme")))
            (scheme (string-downcase (subseq url 0 sep)))
@@ -2930,14 +2918,14 @@ no name is resolved."
                     :url url :host (endpoint-host endpoint) :reason :proxy)))))
   url)
 
-(defun check-provider-url (url)
+(defun check-provider-url (url &optional (what "the provider's base URL"))
   "The check a provider's URL gets when the provider is made: CHECK-OFFLINE-URL, and then, for a
 URL that is given, PARSE-ENDPOINT, whose error is signalled whether or not PRAXEON_OFFLINE is on.
 So a URL whose host cannot be told, such as \"http://::1:11434/v1\" without brackets, is refused
 where it was written and not at the first request (#1459). NIL passes while PRAXEON_OFFLINE is off.
-Returns URL."
+WHAT is what the error calls the URL. Returns URL."
   (check-offline-url url)
-  (when url (parse-endpoint url))
+  (when url (parse-endpoint url what))
   url)
 
 (defun %check-provider (p)
@@ -2946,7 +2934,8 @@ such as one that runs in this process, is not checked (PROVIDER-URL's second val
 is checked even when its URL is NIL, so that while PRAXEON_OFFLINE is on CHECK-OFFLINE-URL refuses a
 missing URL as :UNPARSEABLE, as it refuses one that does not parse."
   (multiple-value-bind (url http) (provider-url p)
-    (when http (check-provider-url url)))
+    (when http
+      (check-provider-url url (format nil "the base URL of the ~(~A~) provider" (type-of p)))))
   p)
 
 ;;; Each kind of provider is checked when it is made, after every INITIALIZE-INSTANCE method has

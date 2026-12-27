@@ -25,7 +25,7 @@ its tag.
   host the HTTP client would read differently, so `check-offline-url` and the loopback rules never
   judge a host other than the one a request goes to. `praxeon/llm:local-request-arguments` signals
   that error too. Before, it sent a request to a URL that did not parse without the rules for this
-  machine. The error's text leaves out a user name, password and query. A provider of an app's own
+  machine. The error's text gives the reason and never any of the URL. A provider of an app's own
   can call `praxeon/llm:check-provider-url` for the same check.
 - **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
   turns on that agent backend**, such as the Claude Code CLI on the user's own subscription
