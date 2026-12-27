@@ -12,7 +12,9 @@
 ;;;; ON THIS MACHINE ONLY. An app that offers a local model tells its user that the work stays on
 ;;;; the machine, so an address that is not loopback (PRAXEON/LLM:ENDPOINT-LOOPBACK-P) is refused,
 ;;;; and a request to a loopback address uses no proxy and follows no redirect
-;;;; (PRAXEON/LLM:LOCAL-REQUEST-ARGUMENTS). What the app's own MCP servers send is up to them.
+;;;; (PRAXEON/LLM:LOCAL-REQUEST-ARGUMENTS). Two things are outside what this can see: what the app's
+;;;; own MCP servers send, and a program that listens on a loopback address and passes requests on to
+;;;; another machine, such as a tunnel. From here such a program looks like a model server.
 ;;;;
 ;;;; TOOLS. The agent is offered the tools ALLOWED-TOOLS names and no others, under the names the
 ;;;; other backends use, mcp__SERVER__TOOL. An MCP server gets the environment PRAXEON/MCP gives a
@@ -126,6 +128,10 @@ while it loads its model, when no model is named, or when its address is not on 
    (max-turns :initarg :max-turns :reader %session-max-turns)
    (id :initarg :id :reader %session-id)
    (lock :initform (sb-thread:make-mutex :name "local session") :reader %session-lock)
+   (made-directory :initarg :made-directory :reader %session-made-directory)
+   ;; Guards CANCEL and CLOSED. LOCK is held for a whole turn, so it cannot guard them.
+   (state-lock :initform (sb-thread:make-mutex :name "local session state")
+               :reader %session-state-lock)
    (cancel :initform nil :accessor %session-cancel)
    (closed :initform nil :accessor %session-closed))
   (:documentation "A session on a local model: a praxeon agent, whose history is the conversation,
@@ -150,25 +156,39 @@ and a client for each of the app's MCP servers."))
                                           :directory directory :environment environment))))
 
 (defun %grant-allowed (agent client allowed)
-  "Give AGENT the tools of CLIENT's server that ALLOWED names."
-  (let* ((connection (mcp:client-connection client))
-         (tools (remove-if-not
-                 (lambda (tool)
-                   (let ((name (mcp:tool-name tool)))
-                     ;; MEANS-NAME cuts a long name, so the uncut one is accepted too.
-                     (or (member (mcp:means-name connection name) allowed :test #'string=)
-                         (member (format nil "~A__~A" (mcp:connection-name connection) name) allowed
-                                 :test #'string=))))
-                 (mcp:list-tools client))))
-    (mcp:grant-tools agent client :tools tools :only :all)))
+  "Give AGENT the tools of CLIENT's server that ALLOWED names. Returns the names it matched."
+  (let ((connection (mcp:client-connection client))
+        (matched '()))
+    (flet ((allowed-p (tool)
+             ;; MEANS-NAME cuts a long name, so the uncut one is accepted too.
+             (let* ((name (mcp:tool-name tool))
+                    (found (intersection (list (mcp:means-name connection name)
+                                               (format nil "~A__~A" (mcp:connection-name connection) name))
+                                         allowed :test #'string=)))
+               (setf matched (append found matched))
+               found)))
+      (mcp:grant-tools agent client :tools (remove-if-not #'allowed-p (mcp:list-tools client))
+                                    :only :all))
+    matched))
+
+(defun %fresh-directory ()
+  (ensure-directories-exist
+   (merge-pathnames (format nil "praxeon-local-~36R/" (random (expt 36 10) (make-random-state t)))
+                    (uiop:temporary-directory))))
+
+(defun %end-clients (clients made-directory)
+  (dolist (client clients) (ignore-errors (mcp:close-client client)))
+  (when made-directory (ignore-errors (uiop:delete-empty-directory made-directory))))
 
 (defmethod open-session ((backend local-backend)
                          &key directory system-prompt append-system-prompt mcp-servers
                               allowed-tools model json-schema resume max-turns)
   "Options this backend does not have: JSON-SCHEMA, and RESUME, because a conversation is kept only
 in its session. There is no system prompt of its own to append to, so APPEND-SYSTEM-PROMPT is the
-system prompt. DIRECTORY is where the MCP servers run, this process's directory when NIL. Every
-server is started here, so one that cannot start ends OPEN-SESSION rather than a later turn."
+system prompt. DIRECTORY is where the MCP servers run. When it is NIL they run in a new empty one,
+which CLOSE-SESSION deletes if it is still empty. Every server is started here, so one that cannot
+start ends OPEN-SESSION rather than a later turn. A name in ALLOWED-TOOLS that is no tool of the
+servers is refused: the model would never be offered it."
   (when (and system-prompt append-system-prompt)
     (%refuse-option backend :append-system-prompt "give :system-prompt or :append-system-prompt, not both"))
   (when json-schema
@@ -186,18 +206,27 @@ server is started here, so one that cannot start ends OPEN-SESSION rather than a
          (agent (actor:make-agent :name (backend-name backend) :provider provider
                                   :system-prompt (or system-prompt append-system-prompt "")))
          (clients '())
+         (matched '())
+         (made (and mcp-servers (null directory) (%fresh-directory)))
+         (directory (or directory made))
          (opened nil))
     (unwind-protect
          (progn
            (dolist (server mcp-servers)
              (let ((client (%server-client server directory)))
                (push client clients)
-               (handler-case (%grant-allowed agent client allowed-tools)
+               (handler-case (setf matched (append (%grant-allowed agent client allowed-tools) matched))
                  ((or mcp:mcp-error cnd:tool-error-result) ()
                    (error 'backend-error :backend (backend-name backend)
                                          :detail "one of the app's MCP servers did not start or did not list its tools")))))
+           (let ((unknown (set-difference allowed-tools matched :test #'string=)))
+             (when unknown
+               (%refuse-option backend :allowed-tools
+                               (format nil "no MCP server of the session has ~{~A~^, ~}"
+                                       (reverse unknown)))))
            (let ((session (make-instance 'local-session
                                          :backend backend :agent agent :clients (reverse clients)
+                                         :made-directory made
                                          :max-turns (or max-turns *max-turns*)
                                          :id (format nil "local-~36R"
                                                      (random (expt 36 12) (make-random-state t))))))
@@ -208,7 +237,7 @@ server is started here, so one that cannot start ends OPEN-SESSION rather than a
                                         :model (llm:model-of provider))
              (setf opened t)
              session))
-      (unless opened (mapc #'mcp:close-client clients)))))
+      (unless opened (%end-clients clients made)))))
 
 ;;; --- a turn ---------------------------------------------------------------------------------
 
@@ -216,18 +245,47 @@ server is started here, so one that cannot start ends OPEN-SESSION rather than a
   (error 'backend-turn-failed :backend (backend-name (%session-backend session))
                               :reason reason :detail detail))
 
+(defparameter +unfinished+ "(This turn ended before it had an answer.)"
+  "What a turn that failed or was cancelled leaves as its answer in the conversation.")
+
+(defun %settle-history (agent before)
+  "Leave AGENT's history with an answer after a turn that did not finish. BEFORE is how many
+messages it had when the turn started. RUN-TURN records the user's message, and any tool calls and
+their results, before it has an answer, so a turn that failed would leave two user messages in a row,
+which some models' chat templates refuse, and every later turn would fail. The message and the tool
+results stay, because what the tools did has happened, and +UNFINISHED+ takes the answer's place. A
+step whose tool calls have no results is dropped. A turn that finished is left as it is."
+  (let* ((history (actor:agent-history agent))
+         (end (first (last (nthcdr before history)))))
+    (flet ((calls-p (message)
+             (let ((content (getf message :content)))
+               (and (equal "assistant" (getf message :role)) (listp content)
+                    (find :tool-use content :key (lambda (part) (getf part :type)))))))
+      (when (and end (calls-p end))
+        (setf history (butlast history)
+              end (first (last (nthcdr before history)))))
+      (unless (or (null end) (equal "assistant" (getf end :role)))
+        (setf history (append history (list (llm:msg "assistant" +unfinished+)))))
+      (setf (actor:agent-history agent) history))))
+
+(defun %start-turn (session cancel)
+  "Make CANCEL the handle of the turn that is starting, or refuse when SESSION is closed. Under one
+hold of the state lock, so CLOSE-SESSION either sees the handle or is seen here."
+  (unless (sb-thread:with-mutex ((%session-state-lock session))
+            (unless (%session-closed session) (setf (%session-cancel session) cancel)))
+    (%fail session :exited "the session is closed")))
+
 (defmethod send-turn ((session local-session) text)
   (check-type text string)
   (sb-thread:with-mutex ((%session-lock session))
-    (when (%session-closed session)
-      (%fail session :exited "the session is closed"))
     (let ((name (backend-name (%session-backend session)))
           (started (get-internal-real-time))
           (cancel (actor:make-turn-cancel))
           (observer evt:*observer*)
           (max-turns (%session-max-turns session))
+          (before (length (actor:agent-history (%session-agent session))))
           (steps 0) (input nil) (output nil) (cache-read nil))
-      (setf (%session-cancel session) cancel)
+      (%start-turn session cancel)
       (flet ((observe (event)
                (case (evt:event-type event)
                  (:deliberating (incf steps))
@@ -266,27 +324,40 @@ server is started here, so one that cannot start ends OPEN-SESSION rather than a
                      (note t)
                      (if (>= steps max-turns)
                          (%fail session :max-turns "the turn used all of its model calls")
-                         (%fail session :error "the turn ended without an answer"))))
+                         (%fail session :error "the turn ended without an answer")))
+                   (http:stay-local-refused ()
+                     (note t)
+                     (%fail session :api-error "llama-server redirected the request to another machine, and it was not followed"))
+                   ;; Every failure of a turn is a BACKEND-ERROR (the protocol's rule). What is left
+                   ;; is a reply that is not in the shape praxeon reads, such as a malformed tool
+                   ;; call. Its text can repeat the prompt, so only its type is given.
+                   (error (c)
+                     (note t)
+                     (%fail session :error (format nil "the turn failed: ~(~A~)" (type-of c)))))
                (note (and outcome t))
                (when (eq outcome :cancelled)
                  (%fail session :cancelled "the turn was cancelled"))
                (make-turn-result :text (or answer "") :session-id (session-id session)
                                  :input input :output output :cache-read cache-read
                                  :steps steps))
-          (setf (%session-cancel session) nil))))))
+          (%settle-history (%session-agent session) before)
+          (sb-thread:with-mutex ((%session-state-lock session))
+            (setf (%session-cancel session) nil)))))))
 
 (defmethod cancel-session-turn ((session local-session))
   "Close the connection of the model call in progress, so llama-server stops generating. A tool
 call in progress finishes first. The session stays open and can take another turn."
-  (let ((cancel (%session-cancel session)))
+  (let ((cancel (sb-thread:with-mutex ((%session-state-lock session)) (%session-cancel session))))
     (when cancel (actor:cancel-turn cancel)))
   session)
 
 (defmethod close-session ((session local-session))
-  "Stop the turn in progress, if there is one, and the session's MCP servers."
-  (cancel-session-turn session)
-  (sb-thread:with-mutex ((%session-lock session))
-    (unless (%session-closed session)
-      (setf (%session-closed session) t)
-      (mapc #'mcp:close-client (%session-clients session))))
+  "Stop the turn in progress, if there is one, and the session's MCP servers. A turn waiting for that
+one is refused rather than run."
+  (let ((open (sb-thread:with-mutex ((%session-state-lock session))
+                (and (not (%session-closed session)) (setf (%session-closed session) t)))))
+    (cancel-session-turn session)
+    ;; Wait for the turn in progress, which may be using the servers.
+    (sb-thread:with-mutex ((%session-lock session))
+      (when open (%end-clients (%session-clients session) (%session-made-directory session)))))
   session)

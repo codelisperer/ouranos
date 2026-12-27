@@ -441,11 +441,15 @@ key is billed and before another vendor is used:
 **A local model** uses the `llama-cpp` provider's settings: `PRAXEON_LLAMA_CPP_MODEL`,
 `PRAXEON_LLAMA_CPP_BASE_URL` and `PRAXEON_LLAMA_CPP_API_KEY` (see "A local llama.cpp server" in §8).
 
-- Its address must be on this machine. Any other address is refused.
+- Its address must be on this machine. Any other address is refused. Praxeon cannot tell when a
+  program that listens on this machine passes the requests on to another one, as a tunnel does.
 - `auto` never chooses it, and it is never a fallback.
 - Praxeon runs the agent's loop itself, for at most `praxeon/agent-backend/local:*max-turns*` model
   calls a turn (20) unless `open-session` is given `:max-turns`.
-- `open-session` refuses `:json-schema` and `:resume` for it with `backend-option-unsupported`.
+- `open-session` refuses `:json-schema`, `:resume` and a name in `:allowed-tools` that is no tool of
+  the session's MCP servers, with `backend-option-unsupported`.
+- After a turn that failed or was cancelled, the conversation keeps the user's message and any tool
+  results, with a note that the turn had no answer.
 - The app's MCP servers get a short list of ordinary environment variables and the ones the app
   names in `:environment`, not the whole environment of the app's process.
 

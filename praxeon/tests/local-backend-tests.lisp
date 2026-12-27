@@ -25,9 +25,23 @@
           (%chunk (format nil "{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"~A\",\"arguments\":\"{\\\"text\\\":\\\"hello\\\"}\"}}]}" tool))
           (%chunk "{}" "tool_calls")))
 
+(defun %alternating-p (body)
+  "Whether BODY's user and assistant messages take turns, as many models' chat templates demand.
+Tool calls and their results do not count, and the last message is the user's or a tool's."
+  (let ((expected "user"))
+    (loop for m across (gethash "messages" (jzon:parse body))
+          for role = (gethash "role" m)
+          do (cond ((or (member role '("system" "tool") :test #'equal)
+                        (plusp (length (let ((calls (gethash "tool_calls" m))) (if (vectorp calls) calls #()))))))
+                   ((equal role expected)
+                    (setf expected (if (equal role "user") "assistant" "user")))
+                   (t (return-from %alternating-p nil))))
+    (equal expected "assistant")))
+
 (defun %llama (&key (health 200) (models "[{\"id\":\"test-model\"}]") (replies '()) (status 200))
   "A handler that stands in for llama-server. REPLIES are the completions, in order; the last one
-is given again once they run out. A reply that is a function gets the stream."
+is given again once they run out. A reply that is a function gets the stream. As a real server with
+such a template does, it answers 500 when the user's and the assistant's messages do not take turns."
   (lambda (request stream)
     (if (equal "GET" (th:request-method request))
         (if (equal "/health" (th:request-path request))
@@ -35,7 +49,10 @@ is given again once they run out. A reply that is a function gets the stream."
             (th:write-response stream (if models 200 401) '(("Content-Type" . "application/json"))
                                (format nil "{\"data\":~A}" (or models "null"))))
         (let ((reply (if (rest replies) (pop replies) (first replies))))
-          (cond ((functionp reply) (funcall reply stream))
+          (cond ((not (%alternating-p (th:request-body-string request)))
+                 (th:write-response stream 500 '(("Content-Type" . "application/json"))
+                                    "{\"error\":{\"message\":\"roles must alternate\"}}"))
+                ((functionp reply) (funcall reply stream))
                 ((/= status 200)
                  (th:write-response stream status '(("Content-Type" . "application/json"))
                                     "{\"error\":{\"message\":\"a secret part of the prompt\"}}"))
@@ -129,8 +146,12 @@ is given again once they run out. A reply that is a function gets the stream."
     (is (search "not on this machine" (ab:status-note (ab:backend-status backend))))
     (signals ab:backend-error (ab:open-session backend))))
 
-#-win32
 (test a-local-model-is-named-in-the-environment
+  #+win32 (skip "the test sets environment variables with sb-posix:setenv, which Windows does not have")
+  #-win32 (%named-in-the-environment))
+
+#-win32
+(defun %named-in-the-environment ()
   (with-parent-variable ("PRAXEON_LLAMA_CPP_MODEL" "")
     (let ((status (ab:backend-status (lb:make-local-backend))))
       (is (eq :unknown (ab:status-state status)))
@@ -263,11 +284,112 @@ is given again once they run out. A reply that is a function gets the stream."
         (ab:cancel-session-turn session)
         (is (equal "After." (ab:turn-result-text (ab:send-turn session "And again."))))))))
 
+(defun %event-stream (&rest pieces)
+  "A reply that sends PIECES and then closes the connection, with no end to the completion."
+  (lambda (stream)
+    (th:write-head stream 200 '(("Content-Type" . "text/event-stream")))
+    (dolist (piece pieces) (write-sequence (sb-ext:string-to-octets piece) stream))
+    (finish-output stream)))
+
+(test a-local-turn-that-ends-badly-is-a-backend-error-and-the-next-one-works
+  "The stand-in refuses a request whose roles do not take turns, so the second turn shows that the
+failed one left the conversation in order."
+  (loop for (name reply) in
+        (list (list "a stream that ends early" (%event-stream (%chunk "{\"content\":\"Par\"}")))
+              (list "a stream that is not JSON" (%event-stream (format nil "data: {\"choices\": [~2%")))
+              (list "a tool call that is not an object"
+                    (%event-stream (%chunk "{\"tool_calls\":[7]}") (%chunk "{}" "tool_calls")
+                                   (format nil "data: [DONE]~2%")))
+              (list "a tool call with no name"
+                    (%event-stream (%chunk "{\"tool_calls\":[{\"index\":0,\"function\":\"x\"}]}")
+                                   (%chunk "{}" "tool_calls") (format nil "data: [DONE]~2%")))
+              (list "a redirect to another machine"
+                    (lambda (stream)
+                      (th:write-response stream 307 '(("Location" . "http://192.0.2.1/v1/chat/completions"))
+                                         "")))
+              (list "a server that stops answering"
+                    (lambda (stream)
+                      (th:write-head stream 200 '(("Content-Type" . "text/event-stream")))
+                      (finish-output stream)
+                      (sleep 4))))
+        do (with-llama (backend server :replies (list reply (%says "After.")))
+             (with-local-session (session backend)
+               (let ((llm:*read-timeout* 1))
+                 (is (eq :backend-error (handler-case (progn (ab:send-turn session "One.") :answered)
+                                          (ab:backend-error () :backend-error)
+                                          (error (c) (type-of c))))
+                     "~A" name))
+               (is (equal "After." (handler-case (ab:turn-result-text (ab:send-turn session "Two."))
+                                     (error (c) (princ-to-string c))))
+                   "after ~A" name)))))
+
+(test what-tools-did-in-a-failed-local-turn-stays-in-the-conversation
+  (with-record (record)
+    (with-llama (backend server :replies (list (%calls "mcp__app__echo")
+                                               (%event-stream (%chunk "{\"content\":\"Par\"}"))
+                                               (%says "After.")))
+      (with-local-session (session backend :mcp-servers (list (%mcp-server record))
+                                           :allowed-tools '("mcp__app__echo"))
+        (signals ab:backend-turn-failed (ab:send-turn session "One."))
+        (is (equal "After." (ab:turn-result-text (ab:send-turn session "Two.")))))
+      (is (equal '("user" "assistant" "tool" "assistant" "user")
+                 (remove "system" (map 'list (lambda (m) (gethash "role" m))
+                                       (gethash "messages" (third (%chat-bodies server))))
+                         :test #'equal))))))
+
+(test closing-a-local-session-refuses-a-turn-that-is-waiting
+  "One turn is running and a second waits for it. Closing the session cancels the first, and the
+second is not sent."
+  (let ((arrived (sb-thread:make-semaphore)) (release (sb-thread:make-semaphore)))
+    (with-llama (backend server
+                 :replies (list (lambda (stream)
+                                  (th:write-head stream 200 '(("Content-Type" . "text/event-stream")))
+                                  (finish-output stream)
+                                  (sb-thread:signal-semaphore arrived)
+                                  (sb-thread:wait-on-semaphore release :timeout 30))
+                                (%says "Too late.")))
+      (let ((session (ab:open-session backend)))
+        (flet ((turn (text)
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (aion/dynamic:unblock-interrupts)
+                    (handler-case (progn (ab:send-turn session text) :answered)
+                      (ab:backend-turn-failed (c) (ab:backend-turn-failed-reason c))))
+                  :name "local turn")))
+          (let ((first (turn "One.")))
+            (is (sb-thread:wait-on-semaphore arrived :timeout 30))
+            (let ((second (turn "Two.")))
+              ;; Long enough for the second to reach the lock; if it has not, it is refused too.
+              (sleep 0.3)
+              (ab:close-session session)
+              (is (eq :cancelled (sb-thread:join-thread first :timeout 20 :default :did-not-end)))
+              (is (eq :exited (sb-thread:join-thread second :timeout 20 :default :did-not-end)))
+              (sb-thread:signal-semaphore release)))))
+      (is (= 1 (length (%chat-bodies server)))))))
+
+(test a-local-session-s-servers-run-in-a-new-directory-that-closing-deletes
+  (with-record (record)
+    (flet ((made ()
+             (mapcar #'namestring
+                     (directory (merge-pathnames "praxeon-local-*/" (uiop:temporary-directory))))))
+      (let ((before (made)))
+        (with-llama (backend server :replies (list (%says "Never.")))
+          (with-local-session (session backend :mcp-servers (list (%mcp-server record))
+                                               :allowed-tools '("mcp__app__echo"))
+            (is (= 1 (length (set-difference (made) before :test #'equal)))))
+          (is (null (set-difference (made) before :test #'equal)))
+          ;; A name that is no tool of the server is refused, and nothing is left behind.
+          (signals ab:backend-option-unsupported
+            (ab:open-session backend :mcp-servers (list (%mcp-server record))
+                                     :allowed-tools '("mcp__app__echo" "mcp__app__ehco")))
+          (is (null (set-difference (made) before :test #'equal))))))))
+
 (test a-local-session-refuses-what-it-cannot-do
   (with-llama (backend server :replies (list (%says "Never.")))
     (dolist (options (list (list :json-schema (make-hash-table :test #'equal))
                            (list :resume "local-1")
                            (list :model "another-model")
+                           (list :allowed-tools '("Read"))
                            (list :system-prompt "a" :append-system-prompt "b")))
       (signals ab:backend-option-unsupported (apply #'ab:open-session backend options)))
     (let ((session (ab:open-session backend)))
