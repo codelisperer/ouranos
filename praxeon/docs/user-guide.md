@@ -761,11 +761,12 @@ A test sweeps `praxeon/src` for calls to `aion/http-client`'s `send-request`, `f
 `open-response-stream`, and fails on one that is not checked, so a new caller has to make the
 check too.
 
-Not covered: an MCP connection whose token source is `praxeon/mcp:oauth-token-source` asks its
-`aion/oauth` broker for tokens, and the broker's requests to the authorization server are made in
-`aion`, which does not read `PRAXEON_OFFLINE`. The broker sends only to public addresses. An
-offline deployment should not use an OAuth token source; egress rules block the broker's requests
-if one is used.
+`praxeon/mcp:oauth-token-source` gives its `aion/oauth` broker the same check, so every request the
+broker makes, including those of a sign-in the app starts, goes only to an allowed host. Make the
+token source before the app uses the broker, or pass
+`:url-checks '(praxeon/llm:check-offline-url)` to `aion/oauth:make-broker`. The broker's own rules
+still apply: it refuses an internal address, even an allowed one, unless the app gives it an
+`:address-policy` that permits that address.
 
 The setting covers what praxeon sends. An offline deployment pairs it with:
 

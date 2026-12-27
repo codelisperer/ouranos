@@ -370,6 +370,8 @@ response back to %REQUEST, so the refused-token retry applies to the handshake a
                (equal (second *token-override*) principal))
       (return-from %token (third *token-override*)))
     (handler-case (token-for (connection-token-source connection) connection principal)
+      ;; Offline mode's refusal says which host and which setting, so the app sees it (#1459).
+      (cnd:offline-host-refused (c) (error c))
       (error ()
         ;; A token source that fails, say one that could not reach its authorization server to
         ;; refresh, fails the call without running it rather than ending the turn.
@@ -857,7 +859,14 @@ input request or a task nobody asked for. Both transports end here."
   ((broker :initarg :broker :reader oauth-token-source-broker))
   (:documentation "A token source over an AION/OAUTH broker: the token of each call's principal
 for the connection, refreshed when it has expired or the server refuses it. A connection that
-uses it should be :PER-USER, so a call with no principal is refused before anything is sent."))
+uses it should be :PER-USER, so a call with no principal is refused before anything is sent.
+
+Making one adds PRAXEON/LLM:CHECK-OFFLINE-URL to the broker's checks, so while PRAXEON_OFFLINE is
+on every request the broker makes, a sign-in the app starts included, goes only to a host offline
+mode allows, and any other signals PRAXEON/CONDITIONS:OFFLINE-HOST-REFUSED (#1459)."))
+
+(defmethod initialize-instance :after ((source oauth-token-source) &key)
+  (oauth:add-url-check (oauth-token-source-broker source) 'praxeon/llm:check-offline-url))
 
 (defun oauth-token-source (broker)
   "A token source that takes each principal's tokens from BROKER (#527, part 2)."

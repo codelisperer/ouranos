@@ -46,7 +46,7 @@ connection. Since #536 that runs on Windows too, so nothing is skipped there."
 served: :CHALLENGE (named in the 401), :PATH (the path-inserted well-known URL) or :ROOT."
   prm-at issuer-path s256 registration cimd iss-supported send-iss scopes challenge-scope
   as-scopes expires-in rotate prm-resource wrong-issuer bad-token-endpoint token-redirect-to
-  (other-issuer nil) (slow-prm nil) (slow-prm-requests 0) (prm-status nil) (token-type "Bearer") (refresh-error nil)
+  (other-issuer nil) (issuers-before '()) (slow-prm nil) (slow-prm-requests 0) (prm-status nil) (token-type "Bearer") (refresh-error nil)
   (revoke-status 200) (refresh-clients (make-hash-table :test #'equal))
   (base "") (codes (make-hash-table :test #'equal)) (access (make-hash-table :test #'equal))
   (refresh (make-hash-table :test #'equal)) (registrations 0) (token-requests 0)
@@ -136,7 +136,8 @@ served: :CHALLENGE (named in the 401), :PATH (the path-inserted well-known URL) 
                (and (eq (as-prm-at as) :path) (string= bare "/.well-known/oauth-protected-resource/mcp"))
                (and (eq (as-prm-at as) :root) (string= bare "/.well-known/oauth-protected-resource")))
            (%json stream 200 (%obj "resource" (or (as-prm-resource as) (%resource as))
-                                   "authorization_servers" (vector (or (as-other-issuer as) (%issuer as)))
+                                   "authorization_servers" (concatenate 'vector (as-issuers-before as)
+                                                                        (list (or (as-other-issuer as) (%issuer as))))
                                    "scopes_supported" (coerce (as-scopes as) 'vector))))
           ;; The authorization server metadata, at the path-inserted URL for an issuer with a path.
           ((string= bare (format nil "/.well-known/oauth-authorization-server~A" (as-issuer-path as)))
@@ -1026,3 +1027,90 @@ send. Control: under the key it was stored with, the same disconnect revokes and
             (length (as-revoked as)))
         (is (null (gethash (list "u1" "docs") oauth::*refresh-locks*))
             "no refresh-lock entry is left")))))
+
+;;; --- an app's own rule about where the broker may send (#1459) -------------------------------
+
+(define-condition %app-refusal (error) ((url :initarg :url :reader %app-refusal-url)))
+
+(defun %refuse-paths (&rest parts)
+  "A URL check that refuses a URL containing any of PARTS."
+  (lambda (url)
+    (when (some (lambda (part) (search part url)) parts) (error '%app-refusal :url url))))
+
+(net-test every-request-the-broker-makes-passes-its-url-checks-first
+  "Discovery, registration, the code exchange, a refresh and a revocation. Each check is called with
+the URL before the host is looked up. DISCOVER also calls them with the issuer, whose path here is
+empty; that is the one check with no request after it. Control: a broker with no check makes the same requests."
+  (flet ((run-through (checks)
+           (let ((events '()))
+             (with-as (as :expires-in 0 :rotate t)
+               (let ((broker (%broker :url-checks (and checks
+                                                       (list (lambda (url)
+                                                               (push (list :check (subseq url (length (as-base as))))
+                                                                     events))))
+                                      :resolve (lambda (host &rest more)
+                                                 (push :resolve events)
+                                                 (apply #'http:resolve-host host more)))))
+                 (%sign-in as broker)
+                 (is (stringp (oauth:access-token broker "u1" "docs" (%resource as))))
+                 (is (= 1 (as-refresh-requests as)))
+                 (is (eq t (oauth:disconnect broker "u1" "docs")))
+                 (is (= 1 (length (as-revoked as))))))
+             (nreverse events))))
+    (let* ((all (run-through t))
+           (events (remove '(:check "") all :test #'equal))
+           (checked (mapcar #'second (remove :resolve events))))
+      (is (= 1 (count '(:check "") all :test #'equal)))
+      (is (= (length checked) (count :resolve events)
+             (count :resolve (run-through nil)))
+          "one check for each request, and the same requests as without one: ~S" events)
+      (is (loop for (first second) on events by #'cddr
+                always (and (consp first) (eq :resolve second)))
+          "the check comes before the lookup: ~S" events)
+      (dolist (path '("/prm" "/.well-known/oauth-authorization-server"))
+        (is (member path checked :test #'string=) "~A was checked: ~S" path checked)))))
+
+(net-test a-refused-url-costs-no-request-and-the-app-gets-its-own-condition
+  (flet ((counting-broker (counter &rest args)
+           (apply #'%broker :resolve (lambda (host &rest more)
+                                       (incf (car counter))
+                                       (apply #'http:resolve-host host more))
+                  args)))
+    (with-as (as)
+      (let* ((looked-up (list 0))
+             (broker (counting-broker looked-up :url-checks (list (%refuse-paths "/prm")))))
+        (signals %app-refusal (oauth:discover broker (%resource as) :challenge (%challenge-of as)))
+        (is (= 0 (car looked-up)) "no host was looked up")))
+    ;; A refresh: the tokens are kept, because nothing was asked of the server. A disconnect:
+    ;; they are deleted, and nothing is sent.
+    (with-as (as :expires-in 0 :rotate t)
+      (let ((broker (%broker)))
+        (%sign-in as broker)
+        (is (eq broker (oauth:add-url-check broker (%refuse-paths "http"))))
+        (signals %app-refusal (oauth:refresh broker "u1" "docs" (%resource as)))
+        (signals %app-refusal (oauth:access-token broker "u1" "docs" (%resource as)))
+        (is (= 0 (as-refresh-requests as)))
+        (is-true (oauth:get-token (oauth:broker-store broker) "u1" "docs"))
+        (is (eq t (oauth:disconnect broker "u1" "docs")))
+        (is (null (as-revoked as)) "no revocation was sent")
+        (is (null (oauth:get-token (oauth:broker-store broker) "u1" "docs")))))))
+
+(net-test an-issuer-a-check-refuses-is-passed-over-and-named-when-none-is-left
+  (with-as (as)
+    (let ((refused "https://login.example.invalid"))
+      (setf (as-issuers-before as) (list refused))
+      (let ((broker (%broker :url-checks (list (%refuse-paths refused)))))
+        (is (equal (as-base as) (oauth:metadata-issuer
+                                 (oauth:discover broker (%resource as) :challenge (%challenge-of as))))
+            "the next issuer is used")
+        (handler-case (progn (oauth:discover broker (%resource as) :challenge (%challenge-of as)
+                                                                   :expected-issuer refused)
+                             (fail "it was not refused"))
+          (%app-refusal (c) (is (equal refused (%app-refusal-url c)))))))))
+
+(test adding-a-url-check-twice-adds-it-once
+  (let ((broker (%broker :url-checks (list 'first-check))))
+    (oauth:add-url-check broker 'second-check)
+    (oauth:add-url-check broker 'second-check)
+    (oauth:add-url-check broker 'first-check)
+    (is (equal '(second-check first-check) (oauth:broker-url-checks broker)))))
