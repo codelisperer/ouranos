@@ -431,7 +431,7 @@ The routes, all under the prefix:
   exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
   it, and otherwise the first persona.
 - `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
-  `"not-installed"`, `"logged-out"`, `"usage-limit"`, `"vendor-consent-needed"`,
+  `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
   `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
