@@ -106,4 +106,8 @@
            #:detection #:detect-backends #:detection-vendor #:detection-title #:detection-state
            #:detection-version #:detection-sentence #:detection-note #:detection-summary
            #:backend-candidates #:choose-backend
-           #:billing-consent-required #:billing-consent-required-vendor #:give-billing-consent))
+           #:billing-consent-required #:billing-consent-required-vendor #:give-billing-consent
+           #:vendor-change-consent-required #:vendor-change-consent-required-from
+           #:vendor-change-consent-required-to #:give-vendor-change-consent
+           #:backend-setup-required #:backend-setup-required-vendor #:backend-setup-required-kind
+           #:backend-setup-required-status #:pass-over-backend))

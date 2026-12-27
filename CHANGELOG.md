@@ -108,8 +108,9 @@ its tag.
     `:ready`, `:logged-out`, `:not-installed` or `:unknown`, and `detection-sentence` says it in
     words an app can show, such as "Codex is installed but not signed in." `detection-note` is
     the backend's advice, such as how to sign in, and `detection-version` the CLI's version.
-    `detection-summary` gives one sentence for all of them, naming the CLI `choose-backend` would
-    use for the setting. Detection runs each CLI's `backend-status`, so it reads only whether the
+    `detection-summary` says what `choose-backend` would do with the same `:setting` and
+    `:api-keys`: which CLI or API key will be used, or what must happen first, such as setting up
+    the CLI the setting names, or agreeing to another vendor or to per-token billing. Detection runs each CLI's `backend-status`, so it reads only whether the
     user is signed in.
   - `choose-backend` tries, in order: the backend the setting names, each vendor's subscription
     CLI (Claude Code, then Codex), then each API key in `:api-keys`. It returns the first that is
@@ -119,6 +120,16 @@ its tag.
     `give-billing-consent`. An API-key setting read from `PRAXEON_AGENT_BACKEND` still needs
     consent, so a value left in a shell profile or CI job does not start per-token billing.
     `:skip` passes over backends by name, such as a subscription at its usage limit.
+    Before it chooses a backend of a vendor other than the first in the order, on that vendor's
+    subscription or its API key, it signals
+    `vendor-change-consent-required` (`vendor-change-consent-required-from`,
+    `vendor-change-consent-required-to`), unless `:vendor-consent`, a function of the two vendors,
+    returns true or a handler invokes the restart `give-vendor-change-consent`. This applies with
+    the setting `auto` too, and it is separate from the consent to billing. When the backend the
+    setting names is not ready, it does not go on to another: it signals `backend-setup-required`
+    (`backend-setup-required-vendor`, `backend-setup-required-kind`,
+    `backend-setup-required-status`), whose `praxeon-error-detail` says what is missing, such as a
+    sign-in or an API key. The restart `pass-over-backend`, or `:skip`, goes on instead.
     `backend-candidates` gives the order without checking anything. `first-ready-backend`, which
     keeps the app's own order, is unchanged.
   - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks, and,
