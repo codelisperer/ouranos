@@ -153,6 +153,11 @@ interrupt is answered with an error whose id is null."
       (return-from run-turn))
     (when (equal *mode* "early-complete")
       (complete n "failed" :error (obj "message" "401 Unauthorized" "codexErrorInfo" "unauthorized")))
+    (when (equal *mode* "answer-no-id")
+      ;; turn/started gives the id, then turn/start's answer has none.
+      (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
+      (answer id (obj "turn" (obj "status" "inProgress" "items" (vector))))
+      (wait-for-interrupt n t))
     (when (equal *mode* "started-first")
       ;; turn/started before turn/start's answer, with time for a cancel to come in between.
       (notify "turn/started" (obj "threadId" *thread* "turn" (obj "id" (format nil "turn-~D" n))))
