@@ -64,12 +64,14 @@ RUN --network=none set -eu \
  && rm -rf /build/xc-unpack /build/xc-host /build/sbcl-work /build/sbcl-unpack
 
 # libuv, which the service's HTTP server runs on, is built here from the source libuv.pin names.
+# The bill of materials comes after the program, because building the program is what installs the
+# libraries bootstrap.lisp does not need, and `cons sbom' describes only what is installed.
 RUN --network=none ./scripts/setup.sh --use-installed-sbcl \
  && sbcl --script scripts/build-libuv.lisp \
  && mkdir -p /out/libuv && cp vendor/libuv/lib/libuv.so.1 vendor/libuv/src/libuv-*/LICENSE* /out/libuv/ \
  && sbcl --dynamic-space-size 4096 --script bootstrap.lisp \
- && bin/cons sbom praxeon/service --output /out/sbom.cdx.json \
- && sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp /out/praxeon-service
+ && sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp /out/praxeon-service \
+ && bin/cons sbom praxeon/service --output /out/sbom.cdx.json
 
 FROM ${BASE_REGISTRY}/${BASE_IMAGE}:${BASE_TAG}
 

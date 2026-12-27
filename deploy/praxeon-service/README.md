@@ -108,8 +108,8 @@ build context under its file name. The builder stage copies them to `/sources` a
    `sbcl.pin`'s `tree` line.
 2. `scripts/setup.sh --use-installed-sbcl` installs Quicklisp and the pinned dist from the
    sources. It installs Coalton from its archive, checked against `coalton.pin`'s `tree` line.
-3. `scripts/build-libuv.lisp` builds libuv, `bootstrap.lisp` builds the tree, `bin/cons sbom` writes the bill of materials, and
-   `build.lisp` builds the program.
+3. `scripts/build-libuv.lisp` builds libuv, `bootstrap.lisp` builds the tree,
+   `build.lisp` builds the program, and `bin/cons sbom` writes the bill of materials.
 
 Steps 1 to 3 run with `RUN --network=none`, so the build of the tree reads only the files in the
 build context: a step that tried to download something fails instead.
