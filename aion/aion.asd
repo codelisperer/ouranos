@@ -1028,7 +1028,7 @@
 (defsystem "aion/oidc/tests"
   :description "Tests for aion/oidc, against a provider run in the test image. libcrypto is required on Linux."
   ;; ironclad signs the test provider's tokens and compares digests; aion/oidc never uses it.
-  :depends-on ("aion/oidc" "aion/test-http" "ironclad" "cl-base64" "fiveam" "com.inuoe.jzon" "quri")
+  :depends-on ("aion/oidc" "aion/evp" "aion/secret" "aion/test-http" "ironclad" "cl-base64" "fiveam" "com.inuoe.jzon" "quri")
   :serial t
   :components ((:file "tests/oidc"))
   :perform (test-op (o c) (uiop:symbol-call :aion/oidc/tests :run-tests)))
