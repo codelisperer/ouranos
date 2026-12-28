@@ -12,6 +12,26 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`aion/evp:verify-rs256` and `aion/evp:verify-es256`** (part of #1505): check a signature with
+  OpenSSL, given a public key as a JSON Web Key carries it (`n` and `e`, or `x` and `y`, as octets).
+  They return `T` or `NIL`, and signal `aion/evp:key-refused` for a key that must not be used, such
+  as an RSA key shorter than 2048 bits.
+- **`hyperion/oidc` signs an app's own users in through an OpenID Connect provider**, such as Keycloak
+  or Microsoft Entra ID (part of #1505). `sign-in-handler`, `sign-in-return-handler` and
+  `sign-out-handler` are the routes; the app gives a function that decides who may sign in and what
+  the session keeps. `has-role-p`, `in-group-p`, `in-organization-p` and `wrap-require` check the
+  signed-in user in route handlers. `aion/oidc` does the protocol work without a web server:
+  `make-provider`, `provider-from-environment`, `entra-issuer`, `discover`, `verify-id-token`. Every
+  refusal is `aion/oidc:sign-in-refused`, with a reason and the provider's error code. An app that
+  wrote its own relying party can replace it. See the hyperion user guide. `private_key_jwt` is not
+  supported, and tokens are not refreshed.
+- **`hyperion/forwarding:forwarding-response`** is the function `hyperion/oauth` exports, which it still
+  does, in a system with no dependencies (part of #1505).
+
+## v0.1.9 — 2026-12-27
+
 ### An app may have to act
 
 - **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
@@ -47,6 +67,21 @@ its tag.
   - `close-backend-sessions` ends every open session and every session still opening on the
     thread that calls it, stops the reaper and waits for it to end, and turns started after it
     fail, for an app that is stopping.
+  - With a list in `:backend`, a turn moves from the first backend to another vendor's, or to one
+    billed per token, only with that user's consent, by the rule `choose-backend` has. Give
+    `:vendor-consent`, called with the user's key and the vendors from and to, and `:consent`,
+    called with the user's key and the vendor. With neither, such a turn fails with
+    `praxeon/agent-backend/choice:vendor-change-consent-required` or `billing-consent-required`,
+    and the status route answers `"vendor-consent-needed"` or `"billing-consent-needed"`, two new
+    words. Consent is asked when a session opens; one already open is not closed if the user
+    withdraws it.
+  - An app's own `agent-backend` class used after the first in the list needs both consents unless
+    it defines `praxeon/agent-backend:backend-vendor` and `backend-billed-p`. The default vendor is
+    the backend object itself, which is then what `:vendor-consent` is given. New function
+    `praxeon/agent-backend/choice:require-move-consent`.
+  - The first backend in the list needs no consent, even when it is billed per token. An app that
+    puts the API-key backend named by `PRAXEON_AGENT_BACKEND` first gets the user's agreement
+    itself, for example by calling `choose-backend` and passing the backend it returns.
   - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`), `:max-sessions`,
     `:turn-seconds`, and `:session-options`, a plist for `praxeon/agent-backend:open-session`
     with keys `:directory`, `:mcp-servers`, `:allowed-tools`, `:model` and `:max-turns`. New
@@ -73,6 +108,11 @@ its tag.
     `aion/http-client:send-request`, `fetch-public` or `open-response-stream` without the check.
   - Not covered: the `aion/oauth` broker behind `praxeon/mcp:oauth-token-source` sends to its
     authorization server without reading `PRAXEON_OFFLINE`.
+  - Not covered: the Claude Code and Codex backends in `praxeon/agent-backend`, and the `claude`
+    summarizer in `praxeon/claude-code`. With `PRAXEON_OFFLINE` on they still start the vendor's
+    command-line tool, which sends each turn to that vendor. This is also true of the Claude Code
+    backend in v0.1.8. A deployment that must keep its text on its own machines should not
+    configure either backend.
 
 - **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
   not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
@@ -94,21 +134,6 @@ its tag.
 
 ### Added
 
-- **`aion/evp:verify-rs256` and `aion/evp:verify-es256`** (part of #1505): check a signature with
-  OpenSSL, given a public key as a JSON Web Key carries it (`n` and `e`, or `x` and `y`, as octets).
-  They return `T` or `NIL`, and signal `aion/evp:key-refused` for a key that must not be used, such
-  as an RSA key shorter than 2048 bits.
-- **`hyperion/oidc` signs an app's own users in through an OpenID Connect provider**, such as Keycloak
-  or Microsoft Entra ID (part of #1505). `sign-in-handler`, `sign-in-return-handler` and
-  `sign-out-handler` are the routes; the app gives a function that decides who may sign in and what
-  the session keeps. `has-role-p`, `in-group-p`, `in-organization-p` and `wrap-require` check the
-  signed-in user in route handlers. `aion/oidc` does the protocol work without a web server:
-  `make-provider`, `provider-from-environment`, `entra-issuer`, `discover`, `verify-id-token`. Every
-  refusal is `aion/oidc:sign-in-refused`, with a reason and the provider's error code. An app that
-  wrote its own relying party can replace it. See the hyperion user guide. `private_key_jwt` is not
-  supported, and tokens are not refreshed.
-- **`hyperion/forwarding:forwarding-response`** is the function `hyperion/oauth` exports, which it still
-  does, in a system with no dependencies (part of #1505).
 - **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
   reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
   for consent before per-token billing** (part of #1546).

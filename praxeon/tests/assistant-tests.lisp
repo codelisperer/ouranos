@@ -11,6 +11,7 @@
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
                     (#:cb #:praxeon/agent-backend/claude)
+                    (#:choice #:praxeon/agent-backend/choice)
                     (#:pe #:praxeon/persona)
                     (#:http #:hyperion/http)
                     (#:jzon #:com.inuoe.jzon))
@@ -976,3 +977,186 @@ stopped it would keep running for up to 30 minutes after CLOSE-BACKEND-SESSIONS.
       (as:close-backend-sessions a)
       (is (null (as::%a-reaper a)))
       (is (and reaper (not (sb-thread:thread-alive-p reaper))) "the reaper is still running"))))
+
+;;; --- moving from the first backend needs that user's consent (#1544) --------------------------
+
+(defclass %listed-backend (ab:agent-backend)
+  ((state :initarg :state :initform :ready :accessor %listed-state)
+   (vendor :initarg :vendor :reader ab:backend-vendor)
+   (billed :initarg :billed :initform nil :reader ab:backend-billed-p)
+   (turns :initform '() :accessor %listed-turns))
+  (:documentation "A backend with a given state, vendor and billing that answers each turn with its
+name and keeps the texts it was sent."))
+(defclass %listed-session () ((backend :initarg :backend :reader %listed-backend-of)))
+(defmethod ab:backend-status ((b %listed-backend)) (ab:make-status (%listed-state b)))
+(defmethod ab:open-session ((b %listed-backend) &key &allow-other-keys)
+  (make-instance '%listed-session :backend b))
+(defmethod ab:close-session ((s %listed-session)) s)
+(defmethod ab:send-turn ((s %listed-session) text)
+  (let ((b (%listed-backend-of s)))
+    (push text (%listed-turns b))
+    (when (search "FAIL" text)
+      (error 'ab:backend-turn-failed :backend (ab:backend-name b) :detail "failed" :reason :error))
+    (ab:make-turn-result :text (ab:backend-name b))))
+
+(defun %listed (name vendor &rest options)
+  (apply #'make-instance '%listed-backend :name name :vendor vendor options))
+
+(defun %outcome (app user text)
+  "Run a turn for USER and return its outcome, \"ok\" or \"error\"."
+  (gethash "outcome" (%one-turn app "lead" user text)))
+
+(defvar *assistants* '() "The assistants a test made with %APP, whose sessions it closes at the end.")
+
+(defun %app (assistant)
+  (push assistant *assistants*)
+  (as:assistant-app assistant))
+
+(defmacro consent-test (name documentation &body body)
+  `(test ,name
+     ,documentation
+     (let ((*assistants* '()))
+       (unwind-protect (progn ,@body)
+         (mapc #'as:close-backend-sessions *assistants*)))))
+
+(defun %state (app user &optional check)
+  (gethash "state" (%status app user check)))
+
+(consent-test another-vendor-s-backend-runs-no-turn-without-the-user-s-consent
+  "The check alone says so, and so does a turn."
+  (let* ((first (%listed "a" :claude :state :logged-out))
+         (second (%listed "b" :codex))
+         (app (%app (%backend-assistant (list first second)))))
+    ;; The check alone says so, before a turn has failed.
+    (is (equal "vendor-consent-needed" (%state app "ann" t)))
+    (is (equal "error" (%outcome app "ann" "Hello.")))
+    (is (null (%listed-turns second)))
+    (is (equal "vendor-consent-needed" (%state app "ann")))))
+
+(consent-test a-billed-backend-runs-no-turn-without-the-user-s-consent
+  "The same vendor's API key, and what follows when the user agrees."
+  (let* ((first (%listed "a" :claude :state :not-installed))
+         (key (%listed "a-key" :claude :billed t))
+         (agreed nil) (asked '())
+         (app (%app
+               (%backend-assistant (list first key)
+                                   :consent (lambda (user vendor)
+                                              (push (list user vendor) asked) agreed)))))
+    (is (equal "error" (%outcome app "ann" "Hello.")))
+    (is (null (%listed-turns key)))
+    (is (equal "billing-consent-needed" (%state app "ann")))
+    (is (equal '(("ann" :claude)) (remove-duplicates asked :test #'equal)))
+    ;; Once she agrees, the status says so at once and the next turn runs.
+    (setf agreed t)
+    (is (equal "ready" (%state app "ann")))
+    (is (equal "ok" (%outcome app "ann" "Hello again.")))
+    (is (equal '("Hello again.") (%listed-turns key)))))
+
+(consent-test another-vendor-s-billed-backend-needs-both-consents
+  "Neither consent stands for the other."
+  (let* ((first (%listed "a" :claude :state :logged-out))
+         (key (%listed "b-key" :codex :billed t))
+         (vendor nil) (billing nil)
+         (app (%app
+               (%backend-assistant (list first key)
+                                   :consent (lambda (user to) (declare (ignore user to)) billing)
+                                   :vendor-consent (lambda (user from to)
+                                                     (declare (ignore user))
+                                                     (and vendor (eq from :claude) (eq to :codex)))))))
+    (flet ((refused (state)
+             (is (equal "error" (%outcome app "ann" "Hello.")))
+             (is (equal state (%state app "ann")))
+             (is (null (%listed-turns key)))))
+      (refused "vendor-consent-needed")
+      (setf billing t) (refused "vendor-consent-needed")
+      (setf billing nil vendor t) (refused "billing-consent-needed")
+      (setf billing t)
+      (is (equal "ok" (%outcome app "ann" "Hello."))))))
+
+(consent-test one-user-s-consent-does-not-count-for-another
+  "Two users of one assistant, of whom one has agreed."
+  (let* ((first (%listed "a" :claude :state :logged-out))
+         (second (%listed "b" :codex))
+         (app (%app
+               (%backend-assistant (list first second)
+                                   :vendor-consent (lambda (user from to)
+                                                     (declare (ignore from to))
+                                                     (equal user "ann"))))))
+    (is (equal "ok" (%outcome app "ann" "From ann.")))
+    (is (equal "error" (%outcome app "bo" "From bo.")))
+    (is (equal '("From ann.") (%listed-turns second)))
+    (is (equal "ready" (%state app "ann")))
+    (is (equal "vendor-consent-needed" (%state app "bo")))))
+
+(consent-test a-first-backend-that-is-signed-out-between-two-sessions-is-not-replaced-unasked
+  "Its first session is on the first backend. A failed turn closes that session, the user is signed
+out of the first backend before the next one opens, and the second backend is not used."
+  (let* ((now (get-universal-time))
+         (first (%listed "a" :claude))
+         (second (%listed "b" :codex))
+         (app (%app (%backend-assistant (list first second) :clock (lambda () now)))))
+    (is (equal "ok" (%outcome app "ann" "One.")))
+    (is (equal "error" (%outcome app "ann" "FAIL")))
+    (setf (%listed-state first) :logged-out)
+    (incf now (1+ as:*check-seconds*))
+    (is (equal "error" (%outcome app "ann" "Two.")))
+    (is (null (%listed-turns second)))
+    (is (equal "vendor-consent-needed" (%state app "ann")))
+    ;; Signing in to the first one again is the other way on.
+    (setf (%listed-state first) :ready)
+    (incf now (1+ as:*check-seconds*))
+    (is (equal "ready" (%state app "ann" t)))
+    (is (equal "ok" (%outcome app "ann" "Three.")))
+    (is (equal '("Three." "FAIL" "One.") (%listed-turns first)))))
+
+(consent-test the-first-backend-and-the-same-vendor-unbilled-need-no-consent
+  "No consent function is given."
+  (let ((billed (%listed "a-key" :claude :billed t)))
+    ;; One backend behaves as it always has, billed or not.
+    (is (equal "ok" (%outcome (%app (%backend-assistant billed)) "ann" "Hi.")))
+    (is (equal '("Hi.") (%listed-turns billed))))
+  (let ((other (%listed "a2" :claude)))
+    (is (equal "ok" (%outcome (%app
+                                    (%backend-assistant
+                                     (list (%listed "a" :claude :state :logged-out) other)))
+                                   "ann" "Hi.")))
+    (is (equal '("Hi.") (%listed-turns other)))))
+
+(test a-backend-that-names-no-vendor-or-billing-needs-consent
+  "The classes in this file from before the rule say neither, and an app's own may not."
+  (let ((b (make-instance '%fake-backend :name "own")))
+    (is (eq b (ab:backend-vendor b)))
+    (is (ab:backend-billed-p b))
+    (signals choice:vendor-change-consent-required
+      (choice:require-move-consent (%listed "a" :claude) b))))
+
+(defclass %unbilled-backend (ab:agent-backend) ()
+  (:documentation "An app's own backend that says it is not billed and names no vendor."))
+(defmethod ab:backend-billed-p ((b %unbilled-backend)) nil)
+
+(test two-backends-that-name-no-vendor-are-two-vendors
+  "Neither has a name either, so both are called \"backend\"."
+  (let ((second (make-instance '%unbilled-backend)))
+    (dolist (first (list (make-instance '%fake-backend) (make-instance '%unbilled-backend)))
+      (is (equal (ab:backend-name first) (ab:backend-name second)))
+      (handler-case (progn (choice:require-move-consent first second)
+                           (fail "it moved without consent"))
+        (choice:vendor-change-consent-required (c)
+          (is (search "the user has not agreed to use backend instead of backend"
+                      (princ-to-string c)))))
+      (is (eq second (choice:require-move-consent
+                      first second :vendor-consent (lambda (from to)
+                                                     (and (eq from first) (eq to second)))))))))
+
+(consent-test a-consent-function-that-signals-is-not-a-consent
+  "The turn fails, and the status says unknown."
+  (let* ((second (%listed "b" :codex))
+         (app (%app
+               (%backend-assistant (list (%listed "a" :claude :state :logged-out) second)
+                                   :vendor-consent (lambda (user from to)
+                                                     (declare (ignore user from to))
+                                                     (error "no records"))))))
+    (is (equal "error" (%outcome app "ann" "Hello.")))
+    (is (null (%listed-turns second)))
+    (is (equal "unknown" (%state app "ann" t)))
+    (signals error (%backend-assistant second :consent "yes"))))

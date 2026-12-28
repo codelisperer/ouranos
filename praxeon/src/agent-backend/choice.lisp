@@ -52,7 +52,12 @@ ChatGPT sign-in, so it has no API-key kind (see codex.lisp's header).")
 
 (defun %vendor (vendor) (assoc vendor +vendors+))
 
-(defun %title (vendor) (getf (cdr (%vendor vendor)) :title))
+(defun %title (vendor)
+  "The name an app shows for VENDOR. A backend that names no vendor is its own (BACKEND-VENDOR), and
+is shown by its name."
+  (cond ((getf (cdr (%vendor vendor)) :title))
+        ((typep vendor 'agent-backend) (backend-name vendor))
+        (t (princ-to-string vendor))))
 
 (define-condition invalid-backend-setting (backend-error)
   ((setting :initarg :setting :reader invalid-backend-setting-setting))
@@ -287,6 +292,25 @@ or a CI job must not start per-token billing without the app asking the user."
         :report "The user has agreed to change vendor; use the other vendor."
         nil))))
 
+(defun %require-consents (name from to &key billing consent vendor-consent)
+  "The consents for using the backend NAME, of vendor TO, when the first in the order is of vendor
+FROM: to the change of vendor when they differ, and to per-token billing when BILLING is true."
+  (unless (equal from to) (%require-vendor-consent name from to vendor-consent))
+  (when billing (%require-billing-consent name to consent)))
+
+(defun require-move-consent (first backend &key consent vendor-consent)
+  "Signal VENDOR-CHANGE-CONSENT-REQUIRED or BILLING-CONSENT-REQUIRED unless the user has agreed to
+run on BACKEND in place of FIRST, the first backend in the app's order. The rule is
+CHOOSE-BACKEND's, for a caller that has the backends already, such as praxeon/assistant: another
+vendor (BACKEND-VENDOR) needs VENDOR-CONSENT, and a backend billed per token (BACKEND-BILLED-P)
+needs CONSENT, both as CHOOSE-BACKEND takes them. FIRST itself needs neither, because the app chose
+it. Returns BACKEND."
+  (unless (eq first backend)
+    (%require-consents (backend-name backend) (backend-vendor first) (backend-vendor backend)
+                       :billing (backend-billed-p backend)
+                       :consent consent :vendor-consent vendor-consent))
+  backend)
+
 (defun %require-setup (name candidate status)
   "Signal that the backend the setting names, CANDIDATE, is not ready."
   (let ((title (%title (getf candidate :vendor))))
@@ -340,10 +364,9 @@ not the first in the order. Signals NO-BACKEND-READY when none is ready."
                                      :state (status-state status))
             (push (cons name status) statuses)
             (when (eq (status-state status) :ready)
-              (unless (eq vendor first-vendor)
-                (%require-vendor-consent name first-vendor vendor vendor-consent))
-              (when (getf candidate :consent-needed)
-                (%require-billing-consent name vendor consent))
+              (%require-consents name first-vendor vendor
+                                 :billing (getf candidate :consent-needed)
+                                 :consent consent :vendor-consent vendor-consent)
               (unless (equal name first-name)
                 (evt:emit :backend-fallback :from first-name :to name
                                             :billing (getf candidate :billing)))
