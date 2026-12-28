@@ -435,6 +435,19 @@ second is not sent."
                                     :vendor-consent (lambda (from to)
                                                       (and (eq from :llama-cpp) (eq to :claude))))))))))
 
+(test a-local-model-is-its-own-vendor-and-is-not-billed
+  (let ((local (lb:make-local-backend))
+        (claude (ch:make-backend-for :subscription :claude))
+        (asked nil))
+    (is (eq :llama-cpp (ab:backend-vendor local)))
+    (is (null (ab:backend-billed-p local)))
+    (signals ch:vendor-change-consent-required (ch:require-move-consent claude local))
+    (signals ch:vendor-change-consent-required (ch:require-move-consent local claude))
+    ;; Agreeing to the change of vendor is enough: the user is not asked about billing.
+    (finishes (ch:require-move-consent claude local
+                                       :vendor-consent (lambda (from to) (setf asked (list from to)))))
+    (is (equal '(:claude :llama-cpp) asked))))
+
 (test detection-reports-a-local-model-when-asked
   (with-record (record)
     (with-llama (backend server :replies (list (%says "Never.")))

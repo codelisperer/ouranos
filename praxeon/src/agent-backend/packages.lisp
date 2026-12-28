@@ -96,7 +96,8 @@
   (:import-from #:praxeon/agent-backend
                 #:agent-backend #:backend-name #:backend-status #:status-state #:status-note
                 #:make-status #:open-session #:send-turn #:cancel-session-turn #:session-id
-                #:close-session #:make-turn-result #:backend-error #:backend-not-installed
+                #:close-session #:make-turn-result #:backend-vendor #:backend-billed-p
+                #:backend-error #:backend-not-installed
                 #:backend-not-logged-in #:backend-option-unsupported #:backend-turn-failed
                 #:*status-seconds* #:%get)
   (:local-nicknames (#:actor #:praxeon/actor)

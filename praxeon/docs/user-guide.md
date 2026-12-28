@@ -443,7 +443,9 @@ key is billed and before another vendor is used:
 
 - Its address must be on this machine. Any other address is refused. Praxeon cannot tell when a
   program that listens on this machine passes the requests on to another one, as a tunnel does.
-- `auto` never chooses it, and it is never a fallback.
+- `auto` never chooses it, and `choose-backend` never falls back to it. In a list of backends given
+  to `praxeon/assistant`, moving to it or from it needs the user's consent to a change of vendor. It
+  is not billed, so moving to it needs no consent to billing.
 - Praxeon runs the agent's loop itself, for at most `praxeon/agent-backend/local:*max-turns*` model
   calls a turn (20) unless `open-session` is given `:max-turns`.
 - `open-session` refuses `:json-schema`, `:resume` and a name in `:allowed-tools` that is no tool of

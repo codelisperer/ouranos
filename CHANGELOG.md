@@ -12,6 +12,34 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **An agent can run on a model on the user's own machine**: `PRAXEON_AGENT_BACKEND=local:llama-cpp`
+  runs it on the model llama.cpp's `llama-server` is serving (part of #1546). It is the same
+  protocol as the Claude Code and Codex backends, so an app that calls
+  `praxeon/agent-backend/choice:choose-backend` needs no other change.
+  - The new package `praxeon/agent-backend/local` exports `make-local-backend`. The model and its
+    address come from `PRAXEON_LLAMA_CPP_MODEL`, `PRAXEON_LLAMA_CPP_BASE_URL` and
+    `PRAXEON_LLAMA_CPP_API_KEY`. An address that is not on this machine is refused.
+  - `choose-backend` uses it only when the setting names it, never under `auto` and never as a
+    fallback. Its vendor is `:llama-cpp` and it is not billed, so moving between it and another
+    backend asks for the user's consent to a change of vendor
+    (`vendor-change-consent-required`), and moving to it asks for none to billing.
+  - `detect-backends` reports it when `:vendors` includes `:llama-cpp`. The default is still the
+    two CLIs.
+  - `open-session` refuses `:json-schema`, `:resume` and an unknown name in `:allowed-tools` with
+    `backend-option-unsupported`. A turn makes at most 20 model calls
+    (`praxeon/agent-backend/local:*max-turns*`, or `:max-turns`).
+  - A turn runs in the app's process and emits the events of praxeon's own agent loop, beside
+    `:backend-session`.
+- `praxeon/examples/any-backend` is a terminal chat that runs on any of the backends by its
+  setting alone (part of #1546).
+
+### Changed
+
+- `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
+  says when that vendor's CLI must be installed first (part of #1546).
+
 ## v0.1.9 — 2026-12-27
 
 ### An app may have to act

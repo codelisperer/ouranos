@@ -28,6 +28,10 @@
   (:documentation "A model served by llama-server on this machine, as an agent backend. Make one
 with MAKE-LOCAL-BACKEND."))
 
+(defmethod backend-vendor ((backend local-backend)) :llama-cpp)
+
+(defmethod backend-billed-p ((backend local-backend)) nil)
+
 (defparameter *max-turns* 20
   "How many model calls one turn may make when OPEN-SESSION is given no MAX-TURNS.")
 
