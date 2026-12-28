@@ -12,13 +12,12 @@ its tag.
 
 ## Unreleased
 
-## v0.1.9 — 2026-12-27
-
 ### An app may have to act
 
 - **While `PRAXEON_OFFLINE` is on, praxeon starts no vendor's command-line agent** (part of #1459).
   Before, the Claude Code and Codex backends did not read the setting, so an app with offline mode on
-  could still send its turns to Anthropic or OpenAI. The Claude Code backend is in v0.1.8 too.
+  could still send its turns to Anthropic or OpenAI. This closes the gap that the v0.1.9 section below
+  describes for those two backends and for the `claude` summarizer.
   - `praxeon/agent-backend:open-session` signals the new `backend-offline-refused` before a process
     starts. An open session signals it at its next turn and is closed.
   - `backend-status` runs nothing and answers the new state `:offline`. An app that handles each state
@@ -29,6 +28,11 @@ its tag.
     `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
   - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
     the tool's output through unchanged.
+
+## v0.1.9 — 2026-12-27
+
+### An app may have to act
+
 - **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
   turns on that agent backend**, such as the Claude Code CLI on the user's own subscription
   (part of #1546). Before, `:backend` fed only the status route, and turns ran in praxeon's own
