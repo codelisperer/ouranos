@@ -496,6 +496,51 @@ sends turn/interrupt only once that answer has come, and only once."
         (is (= 1 (count "call turn/interrupt" (%record-lines record) :test #'equal)))
         (is (sb-ext:process-alive-p (cx::%session-process session)))))))
 
+(test codex-a-turn-start-answer-with-no-turn-id-keeps-the-id-turn-started-gave
+  "turn/started gives the turn id, and turn/start's answer has none: a cancel still interrupts the
+turn by that id, and the process is kept."
+  (with-codex-session (session "answer-no-id" record)
+    (let ((canceller (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (let ((ab:*kill-seconds* 2))
+                          (%await (lambda () (member "turn 1 hello" (%record-lines record) :test #'equal)))
+                          (sleep 0.5)
+                          (ab:cancel-session-turn session))))))
+      (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                       (ab:backend-turn-failed (e) e))))
+        (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
+        (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
+        (is (member "call turn/interrupt" (%record-lines record) :test #'equal))
+        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+
+#-win32
+(defun %scripted-group (answers sent)
+  "A stand-in for %GROUP-SIGNAL: signal 0 answers from ANSWERS in turn, the last one repeating,
+and every other signal is pushed onto the cons SENT's car."
+  (lambda (f pid signal)
+    (declare (ignore f pid))
+    (if (zerop signal)
+        (if (rest (car answers)) (pop (car answers)) (first (car answers)))
+        (progn (push signal (car sent)) t))))
+
+(test codex-a-group-seen-empty-is-not-signalled-again
+  "Once the group is seen empty after SIGTERM, no SIGKILL is sent, even if the id answers again,
+as it would once the id belongs to a new group."
+  #+win32 (skip "Windows has no process groups")
+  #-win32
+  (let ((ab:*kill-seconds* 1))
+    (flet ((stop-with (answers)
+             (let ((sent (list '())))
+               (sb-int:encapsulate 'cx::%group-signal 'script
+                                   (%scripted-group (list answers) sent))
+               (unwind-protect (cx::%stop-exited-group 999999)
+                 (sb-int:unencapsulate 'cx::%group-signal 'script))
+               (reverse (car sent)))))
+      (is (equal (list sb-posix:sigterm) (stop-with '(t t nil t))))
+      ;; Control: a group that never empties is killed.
+      (is (equal (list sb-posix:sigterm sb-posix:sigkill) (stop-with '(t)))))))
+
 (defmacro with-group-signals ((count) &body body)
   "Run BODY with COUNT bound to a list whose length is how many times a process group was signalled
 after its leader exited."

@@ -14,6 +14,52 @@ its tag.
 
 ### An app may have to act
 
+- **`hyperion/server-uv` limits the octets of requests it holds over all connections**
+  (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
+  and it is never less than one largest request needs. A connection that would pass it is answered 503
+  and closed. Before, only one body was limited (`*max-body-octets*`), so enough clients that sent
+  most of a large body and stopped filled the heap and ended the process. An app that takes many large
+  uploads at once may need a larger heap or a larger limit. `server-buffered-octets` reads the count.
+- **`aion/http-client` refuses a request whose URL, or a header's name or value, holds a CR, an LF or a
+  NUL, or whose header name is empty or holds a colon or a space** (part of #1517). It signals
+  `request-malformed`, an `http-error`, before anything connects. Before, a line break in a value
+  wrote another header, or another request. An app that put text from a user in a header had this
+  problem; it now gets the condition.
+- **`praxeon/tika` refuses a document name or a content type with a control character in it**
+  (part of #1517), with `praxeon/conditions:deliberation-failure`. Before, the name went into a header
+  sent to Tika with only the double quote removed.
+
+### Added
+
+- **`praxeon/service`, an offline question-answering service, and the image that runs it**
+  (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
+  from the passages it finds with the id of every chunk the model was given, and answers `/healthz`
+  and `/readyz`. It uses only the deployment's own chat, embedding and rerank servers, Apache Tika
+  and Postgres, and runs only with `PRAXEON_OFFLINE` on. `deploy/praxeon-service` now builds this
+  program; before, its image made the startup checks and exited 0. The service does not
+  authenticate its callers, so it listens on loopback until `PRAXEON_SERVICE_HOST` says otherwise.
+  The settings are in the praxeon user guide, "An offline question-answering service".
+- **`praxeon/retrieval:passage-id` is the id of the chunk a passage came from**, on every search
+  function's results (part of #1517), so an answer can name the chunks it was given.
+- **`praxeon/retrieval:make-llama-server-tokenizer` takes `:api-key`** and sends it as a Bearer token
+  (part of #1517). A llama-server started with `--api-key-file` refuses `/tokenize` without one.
+  `tokenizer-api-key` reads it.
+
+### Fixed
+
+- **`praxeon/tika` reads a document with more than 1,048,576 characters of text** (part of #1517). It
+  failed with a JSON limit error. The limit is now `praxeon/tika:*max-reply-octets*`, 32 MiB.
+- **Input nested so deeply that it exhausts the control stack no longer ends the process**
+  (part of #1517). `hyperion/server-uv` answers 500 for the request, and `praxeon/tika` signals
+  `provider-request-failed` for the document.
+- **`praxeon/retrieval:embed-pending` takes `:document`**, a document's id, and then embeds only that
+  document's chunks (part of #1517). Without it, one chunk the embedding server fails on makes every
+  later call fail, for any document.
+
+## v0.1.9 — 2026-12-27
+
+### An app may have to act
+
 - **`praxeon/assistant:make-assistant` given `:backend` and no `:responder` now runs each persona's
   turns on that agent backend**, such as the Claude Code CLI on the user's own subscription
   (part of #1546). Before, `:backend` fed only the status route, and turns ran in praxeon's own
@@ -47,6 +93,21 @@ its tag.
   - `close-backend-sessions` ends every open session and every session still opening on the
     thread that calls it, stops the reaper and waits for it to end, and turns started after it
     fail, for an app that is stopping.
+  - With a list in `:backend`, a turn moves from the first backend to another vendor's, or to one
+    billed per token, only with that user's consent, by the rule `choose-backend` has. Give
+    `:vendor-consent`, called with the user's key and the vendors from and to, and `:consent`,
+    called with the user's key and the vendor. With neither, such a turn fails with
+    `praxeon/agent-backend/choice:vendor-change-consent-required` or `billing-consent-required`,
+    and the status route answers `"vendor-consent-needed"` or `"billing-consent-needed"`, two new
+    words. Consent is asked when a session opens; one already open is not closed if the user
+    withdraws it.
+  - An app's own `agent-backend` class used after the first in the list needs both consents unless
+    it defines `praxeon/agent-backend:backend-vendor` and `backend-billed-p`. The default vendor is
+    the backend object itself, which is then what `:vendor-consent` is given. New function
+    `praxeon/agent-backend/choice:require-move-consent`.
+  - The first backend in the list needs no consent, even when it is billed per token. An app that
+    puts the API-key backend named by `PRAXEON_AGENT_BACKEND` first gets the user's agreement
+    itself, for example by calling `choose-backend` and passing the backend it returns.
   - New keywords: `:turns` (`:auto`, the default, `:backend` or `:agent`), `:max-sessions`,
     `:turn-seconds`, and `:session-options`, a plist for `praxeon/agent-backend:open-session`
     with keys `:directory`, `:mcp-servers`, `:allowed-tools`, `:model` and `:max-turns`. New
@@ -73,6 +134,11 @@ its tag.
     `aion/http-client:send-request`, `fetch-public` or `open-response-stream` without the check.
   - Not covered: the `aion/oauth` broker behind `praxeon/mcp:oauth-token-source` sends to its
     authorization server without reading `PRAXEON_OFFLINE`.
+  - Not covered: the Claude Code and Codex backends in `praxeon/agent-backend`, and the `claude`
+    summarizer in `praxeon/claude-code`. With `PRAXEON_OFFLINE` on they still start the vendor's
+    command-line tool, which sends each turn to that vendor. This is also true of the Claude Code
+    backend in v0.1.8. A deployment that must keep its text on its own machines should not
+    configure either backend.
 
 - **The Praxeon service image's program refuses to start when `PRAXEON_FIPS` is on and OpenSSL is
   not in FIPS mode** (part of #1540). A FIPS 140-3 deployment of the image sets `PRAXEON_FIPS=1`;
@@ -92,36 +158,8 @@ its tag.
   - `praxeon/docs/fips.md` no longer tells a deployment to run `(aion/evp:fips-enabled-p)` itself
     before starting the service.
 
-- **`hyperion/server-uv` limits the octets of requests it holds over all connections**
-  (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
-  and it is never less than one largest request needs. A connection that would pass it is answered 503
-  and closed. Before, only one body was limited (`*max-body-octets*`), so enough clients that sent
-  most of a large body and stopped filled the heap and ended the process. An app that takes many large
-  uploads at once may need a larger heap or a larger limit. `server-buffered-octets` reads the count.
-- **`aion/http-client` refuses a request whose URL, or a header's name or value, holds a CR, an LF or a
-  NUL, or whose header name is empty or holds a colon or a space** (part of #1517). It signals
-  `request-malformed`, an `http-error`, before anything connects. Before, a line break in a value
-  wrote another header, or another request. An app that put text from a user in a header had this
-  problem; it now gets the condition.
-- **`praxeon/tika` refuses a document name or a content type with a control character in it**
-  (part of #1517), with `praxeon/conditions:deliberation-failure`. Before, the name went into a header
-  sent to Tika with only the double quote removed.
-
 ### Added
 
-- **`praxeon/service`, an offline question-answering service, and the image that runs it**
-  (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
-  from the passages it finds with the id of every chunk the model was given, and answers `/healthz`
-  and `/readyz`. It uses only the deployment's own chat, embedding and rerank servers, Apache Tika
-  and Postgres, and runs only with `PRAXEON_OFFLINE` on. `deploy/praxeon-service` now builds this
-  program; before, its image made the startup checks and exited 0. The service does not
-  authenticate its callers, so it listens on loopback until `PRAXEON_SERVICE_HOST` says otherwise.
-  The settings are in the praxeon user guide, "An offline question-answering service".
-- **`praxeon/retrieval:passage-id` is the id of the chunk a passage came from**, on every search
-  function's results (part of #1517), so an answer can name the chunks it was given.
-- **`praxeon/retrieval:make-llama-server-tokenizer` takes `:api-key`** and sends it as a Bearer token
-  (part of #1517). A llama-server started with `--api-key-file` refuses `/tokenize` without one.
-  `tokenizer-api-key` reads it.
 - **`praxeon/agent-backend/choice`: one setting chooses the agent backend, a detection call
   reports which vendor CLIs are signed in, and the framework sets the fallback order and asks
   for consent before per-token billing** (part of #1546).
@@ -136,8 +174,9 @@ its tag.
     `:ready`, `:logged-out`, `:not-installed` or `:unknown`, and `detection-sentence` says it in
     words an app can show, such as "Codex is installed but not signed in." `detection-note` is
     the backend's advice, such as how to sign in, and `detection-version` the CLI's version.
-    `detection-summary` gives one sentence for all of them, naming the CLI `choose-backend` would
-    use for the setting. Detection runs each CLI's `backend-status`, so it reads only whether the
+    `detection-summary` says what `choose-backend` would do with the same `:setting` and
+    `:api-keys`: which CLI or API key will be used, or what must happen first, such as setting up
+    the CLI the setting names, or agreeing to another vendor or to per-token billing. Detection runs each CLI's `backend-status`, so it reads only whether the
     user is signed in.
   - `choose-backend` tries, in order: the backend the setting names, each vendor's subscription
     CLI (Claude Code, then Codex), then each API key in `:api-keys`. It returns the first that is
@@ -147,6 +186,16 @@ its tag.
     `give-billing-consent`. An API-key setting read from `PRAXEON_AGENT_BACKEND` still needs
     consent, so a value left in a shell profile or CI job does not start per-token billing.
     `:skip` passes over backends by name, such as a subscription at its usage limit.
+    Before it chooses a backend of a vendor other than the first in the order, on that vendor's
+    subscription or its API key, it signals
+    `vendor-change-consent-required` (`vendor-change-consent-required-from`,
+    `vendor-change-consent-required-to`), unless `:vendor-consent`, a function of the two vendors,
+    returns true or a handler invokes the restart `give-vendor-change-consent`. This applies with
+    the setting `auto` too, and it is separate from the consent to billing. When the backend the
+    setting names is not ready, it does not go on to another: it signals `backend-setup-required`
+    (`backend-setup-required-vendor`, `backend-setup-required-kind`,
+    `backend-setup-required-status`), whose `praxeon-error-detail` says what is missing, such as a
+    sign-in or an API key. The restart `pass-over-backend`, or `:skip`, goes on instead.
     `backend-candidates` gives the order without checking anything. `first-ready-backend`, which
     keeps the app's own order, is unchanged.
   - New `praxeon/event` events: `:backend-state`, for each backend `choose-backend` checks, and,
@@ -454,14 +503,17 @@ its tag.
 
 ### Fixed
 
-- **`praxeon/tika` reads a document with more than 1,048,576 characters of text** (part of #1517). It
-  failed with a JSON limit error. The limit is now `praxeon/tika:*max-reply-octets*`, 32 MiB.
-- **Input nested so deeply that it exhausts the control stack no longer ends the process**
-  (part of #1517). `hyperion/server-uv` answers 500 for the request, and `praxeon/tika` signals
-  `provider-request-failed` for the document.
-- **`praxeon/retrieval:embed-pending` takes `:document`**, a document's id, and then embeds only that
-  document's chunks (part of #1517). Without it, one chunk the embedding server fails on makes every
-  later call fail, for any document.
+- **The Codex backend sends no SIGKILL to a process group it has already seen empty, and a cancel
+  still interrupts a turn when turn/start's answer has no turn id** (part of #1546). After
+  `close-session` sends SIGTERM to the group app-server leaves behind, it stops as soon as the
+  group has no member, so an id given to a new group during the wait is not killed. When
+  turn/started gives the turn id and turn/start's answer then has none, the id is kept, so
+  `cancel-session-turn` sends turn/interrupt and the session stays open instead of being ended.
+- **`praxeon/agent-backend/choice:detection-summary` says that consent comes first for an API-key
+  setting read from `PRAXEON_AGENT_BACKEND`** (#1594): "Claude Code's API key will be used once
+  you agree to per-token billing." Before, it said the key would be used, while `choose-backend`
+  still waited for consent.
+
 - **The macOS CI leg runs its browser tests against a copy of Chrome made at the start of the job**
   (#1353), with `scripts/ci-browser-copy.sh`, which points `OURANOS_BROWSER` at the copy after
   checking its signature. Twice, the kernel killed a test's browser with `load code signature
