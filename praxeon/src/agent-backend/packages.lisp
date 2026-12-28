@@ -96,7 +96,7 @@
 (cl:defpackage #:praxeon/agent-backend/choice
   (:use #:cl)
   (:import-from #:praxeon/agent-backend
-                #:backend-vendor #:backend-billed-p
+                #:agent-backend #:backend-vendor #:backend-billed-p
                 #:backend-name #:backend-status #:status-state #:status-version #:status-note
                 #:backend-error #:no-backend-ready #:%none-ready-detail)
   (:import-from #:praxeon/agent-backend/claude #:make-claude-backend)

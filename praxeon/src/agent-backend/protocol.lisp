@@ -8,9 +8,11 @@
 
 (defgeneric backend-vendor (backend)
   (:documentation "Whose account BACKEND runs on, such as :CLAUDE. PRAXEON/AGENT-BACKEND/CHOICE asks
-for the user's consent before it moves from one vendor to another. A backend class that does not
-say has its own name as its vendor, so moving to it needs consent.")
-  (:method ((backend agent-backend)) (backend-name backend)))
+for the user's consent before it moves from one vendor to another. The default is
+the backend object itself, which is the same as no other backend's vendor, so moving to or from a
+backend whose class does not say needs consent. Its name would not do: two classes can share one,
+and it is \"backend\" when none is given.")
+  (:method ((backend agent-backend)) backend))
 
 (defgeneric backend-billed-p (backend)
   (:documentation "Whether BACKEND's use is billed per token. PRAXEON/AGENT-BACKEND/CHOICE asks for
