@@ -48,6 +48,14 @@
 ;;;;   - The session opens at the conversation's first turn, on the first backend in the app's
 ;;;;     order that the last status check found ready, with the persona agent's system prompt.
 ;;;;     The text the CLI writes is shown as it comes.
+;;;;   - MOVING FROM THE FIRST BACKEND NEEDS THE USER'S CONSENT, by the rule of
+;;;;     `praxeon/agent-backend/choice:choose-backend': to another vendor, and to a backend billed
+;;;;     per token. :VENDOR-CONSENT and :CONSENT are asked with the user's key, so one user's
+;;;;     answer is never used for another. Without the consent the turn fails with
+;;;;     VENDOR-CHANGE-CONSENT-REQUIRED or BILLING-CONSENT-REQUIRED, no session is opened, and the
+;;;;     status route says "vendor-consent-needed" or "billing-consent-needed" until the consent
+;;;;     is given or the first backend is ready. They are asked each time a session is opened; a
+;;;;     session already open is not closed when an answer changes.
 ;;;;   - A NEW SESSION STARTS WITHOUT THE EARLIER TURNS. The CLI keeps no transcript, so a session
 ;;;;     that was closed cannot be resumed: the next turn's session has the system prompt and
 ;;;;     that turn only, while praxeon/web still shows the whole conversation to the user. A
@@ -81,6 +89,7 @@
   (:local-nicknames (#:web #:praxeon/web)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
+                    (#:choice #:praxeon/agent-backend/choice)
                     (#:jzon #:com.inuoe.jzon))
   (:documentation
    "An assistant with personas, each its own praxeon/web conversation, served as a JSON API
@@ -173,7 +182,7 @@ only dots."
 
 (defstruct (assistant (:constructor %make-assistant) (:conc-name %a-))
   prefix personas agent-for conversation-key default-persona backends classify-error
-  responder stream-text web-options turns session-options
+  responder stream-text web-options turns session-options consent vendor-consent
   (clock #'get-universal-time)
   (sessions (make-hash-table :test 'eq))                 ; agent -> its %SESSION
   max-sessions turn-seconds
@@ -193,7 +202,8 @@ only dots."
 (defun make-assistant (&key (prefix "/assistant") personas agent-for conversation-key
                             default-persona backend (classify-error #'backend-error-state)
                             responder (stream-text :auto) web-options (turns :auto)
-                            session-options (max-sessions 16) (turn-seconds 600)
+                            session-options consent vendor-consent
+                            (max-sessions 16) (turn-seconds 600)
                             (clock #'get-universal-time))
   "An assistant with personas. Serve it with ASSISTANT-APP, or put it in front of the host app
 with WRAP-ASSISTANT; the file's header lists the routes.
@@ -220,15 +230,25 @@ persona; :AGENT, praxeon's own agent loop on the agent AGENT-FOR returns; :AUTO,
 :BACKEND when BACKEND is given and RESPONDER is not, and :AGENT otherwise. SESSION-OPTIONS is a
 plist passed to each `praxeon/agent-backend:open-session', with keys from
 +SESSION-OPTION-KEYS+, such as (:MODEL \"sonnet\"); the system prompt is the agent's.
+
+VENDOR-CONSENT and CONSENT are for a list of backends. A turn moves from the first one to another
+vendor's only when VENDOR-CONSENT, called with the user's key and the two vendors, from and to,
+returns true, and to one billed per token only when CONSENT, called with the user's key and the
+vendor, returns true. The key is what CONVERSATION-KEY returned for that user. When NIL, the
+default, nobody has agreed. Without the consent the turn fails with
+`praxeon/agent-backend/choice:vendor-change-consent-required' or `billing-consent-required'. The
+vendors are what `praxeon/agent-backend:backend-vendor' returns.
+
 MAX-SESSIONS, 16 by default, is the most sessions, and so CLI processes, the assistant holds
 open at once; NIL sets no limit. TURN-SECONDS, 600 by default, is how long a turn on a session
 may run before its session is closed and the status route says \"unknown\"; NIL sets no limit.
 It does not cover opening the session: a backend that does not return from OPEN-SESSION holds
 the request until it does.
 
-CLASSIFY-ERROR is a function of a condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED, (:USAGE-LIMIT RESET) with
-RESET a universal time, or NIL for any other error; the default, BACKEND-ERROR-STATE, reads the
-agent-backend conditions. RESPONDER, if given, runs each turn, as `make-app' takes it, and
+CLASSIFY-ERROR is a function of a condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED,
+:VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, (:USAGE-LIMIT RESET) with RESET a universal
+time, or NIL for any other error; the default, BACKEND-ERROR-STATE, reads the agent-backend
+conditions. RESPONDER, if given, runs each turn, as `make-app' takes it, and
 STREAM-TEXT is as `make-app' takes it. WEB-OPTIONS goes to each persona's `make-app', with keys
 from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
   (unless (%prefix-p prefix)
@@ -259,6 +279,9 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
       (error "praxeon/assistant: :MAX-SESSIONS must be a whole number, at least 1, or NIL, not ~S." max-sessions))
     (unless (or (null turn-seconds) (typep turn-seconds '(integer 1)))
       (error "praxeon/assistant: :TURN-SECONDS must be a whole number of seconds, at least 1, or NIL, not ~S." turn-seconds))
+    (loop for (name value) in `((:consent ,consent) (:vendor-consent ,vendor-consent))
+          unless (or (null value) (%function-p value))
+            do (error "praxeon/assistant: ~S must be a function, called with the user's key first, or NIL, not ~S." name value))
     (unless (%function-p classify-error)
       (error "praxeon/assistant: :CLASSIFY-ERROR must be a function of a condition, not ~S." classify-error))
     (unless (and (listp web-options) (evenp (length web-options))
@@ -270,6 +293,7 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
                      :backends backends :classify-error classify-error :responder responder
                      :stream-text stream-text :web-options web-options :clock clock
                      :turns turns :session-options session-options
+                     :consent consent :vendor-consent vendor-consent
                      :max-sessions max-sessions :turn-seconds turn-seconds)))
 
 (defun %personas (a env)
@@ -290,8 +314,11 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
 (:USAGE-LIMIT RESET) for `backend-usage-limit' with the universal time it resets, and NIL for
 anything else, including a usage limit with no reset time, which no later request could end.
 For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NOT-INSTALLED.
-:UNKNOWN for BACKEND-TURN-TIMED-OUT."
+:UNKNOWN for BACKEND-TURN-TIMED-OUT. :VENDOR-CONSENT-NEEDED and :BILLING-CONSENT-NEEDED for
+`praxeon/agent-backend/choice:vendor-change-consent-required' and `billing-consent-required'."
   (typecase condition
+    (choice:vendor-change-consent-required :vendor-consent-needed)
+    (choice:billing-consent-required :billing-consent-needed)
     (backend-turn-timed-out :unknown)
     (ab:no-backend-ready
      (let ((first (cdr (first (ab:no-backend-ready-statuses condition)))))
@@ -308,8 +335,11 @@ sign in again."
   (sb-thread:with-mutex ((%a-lock assistant))
     (remhash key (%a-states assistant))))
 
+(defparameter +consent-states+ '(:vendor-consent-needed :billing-consent-needed))
+
 (defun %state-p (state)
   (or (member state '(:logged-out :not-installed :unknown))
+      (member state +consent-states+)
       (and (consp state) (eq (first state) :usage-limit) (integerp (second state)))))
 
 (defun %idle-seconds (a)
@@ -398,14 +428,42 @@ found a backend ready."
           ((member :ready states) (values :ready ready-at))
           (t (first states)))))
 
+(defun %require-consent (a key backend)
+  "BACKEND, when the user with KEY may run on it: it is A's first backend, or they have agreed to
+the move (`praxeon/agent-backend/choice:require-move-consent', whose conditions this signals). The
+app's functions get KEY, so an answer is that user's own. Called without A's lock."
+  (flet ((for-user (function)
+           (and function (lambda (&rest arguments) (apply function key arguments)))))
+    (choice:require-move-consent (first (%a-backends a)) backend
+                                 :consent (for-user (%a-consent a))
+                                 :vendor-consent (for-user (%a-vendor-consent a)))))
+
+(defun %consent-state (a key)
+  "What stops the user with KEY from running a turn on the first backend the last checks found
+ready: :VENDOR-CONSENT-NEEDED or :BILLING-CONSENT-NEEDED, :UNKNOWN when the app's consent function
+signals, or NIL. It starts no check. NIL when turns do not run on a backend."
+  (let ((ready (and (eq (%a-turns a) :backend)
+                    (sb-thread:with-mutex ((%a-lock a))
+                      (find-if (lambda (b)
+                                 (let ((c (gethash b (%a-checks a))))
+                                   (and c (eq (%check-state c) :ready))))
+                               (%a-backends a))))))
+    (and ready
+         (handler-case (progn (%require-consent a key ready) nil)
+           (choice:vendor-change-consent-required () :vendor-consent-needed)
+           (choice:billing-consent-required () :billing-consent-needed)
+           (error () :unknown)))))
+
 (defun %status (a key check)
   "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, (:USAGE-LIMIT RESET),
-:UNKNOWN or :READY. With CHECK the backends are asked (%BACKEND-CHECK). A recorded signed-out or
-not-installed state is forgotten when a check that started after it was recorded found a backend
+:VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, :UNKNOWN or :READY. The consents are asked for
+again at each request, from the backends' last checks, so an answer shows at once. With CHECK the
+backends are asked (%BACKEND-CHECK). A recorded signed-out or not-installed state is forgotten when a check that started after it was recorded found a backend
 ready, because the user has fixed it; a check from before the record says nothing about it. The
 comparison and the removal are made under one hold of the lock."
   (multiple-value-bind (checked ready-at) (and check (%checked a))
-    (let ((recorded
+    (let ((consent (%consent-state a key))
+          (recorded
             (let ((now (funcall (%a-clock a))))
               (sb-thread:with-mutex ((%a-lock a))
                 (let ((entry (gethash key (%a-states a))))
@@ -418,8 +476,14 @@ comparison and the removal are made under one hold of the lock."
                               (> ready-at (cdr entry)))
                          (remhash key (%a-states a))
                          nil)
+                        ;; CONSENT answers for these now.
+                        ((and (member (car entry) +consent-states+) (eq (%a-turns a) :backend))
+                         (remhash key (%a-states a))
+                         nil)
                         (t (car entry))))))))
-      (cond ((member checked '(:not-installed :logged-out)) checked)
+      ;; Any state but these three is a reason no backend can run, so it is the answer.
+      (cond ((not (member checked '(nil :ready :unknown))) checked)
+            (consent consent)
             (recorded recorded)
             ((eq checked :unknown) :unknown)
             (t :ready)))))
@@ -453,14 +517,15 @@ condition that ends a turn offered to %RECORD first."
   (:documentation "A conversation needed a new agent-backend session while the assistant held
 :MAX-SESSIONS open and every one was running a turn."))
 
-(defun %ready-backend (a)
+(defun %ready-backend (a key)
   "The first of A's backends, in the app's order, that the last check (%BACKEND-CHECK, which keeps
-a check for *CHECK-SECONDS*) found ready. Signals `praxeon/agent-backend:no-backend-ready' with
-each backend's state when there is none."
+a check for *CHECK-SECONDS*) found ready, for the user with KEY. Signals
+`praxeon/agent-backend:no-backend-ready' with each backend's state when there is none, and a
+consent condition when it is not the first one and the user has not agreed (%REQUIRE-CONSENT)."
   (let ((states '()))
     (dolist (b (%a-backends a))
       (let ((state (%backend-check a b)))
-        (when (eq state :ready) (return-from %ready-backend b))
+        (when (eq state :ready) (return-from %ready-backend (%require-consent a key b)))
         (push (cons (ab:backend-name b) (ab:make-status state)) states)))
     (error 'ab:no-backend-ready :statuses (nreverse states) :detail "no agent backend is ready")))
 
@@ -498,7 +563,8 @@ signals TOO-MANY-SESSIONS after leaving the lock, because a handler, such as the
   "Open a new session for AGENT on the first ready backend, with the persona agent's system
 prompt. It starts without the conversation's earlier turns: the CLI keeps no transcript
 (--no-session-persistence), so there is nothing to resume."
-  (let ((backend (%ready-backend a))
+  (let ((backend (%ready-backend a (sb-thread:with-mutex ((%a-lock a))
+                                     (gethash agent (%a-agents a)))))
         (refusal nil))
     ;; Decided under the lock and signalled after it, because a handler may take the lock.
     (sb-thread:with-mutex ((%a-lock a))
