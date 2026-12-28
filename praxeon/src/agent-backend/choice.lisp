@@ -305,14 +305,16 @@ FROM: to the change of vendor when they differ, and to per-token billing when BI
   (unless (equal from to) (%require-vendor-consent name from to vendor-consent))
   (when billing (%require-billing-consent name to consent)))
 
-(defun require-move-consent (first backend &key consent vendor-consent)
+(defun require-move-consent (first backend &key consent vendor-consent first-needs-consent)
   "Signal VENDOR-CHANGE-CONSENT-REQUIRED or BILLING-CONSENT-REQUIRED unless the user has agreed to
 run on BACKEND in place of FIRST, the first backend in the app's order. The rule is
 CHOOSE-BACKEND's, for a caller that has the backends already, such as praxeon/assistant: another
 vendor (BACKEND-VENDOR) needs VENDOR-CONSENT, and a backend billed per token (BACKEND-BILLED-P)
 needs CONSENT, both as CHOOSE-BACKEND takes them. FIRST itself needs neither, because the app chose
-it. Returns BACKEND."
-  (unless (eq first backend)
+it, unless FIRST-NEEDS-CONSENT is true: then it needs CONSENT when it is billed. That is for a FIRST
+the app's code did not choose, such as an API key named by PRAXEON_AGENT_BACKEND, whose candidate
+says :CONSENT-NEEDED (BACKEND-CANDIDATES). Returns BACKEND."
+  (when (or first-needs-consent (not (eq first backend)))
     (%require-consents (backend-name backend) (backend-vendor first) (backend-vendor backend)
                        :billing (backend-billed-p backend)
                        :consent consent :vendor-consent vendor-consent))
