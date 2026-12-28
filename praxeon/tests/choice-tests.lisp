@@ -446,3 +446,12 @@ the order reaches Claude's API key: another vendor, and per-token billing."
         (signals ch:billing-consent-required (choose :vendor-consent #'codex-to-claude))
         (is (equal "claude-api-key" (choose :consent (lambda (vendor) (eq vendor :claude))
                                             :vendor-consent #'codex-to-claude)))))))
+
+(test each-backend-says-whose-account-it-runs-on-and-whether-it-is-billed
+  "What REQUIRE-MOVE-CONSENT reads. It agrees with what BACKEND-CANDIDATES says of each."
+  (dolist (candidate (append (ch:backend-candidates :setting :auto :api-keys '(:claude "sk-test-key"))
+                             (ch:backend-candidates :setting "api-key:claude"
+                                                    :api-keys '(:claude "sk-test-key"))))
+    (let ((backend (getf candidate :backend)))
+      (is (eq (getf candidate :vendor) (ab:backend-vendor backend)))
+      (is (eq (getf candidate :billing) (ab:backend-billed-p backend))))))

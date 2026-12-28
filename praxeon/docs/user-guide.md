@@ -482,8 +482,8 @@ The routes, all under the prefix:
   exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
   it, and otherwise the first persona.
 - `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
-  `"not-installed"`, `"logged-out"`, `"usage-limit"` or `"unknown"`, and `resets_at`, for a usage
-  limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
+  `"not-installed"`, `"logged-out"`, `"usage-limit"`, `"vendor-consent-needed"`,
+  `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
   and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
@@ -495,6 +495,22 @@ The routes, all under the prefix:
   between gets the state the last check found. A request waits for a check at most 10 seconds
   (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
   sign-out was recorded and finds the backend ready forgets the sign-out.
+- With a list in `:backend`, a turn runs on the first backend that is ready. Moving from the first
+  one in the list to another vendor's, or to one billed per token, needs that user's consent. The
+  app keeps the answers and gives two functions: `:vendor-consent`, called with the user's key and
+  the vendors from and to, and `:consent`, called with the user's key and the vendor, for per-token
+  billing. Without a true answer the turn fails with
+  `praxeon/agent-backend/choice:vendor-change-consent-required` or `billing-consent-required`, and
+  the status is `"vendor-consent-needed"` or `"billing-consent-needed"`. With neither function,
+  nobody has agreed.
+
+  ```lisp
+  (praxeon/assistant:make-assistant
+   :backend (list (praxeon/agent-backend/claude:make-claude-backend :auth :subscription)
+                  (praxeon/agent-backend/codex:make-codex-backend))
+   :vendor-consent (lambda (user from to) (agreed-to-change-p user from to)) ; the app's records
+   ...)
+  ```
 - A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
   and starts no check.
 - Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with

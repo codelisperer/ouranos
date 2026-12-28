@@ -61,6 +61,10 @@ kind of sign-in for local use, development and open-source apps only; see this f
     (error "make-codex-backend: :command must be a list of strings, not ~S" command))
   (make-instance 'codex-backend :command command :name name))
 
+(defmethod backend-vendor ((backend codex-backend)) :codex)
+
+(defmethod backend-billed-p ((backend codex-backend)) nil)
+
 (defparameter +disabled-features+
   '("apps" "plugins" "computer_use" "hooks" "shell_tool" "unified_exec" "code_mode_host"
     "image_generation" "browser_use" "browser_use_external" "view_image" "goals" "multi_agent"
