@@ -814,8 +814,11 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
 - `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
   is false while some chunk is not indexed yet.
 - When the model gives no text, the reply is 502 `answer_empty`. A model that reasons before it
-  answers can use every token it is allowed on the reasoning. Raise `PRAXEON_SERVICE_ANSWER_TOKENS`, or
-  limit the reasoning on llama-server with `--reasoning-budget N`, with N well under that setting.
+  answers can use every token it is allowed on the reasoning. Raise `PRAXEON_SERVICE_ANSWER_TOKENS`, and
+  give llama-server a context (`-c`) that holds the passages and that many tokens. Test before you
+  limit the reasoning instead: with granite-4.2-3b, both `PRAXEON_LLAMA_CPP_REASONING_EFFORT=none`
+  and llama-server's `--reasoning-budget 512` made it write its reasoning into some answers, which
+  then cited passages they did not use.
 - An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
   503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
   document whose text is more than 32 MiB once Tika has read it is 422 `document_unreadable`.
@@ -848,7 +851,7 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_SERVICE_CONCURRENCY` | 4 | Requests worked on at once. Each has its own database connection. |
 | `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
 | `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
-| `PRAXEON_SERVICE_ANSWER_TOKENS` | 1024 | The most tokens the model may write for one answer, its reasoning included. |
+| `PRAXEON_SERVICE_ANSWER_TOKENS` | 4096 | The most tokens the model may write for one answer, its reasoning included. |
 | `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
 | `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
 | `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` | 20 | How long SIGTERM waits for requests in progress, after 5 seconds in which it still accepts. |

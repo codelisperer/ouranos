@@ -265,7 +265,7 @@ comma-separated list without ports, the loopback ones, and HOST, the address it 
                    :passages (%positive-integer-setting "PRAXEON_SERVICE_PASSAGES" 8)
                    :rerank-candidates (%positive-integer-setting "PRAXEON_SERVICE_RERANK_CANDIDATES"
                                                                  rt:*rerank-candidates*)
-                   :answer-tokens (%positive-integer-setting "PRAXEON_SERVICE_ANSWER_TOKENS" 1024)
+                   :answer-tokens (%positive-integer-setting "PRAXEON_SERVICE_ANSWER_TOKENS" 4096)
                    :timeout (%positive-integer-setting "PRAXEON_SERVICE_TIMEOUT_SECONDS" 600)
                    :max-document-octets (%positive-integer-setting
                                          "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" (* 50 1024 1024))
@@ -558,7 +558,7 @@ does whose reasoning uses every token it is allowed, is an error and not an empt
                   :retrieval-ms retrieved-ms :ms (%milliseconds-since start))
         (%refuse-request 502 "answer_empty"
                          (if truncated
-                             "The model used every token it is allowed before it began the answer, as a model that reasons first can. Raise PRAXEON_SERVICE_ANSWER_TOKENS, or limit the reasoning on the model server."
+                             "The model used every token it is allowed before it began the answer, as a model that reasons first can. Raise PRAXEON_SERVICE_ANSWER_TOKENS."
                              "The model answered with no text.")))
       (log:info "praxeon-service: question answered"
                 :passages (length passages) :cited (length cited)
