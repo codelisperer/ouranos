@@ -48,7 +48,7 @@
     "PRAXEON_LLAMA_CPP_EMBED_MODEL" "PRAXEON_EMBED_DIMENSIONS" "PRAXEON_RERANK_IMPL"
     "PRAXEON_RERANK_BASE_URL" "PRAXEON_TEI_BASE_URL" "PRAXEON_TIKA_BASE_URL"
     "PRAXEON_TOKENIZER_BASE_URL" "PRAXEON_CHUNK_TOKENS" "PRAXEON_SERVICE_CONCURRENCY"
-    "PRAXEON_SERVICE_HOST" "PRAXEON_SERVICE_PORT" "PRAXEON_SERVICE_PASSAGES"
+    "PRAXEON_SERVICE_HOST" "PRAXEON_SERVICE_PORT" "PRAXEON_SERVICE_PASSAGES" "PRAXEON_SERVICE_RERANK_CANDIDATES"
     "PRAXEON_SERVICE_ANSWER_TOKENS" "PRAXEON_SERVICE_TIMEOUT_SECONDS"
     "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" "PRAXEON_SERVICE_NAMES"
     "PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS" "DATABASE_URL")
@@ -113,9 +113,10 @@ retrieved that passage and put it in the prompt."
           (format nil "It is sent on the first business day ~A."
                   (subseq prompt open (1+ (position #\] prompt :start open))))))))
 
-(defun %stand-in (requests &key chat-status before-chat embed-fails-on)
+(defun %stand-in (requests &key chat-status before-chat embed-fails-on chat-says)
   "The handler. It pushes each request onto REQUESTS's car. CHAT-STATUS, when given, is the status
-every chat request gets, and BEFORE-CHAT is called before one is answered. An embedding request with
+every chat request gets, and BEFORE-CHAT is called before one is answered. CHAT-SAYS, when given, is
+a list of the text and the finish reason every chat reply has. An embedding request with
 EMBED-FAILS-ON in a text gets a 500."
   (lambda (request stream)
     (sb-ext:atomic-push request (car requests))
@@ -144,9 +145,11 @@ EMBED-FAILS-ON in a text gets a 500."
            (if chat-status
                (reply (%json "error" "SECRET from the model server") chat-status)
                (let ((prompt (gethash "content" (elt (gethash "messages" (body)) 1))))
-                 (reply (%json "choices" (vector (%json "finish_reason" "stop"
+                 (reply (%json "choices" (vector (%json "finish_reason" (if chat-says (second chat-says) "stop")
                                                         "message" (%json "role" "assistant"
-                                                                         "content" (%chat-answer prompt))))
+                                                                         "content" (if chat-says
+                                                                                       (first chat-says)
+                                                                                       (%chat-answer prompt)))))
                                "usage" (%json "prompt_tokens" 100 "completion_tokens" 9))))))
           ((string= path "/rerank")
            ;; It scores a text by the payouts it mentions.
@@ -361,6 +364,33 @@ and have tests of their own."
       (is-error (400 "question_malformed")
                 (%call :post (concatenate 'string base "/ask") :content (jzon:stringify body))))
     (is (= 200 (%ingest base "handbook" +handbook+ :query "&name=handbook.pdf")) "control")))
+
+(def-test a-model-that-gives-no-text-is-an-error-and-not-an-empty-answer (:suite with-database)
+  (dolist (case '(("" "length" "PRAXEON_SERVICE_ANSWER_TOKENS") ("  " "stop" "no text")))
+    (destructuring-bind (text reason named) case
+      (with-service (base requests :stand-in (list :chat-says (list text reason)))
+        (%ingest base "handbook" +handbook+)
+        (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
+          (%is-error 502 "answer_empty" status reply)
+          (is (search named (%get reply "message")))))))
+  (with-service (base requests :stand-in '(:chat-says ("It is sent on the" "length")))
+    (%ingest base "handbook" +handbook+)
+    (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
+      (is (= 200 status) "an answer that was cut short is still an answer")
+      (is (eq t (%get reply "truncated"))))))
+
+(def-test the-number-of-passages-reranked-is-a-setting (:suite with-database)
+  (flet ((reranked (&rest changes)
+           (with-service (base requests :changes changes)
+             (%ingest base "handbook" +handbook+)
+             (is (= 200 (%ask base "When is my payout sent?")))
+             (length (gethash "texts" (jzon:parse (th:request-body-string
+                                                   (first (%to "/rerank" requests)))))))))
+    (when (%pg-url)
+      (is (= 3 (reranked)) "control: every chunk")
+      (is (= 2 (reranked "PRAXEON_SERVICE_RERANK_CANDIDATES" "2" "PRAXEON_SERVICE_PASSAGES" "1")))
+      (is (= 3 (reranked "PRAXEON_SERVICE_RERANK_CANDIDATES" "2"))
+          "never fewer than the passages the model is given"))))
 
 (def-test a-document-the-embedder-fails-on-stops-no-other (:suite with-database)
   (with-service (base requests :stand-in '(:embed-fails-on "poison"))

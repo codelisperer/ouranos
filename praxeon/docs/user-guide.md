@@ -813,6 +813,9 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
   nothing is found the model is not asked, `answer` is null and `chunks` is empty.
 - `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
   is false while some chunk is not indexed yet.
+- When the model gives no text, the reply is 502 `answer_empty`. A model that reasons before it
+  answers can use every token it is allowed on the reasoning. Raise `PRAXEON_SERVICE_ANSWER_TOKENS`, or
+  limit the reasoning on llama-server with `--reasoning-budget N`, with N well under that setting.
 - An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
   503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
   document whose text is more than 32 MiB once Tika has read it is 422 `document_unreadable`.
@@ -844,10 +847,19 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
 | `PRAXEON_SERVICE_CONCURRENCY` | 4 | Requests worked on at once. Each has its own database connection. |
 | `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
-| `PRAXEON_SERVICE_ANSWER_TOKENS` | 1024 | |
+| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
+| `PRAXEON_SERVICE_ANSWER_TOKENS` | 1024 | The most tokens the model may write for one answer, its reasoning included. |
 | `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
 | `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
 | `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` | 20 | How long SIGTERM waits for requests in progress, after 5 seconds in which it still accepts. |
+
+**On a CPU the reranker takes most of the time an answer takes.** The time grows with the number of
+passages it orders. With granite-embedding-reranker-english-r2 in Text Embeddings Inference 1.10.1 on
+one laptop CPU, passages of up to 120 tokens took about a quarter of a second each: some 26 seconds
+for the default 150, against 3 to 9 seconds for the chat model on a GPU. Lower
+`PRAXEON_SERVICE_RERANK_CANDIDATES`, or run the reranker on a GPU. That server also took nearly two
+minutes to start answering there. Give the reranker's files a directory of their own: the service
+refuses to start when the model directory holds a file its manifest does not list.
 
 A setting that is missing or wrong stops the program before it listens, with an exit code the image's
 README lists.

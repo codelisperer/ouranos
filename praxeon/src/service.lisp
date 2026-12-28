@@ -121,6 +121,7 @@ misspelt value must not turn the check off."
    (concurrency :initarg :concurrency :reader service-concurrency)
    (slots :initarg :slots :reader service-slots)
    (passages :initarg :passages :reader service-passages)
+   (rerank-candidates :initarg :rerank-candidates :reader service-rerank-candidates)
    (answer-tokens :initarg :answer-tokens :reader service-answer-tokens)
    (timeout :initarg :timeout :reader service-timeout)
    (max-document-octets :initarg :max-document-octets :reader service-max-document-octets)
@@ -262,6 +263,8 @@ comma-separated list without ports, the loopback ones, and HOST, the address it 
                    :concurrency concurrency
                    :slots (sb-thread:make-semaphore :name "praxeon-service" :count concurrency)
                    :passages (%positive-integer-setting "PRAXEON_SERVICE_PASSAGES" 8)
+                   :rerank-candidates (%positive-integer-setting "PRAXEON_SERVICE_RERANK_CANDIDATES"
+                                                                 rt:*rerank-candidates*)
                    :answer-tokens (%positive-integer-setting "PRAXEON_SERVICE_ANSWER_TOKENS" 1024)
                    :timeout (%positive-integer-setting "PRAXEON_SERVICE_TIMEOUT_SECONDS" 600)
                    :max-document-octets (%positive-integer-setting
@@ -500,6 +503,9 @@ not a citation, and a number outside the range is left out."
                      (rt:passage-text p)))
     (format s "Question: ~A" question)))
 
+(defun %blank-p (text)
+  (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) text))))
+
 (defun %question (env)
   "The question in the request's JSON body, and its locale."
   (let* ((octets (%body-octets env +question-limit+ "question_too_large"
@@ -507,8 +513,7 @@ not a citation, and a number outside the range is left out."
          (object (ignore-errors (jzon:parse octets)))
          (question (and (hash-table-p object) (gethash "question" object)))
          (locale (and (hash-table-p object) (gethash "locale" object))))
-    (unless (and (stringp question)
-                 (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) question))))
+    (unless (and (stringp question) (not (%blank-p question)))
       (%refuse-request 400 "question_missing" "Send a JSON object with the question in \"question\"."))
     (when (or (find (code-char 0) question) (and (stringp locale) (%control-character-p locale)))
       (%refuse-request 400 "question_malformed" "The question holds a NUL, or the locale a control character."))
@@ -525,13 +530,17 @@ not a citation, and a number outside the range is left out."
 (defun %ask (service env)
   "Answer the question from the passages retrieved for it. The reply lists every chunk the model
 was given, and says of each whether the answer cites it. With no passage there is nothing to
-answer from, so the model is not asked and the answer is null."
+answer from, so the model is not asked and the answer is null. A model that gives no text, as one
+does whose reasoning uses every token it is allowed, is an error and not an empty answer."
   (multiple-value-bind (question locale) (%question env)
     (let* ((start (get-internal-real-time))
            (result (conn:with-connection (c (service-pool service))
-                     (rt:retrieve (%corpus service c) (service-embedder service) question
-                                  :limit (service-passages service) :locale locale
-                                  :reranker (service-reranker service))))
+                     ;; Fewer candidates than passages would leave the model short of passages.
+                     (let ((rt:*rerank-candidates* (max (service-rerank-candidates service)
+                                                        (service-passages service))))
+                       (rt:retrieve (%corpus service c) (service-embedder service) question
+                                    :limit (service-passages service) :locale locale
+                                    :reranker (service-reranker service)))))
            (passages (rt:retrieval-result-passages result))
            (retrieved-ms (%milliseconds-since start))
            ;; The connection is back in the pool before the model is asked.
@@ -541,15 +550,23 @@ answer from, so the model is not asked and the answer is null."
                                           :system +instructions+ :temperature 0
                                           :max-tokens (service-answer-tokens service))))
            (answer (and completion (or (llm:completion-text completion) "")))
+           (truncated (and completion (eq :max-tokens (llm:completion-stop-reason completion))))
            (cited (and answer (cited-numbers answer (length passages)))))
+      (when (and answer (%blank-p answer))
+        (log:warn "praxeon-service: the model gave no answer" :truncated (and truncated t)
+                  :output-tokens (llm:completion-output-tokens completion)
+                  :retrieval-ms retrieved-ms :ms (%milliseconds-since start))
+        (%refuse-request 502 "answer_empty"
+                         (if truncated
+                             "The model used every token it is allowed before it began the answer, as a model that reasons first can. Raise PRAXEON_SERVICE_ANSWER_TOKENS, or limit the reasoning on the model server."
+                             "The model answered with no text.")))
       (log:info "praxeon-service: question answered"
                 :passages (length passages) :cited (length cited)
                 :input-tokens (and completion (llm:completion-input-tokens completion))
                 :output-tokens (and completion (llm:completion-output-tokens completion))
                 :retrieval-ms retrieved-ms :ms (%milliseconds-since start))
       (%reply 200 (%object "answer" (or answer 'null)
-                           "truncated" (and completion
-                                            (eq :max-tokens (llm:completion-stop-reason completion)))
+                           "truncated" (and truncated t)
                            ;; False while some chunk has no embedding or terms yet.
                            "searched_everything" (rt:complete-p (rt:retrieval-result-completeness result))
                            "chunks" (coerce (loop for p in passages
