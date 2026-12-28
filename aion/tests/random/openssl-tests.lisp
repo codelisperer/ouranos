@@ -7,7 +7,7 @@
 
 (cl:defpackage #:aion/random/openssl/tests
   (:use #:cl #:fiveam)
-  (:local-nicknames (#:rnd #:aion/random) (#:ossl #:aion/random/openssl) (#:evp #:aion/evp))
+  (:local-nicknames (#:rnd #:aion/random) (#:ossl #:aion/random/openssl) (#:evp #:aion/evp) (#:fs #:aion/fs))
   (:export #:run-tests))
 
 (in-package #:aion/random/openssl/tests)
@@ -265,7 +265,7 @@ the address from before the save, which is the stale pointer the hook exists to 
                  (is (equal saved-control (%line-value "CACHED" out))
                      "control: without the hook the address from before the save is still held: ~A"
                      out))))
-        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+        (fs:delete-tree directory :if-does-not-exist :ignore)))))
 
 (test a-saved-image-that-required-fips-checks-again-before-its-first-draw
   "When USE-OPENSSL-RANDOM was told to require FIPS, the first draw in a new process checks FIPS mode
@@ -308,7 +308,7 @@ second one's. #1541's review: the test this replaces compared %SYMBOL with the f
                (is (eql (in path "EVP_default_properties_is_fips_enabled")
                         (gethash "EVP_default_properties_is_fips_enabled" aion/evp::*addresses*))
                    "the FIPS answer came from the loaded libcrypto")))
-        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+        (fs:delete-tree directory :if-does-not-exist :ignore)))))
 
 (test the-fips-check-says-which-function-is-missing
   "OPENSSL-FIPS-ENABLED-P with no libcrypto loaded says so, and with a libcrypto loaded that lacks the

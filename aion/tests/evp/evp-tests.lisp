@@ -9,7 +9,7 @@
 
 (cl:defpackage #:aion/evp/tests
   (:use #:cl #:fiveam)
-  (:local-nicknames (#:evp #:aion/evp))
+  (:local-nicknames (#:evp #:aion/evp) (#:fs #:aion/fs))
   (:export #:run-tests))
 
 (in-package #:aion/evp/tests)
@@ -91,13 +91,13 @@ An empty file gives the empty message's digest and a count of 0."
                (multiple-value-bind (digest count) (evp:file-sha256 path :block-size block-size)
                  (is (equal expected digest) "block size ~D" block-size)
                  (is (= 1000000 count) "block size ~D: read ~D bytes" block-size count)))
-          (uiop:delete-directory-tree (uiop:pathname-directory-pathname path) :validate t))))
+          (fs:delete-tree (uiop:pathname-directory-pathname path)))))
     (let ((path (%write-file (make-array 0 :element-type '(unsigned-byte 8)))))
       (unwind-protect
            (multiple-value-bind (digest count) (evp:file-sha256 path)
              (is (equal (first (rest (first *vectors*))) digest))
              (is (= 0 count)))
-        (uiop:delete-directory-tree (uiop:pathname-directory-pathname path) :validate t)))))
+        (fs:delete-tree (uiop:pathname-directory-pathname path))))))
 
 (test file-sha256-differs-when-one-byte-differs
   "Two files of 10,000 bytes that differ in their last byte have different digests, each equal to
@@ -114,7 +114,7 @@ Ironclad's for the same bytes."
                (is (equal (%ironclad-sha256 a) digest-a))
                (is (equal (%ironclad-sha256 b) digest-b)))
           (dolist (p (list path-a path-b))
-            (uiop:delete-directory-tree (uiop:pathname-directory-pathname p) :validate t)))))))
+            (fs:delete-tree (uiop:pathname-directory-pathname p))))))))
 
 (test a-library-that-cannot-be-loaded-signals-evp-unavailable
   "%OPEN-LIBCRYPTO with names that do not exist signals EVP-UNAVAILABLE naming each one, and with
@@ -266,7 +266,7 @@ review: comparing the spellings as text refused the full path when the bare name
                  (evp:evp-unavailable (e)
                    (is-true (search "already loaded" (evp:evp-unavailable-reason e))
                             "~A" (evp:evp-unavailable-reason e))))))
-        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+        (fs:delete-tree directory :if-does-not-exist :ignore)))))
 
 #-win32
 (test a-rejected-candidate-that-was-already-loaded-stays-loaded
@@ -402,4 +402,4 @@ SB-EXT:*INIT-HOOKS* still holds the address and the library from before the save
                  (is (not (equal "NIL" (%line-value "LOADED-AT-START" out)))
                      "control: without the hook the library from before the save is still held: ~A"
                      out))))
-        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+        (fs:delete-tree directory :if-does-not-exist :ignore)))))

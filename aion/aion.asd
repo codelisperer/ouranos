@@ -1085,7 +1085,9 @@
 
 (defsystem "aion/random/openssl/tests"
   :description "Tests for aion/random/openssl: the octet count, a failing RAND_bytes, and which function produced the octets."
-  :depends-on ("aion/random" "aion/random/openssl" "aion/evp" "cffi" "fiveam")
+  ;; aion/fs to delete the images a test has just run: Windows can hold one open for a moment
+  ;; after it exits, and DELETE-TREE tries again (#1584).
+  :depends-on ("aion/random" "aion/random/openssl" "aion/evp" "aion/fs" "cffi" "fiveam")
   :components ((:file "tests/random/openssl-tests"))
   :perform (test-op (o c) (uiop:symbol-call :aion/random/openssl/tests :run-tests)))
 
@@ -1110,7 +1112,8 @@
   :description "Tests for aion/evp: the published SHA-256 vectors, agreement with Ironclad, files read in blocks, and a missing library. libcrypto is required on Linux."
   ;; ironclad only as a second implementation to compare against; aion/evp never uses it.
   ;; sb-posix, on Unix, to set AION_LIBCRYPTO for the test that reads it.
-  :depends-on ("aion/evp" "ironclad" "fiveam" (:feature (:not :win32) "sb-posix"))
+  ;; aion/fs to delete the images a test has just run, as in aion/random/openssl/tests (#1584).
+  :depends-on ("aion/evp" "aion/fs" "ironclad" "fiveam" (:feature (:not :win32) "sb-posix"))
   :serial t
   :components ((:module "tests/evp"
                 :serial t
