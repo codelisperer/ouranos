@@ -79,6 +79,23 @@ its tag.
   does, in a system with no dependencies (part of #1505).
 - **`aion/http-client:proxied-p`** says whether a request to a URL goes through the process's HTTP proxy,
   for which `send-request` refuses a `:deadline` (part of #1505).
+- **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
+  `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
+  `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
+  `:confirm` then waits, and the events carry a new item kind, `approval`. The front end answers with
+  `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
+  Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
+  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
+  not yet those of a CLI backend, and `chat-fragment` does not show the question yet. Three things
+  change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
+  while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
+  of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
+  would hold a server thread: use `POST .../conversations/ID/messages`. And
+  `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **`praxeon/actor:agent-delegates`** returns the agents an agent can delegate to, at any depth: those
+  given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
+- **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
+  `:confirm` calls when `run-turn` is not given `:on-hold`.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
   is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
   the URL of every request before its host is looked up. A check refuses by signalling an error; its

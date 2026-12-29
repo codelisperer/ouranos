@@ -10251,7 +10251,7 @@ that is not private, whose log holds it."
 (defparameter +kept-agent-slots+
   '("NAME" "PROVIDER" "SYSTEM-PROMPT" "CACHE-SYSTEM" "CACHE-MESSAGES" "MEANS" "HISTORY-BUDGET" "MAX-TOKENS"
     "OFFLOAD-THRESHOLD" "CLEAR-BUDGET" "CLEAR-TARGET" "KEEP-RECENT" "NEVER-CLEAR" "TAINT-SCOPE"
-    "RETAIN-CONTENT"))
+    "RETAIN-CONTENT" "SUB-AGENTS"))
 
 (test every-agent-slot-is-either-moved-or-kept-by-move-conversation
   "A slot added to the agent fails this test until it is listed here as conversation state, which
