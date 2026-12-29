@@ -12,6 +12,14 @@ its tag.
 
 ## Unreleased
 
+### Fixed
+
+- **`praxeon/agent-backend/codex`: on Windows, an app's MCP server that loads its code with ASDF or
+  Quicklisp starts** (part of #1617). Codex starts a server without `ALLUSERSPROFILE`, and ASDF then
+  stops with `invalid-source-registry`, so `open-session` signalled `backend-mcp-servers-not-started`.
+  The backend now adds that variable from the app's own environment when the server's `:environment`
+  does not have it. An app that passes it itself can stop doing so.
+
 ## v0.1.10 — 2026-12-30
 
 ### An app may have to act

@@ -417,6 +417,21 @@ or NIL when it is not named that way."
         (when (and split (> split (length prefix)) (< (+ split 2) (length tool)))
           (values (subseq tool (length prefix) split) (subseq tool (+ split 2))))))))
 
+(defparameter +passed-variables+ '(#+win32 "ALLUSERSPROFILE")
+  "Variables of this process that each of the session's servers gets when the app gives it none of
+that name. Codex starts a server without them. On Windows ASDF makes one of its directories from
+ALLUSERSPROFILE, and a server that loads its code with ASDF stops when it is missing (#1617). It is
+a path, and no secret.")
+
+(defun %server-environment (environment &optional (variables +passed-variables+))
+  "ENVIRONMENT, an alist of a server's variables, with those of VARIABLES that this process has and
+ENVIRONMENT does not. Windows does not tell the case of a name apart, so neither does this."
+  (append environment
+          (loop for name in variables
+                for value = (uiop:getenvp name)
+                when (and value (not (assoc name environment :test #'string-equal)))
+                  collect (cons name value))))
+
 (defun %own-server-config (servers allowed-tools)
   "The thread's mcp_servers entries for SERVERS, OPEN-SESSION's MCP-SERVERS, each limited to the
 tools ALLOWED-TOOLS names for it, and the list of their names. A server none of ALLOWED-TOOLS
@@ -439,11 +454,12 @@ that is named needs no further approval, because ALLOWED-TOOLS is the app's."
                                    for (server-name tool-name) = (multiple-value-list (%mcp-name-parts tool))
                                    when (equal server-name name) collect tool-name)
                              'vector)
-                     (when environment
-                       (list "env" (let ((env (make-hash-table :test #'equal)))
-                                     (loop for (k . v) in environment
-                                           do (setf (gethash k env) v))
-                                     env)))))))
+                     (let ((variables (%server-environment environment)))
+                       (when variables
+                         (list "env" (let ((env (make-hash-table :test #'equal)))
+                                       (loop for (k . v) in variables
+                                             do (setf (gethash k env) v))
+                                       env))))))))
     (dolist (tool allowed-tools)
       (multiple-value-bind (server-name tool-name) (%mcp-name-parts tool)
         (declare (ignore tool-name))

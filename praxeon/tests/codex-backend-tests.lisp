@@ -190,6 +190,12 @@ isDefault model rather than leaving the model to the configuration (#1534)."
       (is (equal "app-server-program" (%path servers "app" "command")))
       (is (equalp #("--stdio") (%path servers "app" "args")))
       (is (equal "t" (%path servers "app" "env" "APP_TOKEN")))
+      ;; ASDF stops without this one on Windows, and Codex does not pass it.
+      #+win32
+      (dolist (name '("app" "other"))
+        (is (equal (uiop:getenv "ALLUSERSPROFILE") (%path servers name "env" "ALLUSERSPROFILE")) "~A" name))
+      #-win32
+      (is (= 1 (hash-table-count (%path servers "app" "env"))))
       (is (equalp #("lookup" "save") (%path servers "app" "enabled_tools")))
       ;; Without this Codex refuses each call of a tool that is not marked read-only (#1617).
       (is (equal "approve" (%path servers "app" "default_tools_approval_mode")))
@@ -204,6 +210,15 @@ isDefault model rather than leaving the model to the configuration (#1534)."
       (is (member "listed app connected" (%record-lines record) :test #'equal))
       (is (member "listed other connected" (%record-lines record) :test #'equal))
       (is (member "listed user-one disabled" (%record-lines record) :test #'equal)))))
+
+(test codex-a-server-gets-a-variable-of-the-app-s-only-when-it-is-given-none
+  "PATH is a variable every process here has."
+  (let ((path (uiop:getenv "PATH")))
+    (is (equal `(("A" . "1") ("PATH" . ,path)) (cx::%server-environment '(("A" . "1")) '("PATH"))))
+    (is (equal '(("PATH" . "mine")) (cx::%server-environment '(("PATH" . "mine")) '("PATH"))))
+    (is (equal '(("Path" . "")) (cx::%server-environment '(("Path" . "")) '("PATH")))
+        "an empty value, or a name in another case, is the app's too")
+    (is (null (cx::%server-environment '() '("OURANOS_NO_SUCH_VARIABLE"))))))
 
 (test codex-a-session-whose-own-server-did-not-start-is-refused-by-name
   (dolist (mode '("own-failed" "own-missing" "own-stuck"))

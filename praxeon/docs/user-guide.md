@@ -479,7 +479,11 @@ The routes, all under the prefix:
     `LC_CTYPE` on Linux, and on Windows `PATH`, `TEMP`, `USERPROFILE`, `APPDATA` and the other standard
     system ones (measured with codex-cli 0.179.0; macOS was not measured). Pass anything else the server
     needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`. A server
-    that stops without it is reported as not started;
+    that stops without it is reported as not started. On Windows the backend adds one variable that
+    Codex leaves out, `ALLUSERSPROFILE`, from the app's own environment when the server's
+    `:environment` does not have it, because a server that loads its code with ASDF stops without it.
+    Compile such a server's code before the first session, for example by loading it once: Codex
+    starts two copies, both compile what is not compiled yet, and one can then fail;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
     access to files is off. That check cannot see a Codex version that reports it off and still reads
     files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex
