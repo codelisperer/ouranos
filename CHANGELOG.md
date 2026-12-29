@@ -57,6 +57,8 @@ its tag.
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **`praxeon/actor:agent-delegates`** returns the agents an agent can delegate to, at any depth: those
+  given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`

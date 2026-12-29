@@ -436,9 +436,11 @@ What a front end of your own must do:
 - When `untrusted` is true, warn that the assistant has read content from outside the conversation.
 
 `untrusted` covers the whole conversation: it is true when a tool has returned such content in any turn
-so far, because the model still sees it. When `:make-agent` gives the agent an earlier history,
-praxeon knows only what the app recorded, so `untrusted` is true unless the agent was made with
-`:conversation-taint :clean`. Store `(praxeon/actor:agent-conversation-taint agent)` beside the
+so far, because the model still sees it. When `:make-agent` gives the agent an earlier history, of any
+kind, praxeon knows only what the app recorded, so `untrusted` is true unless the agent was made with
+`:conversation-taint :clean`. An app whose conversations start with a greeting of its own passes
+`:clean` with it. An agent that this one can delegate to (`register-agent-as-means`) counts as well:
+its history, and what it has read. Store `(praxeon/actor:agent-conversation-taint agent)` beside the
 transcript after each turn, and pass it to `make-agent` with the history.
 
 The function given as `:approvals` gets the call as `:on-hold` does (`docs/confirm.md`). The call's

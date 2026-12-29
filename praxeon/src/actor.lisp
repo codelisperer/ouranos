@@ -147,6 +147,8 @@ client rendering `agent-history' still shows the whole conversation."
   ;; holds the untrusted calls either, since :CONVERSATION finds those in the history as well.
   ;; See %CONVERSATION-TAINTED-P.
   (conversation-taint nil)
+  ;; The agents REGISTER-AGENT-AS-MEANS made means of this one, for AGENT-DELEGATES (#1618).
+  (sub-agents '() :type list)
   (history '() :type list))               ; list of praxeon/llm messages
 
 (defun %higher-taint (a b)
@@ -1966,6 +1968,7 @@ Note: SUB retains history across calls (a persistent specialist). Delegation can
 nest; each turn is bounded by its own MAX-STEPS, so keep the delegation graph
 acyclic to stay finite."
   (let ((mname (or name (agent-name sub))))
+    (pushnew sub (agent-sub-agents coordinator))
     (register-means
      coordinator mname
      (or description
@@ -1998,6 +2001,18 @@ acyclic to stay finite."
      :untrusted (loop for entry being the hash-values of (agent-means sub)
                       thereis (means-entry-untrusted entry)))
     mname))
+
+(defun agent-delegates (agent)
+  "The agents AGENT can delegate to, and those that they can, each once. AGENT is not among them. They
+are the ones REGISTER-AGENT-AS-MEANS was given, whether or not the means is still there."
+  (let ((seen (list agent)))
+    (labels ((visit (a)
+               (dolist (sub (agent-sub-agents a))
+                 (unless (member sub seen)
+                   (push sub seen)
+                   (visit sub)))))
+      (visit agent))
+    (butlast seen)))
 
 (defun converse-repl (agent &key (stream *query-io*))
   "A minimal interactive loop for talking to AGENT. Type :quit to stop."
