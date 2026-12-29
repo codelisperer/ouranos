@@ -14,13 +14,33 @@
 ;;; ------------------------------------------------------------------------
 ;;; A session.
 ;;; ------------------------------------------------------------------------
-(defstruct (session (:constructor %make-session) (:conc-name session-))
-  "One browser's session: an ID, a thread-safe DATA bag (arbitrary app keys), and
+(defstruct (content (:constructor %make-content) (:copier nil))
+  "What a session holds, apart from its id: the DATA bag, its lock, and the CREATED/ACCESSED
+universal-time stamps. Every request that is working with one session shares one CONTENT when the store
+keeps sessions in memory, so each sees what the others change."
+  (data (make-hash-table :test 'equal))
+  (lock (bt:make-lock "hyperion-session"))
+  (created 0 :type unsigned-byte)
+  (accessed 0 :type unsigned-byte)
+  ;; What WRAP-SESSION needs to know to write a session back (#230). DIRTY is set by every
+  ;; change to the data bag; SAVED-ACCESSED is the ACCESSED value the store last received.
+  (dirty nil)
+  (saved-accessed 0 :type unsigned-byte))
+
+(defstruct (session (:constructor %session (%id content)) (:copier nil))
+  "One browser's session as one request holds it: an ID, a thread-safe data bag (arbitrary app keys), and
 CREATED/ACCESSED universal-time stamps.
+
+EACH REQUEST HAS AN OBJECT OF ITS OWN, made by ENSURE-SESSION, and shares its CONTENT with the others
+(#1505). When they shared the object, a rotation in one request changed the id and the data that every
+other request saw. A person who had planted a session id in someone's browser, and kept a slow request
+open on it, was then sent the new id when that someone signed in. Now ROTATE-SESSION changes only the
+object of the request that calls it, and gives that object a CONTENT of its own. A request that still
+holds the old id has a session that is no longer in the store.
 
 THE ID IS READ-ONLY TO EVERYONE OUTSIDE THIS FILE, and deliberately not a `:read-only'
 slot. ROTATE-SESSION has to change it IN PLACE, because a rotation that returned a fresh
-object would leave every reference already taken -- the one on the request env, the one a
+object would leave every reference already taken in that request -- the one on the request env, the one a
 handler bound at the top of its login -- pointing at a session that is no longer in the
 store. Writes through those references would then vanish without a word, which is the
 same class of silent defect rotation exists to close (pre-publication issue 207).
@@ -30,14 +50,33 @@ outside ROTATE-SESSION ever assigns it. `%ID' rather than `ID' so that the gener
 accessor is SESSION-%ID and cannot be reached by accident from a caller who meant the
 reader."
   (%id "" :type string)
-  (data (make-hash-table :test 'equal))
-  (lock (bt:make-lock "hyperion-session"))
-  (created 0 :type unsigned-byte)
-  (accessed 0 :type unsigned-byte)
-  ;; What WRAP-SESSION needs to know to write a session back (#230). DIRTY is set by every
-  ;; change to the data bag; SAVED-ACCESSED is the ACCESSED value the store last received.
-  (dirty nil)
-  (saved-accessed 0 :type unsigned-byte))
+  (content (%make-content) :type content))
+
+(defmacro %define-content-accessors (&rest names)
+  "Define SESSION-NAME, and its SETF, to reach the slot NAME of a session's CONTENT."
+  `(progn
+     ,@(loop for name in names
+             for outer = (intern (format nil "SESSION-~A" name))
+             for inner = (intern (format nil "CONTENT-~A" name))
+             collect `(defun ,outer (session) (,inner (session-content session)))
+             collect `(defun (setf ,outer) (value session) (setf (,inner (session-content session)) value)))))
+
+(%define-content-accessors data lock created accessed dirty saved-accessed)
+
+(defun %make-session (&key %id created accessed (saved-accessed accessed))
+  (%session %id (%make-content :created created :accessed accessed :saved-accessed saved-accessed)))
+
+(defun %own (session &optional (id (session-%id session)))
+  "Another object for SESSION, with ID and the same content."
+  (%session id (session-content session)))
+
+(defun %copied-content (session)
+  "A CONTENT of its own holding what SESSION holds now. The values themselves are not copied."
+  (bt:with-lock-held ((session-lock session))
+    (let ((data (make-hash-table :test 'equal)))
+      (maphash (lambda (k v) (setf (gethash k data) v)) (session-data session))
+      (%make-content :data data :created (session-created session) :accessed (session-accessed session)
+                     :dirty (session-dirty session) :saved-accessed (session-saved-accessed session)))))
 
 (defun session-id (session)
   "SESSION's id -- the bearer credential the browser holds in its cookie.
@@ -355,14 +394,16 @@ keys as part of the same call."
       (setf existing nil))
     (cond
       (existing
-       (%touch store existing (get-universal-time))
-       (values existing nil))
+       ;; An object of this request's own, under the id the cookie named (#1505).
+       (let ((session (%own existing id)))
+         (%touch store session (get-universal-time))
+         (values session nil)))
       (create
        (let* ((new (new-id))
               (now (get-universal-time))
               (session (%make-session :%id new :created now :accessed now
                                       :saved-accessed now)))
-         (store-add store session)
+         (store-add store (%own session))
          (values session (set-cookie-header new :name cookie-name))))
       (t (values nil nil)))))
 
@@ -383,10 +424,14 @@ Before this existed, an app wanting rotation had to assemble it from NEW-ID,
 RESTORE-SESSION, STORE-ADD and STORE-DEL -- four calls to get right independently, with
 nothing checking that it had.
 
-THE OBJECT IS MUTATED, NOT REPLACED, and that is the point: the env, and any handler that
-already bound this session, keep working. A version returning a new object would leave
+THE OBJECT IS MUTATED, NOT REPLACED, and that is the point: this request's env, and any handler in it
+that already bound this session, keep working. A version returning a new object would leave
 those references pointing at something no longer in the store, and writes through them
 would be lost in silence.
+
+ONLY THIS REQUEST'S OBJECT CHANGES (#1505). Another request that came in with the old id, and is still
+running, keeps the old id and what the session held before; it sees none of what is stored after the
+rotation, and is sent no new cookie. Its session is no longer in the store, so what it writes is lost.
 
 THE STORE IS NEVER WITHOUT THE SESSION. The new key goes in before the old one comes out,
 so a concurrent lookup finds one or the other and never a hole.
@@ -397,10 +442,11 @@ session past *SESSION-ABSOLUTE-TIMEOUT*. SIGN-IN! passes it, and so should a ste
 re-authentication."
   (let ((old-id (session-id session))
         (fresh  (new-id)))
-    (setf (session-%id session) fresh)
+    (setf (session-content session) (%copied-content session)
+          (session-%id session) fresh)
     (when reset-created
       (setf (session-created session) (get-universal-time)))
-    (store-add store session)
+    (store-add store (%own session))
     (unless (string= old-id fresh)
       (store-del store old-id))
     (setf (session-accessed session) (get-universal-time))
@@ -513,7 +559,7 @@ alone is not a reason to write here: ENSURE-SESSION already wrote it through STO
 it was due (#243)."
   (let ((due (bt:with-lock-held ((session-lock session))
                (session-dirty session))))
-    (when (and due (store-save store session))
+    (when (and due (store-save store (%own session)))
       (bt:with-lock-held ((session-lock session))
         (setf (session-dirty session) nil
               (session-saved-accessed session) (session-accessed session))))))

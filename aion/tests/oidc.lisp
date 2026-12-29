@@ -535,6 +535,46 @@ stream."
       (incf now 5)
       (is-true (%sign-in op provider)))))
 
+(oidc-test a-good-read-clears-the-failure
+  (with-op (op)
+    (let* ((now (%now)) (provider (%provider op :clock (lambda () now) :retry-after 5)))
+      (setf (op-metadata op) (lambda (doc) (remhash "issuer" doc)))
+      (is-refused (:metadata "another issuer") (oidc:discover provider))
+      (is-true (oidc::provider-failure provider) "control")
+      (setf (op-metadata op) nil)
+      (incf now 5)
+      (is-true (oidc:discover provider))
+      (is (null (oidc::provider-failure provider))))))
+
+(oidc-test an-empty-key-set-is-remembered-as-a-failure
+  (with-op (op :published '())
+    (let ((provider (%provider op :retry-after 60)))
+      (is-refused (:metadata "no keys") (oidc::%keys provider))
+      (is-refused (:metadata "no keys") (oidc::%keys provider))
+      (is (= 1 (op-key-reads op))))))
+
+(oidc-test simultaneous-sign-ins-cost-a-silent-provider-one-request
+  (dolist (retry-after '(5 0))
+    (let ((reads (list 0)))
+      (with-answers (provider (lambda (request stream)
+                                (declare (ignore request))
+                                (sb-ext:atomic-incf (car reads))
+                                (sleep 1)
+                                (th:write-response stream 503 '() ""))
+                              :retry-after retry-after)
+        (let* ((start (get-internal-real-time))
+               (threads (loop repeat 8 collect (sb-thread:make-thread
+                                                (lambda () (%refusal (lambda () (oidc:discover provider)))))))
+               (refusals (mapcar (lambda (th) (sb-thread:join-thread th :timeout 30)) threads)))
+          (is (every #'identity refusals))
+          (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 4))
+          (is (= 1 (car reads)) "~D requests with :retry-after ~D" (car reads) retry-after)))))
+  (with-op (op)
+    (let* ((provider (%provider op))
+           (threads (loop repeat 8 collect (sb-thread:make-thread (lambda () (oidc::%keys provider))))))
+      (is (every (lambda (th) (sb-thread:join-thread th :timeout 30)) threads))
+      (is (equal '(1 1) (list (op-metadata-reads op) (op-key-reads op)))))))
+
 (oidc-test two-published-keys-with-one-kid-are-refused
   (with-op (op :published (list (%rsa) (%rsa-key "rsa-1")))
     (is-refused (:id-token "which of the provider's keys") (%sign-in op (%provider op)))))

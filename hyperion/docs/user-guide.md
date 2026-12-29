@@ -849,6 +849,15 @@ sign-out route. A link to `/sign-in?return_to=/reports` comes back to `/reports`
   what `:session-data` returned. To carry something over, such as a basket from before the sign-in, read it
   from `(hyperion/session:request-session env)` in that function and return it with the rest.
 - **A user `:session-data` refuses is also signed out here**, if this browser had a session.
+- **A page on another site can start a sign-in here**, by linking to `/sign-in`, because it is a GET and the
+  session cookie is sent with a link. When the provider answers without asking, the user's session is
+  replaced by a new one for whoever is signed in at the provider, and what the old one held is lost; when
+  `:session-data` refuses that user, they are signed out. No one else gains anything by it. Do not keep
+  work in the session that the user cannot afford to lose.
+- **An unfinished sign-in survives another one in the same browser**, for ten minutes (`:sign-in-lifetime`),
+  so that two tabs can sign in at once. Someone who managed to plant a session cookie in the browser
+  beforehand can use that to sign the browser in as themselves later, through a link. Show who is signed
+  in on pages where a person enters data.
 - **The session cookie must be `SameSite=Lax`**, which is the default. With `Strict` the browser does not
   send it on the way back from the provider, and every sign-in is refused.
 - **Send the cookie over https only**: give `wrap-session` `:secure t`, or `:secure :auto` when the same

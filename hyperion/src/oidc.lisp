@@ -128,6 +128,11 @@ over, such as the basket of a visitor who was not signed in, SESSION-DATA reads 
 returns it with the rest. The session also keeps the user's roles, groups and organizations for HAS-ROLE-P
 and the others, as they were at this sign-in; a change at the provider is seen at the next one.
 
+Sign-ins started in this session and not finished stay, for their SIGN-IN-LIFETIME, so that two tabs can
+sign in at once. That leaves one attack open. Someone who planted a session id in this browser before the
+sign-in can have started a sign-in of their own in that session, and a link they then send would sign this
+browser in as them. They see nothing of the user's; the user might enter data into their account.
+
 When SESSION-DATA refuses the user, the browser is signed out here: a session it had is removed, because
 the person at the browser is now someone the app does not allow. A return that fails any other check
 leaves the session as it was, so that a made-up link cannot sign anyone out.
@@ -152,8 +157,11 @@ is WRAP-SESSION's default. With Strict the cookie is not sent and every sign-in 
                 (%end-session store session)
                 (error 'oidc:sign-in-refused :reason :not-allowed
                                              :detail "the app does not allow this user"))
-              ;; Only the sign-ins started in other tabs stay. They are this browser's, not a user's.
-              (let ((waiting (session:session-get session +pending-key+)))
+              ;; The sign-ins started in other tabs stay, so that two tabs can sign in at once. They
+              ;; were started in this session, which is not proof that this browser started them: see
+              ;; the docstring.
+              (let ((waiting (remove-if (lambda (p) (oidc:pending-expired-p provider p))
+                                        (session:session-get session +pending-key+))))
                 (session:reset-session session)
                 (when waiting (session:session-set session +pending-key+ waiting)))
               (apply #'session:sign-in! store env

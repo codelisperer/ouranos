@@ -48,7 +48,7 @@ its tag.
   or Microsoft Entra ID (part of #1505). `sign-in-handler`, `sign-in-return-handler` and
   `sign-out-handler` are the routes; the app gives a function that decides who may sign in and what
   the session keeps. `has-role-p`, `in-group-p`, `in-organization-p` and `wrap-require` check the
-  signed-in user in route handlers. `aion/oidc` does the protocol work without a web server:
+  signed-in user in route handlers, and `groups-left-out-p` says that Entra ID left the group list out. `aion/oidc` does the protocol work without a web server:
   `make-provider`, `provider-from-environment`, `entra-issuer`, `discover`, `verify-id-token`. Every
   refusal is `aion/oidc:sign-in-refused`, with a reason and the provider's error code. An app that
   wrote its own relying party can replace it. See the hyperion user guide. `private_key_jwt` is not
@@ -75,6 +75,14 @@ its tag.
 
 ### Fixed
 
+- **`hyperion/session`: a sign-in's new session id is sent only in the response of the request that signed
+  in** (part of #1505). With `make-memory-store`, every request of one session shared one session object,
+  so a request still running when another one called `sign-in!` or `rotate-session` was sent the new id
+  too, and read what the sign-in stored. Someone who had planted a session id in a browser and kept a slow
+  request open on it could take over the session. An app that uses `make-memory-store` and signs users in
+  should take this version. A store in a database (`hyperion/session-db`) was not affected. Each request now
+  has a session object of its own, and the requests of one session share what it holds until one of them
+  rotates it, so `eq` no longer tells whether two requests have the same session: compare `session-id`.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal
