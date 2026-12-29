@@ -469,7 +469,75 @@ list of audiences and refused every Entra ID sign-in, because its fixtures were 
     (is-refused (:configuration "openid") (make :scopes '("email"))))
   (is (equal "https://login.microsoftonline.com/0f0f0f0f-0000-1111-2222-abcdefabcdef/v2.0"
              (oidc:entra-issuer "0F0F0F0F-0000-1111-2222-ABCDEFABCDEF")))
-  (is-refused (:configuration "directory id") (oidc:entra-issuer "common")))
+  (is-refused (:configuration "directory id") (oidc:entra-issuer "common"))
+  (is-refused (:configuration "personal") (oidc:entra-issuer "9188040D-6c67-4c5b-b112-36a304b66dad")))
+
+;;; --- a provider that misbehaves --------------------------------------------------------
+
+(defmacro with-answers ((provider answer &rest options) &body body)
+  "Run BODY with a PROVIDER whose every request is answered by ANSWER, a function of the request and the
+stream."
+  (let ((server (gensym "SERVER")))
+    `(th:with-server (,server ,answer :concurrent t)
+       (let ((,provider (oidc:make-provider :issuer (string-right-trim "/" (th:server-url ,server "/"))
+                                            :client-id "app" :redirect-uri "http://127.0.0.1:1/return"
+                                            ,@options)))
+         ,@body))))
+
+(oidc-test a-redirect-from-the-provider-is-not-followed
+  (let ((paths '()))
+    (with-answers (provider (lambda (request stream)
+                              (push (th:request-path request) paths)
+                              (th:write-response stream 302 '(("Location" . "/elsewhere")) "")))
+      (is-refused (:provider-unreachable "answered 302") (oidc:discover provider))
+      (is (equal '("/.well-known/openid-configuration") paths) "~S" paths))))
+
+(oidc-test an-answer-over-a-mebibyte-is-refused
+  (with-answers (provider (lambda (request stream)
+                            (declare (ignore request))
+                            (ignore-errors
+                             (th:write-response stream 200 '()
+                                                (make-string (+ 1 (* 1024 1024)) :initial-element #\Space)))))
+    (is-refused (:provider-unreachable "response-too-large") (oidc:discover provider))))
+
+(oidc-test a-request-ends-at-the-deadline-though-octets-keep-arriving
+  (with-answers (provider (lambda (request stream)
+                            (declare (ignore request))
+                            (ignore-errors
+                             (th:write-head stream 200 '(("Content-Length" . "1000")))
+                             (dotimes (i 50) (write-byte 32 stream) (finish-output stream) (sleep 0.1))))
+                          :deadline 1)
+    (let ((start (get-internal-real-time)))
+      (is-refused (:provider-unreachable "deadline") (oidc:discover provider))
+      (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 4)))))
+
+(oidc-test after-a-failed-read-the-next-one-does-not-wait
+  (let ((reads 0) (now 1000))
+    (with-answers (provider (lambda (request stream)
+                              (declare (ignore request))
+                              (incf reads)
+                              (th:write-response stream 503 '() ""))
+                            :clock (lambda () now) :retry-after 5)
+      (is-refused (:provider-unreachable "503") (oidc:discover provider))
+      (is-refused (:provider-unreachable "503") (oidc:start-sign-in provider))
+      (is (= 1 reads) "refused again without a request")
+      (setf now 1005)
+      (is-refused (:provider-unreachable "503") (oidc:discover provider))
+      (is (= 2 reads) "and asked again once the time has passed"))))
+
+(oidc-test a-provider-that-recovers-is-used-again
+  (with-op (op)
+    (let* ((now (%now)) (provider (%provider op :clock (lambda () now) :retry-after 5)))
+      (setf (op-metadata op) (lambda (doc) (remhash "issuer" doc)))
+      (is-refused (:metadata "another issuer") (oidc:discover provider))
+      (setf (op-metadata op) nil)
+      (is-refused (:metadata "another issuer") (oidc:discover provider))
+      (incf now 5)
+      (is-true (%sign-in op provider)))))
+
+(oidc-test two-published-keys-with-one-kid-are-refused
+  (with-op (op :published (list (%rsa) (%rsa-key "rsa-1")))
+    (is-refused (:id-token "which of the provider's keys") (%sign-in op (%provider op)))))
 
 #-win32
 (test the-environment-gives-a-provider-nothing-or-a-refusal

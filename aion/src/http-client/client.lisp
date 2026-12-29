@@ -881,6 +881,11 @@ before the body is read (#1156)."
 (defvar *%deadline-hop* nil
   "Inside a SEND-REQUEST with a deadline, a cons whose car is the URL of the hop in progress.")
 
+(defun proxied-p (url)
+  "Whether a request to URL goes through the proxy this process is configured with. SEND-REQUEST refuses
+a DEADLINE for such a request."
+  (and dexador.util:*default-proxy* (not (member :proxy (proxy-arguments url))) t))
+
 (defun %http-under-deadline (req)
   "Perform REQ, a request SEND-REQUEST is running under a DEADLINE, over connections this client
 opens itself, one hop at a time (#1162).
@@ -901,9 +906,8 @@ address, so it would not go through the proxy dexador would have used, and sendi
 directly that the machine's configuration routes through a proxy is not this client's decision
 to make. The refusal is an HTTP-ERROR before anything is sent."
   (flet ((pin (hop)
-           (let* ((url (request-url hop))
-                  (local (proxy-arguments url)))
-             (when (and dexador.util:*default-proxy* (not (member :proxy local))
+           (let ((url (request-url hop)))
+             (when (and (proxied-p url)
                         ;; A :STAY-LOCAL request uses no proxy in any case (#1212).
                         (not (request-stay-local hop)))
                (error 'http-error

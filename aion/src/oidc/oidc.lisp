@@ -124,10 +124,11 @@ vector too, so it is ruled out by name."
 (defstruct (provider (:constructor %make-provider))
   "One OpenID Connect provider and this app's registration there. Make it with MAKE-PROVIDER."
   issuer client-id client-secret redirect-uri post-sign-out-uri scopes parameters
-  timeout clock-skew sign-in-lifetime metadata-lifetime key-refetch-interval ca-path clock
+  timeout deadline retry-after clock-skew sign-in-lifetime metadata-lifetime key-refetch-interval ca-path clock
   (lock (sb-thread:make-mutex :name "aion/oidc provider"))
   (metadata nil)                        ; (document . read-at) or NIL
-  (keys nil))                           ; (list-of-JWKs . read-at) or NIL
+  (keys nil)                            ; (list-of-JWKs . read-at) or NIL
+  (failure nil))                        ; (SIGN-IN-REFUSED . when) of the last failed read, or NIL
 
 (defmethod print-object ((p provider) stream)
   (print-unreadable-object (p stream :type t)
@@ -135,7 +136,7 @@ vector too, so it is ruled out by name."
 
 (defun make-provider (&key issuer client-id client-secret redirect-uri post-sign-out-uri
                            (scopes '("openid" "profile" "email")) parameters
-                           (timeout 10) (clock-skew 60) (sign-in-lifetime 600)
+                           (timeout 10) (deadline 30) (retry-after 5) (clock-skew 60) (sign-in-lifetime 600)
                            (metadata-lifetime 3600) (key-refetch-interval 10) ca-path
                            (clock #'%unix-now))
   "The provider at ISSUER, where this app is registered as CLIENT-ID.
@@ -150,7 +151,11 @@ registered too. ISSUER and every address the provider names must be https, or ht
 SCOPES must hold \"openid\". PARAMETERS is an alist of further parameters for the authorization
 request, such as ((\"prompt\" . \"select_account\")).
 
-TIMEOUT bounds each connect and each read, in seconds. CLOCK-SKEW is how many seconds the provider's
+TIMEOUT bounds each connect and each read, in seconds, and DEADLINE each whole request, so a provider
+that sends a few octets at a time cannot hold a sign-in for longer. A request that goes through this
+process's HTTP proxy has only TIMEOUT. When the discovery document or the keys cannot be read, a sign-in
+that needs them in the next RETRY-AFTER seconds is refused at once instead of waiting as well; 0 turns
+that off. CLOCK-SKEW is how many seconds the provider's
 clock may differ from this one. SIGN-IN-LIFETIME is how long a started sign-in may take.
 METADATA-LIFETIME is how long the discovery document and the signing keys are kept. A token signed by
 a key that is not among them causes one more read of the keys, unless they were read less than
@@ -177,18 +182,22 @@ Nothing is requested here. Signals SIGN-IN-REFUSED with :CONFIGURATION for a set
   (%make-provider :issuer issuer :client-id client-id
                   :client-secret (if (stringp client-secret) (secret:make-secret client-secret) client-secret)
                   :redirect-uri redirect-uri :post-sign-out-uri post-sign-out-uri
-                  :scopes scopes :parameters parameters :timeout timeout :clock-skew clock-skew
+                  :scopes scopes :parameters parameters :timeout timeout
+                  :deadline deadline :retry-after retry-after :clock-skew clock-skew
                   :sign-in-lifetime sign-in-lifetime :metadata-lifetime metadata-lifetime
                   :key-refetch-interval key-refetch-interval :ca-path ca-path :clock clock))
 
 (defun entra-issuer (tenant-id)
   "Microsoft Entra ID's issuer for the tenant with TENANT-ID, its directory id. The names \"common\",
 \"organizations\" and \"consumers\" are refused: they stand for many tenants, so no token is issued by
-them, and accepting any tenant's token would let anyone with a Microsoft account sign in."
+them, and accepting any tenant's token would let anyone with a Microsoft account sign in. The tenant that
+holds every personal Microsoft account is refused too."
   (unless (and (stringp tenant-id) (= 36 (length tenant-id))
                (loop for c across tenant-id for i from 0
                      always (if (member i '(8 13 18 23)) (char= c #\-) (digit-char-p c 16))))
     (%refuse :configuration "the Entra tenant id is not a directory id, such as 00000000-0000-0000-0000-000000000000"))
+  (when (string-equal tenant-id "9188040d-6c67-4c5b-b112-36a304b66dad")
+    (%refuse :configuration "the Entra tenant id is the one for personal Microsoft accounts, which anyone can have"))
   (format nil "https://login.microsoftonline.com/~(~A~)/v2.0" tenant-id))
 
 (defun provider-from-environment (&rest options)
@@ -225,7 +234,7 @@ the address the discovery document names."
                           :read-timeout (provider-timeout provider)
                           :follow-redirects nil :max-body-bytes (* 1024 1024)
                           :ca-path (provider-ca-path provider))
-       '())
+       '() :deadline (if (http:proxied-p url) nil (provider-deadline provider)))
     (http:http-error (e)
       ;; The class says what went wrong, such as an untrusted certificate, and holds no data.
       (%refuse :provider-unreachable "a request to ~A failed: ~(~A~)" (%host-of url) (type-of e)))))
@@ -259,6 +268,20 @@ for character (Discovery, section 4.3), or the document describes another provid
         (%refuse :metadata "the provider does not support PKCE with S256")))
     doc))
 
+(defun %reading (provider thunk)
+  "What THUNK, which reads a document from PROVIDER, returns. A failure is remembered, and signalled again
+without a request, for the provider's RETRY-AFTER seconds."
+  (let ((failure (sb-thread:with-mutex ((provider-lock provider)) (provider-failure provider))))
+    (when (%fresh-p provider failure (provider-retry-after provider))
+      (error (car failure)))
+    (flet ((note (failure)
+             (sb-thread:with-mutex ((provider-lock provider)) (setf (provider-failure provider) failure))))
+      (multiple-value-prog1
+          (handler-bind ((sign-in-refused
+                           (lambda (e) (note (cons e (funcall (provider-clock provider)))))))
+            (funcall thunk))
+        (note nil)))))
+
 (defun %fresh-p (provider entry seconds)
   (and entry (< -1 (- (funcall (provider-clock provider)) (cdr entry)) seconds)))
 
@@ -269,7 +292,7 @@ this when it starts, to find a wrong issuer before any user does."
     (if (%fresh-p provider entry (provider-metadata-lifetime provider))
         (car entry)
         ;; Read outside the lock, so a slow provider holds up no request that has an answer.
-        (let ((doc (%read-metadata provider)) (now (funcall (provider-clock provider))))
+        (let ((doc (%reading provider (lambda () (%read-metadata provider)))) (now (funcall (provider-clock provider))))
           (sb-thread:with-mutex ((provider-lock provider))
             (setf (provider-metadata provider) (cons doc now)))
           doc))))
@@ -283,7 +306,8 @@ read less than KEY-REFETCH-INTERVAL seconds ago."
                                      (provider-metadata-lifetime provider)))
         (car entry)
         (let* ((now (funcall (provider-clock provider)))
-               (doc (%get-json provider (gethash "jwks_uri" (discover provider)) "key set"))
+               (url (gethash "jwks_uri" (discover provider)))
+               (doc (%reading provider (lambda () (%get-json provider url "key set"))))
                (value (gethash "keys" doc))
                (keys (and (vectorp value) (not (stringp value))
                           (remove-if-not #'hash-table-p (coerce value 'list)))))

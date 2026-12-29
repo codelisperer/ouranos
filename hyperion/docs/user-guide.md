@@ -826,7 +826,8 @@ an account on another service.)
 
 (defun who-may-sign-in (env identity)
   (declare (ignore env))
-  (let ((user (find-or-create-user (aion/oidc:identity-subject identity)
+  (let ((user (find-or-create-user (aion/oidc:provider-issuer *provider*)
+                                   (aion/oidc:identity-subject identity)
                                    (aion/oidc:identity-claim identity "name"))))
     ;; What the session keeps, and whether this user may sign in.
     (values (list :user-id (user-id user)) (user-active-p user))))
@@ -844,10 +845,18 @@ sign-out route. A link to `/sign-in?return_to=/reports` comes back to `/reports`
   plist for the session, and true to allow the user. Without the second value the user gets a 403.
 - **Link your own user record to the issuer and the subject**, not to an email address. An address can be
   changed at the provider and given to someone else.
-- **Every sign-in gets a new session id**, and when another user was signed in, that user's session data is
-  dropped.
+- **Every sign-in gets a new session id, and everything the session held before is dropped.** It then holds
+  what `:session-data` returned. To carry something over, such as a basket from before the sign-in, read it
+  from `(hyperion/session:request-session env)` in that function and return it with the rest.
+- **A user `:session-data` refuses is also signed out here**, if this browser had a session.
 - **The session cookie must be `SameSite=Lax`**, which is the default. With `Strict` the browser does not
   send it on the way back from the provider, and every sign-in is refused.
+- **Send the cookie over https only**: give `wrap-session` `:secure t`, or `:secure :auto` when the same
+  program also runs on plain http in development.
+- **A session ends after 24 hours without use, and 7 days after the sign-in** however much it is used. The
+  provider is not asked in between, so a user who is disabled there, or loses a role, keeps the session
+  until then. For an app where that is too long, set `hyperion/session:*session-idle-timeout*` and
+  `*session-absolute-timeout*`, in seconds, for example to an hour and twelve hours.
 - **The session store holds the ID token**, for the sign-out, and for a few minutes the PKCE verifier of a
   sign-in that has started. With a store in a database, treat its table as holding credentials.
 - There is no refresh of tokens: when the session ends, the user signs in again, which the provider often
@@ -875,18 +884,22 @@ documentation lists, and it keeps the provider's error code and Entra ID's `AADS
 a token, a code or a secret. Call `(aion/oidc:discover *provider*)` when the app starts to find a wrong
 issuer before a user does.
 
+**When the provider is slow or down**, each connect and each read may take 10 seconds (`:timeout`), and a
+whole request 30 (`:deadline`); through an HTTP proxy only the first applies. After the discovery document
+or the keys could not be read, a sign-in in the next 5 seconds (`:retry-after`) is refused at once.
+
 What is checked: the signature, with RS256 or ES256 and a key the provider publishes, by the system's
 OpenSSL 3, which must be installed; `iss`, `aud`, `azp`, `exp`, `iat`, `nbf` and `nonce`; and that the
 browser that comes back is the one that started. `private_key_jwt` is not supported.
 
 **Microsoft Entra ID.**
-- `(aion/oidc:entra-issuer "<directory id>")` builds the issuer. `common` and `organizations` are refused,
-  because they would let any Microsoft account in.
+- `(aion/oidc:entra-issuer "<directory id>")` builds the issuer. `common`, `organizations`, `consumers` and
+  the tenant of personal accounts are refused, because they would let any Microsoft account in.
 - An `http` redirect URI is accepted only for `localhost`.
 - A wrong redirect URI is reported only after the person has signed in, on Microsoft's own page, so it
   cannot be found at startup.
-- For a user in more than about 200 groups the list is left out of the token. The second value of
-  `aion/oidc:identity-groups` is then true, and `in-group-p` is false for every group. Have Entra ID send
+- For a user in more than about 200 groups the list is left out of the token. `groups-left-out-p`, and the
+  second value of `aion/oidc:identity-groups`, are then true, and `in-group-p` is false for every group. Have Entra ID send
   only the groups assigned to the app, or use app roles.
 
 ## Request logging (`hyperion/logging`)
