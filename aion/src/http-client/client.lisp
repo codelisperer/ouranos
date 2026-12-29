@@ -861,10 +861,23 @@ x-goog-api-key came to be forwarded while Authorization was not (the review of #
              headers)
        t))
 
+(defun %header-octet (char)
+  "The octet beyond ASCII that CHAR, a character of a response's header, was read from, or NIL.
+
+A header is read as one character for each octet, except by WinHTTP, which dexador uses on Windows. It
+decodes 80 to 9F as Windows-1252, so the octet 8A arrives as U+0160. Measured on one Windows machine,
+whose own code page may be what decides it; with another, a character that is not in Windows-1252 gives
+NIL here."
+  (let ((code (char-code char)))
+    (cond ((<= #x80 code #xFF) code)
+          ((> code #xFF)
+           (let ((octets (ignore-errors (sb-ext:string-to-octets (string char) :external-format :cp1252))))
+             (and (= 1 (length octets)) (>= (aref octets 0) #x80) (aref octets 0)))))))
+
 (defun %location-url (location)
-  "LOCATION, a Location header's value, with every character from U+0080 to U+00FF in its path and query
-percent-encoded as one octet. A header is read as one character for each octet, so a server that sends
-/caf<C3><A9> gives two characters here, and encoding those as text would encode the name twice."
+  "LOCATION, a Location header's value, with every octet beyond ASCII in its path and query
+percent-encoded as itself. A server that sends /caf<C3><A9> gives a character for each octet here, and
+encoding those as text would encode the name twice."
   (flet ((path-start (from) (position-if (lambda (c) (find c "/?#")) location :start from)))
     (let* ((first (path-start 0))
            ;; After an authority, when there is one: the first / is then the first of two.
@@ -872,9 +885,8 @@ percent-encoded as one octet. A header is read as one character for each octet, 
                        (length location))))
       (with-output-to-string (out)
         (loop for c across location for i from 0
-              do (if (and (>= i target) (<= #x80 (char-code c) #xFF))
-                     (format out "%~2,'0X" (char-code c))
-                     (write-char c out)))))))
+              do (let ((octet (and (>= i target) (%header-octet c))))
+                   (if octet (format out "%~2,'0X" octet) (write-char c out))))))))
 
 (defun %redirect-target (response url)
   "The absolute URL a 3xx RESPONSE sends this request to, or NIL when it is not a redirect or

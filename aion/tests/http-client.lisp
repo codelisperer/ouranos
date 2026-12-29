@@ -1650,7 +1650,11 @@ FETCH-PUBLIC encodes each hop's URL before the request is made."
       (is (string= "http://h.test/%E4%B8%8A/x?q=%C3%A9" (target raw)))
       (is (string= "http://other.test/%E4%B8%8A/x?q=%C3%A9"
                    (target (concatenate 'string "http://other.test" raw))))
-      (is (string= "http://h.test/%E4%B8%8A" (target "/%E4%B8%8A")) "one already encoded is left as it is"))
+      (is (string= "http://h.test/%E4%B8%8A" (target "/%E4%B8%8A")) "one already encoded is left as it is")
+      ;; WinHTTP's reading of the octets 8A 80 9F 81, and a character no octet gives, which is left for
+      ;; %SENDABLE-URL to encode as text.
+      (is (string= (format nil "http://h.test/%8A%80%9F%81~C" (code-char #x4E0A))
+                   (target (map 'string #'code-char '(47 #x160 #x20AC #x178 #x81 #x4E0A))))))
     (with-server (s (lambda (path head stream)
                       (declare (ignore head))
                       (if (string= path "/start")
