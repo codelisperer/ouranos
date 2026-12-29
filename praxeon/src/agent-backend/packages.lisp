@@ -6,6 +6,7 @@
                     (#:log #:aion/log)
                     (#:secret #:aion/secret)
                     (#:cnd #:praxeon/conditions)
+                    (#:llm #:praxeon/llm)
                     (#:evt #:praxeon/event))
   (:documentation
    "A protocol for agents whose loop runs in another process, such as a vendor's command-line
@@ -17,7 +18,8 @@
     reach the backend as MCP servers, such as one PRAXEON/MCP-SERVER serves.
 
     The generic functions are BACKEND-STATUS, OPEN-SESSION, SEND-TURN, CANCEL-SESSION-TURN,
-    SESSION-ID and CLOSE-SESSION. A turn's progress is emitted as PRAXEON/EVENT events, and its
+    SESSION-ID and CLOSE-SESSION. While PRAXEON_OFFLINE is on, only a backend that says it works
+    offline is used (BACKEND-WORKS-OFFLINE-P, #1459). A turn's progress is emitted as PRAXEON/EVENT events, and its
     failures are conditions under BACKEND-ERROR.
 
     Nothing in this package belongs to one vendor. Each backend lives in its own package and
@@ -30,12 +32,13 @@
    #:*status-seconds* #:*kill-seconds*
    #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
    #:first-ready-backend
+   #:backend-works-offline-p #:session-backend   ; offline mode (#1459)
    #:turn-result #:make-turn-result #:turn-result-text #:turn-result-structured #:turn-result-session-id
    #:turn-result-input #:turn-result-output #:turn-result-cache-read #:turn-result-cache-write
    #:turn-result-cost #:turn-result-steps
    ;; conditions
    #:backend-error #:backend-error-backend
-   #:backend-not-installed #:backend-not-logged-in
+   #:backend-not-installed #:backend-not-logged-in #:backend-offline-refused
    #:backend-usage-limit #:backend-usage-limit-resets-at #:backend-usage-limit-window
    #:backend-auth-mismatch #:backend-auth-mismatch-expected #:backend-auth-mismatch-actual
    #:backend-option-unsupported #:backend-option-unsupported-option
@@ -43,7 +46,7 @@
    #:no-backend-ready #:no-backend-ready-statuses)
   ;; Internal helpers the vendor backends share (support.lisp). Interned here so that each
   ;; backend's package can import them.
-  (:intern #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
+  (:intern #:%none-ready-detail #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
            #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process))
 
 (cl:defpackage #:praxeon/agent-backend/claude
@@ -52,7 +55,7 @@
                 #:backend-vendor #:backend-billed-p
                 #:agent-backend #:backend-name #:backend-status #:status #:make-status
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
-                #:make-turn-result #:backend-not-installed #:backend-not-logged-in
+                #:session-backend #:make-turn-result #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
                 #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
@@ -74,7 +77,7 @@
                 #:backend-vendor #:backend-billed-p
                 #:agent-backend #:backend-name #:backend-status #:status #:make-status
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
-                #:make-turn-result #:backend-error #:backend-not-installed #:backend-not-logged-in
+                #:session-backend #:make-turn-result #:backend-error #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
                 #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%run-briefly #:%object #:%get #:%signal-group
@@ -95,10 +98,11 @@
   (:import-from #:praxeon/agent-backend
                 #:agent-backend #:backend-vendor #:backend-billed-p
                 #:backend-name #:backend-status #:status-state #:status-version #:status-note
-                #:backend-error #:no-backend-ready)
+                #:backend-error #:no-backend-ready #:%none-ready-detail)
   (:import-from #:praxeon/agent-backend/claude #:make-claude-backend)
   (:import-from #:praxeon/agent-backend/codex #:make-codex-backend)
-  (:local-nicknames (#:evt #:praxeon/event))
+  (:local-nicknames (#:evt #:praxeon/event)
+                    (#:llm #:praxeon/llm))
   (:documentation
    "Which agent backend an app runs on (#1546): one setting names it, DETECT-BACKENDS reports
     which vendor CLIs are installed and signed in, and CHOOSE-BACKEND tries the backends in the
