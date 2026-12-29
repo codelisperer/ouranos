@@ -278,8 +278,10 @@ signed in, or ask BACKEND-STATUS first. For :AUTH :API-KEY, BACKEND-NOT-LOGGED-I
            (handler-case (%run-briefly (append (claude-command backend) (%arguments))
                                        :environment (%child-environment key)
                                        :input (format nil "~A~%" +initialize-request+)
-                                       ;; Not this process's directory, which can hold a project.
-                                       :directory (uiop:temporary-directory)
+                                       ;; Not this process's directory, which can hold a project,
+                                       ;; and not the shared temporary one, where another user of
+                                       ;; the machine can leave files for the CLI to find.
+                                       :directory :private
                                        :seconds *list-seconds*)
              (%cannot-start ()
                (error 'backend-not-installed :backend (backend-name backend)

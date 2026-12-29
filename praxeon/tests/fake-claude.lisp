@@ -125,6 +125,7 @@
 
 (defun answer-initialize ()
   (record "initialize")
+  (record "in ~A" (namestring (truename "")))
   (when (equal *mode* "models-hang") (hang))
   (send (obj "type" "control_response"
              "response" (obj "subtype" "success" "request_id" "models"

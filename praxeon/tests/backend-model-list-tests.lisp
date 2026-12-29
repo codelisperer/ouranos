@@ -29,6 +29,14 @@
     (is (= 1 (%times "initialize" record)))
     (is (= 0 (%times "turn 1" record)))
     #-win32 (is (= 1 (%times "env ANTHROPIC_API_KEY=none" record)))
+    ;; In a directory of its own, removed after, and not the temporary one that every user shares.
+    (let ((line (find "in " (%record-lines record) :test (lambda (p l) (uiop:string-prefix-p p l)))))
+      (is-true line)
+      (when line
+        (let ((directory (uiop:ensure-directory-pathname (subseq line 3))))
+          (is (not (equal (truename (uiop:temporary-directory)) directory)))
+          (is (not (equal (truename (uiop:getcwd)) directory)))
+          (is (not (uiop:directory-exists-p directory))))))
     ;; The same locked-down flags as a session's.
     (is (member "--strict-mcp-config" (%arguments record) :test #'equal))
     (is (member "--no-session-persistence" (%arguments record) :test #'equal)))

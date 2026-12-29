@@ -82,6 +82,10 @@ its tag.
 
 - `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
   says when that vendor's CLI must be installed first (part of #1546).
+- **A turn on a model the vendor refuses fails with its own reason** (part of #1546).
+  `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
+  exist or that the user's account may not use, on the Claude Code and Codex backends. It was
+  `:api-error`, so an app that handles that reason adds this one.
 
 ### Fixed
 
@@ -179,10 +183,6 @@ its tag.
 
 ### Fixed
 
-- **A turn on a model the vendor refuses fails with its own reason** (part of #1546).
-  `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
-  exist or that the user's account may not use, on the Claude Code and Codex backends. It was
-  `:api-error`, so an app that handles that reason adds this one.
 - **`hyperion/session`: a sign-in's new session id is sent only in the response of the request that signed
   in** (part of #1505). With `make-memory-store`, every request of one session shared one session object,
   so a request still running when another one called `sign-in!` or `rotate-session` was sent the new id

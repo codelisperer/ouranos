@@ -34,7 +34,8 @@
 
 (defun %run-briefly (arguments &key environment with-stderr input directory
                                     (seconds *status-seconds*))
-  "Run ARGUMENTS, the program and its arguments, for at most SECONDS, in DIRECTORY when it is given.
+  "Run ARGUMENTS, the program and its arguments, for at most SECONDS, in DIRECTORY when it is given,
+or, with :PRIVATE, in the new directory only this user can open that holds its output.
 Its stdin is closed, or, with INPUT, a string, gives that string and then ends.
 Returns its output as a string and its exit code. Its stderr is discarded, or, with WITH-STDERR,
 written into the same output, for a program that prints its answer there, as `codex login status'
@@ -52,7 +53,8 @@ are NIL and :TIMEOUT. Signals %CANNOT-START when the program cannot be started."
                                    :input in :output out :if-output-exists :supersede
                                    :error-output (if with-stderr :output nil)
                                    (append (and environment (list :environment environment))
-                                           (and directory (list :directory directory))))
+                                           (and directory
+                                                (list :directory (if (eq directory :private) dir directory)))))
                           (error () (error '%cannot-start))))
                (deadline (+ (get-internal-real-time)
                             (round (* seconds internal-time-units-per-second)))))
