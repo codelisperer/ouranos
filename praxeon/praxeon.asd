@@ -787,7 +787,7 @@
                "aion/test-http" "aion/http-client" "aion/log"
                "aion/evp"                     ; asks whether libcrypto is installed
                "ironclad"                     ; the manifests' digests, as a second implementation
-               "sb-posix" "com.inuoe.jzon" "fiveam")
+               "usocket" "sb-posix" "com.inuoe.jzon" "fiveam")
   :components ((:module "tests" :components ((:file "service-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/service/tests :run-tests)))
 

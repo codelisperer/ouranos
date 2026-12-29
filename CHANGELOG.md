@@ -122,6 +122,8 @@ its tag.
   for a request with a `:connect-address`. Before, a character beyond ASCII lost all but its low eight
   bits. A redirect that this client follows itself, for a request with a credential, a body or `:stay-local`
   and in `fetch-public`, may name its path in raw UTF-8. Redirects that dexador follows are not changed.
+  On Windows this was measured with the Windows-1252 code page only; with another, such a path may still be
+  sent wrongly.
 - **`hyperion/server-uv` starts a request that arrives during a streamed response after that response
   ends** (part of #1517). Before, its answer was written into the middle of the streamed one. A client
   that sends a request before it has read the last answer, on one connection, could meet this.
