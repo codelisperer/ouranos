@@ -1,0 +1,18 @@
+# Red Hat's public UBI 9 images that the service and CPU llama-server images are built from outside
+# Iron Bank (#1462). deploy/ubi9-build-args.sh prints the docker build options that use them.
+#
+# Each line is `STAGE NAME:TAG DIGEST'. DIGEST is the tag's image index, which names the image of
+# every architecture. Red Hat moves a tag to a new image when packages are updated, so a build by
+# tag alone can differ from one day to the next. In Iron Bank the build uses Iron Bank's own copies,
+# by the tags in each Dockerfile, and does not read this file.
+#
+# The runtime stages install no package updates, so an image gets Red Hat's fixes only when a digest
+# here moves. To move one, in a commit of its own, read the tag's current digest:
+#
+#   docker buildx imagetools inspect registry.access.redhat.com/ubi9/ubi-minimal:9.9
+#
+# and set `read' to the date. For a new tag, change the Dockerfiles' and the manifests' tags too.
+registry registry.access.redhat.com
+read     2026-12-29
+builder  ubi9/ubi:9.9 sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096
+base     ubi9/ubi-minimal:9.9 sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d

@@ -53,6 +53,13 @@ its tag.
 - **`praxeon/assistant`'s status route answers `"offline"` without `?check=1` too**, when offline mode is
   on and none of the backends may be used in it (part of #1459).
 
+### Changed
+
+- **A build of the offline service image or the CPU llama-server image outside Iron Bank uses Red Hat's
+  UBI 9 images by digest** (part of #1462), read from the new `deploy/ubi9.pin`, so two builds of one
+  commit start from the same images. Pass `$(deploy/ubi9-build-args.sh)` to `docker build` instead of the
+  `BASE_REGISTRY`, `BUILDER_IMAGE` and `BASE_IMAGE` options.
+
 ## v0.1.10 — 2026-12-30
 
 ### An app may have to act
