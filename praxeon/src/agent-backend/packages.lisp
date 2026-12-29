@@ -42,6 +42,7 @@
    #:backend-usage-limit #:backend-usage-limit-resets-at #:backend-usage-limit-window
    #:backend-auth-mismatch #:backend-auth-mismatch-expected #:backend-auth-mismatch-actual
    #:backend-option-unsupported #:backend-option-unsupported-option
+   #:backend-mcp-servers-not-started #:backend-mcp-servers-not-started-servers
    #:backend-turn-failed #:backend-turn-failed-reason
    #:no-backend-ready #:no-backend-ready-statuses)
   ;; Internal helpers the vendor backends share (support.lisp). Interned here so that each
@@ -79,6 +80,7 @@
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
                 #:session-backend #:make-turn-result #:backend-error #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
+                #:backend-mcp-servers-not-started
                 #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%run-briefly #:%object #:%get #:%signal-group
                 #:%ended-within-p #:%stop-process)
@@ -90,7 +92,8 @@
     runs on the user's own Codex sign-in. See codex.lisp's header for what app-server is given and
     what is checked.")
   (:export #:codex-backend #:make-codex-backend #:codex-session
-           #:+disabled-features+ #:*open-seconds* #:*turn-silence-seconds*
+           #:+disabled-features+ #:+enabled-features+ #:*open-seconds* #:*server-start-seconds* #:*turn-silence-seconds* #:*tool-seconds*
+           #:codex-environment-not-off
            #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))
 
 (cl:defpackage #:praxeon/agent-backend/choice

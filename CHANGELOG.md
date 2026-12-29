@@ -131,6 +131,26 @@ its tag.
   on the 2026-07-28 revision, as that revision requires (#1616). It signals `request-failed`; for a
   tool call the model is told that the outcome is unknown. A result without `resultType` is still
   read as complete.
+- **An agent on `praxeon/agent-backend/codex` can call the tools an app gives it in
+  `:mcp-servers`** (part of #1617). Before, it could chat, but every tool call failed.
+  - `code_mode_host` moved from `+disabled-features+` to the new `+enabled-features+`, which a session
+    turns on whatever the user's configuration says. Codex's models call MCP tools through it.
+  - `+disabled-features+` also has `host_skills_read`, `config_tools`, `request_permissions_tool`,
+    `multi_env_copy_file` and `deferred_executor`, which a user can have turned on.
+  - A tool named in `:allowed-tools` runs without a further approval. Codex refused each one that was
+    not marked read-only.
+  - The thread is started with no environments, so Codex's `apply_patch` tool reads no file.
+    `open-session` signals the new `codex-environment-not-off` when Codex does not report that, as a
+    later Codex version might not.
+  - `open-session` signals the new `praxeon/agent-backend:backend-mcp-servers-not-started`, with the
+    servers' names, when one of the app's own MCP servers did not start. Before, the session opened
+    without that server's tools. Codex tries a server twice, for the new
+    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so `open-session` takes
+    about 50 seconds to report one that hangs.
+  - `:allowed-tools` limits tools only. The agent can list and read every MCP resource of the app's
+    servers.
+  - The new `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default, is how long Codex waits for
+    one tool call.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal
