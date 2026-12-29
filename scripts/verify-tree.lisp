@@ -203,7 +203,7 @@
     ;; prefix, and the backend's state.
     :praxeon/assistant
     ;; The MCP client and its OAuth sign-in (#527).
-    :praxeon/mcp :aion/oauth :hyperion/oauth
+    :praxeon/mcp :aion/oauth :hyperion/forwarding :hyperion/oauth :aion/oidc :hyperion/oidc
     ;; OpenTelemetry spans from the event stream (#1225).
     :praxeon/trace
     ;; Agent evaluations and their example dataset (#1224).
@@ -306,6 +306,7 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; The OAuth client and its routes (#527 part 2), registered in the commit that adds them.
     ;; Their authorization server runs on 127.0.0.1 in the test image.
     :aion/oauth/tests :hyperion/oauth/tests
+    :aion/oidc/tests :hyperion/oidc/tests
     ;; The job scheduler (#689) and its database store, registered in the commit that adds
     ;; them. The store's suite runs on SQLite everywhere and on Postgres where the gate has it.
     :aion/schedule/tests :mnemosyne/jobs/tests

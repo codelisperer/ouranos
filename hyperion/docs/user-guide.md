@@ -631,12 +631,29 @@ authentication, call `rotate-session`:
 
 It gives the session a fresh id, keeps its data bag, re-keys it in the store (new key in
 before old key out, so a concurrent lookup never finds a hole) and mutates the session **in
-place**, so the env and anything else already holding it stay live.
+place**, so this request's env and anything else in this request that holds it stay live.
+
+**Other requests that are still running on the old id do not follow** (#1505), after a `sign-in!` as after a
+`rotate-session`. They are sent no new cookie, they keep what the session held before, and what they write to
+the session from then on is lost. The values in the session are not copied, so a hash table or an object kept
+there is still shared: keep plain values, and replace them instead of changing them in place. A WebSocket opened with
+`hyperion/htmx-ws` before the rotation is closed with 1008 at its next message when it was given `:store`;
+without `:store` it stays open with the old session's data.
+
+**A session that has been ended is not put back.** When the session is no longer in the store, because
+`end-sessions` or `kill-session` ended it or another request rotated it first, `rotate-session` does nothing and
+its second value is `nil`. `sign-in!` still makes a session, which then holds what you pass and nothing older.
+
+`kill-session` given a session object also ends what that session became in another request, if the new
+session was stored by then. A sign-in in another tab that stores its session after that stays signed in, as
+one made after the sign-out would. A database store cannot connect the two sessions: there, any sign-in that
+finishes while a sign-out runs stays signed in, until the next sign-out or until it expires.
 
 `rotate-session` followed by `session-set` is **not** the same as `sign-in!`: it keeps every
 key in the data bag, including the ones in `*privilege-scoped-keys*`. `hyperion/csrf` registers
 its token there, so after a sign-in done by hand the CSRF token minted before the visitor
-authenticated is still valid (ADR-0019, decision 6). Use `sign-in!` for sign-in.
+authenticated is still valid (ADR-0019, decision 6). Use `sign-in!` for sign-in. `sign-in-anew!` is the
+same, but the session keeps nothing it held before; use it where another user may have been signed in.
 
 > **`reset-session` is not rotation either.** It wipes the data bag and **keeps the id**,
 > which is a restart of app state for a browser that stays attached. At a sign-in it reads
@@ -649,6 +666,10 @@ one plus a `Set-Cookie` **as a second value that you must emit yourself**. Prefe
 `wrap-session`: drop that second value and every request mints a new session —
 nothing persists, sign-in does nothing, and each handler still reads correctly on
 its own. Pass `:create nil` to look up without minting.
+
+Inside `wrap-session` with the same store, it returns the request's own session. Without `wrap-session`, each
+call returns another object. After `sign-in!` there, use the session `sign-in!` returns: the one from an
+earlier `ensure-session` still has the old id, and writes to it are lost.
 
 **REPL / dev management** — inspect and manage live sessions:
 
@@ -776,8 +797,11 @@ column and tables in `docs/migrations.md` section 5, or `:ensure t`.
   (mail old "A change of address was requested for your account."))
 (multiple-value-bind (user old revert) (auth:confirm-email-change *auth* token)
   (mail old (link "/revert-change" revert))         ; "your address was changed; undo it here"
-  (session:end-sessions sessions :user-id (auth:user-id user) :except current-session)
-  (session:rotate-session sessions current-session))
+  ;; Rotate first. In the other order, someone who holds the same id can rotate it in between and stay.
+  (let ((cookie (nth-value 1 (session:rotate-session sessions current-session))))
+    (session:end-sessions sessions :user-id (auth:user-id user) :except current-session)
+    (unless cookie                                  ; this session was ended meanwhile
+      (redirect "/sign-in"))))
 (auth:revert-email-change *auth* revert sessions)   ; restores the old address, ends every session
 
 ;; Password reset. Show the same page whether or not ISSUE-PASSWORD-RESET found an account.
@@ -809,6 +833,107 @@ column and tables in `docs/migrations.md` section 5, or `:ensure t`.
   afterwards to have the new address prove itself.
 - `email-history` returns the recorded confirmations and changes, with the actor, oldest first.
   `prune-email-tokens` deletes expired tokens; run it from a scheduled job.
+
+## Signing in with an organization's provider (`hyperion/oidc`, #1505)
+
+`hyperion/oidc` signs an app's own users in through an OpenID Connect provider, such as Keycloak or
+Microsoft Entra ID. (`hyperion/oauth` is the other direction: a user who is already signed in connects
+an account on another service.)
+
+```lisp
+(defparameter *provider*
+  (aion/oidc:make-provider :issuer "https://sso.example/realms/staff"
+                           :client-id "reports"
+                           :client-secret (uiop:getenv "SSO_SECRET")
+                           :redirect-uri "https://reports.example/signed-in"
+                           :post-sign-out-uri "https://reports.example/"))
+
+(defun who-may-sign-in (env identity)
+  (declare (ignore env))
+  (let ((user (find-or-create-user (aion/oidc:provider-issuer *provider*)
+                                   (aion/oidc:identity-subject identity)
+                                   (aion/oidc:identity-claim identity "name"))))
+    ;; What the session keeps, and whether this user may sign in.
+    (values (list :user-id (user-id user)) (user-active-p user))))
+
+;; GET  /sign-in     (hyperion/oidc:sign-in-handler *provider*)
+;; GET  /signed-in   (hyperion/oidc:sign-in-return-handler *provider* *store* :session-data #'who-may-sign-in)
+;; POST /sign-out    (hyperion/oidc:sign-out-handler *provider* *store*)
+```
+
+All three run inside `wrap-session`, and `*store*` is the store given to it. Put `wrap-csrf` around the
+sign-out route. A link to `/sign-in?return_to=/reports` comes back to `/reports` after the sign-in; a
+`return_to` that is not a path on this site is ignored.
+
+- **`:session-data` decides who may sign in.** It gets the checked identity and returns two values: a
+  plist for the session, and true to allow the user. Without the second value the user gets a 403.
+- **Link your own user record to the issuer and the subject**, not to an email address. An address can be
+  changed at the provider and given to someone else.
+- **Every sign-in gets a new session id, and everything the session held before is dropped.** It then holds
+  what `:session-data` returned. To carry something over, such as a basket from before the sign-in, read it
+  from `(hyperion/session:request-session env)` in that function and return it with the rest.
+- **A user `:session-data` refuses is also signed out here**, if this browser had a session.
+- **A page on another site can start a sign-in here**, by linking to `/sign-in`, because it is a GET and the
+  session cookie is sent with a link. When the provider answers without asking, the user's session is
+  replaced by a new one for whoever is signed in at the provider, and what the old one held is lost; when
+  `:session-data` refuses that user, they are signed out. No one else gains anything by it. Do not keep
+  work in the session that the user cannot afford to lose.
+- **An unfinished sign-in survives another one in the same browser**, for ten minutes (`:sign-in-lifetime`),
+  so that two tabs can sign in at once. Someone who managed to plant a session cookie in the browser
+  beforehand can use that to sign the browser in as themselves later, through a link. Show who is signed
+  in on pages where a person enters data.
+- **The session cookie must be `SameSite=Lax`**, which is the default. With `Strict` the browser does not
+  send it on the way back from the provider, and every sign-in is refused.
+- **Send the cookie over https only**: give `wrap-session` `:secure t`, or `:secure :auto` when the same
+  program also runs on plain http in development.
+- **A session ends after 24 hours without use, and 7 days after the sign-in** however much it is used. The
+  provider is not asked in between, so a user who is disabled there, or loses a role, keeps the session
+  until then. For an app where that is too long, set `hyperion/session:*session-idle-timeout*` and
+  `*session-absolute-timeout*`, in seconds, for example to an hour and twelve hours.
+- **The session store holds the ID token**, for the sign-out, and for a few minutes the PKCE verifier of a
+  sign-in that has started. With a store in a database, treat its table as holding credentials.
+- There is no refresh of tokens: when the session ends, the user signs in again, which the provider often
+  answers without asking for a password.
+
+Checks for route handlers read what the provider said at sign-in; a change there is seen at the next one:
+
+```lisp
+(hyperion/oidc:has-role-p env "auditor")        ; Entra ID's `roles', or Keycloak's realm roles
+(hyperion/oidc:in-group-p env "/staff")         ; Keycloak: a path or a name. Entra ID: a group's id
+(hyperion/oidc:in-organization-p env "acme")    ; Keycloak organizations
+(hyperion/oidc:wrap-require #'reports (lambda (env) (hyperion/oidc:has-role-p env "auditor")))
+```
+
+`wrap-require` answers 401 to someone who is not signed in and 403 to someone the rule refuses.
+
+**From the environment.** `(aion/oidc:provider-from-environment)` reads `OIDC_ISSUER`, `OIDC_CLIENT_ID`,
+`OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` and `OIDC_POST_SIGN_OUT_URI`. It returns NIL when the first four
+are all unset, so an app can leave this sign-in off, and signals when only some of the required ones are
+set.
+
+**When a sign-in fails**, the user gets a short page, or what `:on-failure` returns, and the log gets a
+warning with the reason. The condition is `aion/oidc:sign-in-refused`. Its reason is a keyword its
+documentation lists, and it keeps the provider's error code and Entra ID's `AADSTS` number. It never holds
+a token, a code or a secret. Call `(aion/oidc:discover *provider*)` when the app starts to find a wrong
+issuer before a user does.
+
+**When the provider is slow or down**, each connect and each read may take 10 seconds (`:timeout`), and a
+whole request 30 (`:deadline`); through an HTTP proxy only the first applies. After the discovery document
+or the keys could not be read, a sign-in in the next 5 seconds (`:retry-after`) is refused at once.
+
+What is checked: the signature, with RS256 or ES256 and a key the provider publishes, by the system's
+OpenSSL 3, which must be installed; `iss`, `aud`, `azp`, `exp`, `iat`, `nbf` and `nonce`; and that the
+browser that comes back is the one that started. `private_key_jwt` is not supported.
+
+**Microsoft Entra ID.**
+- `(aion/oidc:entra-issuer "<directory id>")` builds the issuer. `common`, `organizations`, `consumers` and
+  the tenant of personal accounts are refused, because they would let any Microsoft account in.
+- An `http` redirect URI is accepted only for `localhost`.
+- A wrong redirect URI is reported only after the person has signed in, on Microsoft's own page, so it
+  cannot be found at startup.
+- For a user in more than about 200 groups the list is left out of the token. `groups-left-out-p`, and the
+  second value of `aion/oidc:identity-groups`, are then true, and `in-group-p` is false for every group. Have Entra ID send
+  only the groups assigned to the app, or use app roles.
 
 ## Request logging (`hyperion/logging`)
 

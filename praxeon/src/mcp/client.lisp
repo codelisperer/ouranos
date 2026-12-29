@@ -848,6 +848,17 @@ input request or a task nobody asked for. Both transports end here."
                            (connection-tasks connection)
                            (eq (client-era client) :modern))))
         (%failed-in-flight client "it answered with a task, which this client did not ask for." '()))
+      ;; "A resultType of any value unrecognized by the client MUST be considered invalid", and
+      ;; one that is absent, as an earlier revision's server leaves it, means complete
+      ;; (2026-07-28, "ResultType"). A legacy revision gives the member no meaning. The task
+      ;; and input_required checks above have already refused those two where they are not
+      ;; allowed.
+      (when (eq (client-era client) :modern)
+        (multiple-value-bind (type present) (gethash "resultType" result)
+          (when (and present
+                     (not (member type '("complete" "input_required" "task") :test #'equal)))
+            (%failed-in-flight client "it answered with a kind of result this client does not know."
+                               '()))))
       result)))
 
 (defun %copy (table)
