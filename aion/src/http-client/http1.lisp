@@ -352,8 +352,7 @@ body."
       ;; every alist and keep the caller's multipart/form-data header, so a server received
       ;; field=value under a multipart type (#1178). dexador writes a Content-Type with its own
       ;; boundary in place of the caller's, and so does this.
-      (let ((given (cdr (find "content-type" headers :key (lambda (h) (string (car h)))
-                                                     :test #'string-equal))))
+      (let ((given (%content-type-of headers)))
         (if (%multipart-p content given)
             (multiple-value-bind (octets type) (%multipart-octets content given)
               (values octets nil type))

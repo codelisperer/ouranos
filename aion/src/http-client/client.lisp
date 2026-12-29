@@ -239,19 +239,32 @@ multipart alist, can be written into its part's header."
                  (error 'request-malformed
                         :detail (format nil "the content type of a multipart field ~A" problem)))))))
 
+(defun %part-text (text)
+  "TEXT as its UTF-8 octets, one character for each, and a quote as %22: how a browser writes a form
+field's name and a file's name. dexador puts them between quotes and writes the low eight bits of each
+character."
+  (with-output-to-string (out)
+    (loop for octet across (sb-ext:string-to-octets text :external-format :utf-8)
+          do (if (= octet 34) (write-string "%22" out) (write-char (code-char octet) out)))))
+
 (defun %part-names (content)
-  "CONTENT, a multipart alist, with each name as its UTF-8 octets, one character for each, and a quote as
-%22, which is how a browser writes a form field's name. dexador puts the name between quotes and writes
-the low eight bits of each character."
+  "CONTENT, a multipart alist, with each name as %PART-TEXT writes it.
+
+A FILE WHOSE NAME HOLDS A QUOTE is given as its octets, with its file name written after the field's,
+because dexador writes a pathname's name between quotes without escaping it."
   (loop for (name . value) in content
-        collect (cons (with-output-to-string (out)
-                        (loop for octet across (sb-ext:string-to-octets (princ-to-string name) :external-format :utf-8)
-                              do (if (= octet 34) (write-string "%22" out) (write-char (code-char octet) out))))
-                      value)))
+        for file = (if (consp value) (first value) value)
+        for field = (%part-text (princ-to-string name))
+        collect (if (and (pathnamep file) (find #\" (file-namestring file)))
+                    (list (format nil "~A\"; filename=\"~A" field (%part-text (file-namestring file)))
+                          (alexandria:read-file-into-byte-vector file)
+                          :content-type (dexador.body:multipart-value-content-type value))
+                    (cons field value))))
 
 (defun %content-type-of (headers)
+  "The Content-Type in HEADERS as text, or NIL. It may be given as octets, as any value may."
   (let ((value (cdr (find-if (lambda (h) (and (consp h) (string-equal (string (car h)) "content-type"))) headers))))
-    (and (stringp value) value)))
+    (and value (map 'string #'code-char (%field-codes value)))))
 
 (defun %refuse-malformed (req)
   "Signal REQUEST-MALFORMED unless REQ's method, URL, headers and multipart fields can each be written on a
@@ -648,6 +661,9 @@ way fails CI, not a provider call; upstream.sexp's Quicklisp entry points here t
                                (cons (car h) (map 'string #'code-char (cdr h)))
                                h))
                          (request-headers req))))
+    ;; Named here and not left to dexador, which looks for a pathname: %PART-NAMES may have replaced it.
+    (when (and (null (%content-type-of headers)) (%multipart-p (request-content req) nil))
+      (push (cons "Content-Type" "multipart/form-data") headers))
     #+os-windows headers
     #-os-windows
     (if (typep (request-content req) '(array (unsigned-byte 8) (*)))
