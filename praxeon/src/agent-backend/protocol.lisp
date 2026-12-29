@@ -195,6 +195,12 @@ EXPECTED is what the app chose, ACTUAL what the backend reported, as it reported
   ((option :initarg :option :reader backend-option-unsupported-option))
   (:documentation "OPEN-SESSION was given an option this backend cannot honour."))
 
+(define-condition backend-mcp-servers-not-started (backend-error)
+  ((servers :initarg :servers :reader backend-mcp-servers-not-started-servers))
+  (:documentation "MCP servers the app gave OPEN-SESSION in MCP-SERVERS did not start, so the agent
+could not have called their tools. SERVERS is the list of their names. The session is ended before
+any turn. A backend that learns this only once a turn runs does not signal it."))
+
 (define-condition backend-turn-failed (backend-error)
   ((reason :initarg :reason :reader backend-turn-failed-reason))
   (:documentation "The turn ended without an answer. REASON is :MAX-TURNS, :API-ERROR,

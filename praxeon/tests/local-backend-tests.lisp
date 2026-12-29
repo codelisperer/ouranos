@@ -234,9 +234,10 @@ such a template does, it answers 500 when the user's and the assistant's message
 
 (test an-mcp-server-that-does-not-start-ends-the-opening-of-a-local-session
   (with-llama (backend server :replies (list (%says "Never.")))
-    (signals ab:backend-error
-      (ab:open-session backend :mcp-servers (list (list :name "app" :command *missing*))
-                               :allowed-tools '("mcp__app__echo")))
+    (is (equal '("app")
+               (handler-case (ab:open-session backend :mcp-servers (list (list :name "app" :command *missing*))
+                                                      :allowed-tools '("mcp__app__echo"))
+                 (ab:backend-mcp-servers-not-started (c) (ab:backend-mcp-servers-not-started-servers c)))))
     (is (null (%chat-bodies server)))))
 
 (test a-local-turn-that-fails-says-how

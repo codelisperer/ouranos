@@ -237,8 +237,9 @@ servers is refused: the model would never be offered it."
                (push client clients)
                (handler-case (setf matched (append (%grant-allowed agent client allowed-tools) matched))
                  ((or mcp:mcp-error cnd:tool-error-result) ()
-                   (error 'backend-error :backend (backend-name backend)
-                                         :detail "one of the app's MCP servers did not start or did not list its tools")))))
+                   (error 'backend-mcp-servers-not-started
+                          :backend (backend-name backend) :servers (list (getf server :name))
+                          :detail "one of the app's MCP servers did not start or did not list its tools")))))
            (let ((unknown (set-difference allowed-tools matched :test #'string=)))
              (when unknown
                (%refuse-option backend :allowed-tools

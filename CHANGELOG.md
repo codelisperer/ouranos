@@ -12,36 +12,6 @@ its tag.
 
 ## Unreleased
 
-### An app may have to act
-
-- **While `PRAXEON_OFFLINE` is on, praxeon starts no vendor's command-line agent** (part of #1459).
-  Before, the Claude Code and Codex backends did not read the setting, so an app with offline mode on
-  could still send its turns to Anthropic or OpenAI. This closes the gap that the v0.1.9 section below
-  describes for those two backends and for the `claude` summarizer.
-  - `praxeon/agent-backend:open-session` signals the new `backend-offline-refused` before a process
-    starts. An open session signals it at its next turn and is closed.
-  - `backend-status` runs nothing and answers the new state `:offline`. An app that handles each state
-    of a status, a detection or a `:backend-state` event adds this one.
-  - `praxeon/assistant`'s status route answers with a new state, `"offline"`.
-  - `PRAXEON_OFFLINE_HOSTS` does not let a CLI run, because praxeon cannot see where it connects.
-  - **A backend an app wrote is refused while offline mode is on,** unless it defines methods on the new
-    `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
-  - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
-    the tool's output through unchanged.
-- **A provider's base URL is refused when its host is an IPv6 address without brackets or a name
-  with letters outside ASCII** (part of #1459). Making the provider signals an error, whether or not
-  `PRAXEON_OFFLINE` is on. Two forms that worked before are affected:
-  - `http://::1:11434/v1`: write `http://[::1]:11434/v1`;
-  - `https://bücher.example/v1`: write the host's `xn--` name, `https://xn--bcher-kva.example/v1`.
-
-  This covers chat, embedding, rerank and image providers, `praxeon/tika`'s parser and
-  `llama-server-tokenizer`. `praxeon/llm:parse-endpoint` refuses these URLs, and any other whose
-  host the HTTP client would read differently, so `check-offline-url` and the loopback rules never
-  judge a host other than the one a request goes to. `praxeon/llm:local-request-arguments` signals
-  that error too. Before, it sent a request to a URL that did not parse without the rules for this
-  machine. The error's text gives the reason and never any of the URL. A provider of an app's own
-  can call `praxeon/llm:check-provider-url` for the same check.
-
 ### Added
 
 - **An agent can run on a model on the user's own machine**: `PRAXEON_AGENT_BACKEND=local:llama-cpp`
@@ -72,6 +42,78 @@ its tag.
   - It runs while `PRAXEON_OFFLINE` is on, unlike the two CLIs.
 - `praxeon/examples/any-backend` is a terminal chat that runs on any of the backends by its
   setting alone (part of #1546).
+
+### Changed
+
+- `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
+  says when that vendor's CLI must be installed first (part of #1546).
+
+## v0.1.10 — 2026-12-30
+
+### An app may have to act
+
+- **`hyperion/session`: requests that share a session no longer share one object** (part of #1505). This is what
+  can change for an app that uses `make-memory-store`:
+  - After `sign-in!` or `rotate-session`, a request still running on the old id keeps the old data, and what it
+    writes to the session is lost. A WebSocket from `hyperion/htmx-ws` opened before the rotation is closed with
+    1008 at its next message when it has `:store`, and keeps the old data when it has not.
+  - Values in the session are not copied, so one that is changed in place is still shared.
+  - Without `wrap-session`, use the session `sign-in!` returns. A session bound earlier from `ensure-session`
+    still has the old id, and writes to it are lost.
+  - `eq` does not tell whether two requests have the same session. Compare `session-id`.
+
+  With any store:
+  - After a change of address or password, call `rotate-session` on the current session first and then
+    `end-sessions` with it as `:except`. The guide had the two the other way round, which let another request
+    with the same session id rotate it in between and stay signed in.
+  - `sign-in!` keeps nothing from a session that is no longer in the store.
+  - `rotate-session` returns NIL as its second value, and changes nothing, when the session is no longer in the
+    store. An app that emits the cookie itself must expect that.
+  - A store of the app's own must return true from `store-del` when it removed the session, as the protocol
+    says. `rotate-session` now depends on it.
+- **While `PRAXEON_OFFLINE` is on, praxeon starts no vendor's command-line agent** (part of #1459).
+  Before, the Claude Code and Codex backends did not read the setting, so an app with offline mode on
+  could still send its turns to Anthropic or OpenAI. This closes the gap that the v0.1.9 section below
+  describes for those two backends and for the `claude` summarizer.
+  - `praxeon/agent-backend:open-session` signals the new `backend-offline-refused` before a process
+    starts. An open session signals it at its next turn and is closed.
+  - `backend-status` runs nothing and answers the new state `:offline`. An app that handles each state
+    of a status, a detection or a `:backend-state` event adds this one.
+  - `praxeon/assistant`'s status route answers with a new state, `"offline"`.
+  - `PRAXEON_OFFLINE_HOSTS` does not let a CLI run, because praxeon cannot see where it connects.
+  - **A backend an app wrote is refused while offline mode is on,** unless it defines methods on the new
+    `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
+  - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
+    the tool's output through unchanged.
+- **A provider's base URL is refused when its host is an IPv6 address without brackets or a name
+  with letters outside ASCII** (part of #1459). Making the provider signals an error, whether or not
+  `PRAXEON_OFFLINE` is on. Two forms that worked before are affected:
+  - `http://::1:11434/v1`: write `http://[::1]:11434/v1`;
+  - `https://bücher.example/v1`: write the host's `xn--` name, `https://xn--bcher-kva.example/v1`.
+
+  This covers chat, embedding, rerank and image providers, `praxeon/tika`'s parser and
+  `llama-server-tokenizer`. `praxeon/llm:parse-endpoint` refuses these URLs, and any other whose
+  host the HTTP client would read differently, so `check-offline-url` and the loopback rules never
+  judge a host other than the one a request goes to. `praxeon/llm:local-request-arguments` signals
+  that error too. Before, it sent a request to a URL that did not parse without the rules for this
+  machine. The error's text gives the reason and never any of the URL. A provider of an app's own
+  can call `praxeon/llm:check-provider-url` for the same check.
+
+### Added
+
+- **`hyperion/oidc` signs an app's own users in through an OpenID Connect provider**, such as Keycloak
+  or Microsoft Entra ID (part of #1505). `sign-in-handler`, `sign-in-return-handler` and
+  `sign-out-handler` are the routes; the app gives a function that decides who may sign in and what
+  the session keeps. `has-role-p`, `in-group-p`, `in-organization-p` and `wrap-require` check the
+  signed-in user in route handlers, and `groups-left-out-p` says that Entra ID left the group list out. `aion/oidc` does the protocol work without a web server:
+  `make-provider`, `provider-from-environment`, `entra-issuer`, `discover`, `verify-id-token`. Every
+  refusal is `aion/oidc:sign-in-refused`, with a reason and the provider's error code. An app that
+  wrote its own relying party can replace it. See the hyperion user guide. `private_key_jwt` is not
+  supported, and tokens are not refreshed.
+- **`hyperion/forwarding:forwarding-response`** is the function `hyperion/oauth` exports, which it still
+  does, in a system with no dependencies (part of #1505).
+- **`aion/http-client:proxied-p`** says whether a request to a URL goes through the process's HTTP proxy,
+  for which `send-request` refuses a `:deadline` (part of #1505).
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
   is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
   the URL of every request before its host is looked up. A check refuses by signalling an error; its
@@ -88,13 +130,65 @@ its tag.
   #1608). An API key named by `PRAXEON_AGENT_BACKEND` then runs no turn until `:consent` returns true,
   also when it is first in the list. `require-move-consent` takes `:first-needs-consent` for this.
 
-### Changed
-
-- `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
-  says when that vendor's CLI must be installed first (part of #1546).
-
 ### Fixed
 
+- **`hyperion/session`: a sign-in's new session id is sent only in the response of the request that signed
+  in** (part of #1505). With `make-memory-store`, every request of one session shared one session object,
+  so a request still running when another one called `sign-in!` or `rotate-session` was sent the new id
+  too, and read what the sign-in stored. Someone who had planted a session id in a browser and kept a slow
+  request open on it could take over the session. An app that uses `make-memory-store` and signs users in
+  should take this version. A store in a database (`hyperion/session-db`) was not affected. Each request now
+  has a session object of its own, and the requests of one session share what it holds until one of them
+  rotates it.
+- **`hyperion/session`: `rotate-session` no longer puts back a session that was ended** (part of #1505), with
+  either store. A request that was still running when `end-sessions` or `kill-session` ended its session could
+  bring the session back, still signed in, by calling `rotate-session`. `end-sessions` now also ends a session
+  that is rotated while it runs.
+- **`hyperion/session`: `sign-in!` removes `*privilege-scoped-keys*` from the request's own copy of the
+  session**, so another request can no longer put one back during the sign-in, such as a CSRF token its owner
+  knows. `sign-in-anew!` is new: it is `sign-in!` for a session that must keep nothing it held, and
+  `hyperion/oidc` uses it.
+- **`praxeon/mcp-server` answers the MCP 2026-07-28 revision with every field it requires, so
+  codex-cli accepts the server** (#1616). codex-cli 0.179.0 refused v0.1.9's `server/discover`
+  result with "missing field `resultType`" and offered none of the app's tools.
+  - A result in that revision now carries `resultType: "complete"` and the server's name and version
+    in `_meta`. `server/discover` and `tools/list` also carry `ttlMs: 0` and
+    `cacheScope: "private"`, because the tools offered follow the app's registrations and its
+    `:permit`. `server/discover` no longer has a top-level `serverInfo`, which the revision moved
+    into `_meta`.
+  - A client on 2025-11-25, 2025-06-18 or 2025-03-26 gets the same results as before.
+  - A request in the 2026-07-28 revision whose `_meta` lacks the protocol version or the client's
+    capabilities is refused with -32602, as the revision requires. A request is in that revision when
+    its `_meta` has any of the revision's own request keys, or its method is `server/discover`. `ping`, which the revision removed, gets -32601 there.
+  - An error reply to a message whose id could not be read now has no `id`, instead of
+    `"id": null`, which MCP's schemas do not allow. The schemas of 2025-06-18 and 2025-03-26 require
+    an id there, so for a client on one of those no valid reply to such a message exists.
+  - A means whose `:schema` does not say `"type": "object"` is listed with it, because a client may
+    refuse the whole listing otherwise.
+- **`praxeon/mcp`, the client, refuses a result whose `resultType` it does not know**, from a server
+  on the 2026-07-28 revision, as that revision requires (#1616). It signals `request-failed`; for a
+  tool call the model is told that the outcome is unknown. A result without `resultType` is still
+  read as complete.
+- **An agent on `praxeon/agent-backend/codex` can call the tools an app gives it in
+  `:mcp-servers`** (part of #1617). Before, it could chat, but every tool call failed.
+  - `code_mode_host` moved from `+disabled-features+` to the new `+enabled-features+`, which a session
+    turns on whatever the user's configuration says. Codex's models call MCP tools through it.
+  - `+disabled-features+` also has `host_skills_read`, `config_tools`, `request_permissions_tool`,
+    `multi_env_copy_file` and `deferred_executor`, which a user can have turned on.
+  - A tool named in `:allowed-tools` runs without a further approval. Codex refused each one that was
+    not marked read-only.
+  - The thread is started with no environments, so Codex's `apply_patch` tool reads no file.
+    `open-session` signals the new `codex-environment-not-off` when Codex does not report that, as a
+    later Codex version might not.
+  - `open-session` signals the new `praxeon/agent-backend:backend-mcp-servers-not-started`, with the
+    servers' names, when one of the app's own MCP servers did not start. Before, the session opened
+    without that server's tools. Codex tries a server twice, for the new
+    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so `open-session` takes
+    about 50 seconds to report one that hangs.
+  - `:allowed-tools` limits tools only. The agent can list and read every MCP resource of the app's
+    servers.
+  - The new `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default, is how long Codex waits for
+    one tool call.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal
