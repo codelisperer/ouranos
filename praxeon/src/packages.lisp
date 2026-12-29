@@ -400,7 +400,7 @@
    #:means-entry-name #:means-entry-description #:means-entry-capability #:means-entry-schema
    #:agent-tool-specs #:register-agent-as-means
    #:deliberate #:act #:run-turn #:converse-repl
-   #:run-turn-through #:*principal*
+   #:run-turn-through #:*principal* #:*on-hold*
    ;; cancelling a turn (#984)
    #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
    ;; work that finishes after the call that started it (#532)

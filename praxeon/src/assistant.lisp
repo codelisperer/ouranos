@@ -194,6 +194,7 @@ only dots."
   (clock #'get-universal-time)
   (sessions (make-hash-table :test 'eq))                 ; agent -> its %SESSION
   max-sessions turn-seconds
+  approval-options                                       ; the :APPROVALS arguments, for MAKE-APP
   (to-close '())                                         ; sessions the reaper is to close
   (reaper nil)                                           ; the reaper's thread, while it runs
   (closed nil)                                           ; set by CLOSE-BACKEND-SESSIONS
@@ -212,6 +213,7 @@ only dots."
                             responder (stream-text :auto) web-options (turns :auto)
                             session-options consent vendor-consent
                             (max-sessions 16) (turn-seconds 600)
+                            approvals on-approval (approval-seconds nil)
                             (clock #'get-universal-time))
   "An assistant with personas. Serve it with ASSISTANT-APP, or put it in front of the host app
 with WRAP-ASSISTANT; the file's header lists the routes.
@@ -260,6 +262,12 @@ may run before its session is closed and the status route says \"unknown\"; NIL 
 It does not cover opening the session: a backend that does not return from OPEN-SESSION holds
 the request until it does.
 
+APPROVALS, ON-APPROVAL and APPROVAL-SECONDS are `praxeon/web:make-app's (#1618). With APPROVALS, T
+or a function of the user's key and the call, a call of a means registered with :CONFIRM waits
+while that user is asked in the chat; without it, such a call is not run. They apply to turns that
+praxeon's own agent loop runs. A backend's CLI starts its tool servers itself, and a server cannot
+ask here yet: it answers for :CONFIRM with its own :ON-HOLD, and with none the call is not run.
+
 CLASSIFY-ERROR is a function of a condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED,
 :VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, (:USAGE-LIMIT RESET) with RESET a universal
 time, or NIL for any other error; the default, BACKEND-ERROR-STATE, reads the agent-backend
@@ -295,6 +303,12 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
     (loop for (name value) in `((:consent ,consent) (:vendor-consent ,vendor-consent))
           unless (or (null value) (%function-p value))
             do (error "praxeon/assistant: ~S must be a function, called with the user's key first, or NIL, not ~S." name value))
+    (unless (or (typep approvals 'boolean) (%function-p approvals))
+      (error "praxeon/assistant: :APPROVALS must be T, NIL or a function of the user's key and a call, not ~S." approvals))
+    (unless (or (null on-approval) (and approvals (%function-p on-approval)))
+      (error "praxeon/assistant: :ON-APPROVAL must be a function of the user's key, a call and a choice's id, and is used only with :APPROVALS."))
+    (unless (or (null approval-seconds) (typep approval-seconds '(integer 1)))
+      (error "praxeon/assistant: :APPROVAL-SECONDS must be a whole number of seconds, at least 1, or NIL for the default, not ~S." approval-seconds))
     (unless (%function-p classify-error)
       (error "praxeon/assistant: :CLASSIFY-ERROR must be a function of a condition, not ~S." classify-error))
     (unless (and (listp web-options) (evenp (length web-options))
@@ -308,7 +322,10 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
                      :stream-text stream-text :web-options web-options :clock clock
                      :turns turns :session-options session-options
                      :consent consent :vendor-consent vendor-consent
-                     :max-sessions max-sessions :turn-seconds turn-seconds)))
+                     :max-sessions max-sessions :turn-seconds turn-seconds
+                     :approval-options
+                     (append (list :approvals approvals :on-approval on-approval)
+                             (and approval-seconds (list :approval-seconds approval-seconds))))))
 
 (defun %personas (a env)
   "The personas this request may see, checked."
@@ -848,7 +865,7 @@ does one that is still opening its session. The new session starts without the c
                                         (null (%a-responder a))
                                         (%a-stream-text a))
                        :clock (%a-clock a)
-                       (%a-web-options a)))))))
+                       (append (%a-approval-options a) (%a-web-options a))))))))
 
 ;;; --- the requests ----------------------------------------------------------------------
 

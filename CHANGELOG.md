@@ -31,6 +31,16 @@ its tag.
 
 ### Added
 
+- **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
+  `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
+  `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
+  `:confirm` then waits, and the events carry a new item kind, `approval`. The front end answers with
+  `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
+  Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
+  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
+  not yet those of a CLI backend, and `chat-fragment` does not show the question yet.
+- **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
+  `:confirm` calls when `run-turn` is not given `:on-hold`.
 - **`praxeon/assistant:close-user-sessions` ends one user's agent-backend sessions** (part of #1608).
   Call it with the assistant and the user's key after the user withdraws a consent. An open session
   otherwise keeps running turns, because consents are asked for when a session opens. A turn that is

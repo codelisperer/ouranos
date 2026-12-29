@@ -374,6 +374,64 @@ the surface from the command line unless it is given one: `--service` selects `:
 `--server` `:ui`, and both together `:both`; with neither, it is `:ui`. An app whose own command
 line already uses `--service` or `--server` for something else passes `:surface` explicitly.
 
+### Asking the user before a tool runs (`:approvals`)
+
+A tool registered with `:confirm` (`docs/confirm.md`) is not run in the chat unless the app passes
+`:approvals` to `praxeon/web:make-app` or `praxeon/assistant:make-assistant` (#1618). With it, the
+call waits while the user whose conversation it is gets asked:
+
+```lisp
+(praxeon/assistant:make-assistant
+ :approvals (lambda (user call)          ; or T, for a card with no words of the app's
+              (if (always-allowed-p user (getf call :name))     ; the app's own records
+                  :approve
+                  (list :title "Publish this post?"
+                        :choices '((:id "once" :label "Publish" :allow t)
+                                   (:id "always" :label "Always publish" :allow t)
+                                   (:id "no" :label "Don't publish" :allow nil)))))
+ :on-approval (lambda (user call choice)
+                (when (equal choice "always") (allow-always user (getf call :name))))
+ ...)
+```
+
+`make-app` takes them with `:conversation-key` and `:surface :service`. What the front end sees:
+
+- **The question** is an item in the conversation's events, so it is there again after a reload:
+  `{"kind": "approval", "id": AID, "turn": N, "name": "publish", "title": ..., "text": ...,
+  "arguments": {...}, "arguments_text": "...", "estimate": {...}|null, "untrusted": true|false,
+  "choices": [{"id": "allow", "label": null, "allow": true}, ...], "expires_at": 1798560000}`.
+  `title`, `text` and the labels are `null` when the app gave none, and the front end uses its own.
+- **The answer** is `POST .../conversations/CID/approvals/AID` with `{"answer": CHOICE-ID}`.
+
+  | Status | Meaning |
+  |---|---|
+  | 200 | Recorded. |
+  | 409 | Already decided, by an earlier answer, Stop or the time limit. The body says how: `allowed`, `choice`, `reason`. |
+  | 400 | Not one of the choices. The question stays open. |
+  | 404 | This user's conversation has no such question. |
+- **How it was decided** is another item: `{"kind": "approval-answered", "id": AID, "turn": N,
+  "allowed": true|false, "choice": "once"|null, "reason": "user"|"timeout"|"stopped"|"closed"}`.
+
+Only a yes runs the call. It is declined when nobody answers in `:approval-seconds` (120 by default),
+when the user stops the turn, when the turn ends, and when one of the app's functions signals an
+error. The wait counts toward the assistant's `:turn-seconds`.
+
+What a front end of your own must do:
+
+- Show `arguments_text`, and show all of it. If it is too long for the card, say how much is hidden
+  and let the user open the rest before answering. The model wrote these arguments.
+- Use `arguments_text` rather than `arguments`: characters that are invisible, or that reorder the
+  text around them, are written there as escapes such as `\u202e`.
+- Put every one of these strings into the page as text, not as HTML.
+- When `untrusted` is true, warn that the assistant has read content from outside the conversation.
+  A tool with `:confirm` is refused in such a turn unless it was registered with
+  `:requires-user-intent nil` (`docs/confirm.md`).
+
+The arguments stay in the transcript, so an app that stores transcripts stores them as well.
+
+This covers turns that praxeon's own agent loop runs. A `praxeon/agent-backend` CLI, such as Claude
+Code, starts its tool servers itself, and they cannot ask in the chat yet.
+
 ### Several chats on one origin, each under its own path (`:prefix`)
 
 `make-app` takes `:prefix`, a path such as `"/assistant/helper"`, and the app then answers only
