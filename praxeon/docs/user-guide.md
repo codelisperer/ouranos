@@ -414,7 +414,14 @@ call waits while the user whose conversation it is gets asked:
 
 Only a yes runs the call. It is declined when nobody answers in `:approval-seconds` (120 by default),
 when the user stops the turn, when the turn ends, and when one of the app's functions signals an
-error. The wait counts toward the assistant's `:turn-seconds`.
+error. `praxeon/assistant`'s `close-user-sessions` and `close-backend-sessions` decline what is being
+asked too, and the running turn can ask nothing more. The assistant's `:turn-seconds` does not limit
+these turns, because it is for turns on a CLI backend, so a turn can last as long as its questions wait.
+
+A message must be sent with `POST .../conversations/CID/messages`. `POST /api/message` as JSON, which
+waits for the reply, gets 400 while `:approvals` is on. Such a request would hold a server thread for
+as long as the user takes to answer, and a few of them would hold every thread, so that no answer or
+Stop could be received.
 
 What a front end of your own must do:
 
@@ -424,8 +431,18 @@ What a front end of your own must do:
   text around them, are written there as escapes such as `\u202e`.
 - Put every one of these strings into the page as text, not as HTML.
 - When `untrusted` is true, warn that the assistant has read content from outside the conversation.
-  A tool with `:confirm` is refused in such a turn unless it was registered with
-  `:requires-user-intent nil` (`docs/confirm.md`).
+
+`untrusted` covers the whole conversation: it is true when any turn so far brought such content in,
+because the model still sees it. It is also true when praxeon cannot tell, which is when the agent was
+made with a history that has no tool calls, such as one rebuilt from text, and no
+`:conversation-taint :clean`.
+
+Whether a call is refused outright is a separate matter, and depends on the agent's `:taint-scope`. A
+tool with `:confirm` is refused after untrusted content unless it was registered with
+`:requires-user-intent nil` (`docs/confirm.md`). With the default scope, `:turn`, that is content read
+in the same turn only, and a call in the next turn is asked about with `untrusted` true. Make the agent
+with `:taint-scope :conversation` to refuse it in later turns as well, which we recommend for tools
+that spend money or change something outside the app.
 
 The arguments stay in the transcript, so an app that stores transcripts stores them as well.
 

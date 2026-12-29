@@ -51,7 +51,14 @@ its tag.
   `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
   Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
   its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
-  not yet those of a CLI backend, and `chat-fragment` does not show the question yet.
+  not yet those of a CLI backend, and `chat-fragment` does not show the question yet. Three things
+  change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
+  while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
+  of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
+  would hold a server thread: use `POST .../conversations/ID/messages`. And
+  `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **`praxeon/actor:conversation-untrusted-p`** says whether content from outside the conversation has
+  entered any turn of an agent's history, whatever its `:taint-scope`.
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
