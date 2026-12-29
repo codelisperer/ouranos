@@ -3749,6 +3749,34 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
           (is-true (search "x-name" (princ-to-string e))))
         (is (= 2 (car seen)) "only the two controls reached the server")))))
 
+(test a-multipart-field-or-a-method-cannot-write-a-line-of-its-own
+  "By both clients: dexador, and this one's own when a request has a :CONNECT-ADDRESS."
+  (let ((crlf (format nil "a~C~CX-Evil: 1" #\Return #\Newline)))
+    (dolist (pinned '(nil t))
+      (with-server (s (lambda (path head stream)
+                        (declare (ignore path head))
+                        (%write-response stream 200 '() "ok")))
+        (flet ((send (content &key (method :post) (headers '(("Content-Type" . "multipart/form-data"))))
+                 (http:send-request
+                  (http:make-request :method method :url (%local s "/") :read-timeout 5 :content content
+                                     :headers headers :connect-address (and pinned "127.0.0.1"))
+                  '())))
+          (signals http:request-malformed (send (list (cons crlf "v"))))
+          (signals http:request-malformed (send (list (list "f" "v" :content-type crlf))))
+          (signals http:request-malformed
+            (send (list (list "f" "v" :content-type (format nil "a~Cb" (code-char #x10A))))))
+          (signals http:request-malformed
+            (send (list (cons "f" (make-pathname :name crlf :type "txt"))) :headers '()))
+          (signals http:request-malformed (send nil :method (intern (format nil "GET / HTTP/1.1~C~CX: 1" #\Return #\Newline) :keyword)
+                                                    :headers '()))
+          (is (null (server-heads s)) "nothing was sent")
+          ;; A value is the part's body, so a line break in it is only text.
+          (send (list (cons "f" crlf) (cons (format nil "n~C\"x" (code-char #x10A)) "v")))
+          (let ((body (aion/test-http:request-body-string (first (aion/test-http:server-requests s)))))
+            (is-true (search (format nil "~C~C~C~C~A" #\Return #\Newline #\Return #\Newline crlf) body))
+            (is-true (search (format nil "name=\"n~C%22x\"" (code-char #x10A)) body)
+                     "a name beyond ASCII is sent as UTF-8: ~S" body)))))))
+
 (test a-url-is-percent-encoded-and-a-host-that-is-not-ascii-is-refused
   "The path is sent the same way whichever client writes it."
   (dolist (pinned '(nil t))

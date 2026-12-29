@@ -191,7 +191,8 @@ instead when URL's host is loopback and the request's CONNECT-ADDRESS is not. Si
 anything connects, and for a redirect instead of following it or returning the 3xx."))
 
 (define-condition request-malformed (http-error) ()
-  (:documentation "A request's URL, or a header's name or value, holds something that cannot be written
+  (:documentation "A request's method, its URL, a header's name or value, or the name, file name or content
+type of a multipart field holds something that cannot be written
 into a request's head: a line break or a NUL, after which the rest would be read as another header or
 another request; in a header's value, a character above U+00FF; in a header's name, anything but a letter,
 a digit and the punctuation RFC 9110 allows; in the URL, a host that is not printable ASCII. Signalled before anything connects. The report names the header and never its value."))
@@ -210,12 +211,10 @@ defined for a header (RFC 9110, section 5.5)."
     (cond ((find-if (lambda (code) (member code '(0 10 13))) codes) "holds a line break or a NUL")
           ((find-if (lambda (code) (> code 255)) codes) "holds a character above U+00FF"))))
 
-(defun %refuse-malformed (req)
-  "Signal REQUEST-MALFORMED unless REQ's URL and headers can each be written on a line of their own. The
-clients that write the head, this one's own and dexador, write a header's value as it is given."
-  (when (find-if (lambda (c) (member (char-code c) '(0 10 13))) (request-url req))
-    (error 'request-malformed :detail "the request's URL holds a line break or a NUL"))
-  (dolist (header (request-headers req))
+(defun check-headers (headers)
+  "Signal REQUEST-MALFORMED unless each of HEADERS, an alist, can be written on a line of its own. Not
+exported: hermes/blob, which calls dexador itself, uses it too."
+  (dolist (header headers)
     (when (consp header)
       (let ((name (car header)) (problem (%value-problem (cdr header))))
         (unless (and (typep name '(or string symbol))
@@ -223,6 +222,49 @@ clients that write the head, this one's own and dexador, write a header's value 
           (error 'request-malformed :detail (format nil "a header's name is not usable: ~S" name)))
         (when problem
           (error 'request-malformed :detail (format nil "the value of the header ~A ~A" name problem)))))))
+
+(defun %check-parts (content)
+  "Signal REQUEST-MALFORMED unless the name, file name and content type of each field of CONTENT, a
+multipart alist, can be written into its part's header."
+  (flet ((check (text what)
+           (when (find-if (lambda (c) (member (char-code c) '(0 10 13))) text)
+             (error 'request-malformed :detail (format nil "~A of a multipart field holds a line break or a NUL" what)))))
+    (loop for (name . value) in content
+          for file = (if (consp value) (first value) value)
+          for type = (and (consp value) (getf (rest value) :content-type))
+          do (check (princ-to-string name) "the name")
+             (when (pathnamep file) (check (file-namestring file) "the file name"))
+             (let ((problem (and type (%value-problem type))))
+               (when problem
+                 (error 'request-malformed
+                        :detail (format nil "the content type of a multipart field ~A" problem)))))))
+
+(defun %part-names (content)
+  "CONTENT, a multipart alist, with each name as its UTF-8 octets, one character for each, and a quote as
+%22, which is how a browser writes a form field's name. dexador puts the name between quotes and writes
+the low eight bits of each character."
+  (loop for (name . value) in content
+        collect (cons (with-output-to-string (out)
+                        (loop for octet across (sb-ext:string-to-octets (princ-to-string name) :external-format :utf-8)
+                              do (if (= octet 34) (write-string "%22" out) (write-char (code-char octet) out))))
+                      value)))
+
+(defun %content-type-of (headers)
+  (let ((value (cdr (find-if (lambda (h) (and (consp h) (string-equal (string (car h)) "content-type"))) headers))))
+    (and (stringp value) value)))
+
+(defun %refuse-malformed (req)
+  "Signal REQUEST-MALFORMED unless REQ's method, URL, headers and multipart fields can each be written on a
+line of their own. The clients that write them, this one's own and dexador, write them as they are given."
+  (let ((method (request-method req)))
+    (unless (and (typep method '(or string symbol)) (plusp (length (string method)))
+                 (every #'%token-char-p (string method)))
+      (error 'request-malformed :detail (format nil "the request's method is not usable: ~S" method))))
+  (when (find-if (lambda (c) (member (char-code c) '(0 10 13))) (request-url req))
+    (error 'request-malformed :detail "the request's URL holds a line break or a NUL"))
+  (check-headers (request-headers req))
+  (when (%multipart-p (request-content req) (%content-type-of (request-headers req)))
+    (%check-parts (request-content req))))
 
 (defun %sendable-url (url)
   "URL with its path and query as %ENCODE-TARGET writes them for a pinned request, for dexador, which
@@ -638,7 +680,10 @@ every request, so no connection is reused."
                      l))))
    (append (list :method (request-method req)
                 :headers (%dex-headers req)
-                :content (request-content req)
+                :content (let ((content (request-content req)))
+                           (if (%multipart-p content (%content-type-of (request-headers req)))
+                               (%part-names content)
+                               content))
                 ;; ALWAYS binary (pre-publication issue 223). Left to itself dexador decides by
                 ;; content-type and hands back a string for anything it considers text -- at
                 ;; which point the octets are gone and no caller can get them back. Decoding is

@@ -327,9 +327,19 @@ the same header, and \"sha256\" is reserved for the checksum the store records."
                  (refuse "a value must be printable ASCII")))
           (push name seen))))))
 
+(defun %check-content-type (bucket key content-type)
+  (when (and content-type
+             (not (and (stringp content-type)
+                       (plusp (length (string-trim " " content-type)))
+                       (notany #'%control-char-p content-type))))
+    (error 'blob-invalid-metadata
+           :bucket bucket :key key
+           :fault "the content type is empty, not a string, or holds a control character")))
+
 (defmethod put-blob :before ((s store) bucket key stream &key content-type metadata cache-control)
-  (declare (ignore stream content-type))
+  (declare (ignore stream))
   (%check-key bucket key)
+  (%check-content-type bucket key content-type)
   (%check-metadata bucket key metadata)
   ;; A header value: a CR or LF in it would start another header (#830).
   (unless (or (null cache-control)
@@ -472,13 +482,7 @@ matches nothing (#826)."
 it, and the metadata as PUT-BLOB checks it."
   (%check-key src-bucket src-key)
   (%check-key dst-bucket dst-key)
-  (when (and content-type
-             (not (and (stringp content-type)
-                       (plusp (length (string-trim " " content-type)))
-                       (notany #'%control-char-p content-type))))
-    (error 'blob-invalid-metadata
-           :bucket dst-bucket :key dst-key
-           :fault "the content type is empty, not a string, or holds a control character"))
+  (%check-content-type dst-bucket dst-key content-type)
   (%check-metadata dst-bucket dst-key metadata)
   ;; The ETag goes into a request header on S3.
   (when (and if-match

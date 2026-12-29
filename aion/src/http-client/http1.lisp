@@ -295,7 +295,7 @@ multipart/form-data, with a boundary of its own. The body is written by dexador'
 WRITE-MULTIPART-CONTENT, as dexador's WinHTTP backend writes it."
   (let ((boundary (dexador.util:make-random-string 12))
         (sink (make-instance '%octet-sink)))
-    (dexador.body:write-multipart-content content boundary sink)
+    (dexador.body:write-multipart-content (%part-names content) boundary sink)
     (values (coerce (%sink-octets sink) '(simple-array (unsigned-byte 8) (*)))
             (format nil "~A; boundary=~A" (%without-boundary (or content-type "multipart/form-data"))
                     boundary))))
