@@ -350,6 +350,19 @@ element out, hide=yes hides the side panel, and long=yes gives the pane a long t
      (is (eql 0 (%changes page)) "opening or minimizing over a narrow page dispatched pane:change")
      (aion/cdp:set-viewport page 1200 800)
      (is-true (%sse-within page "document.getElementById('help').dataset.shown === 'docked'"))
+     ;; Opened on a narrow window, it waits behind the launcher again after the window was wide,
+     ;; whatever its posture there is, with a docking element and without.
+     (dolist (query '("dock=no&posture=docked" "dock=no&posture=floating" "dock=no&posture=minimized"
+                      "hide=yes&posture=docked" "hide=yes&posture=floating"))
+       (aion/cdp:set-viewport page 500 800)
+       (funcall load query)
+       (aion/cdp:click page "#help-launcher")
+       (is (equal "docked" (%pane-shown page)))
+       (aion/cdp:set-viewport page 1200 800)
+       (is-true (%sse-within page "!document.getElementById('help').dataset.narrow"))
+       (aion/cdp:set-viewport page 500 800)
+       (is-true (%sse-within page "document.getElementById('help').dataset.shown === 'minimized'")
+                "~A: the pane covers the page after the window was wide" query))
      ;; A phone with a hidden side panel starts with the launcher, whatever was saved.
      (aion/cdp:set-viewport page 500 800)
      (funcall load "hide=yes&posture=docked")
@@ -491,6 +504,44 @@ it. A panel that slides counts once it has stopped."
            (is-true (%sse-within page "window.node.dataset.place === 'dock'")
                     "~A: ~A (~A) did not put the pane in the panel" property shown slide)
            (is-false (%visible-p page "help-launcher"))))))))
+
+(test a-side-panel-switched-by-something-else-is-noticed-on-a-narrow-window
+  "An attribute the pane does not watch, a checkbox and a <details>, each of which displays the panel
+or not. No class, style or `hidden' changes."
+  (%call-with-pane-page
+   (lambda (page load)
+     (aion/cdp:set-viewport page 500 800)
+     (dolist (way '(("an attribute" "#side { display: none } #side[data-open] { display: block }" ""
+                     "document.getElementById('side').toggleAttribute('data-open')")
+                    ("a checkbox" "#side { display: none } #box:checked ~~ #side { display: block }"
+                     "document.getElementById('side').insertAdjacentHTML('beforebegin', '<input id=box type=checkbox>'),"
+                     "document.getElementById('box').click()")
+                    ("a <details>" "" "(d => { const s = document.getElementById('side'); s.before(d); d.append(s); })(document.createElement('details')),"
+                     "(d => { d.open = !d.open; })(document.querySelector('details'))")))
+       (destructuring-bind (name style setup switch) way
+         (funcall load "posture=docked")
+         (%js page "document.head.insertAdjacentHTML('beforeend', '<style>~@?</style>'), ~A true" style setup)
+         (is-true (%sse-within page "window.node.dataset.shown === 'minimized'") "~A: hidden at first" name)
+         ;; The browser reports a size at its next frame, and the script would switch back before it.
+         (sleep 0.2)
+         (dotimes (i 2)
+           (%js page "~A, true" switch)
+           (is-true (%sse-within page "window.node.dataset.place === 'dock'") "~A: shown, ~D" name i)
+           (%js page "~A, true" switch)
+           (is-true (%sse-within page "window.node.dataset.shown === 'minimized'") "~A: hidden, ~D" name i)
+           (is-true (%visible-p page "help-launcher") "~A: there is no launcher" name)))))))
+
+(test a-docking-element-scrolled-away-in-its-panel-is-still-in-reach
+  "The panel is fixed and scrolls, and the docking element is below its fold."
+  (%call-with-pane-page
+   (lambda (page load)
+     (aion/cdp:set-viewport page 500 800)
+     (funcall load "posture=docked")
+     (%js page "(s => { s.style.cssText = 'position: fixed; left: 0; top: 60px; width: 100vw; height: 300px; overflow-y: auto'; const d = document.createElement('div'); d.style.height = '2000px'; s.prepend(d); })(document.getElementById('side')), true")
+     (sleep 0.3)
+     (is-true (%js page "document.getElementById('dock').getBoundingClientRect().top > window.innerHeight"))
+     (is (equal "dock" (%pane-parent page)))
+     (is (equal "docked" (%pane-shown page))))))
 
 (test the-pane-keeps-focus-and-gives-escape-to-what-is-open-in-it
   (%call-with-pane-page

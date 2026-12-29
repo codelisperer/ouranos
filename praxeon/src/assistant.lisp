@@ -395,9 +395,9 @@ sign in again."
   (getf (%a-web-options a) :conversation-idle-seconds 1800))
 
 (defun %expired-p (a entry now)
-  "True when ENTRY, a recorded (STATE RECORDED-AT PERSONA-ID), no longer holds at NOW: a usage limit whose
-reset time has passed, or a signed-out or not-installed state recorded more than the
-conversations' idle time ago."
+  "True when ENTRY, a recorded (STATE RECORDED-AT PERSONA-ID BACKEND-NAME), whose BACKEND-NAME can be
+NIL (%RECORD), no longer holds at NOW: a usage limit whose reset time has passed, or a signed-out or
+not-installed state recorded more than the conversations' idle time ago."
   (destructuring-bind (state at &rest more) entry
     (declare (ignore more))
     (if (consp state)

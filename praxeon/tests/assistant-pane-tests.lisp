@@ -205,19 +205,29 @@ than its box, while another persona is shown, and again while the side panel is 
      (declare (ignore again))
      (aion/cdp:set-viewport page 1200 380)
      (let ((log "document.querySelector('[data-px-persona=editor] .px-chat-log')")
+           (guide "document.querySelector('[data-px-persona=guide] .px-chat-log')")
            (pick "(s => { s.value = 'guide'; s.dispatchEvent(new Event('change', {bubbles: true})); })(document.querySelector('.px-assistant-select'))"))
-       (flet ((fill-log ()
+       (flet ((fill-log (log)
                 (%js-in page (format nil "(l => { const d = document.createElement('div'); d.style.cssText = 'height: 900px; flex: none'; l.prepend(d); l.scrollTop = 1e6; return true; })(~A)" log))
                 (is-true (%within page (format nil "~A.scrollTop > 500 && ~A.pxLeftTop > 500" log log))))
               (allow (turn)
                 (is-true (%within page "document.querySelector('.px-chat-approval-open')"))
                 (%press page (%in-persona "editor") "allow")
                 (is-true (%within page (format nil "document.querySelectorAll('[data-px-persona=editor] .px-chat-reply:not(.px-chat-draft)').length === ~D" turn)))))
+         ;; A chat that was at its end is at its end, with the reply that came while it was hidden. A
+         ;; turn first, because the chat empties its transcript when it gets its conversation.
+         (%send-in page (%in-persona "guide") "first")
+         (is-true (%shows page (%in-persona "guide") "reply" "You said: first"))
+         (fill-log guide)
+         (%send-and-then page "guide" "second" "(s => { s.value = 'editor'; s.dispatchEvent(new Event('change', {bubbles: true})); })(document.querySelector('.px-assistant-select'))")
+         (is-true (%shows page (%in-persona "guide") "reply" "You said: second"))
+         (%pick page "guide")
+         (is-true (%within page (format nil "(l => l.clientHeight > 0 && l.scrollTop + l.clientHeight >= l.scrollHeight - 2)(~A)" guide))
+                  "the chat is not at its end")
          (%pick page "editor")
-         ;; A turn first: the chat empties its transcript when it gets its conversation.
          (%send-in page (%in-persona "editor") "zero")
          (allow 1)
-         (fill-log)
+         (fill-log log)
          ;; Behind another persona.
          (%send-and-then page "editor" "one" pick)
          (is-true (%within page "document.querySelector('.px-assistant-waiting').textContent === 'Editor is waiting for an answer.'"))
@@ -301,6 +311,27 @@ says \"signed in\"."
      (%send-in page (%in-persona "lead") "signed in")
      (is-true (%within page "document.querySelector('.px-assistant-state').hidden")
               "the state stayed after a turn that succeeded"))))
+
+(test the-state-is-asked-for-when-a-phone-s-launcher-opens-the-pane
+  "Opening the pane over a narrow page dispatches no pane:change, and the state is shown all the same.
+Until then the page does not ask."
+  (%call-with-served-page
+   "the assistant pane's state on a narrow window" (%signed-out-app)
+   (lambda (page again)
+     ;; The turn fails in the chat of the other persona, because a note in the chat that is shown asks
+     ;; for the state too.
+     (%pick page "critic")
+     (%send-in page (%in-persona "critic") "hello")
+     (is-true (%within page "!document.querySelector('.px-assistant-state').hidden"))
+     (aion/cdp:set-viewport page 500 800)
+     (funcall again)
+     (is (equal "minimized" (%posture page)))
+     (sleep 0.5)
+     (is-true (%js-in page "document.querySelector('.px-assistant-state').hidden"))
+     (aion/cdp:click page "#helper-launcher")
+     (is (equal "docked" (%posture page)))
+     (is-true (%within page "document.querySelector('.px-assistant-state [role=status]').textContent === 'Run the sign-in.'")
+              "the state was not asked for when the pane was opened"))))
 
 (test a-pane-put-in-the-page-later-is-started-by-pxassistantstart
   "The chat that is shown is started too: before, its form was submitted and the page was loaded

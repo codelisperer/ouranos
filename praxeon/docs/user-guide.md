@@ -530,6 +530,14 @@ The routes, all under the prefix:
   between gets the state the last check found. A request waits for a check at most 10 seconds
   (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
   sign-out was recorded and finds the backend ready forgets the sign-out.
+
+  A turn that succeeds ends the state at once. Each state is kept with the backend it is about, and
+  only a turn on that backend ends it: with several in `:backend`, the first one's usage limit is
+  still the answer while turns run on the second. A turn the user stopped ends no state. In an app
+  that runs turns with its own `:responder` and gives several backends, the assistant does not know
+  which one ran the turn, so a state that names its backend stays until its reset time, until a check
+  finds a backend ready (not for a usage limit), or until the idle time. For both reasons, show such
+  a state beside the chat and leave the chat usable: turns can be working while it is the answer.
 - With a list in `:backend`, a turn runs on the first backend that is ready. Moving from the first
   one in the list to another vendor's, or to one billed per token, needs that user's consent. The
   app keeps the answers and gives two functions: `:vendor-consent`, called with the user's key and
