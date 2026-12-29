@@ -487,6 +487,18 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
   (%within page (format nil "(() => { const e = [...document.querySelectorAll('~A .px-chat-approval-note')].pop(); return e && !e.hidden && e.textContent === ~A && !document.querySelector('~A .px-chat-approval-choices'); })()"
                         fragment (com.inuoe.jzon:stringify text) fragment)))
 
+(defun %ready-expression (selector)
+  "True when the first element that SELECTOR matches, a card's choice, can be used."
+  (format nil "(e => e && e.getAttribute('aria-disabled') === 'false')(document.querySelector('~A'))" selector))
+
+(defun %press (page fragment kind)
+  "Click FRAGMENT's open choice of KIND, \"allow\" or \"decline\", once it can be used."
+  (let ((selector (format nil "~A .px-chat-approval-choices .px-chat-approval-~A" fragment kind)))
+    ;; Where the click will find it, because a card that has moved waits again.
+    (%js-in page (format nil "document.querySelector('~A').scrollIntoView({block: 'center', inline: 'center'}), true" selector))
+    (is-true (%within page (%ready-expression selector)) "~A cannot be used" selector)
+    (aion/cdp:click page selector)))
+
 (test the-fragment-asks-before-a-tool-runs
   (let ((browser-path (%browser-or-skip "the chat fragment's approval card")))
     (when browser-path
@@ -553,7 +565,7 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                  (is (eql 0 (%js-in page "document.querySelector('#default .px-chat-log').scrollTop")))
                  (is (eql 1 (%js-in page "document.querySelectorAll('#default .px-chat-approval-open').length")))
                  ;; Yes.
-                 (aion/cdp:click page "#default .px-chat-approval-choices .px-chat-approval-allow")
+                 (%press page "#default" "allow")
                  (is-true (%decided-p page "#default" "Allowed."))
                  (is (eql 0 (%js-in page "document.querySelectorAll('.px-chat-approval-open').length")))
                  (is-true (%shows page "#default" "reply" "said: bought"))
@@ -561,7 +573,7 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                  ;; No.
                  (%send-in page "#default" "go")
                  (is-true (%within page "document.querySelectorAll('#default .px-chat-approval').length === 2"))
-                 (aion/cdp:click page "#default .px-chat-approval-choices .px-chat-approval-decline")
+                 (%press page "#default" "decline")
                  (is-true (%decided-p page "#default" "Not allowed."))
                  (is-true (%within page "document.querySelector('#default .px-chat-stop').hidden"))
                  ;; Stop.
@@ -578,12 +590,12 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                  (is (equal "credits: 5" (%card-text page "#worded" "estimate")))
                  (is (search "outside this conversation" (or (%card-text page "#worded" "warning") "")))
                  (is (equal '("Always buy" "Never") (%buttons page "#worded")))
-                 (aion/cdp:click page "#worded .px-chat-approval-choices .px-chat-approval-allow")
+                 (%press page "#worded" "allow")
                  (is-true (%within page "[...document.querySelectorAll('#worded .px-chat-approval-note')].some(e => !e.hidden && e.textContent === 'The assistant could not be reached.')")
                           "an answer that was not sent looked sent")
-                 (is-true (%within page "[...document.querySelectorAll('#worded .px-chat-approval-choices button')].every(b => !b.disabled)"))
+                 (is-true (%within page "[...document.querySelectorAll('#worded .px-chat-approval-choices button')].every(b => b.getAttribute('aria-disabled') === 'false')"))
                  (is (null (car ran-worded)))
-                 (aion/cdp:click page "#worded .px-chat-approval-choices .px-chat-approval-allow")
+                 (%press page "#worded" "allow")
                  (is-true (%decided-p page "#worded" "Allowed. (Always buy)"))
                  (is-true (%shows page "#worded" "reply" "said: bought"))
                  (is (eql 1 (length (car ran-worded))))
@@ -599,3 +611,226 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                              (%js-in page "[...document.querySelectorAll('#default .px-chat-approval-note')].map(e => e.textContent)")))
                  (is (null (%buttons page "#default")))))
           (ignore-errors (hyperion/server:stop handler)))))))
+
+;;; --- an answer is one the user meant to give (#1618, the hub's review of #1630) --------------------
+
+(defclass %scripted (llm:provider) ()
+  (:documentation "Does what the user's message says: \"buy N\" asks for buy N times, one at a time;
+\"long N\" writes 3000 characters first; \"with JSON\" asks for it once with JSON as its arguments."))
+
+(defmethod llm:complete ((p %scripted) messages &key &allow-other-keys)
+  (let* ((asked (position-if (lambda (m) (stringp (getf m :content))) messages :from-end t))
+         (text (getf (nth asked messages) :content))
+         (steps (count "assistant" (nthcdr asked messages) :key (lambda (m) (getf m :role)) :test #'equal))
+         (cut (position #\Space text))
+         (with (and cut (string= "with" (subseq text 0 cut))))
+         (times (cond ((null cut) 0) (with 1) (t (parse-integer text :start cut))))
+         (said (cond ((null cut) (format nil "~{~A~%~}" (loop for i below 40 collect i)))
+                     ((string= "long" (subseq text 0 cut)) (format nil "~{~A ~}" (loop repeat 600 collect "word")))
+                     (t "One moment."))))
+    (when llm:*on-text* (funcall llm:*on-text* said))
+    (if (< steps times)
+        (llm:make-completion
+         :text said :stop-reason :tool-use
+         :tool-calls (list (llm:make-tool-call :id (format nil "c~D-~D" (length messages) steps) :name "buy"
+                                               :arguments (%json-of (if with (subseq text (1+ cut)) "{}")))))
+        (llm:make-completion :text said :stop-reason :end))))
+
+(defmacro with-scripted-chat ((page ran &key (height 480)) &body body)
+  "Run BODY with PAGE, a page with one chat, #chat, HEIGHT pixels tall, on an agent that is a %SCRIPTED.
+RAN is a function that returns how often buy has run."
+  `(%call-with-scripted-chat (lambda (,page ,ran) (declare (ignorable ,ran)) ,@body) ,height))
+
+(defun %call-with-scripted-chat (function height)
+  (let ((browser-path (%browser-or-skip "the approval card's answers")))
+    (when browser-path
+      (let* ((port nil) (count 0)
+             (app (web:make-app
+                   :surface :service :prefix "/chat" :approvals t :approval-seconds 60
+                   :conversation-key (constantly "ann")
+                   :make-agent (lambda (key)
+                                 (let ((agent (actor:make-agent :name key :provider (make-instance '%scripted))))
+                                   (actor:register-means agent "buy" "Buys"
+                                                         (lambda (args) (declare (ignore args)) (incf count) "bought")
+                                                         :schema (%json-of "{\"type\":\"object\"}") :confirm t)
+                                   agent))))
+             (html (format nil "<!doctype html><html><head><meta charset=\"utf-8\"><style>~A
+body{margin:0}#box{height:~Dpx;width:420px}</style></head><body><div id=\"box\">~A</div><script>~A</script></body></html>"
+                           (praxeon/chat-ui:chat-fragment-css) height
+                           (praxeon/chat-ui:chat-fragment :api "/chat" :id "chat")
+                           (praxeon/chat-ui:chat-fragment-js)))
+             (handler (hyperion/test-ports:call-with-port
+                       (lambda (p)
+                         (prog1 (hyperion/server:start
+                                 (lambda (env)
+                                   (if (string= "/page" (getf env :path-info))
+                                       (list 200 '(:content-type "text/html; charset=utf-8") (list html))
+                                       (funcall app env)))
+                                 :port p :host "127.0.0.1" :log nil :workers 8)
+                           (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/page" port))
+                 (funcall function page (lambda () count))))
+          (ignore-errors (hyperion/server:stop handler)))))))
+
+(defun %mouse (page type x y)
+  (aion/cdp::%page-command page "Input.dispatchMouseEvent"
+                           (aion/cdp::json-object "type" type "x" x "y" y "button" "left" "clickCount" 1)
+                           10))
+
+(defun %key (page type key code &optional repeat)
+  (aion/cdp::%page-command page "Input.dispatchKeyEvent"
+                           (aion/cdp::json-object "type" type "key" key "code" key "text" (if (string= type "keyDown") (string #\Return) "")
+                                                  "windowsVirtualKeyCode" code "autoRepeat" (and repeat t))
+                           10))
+
+(defparameter +open-allow+ ".px-chat-approval-open .px-chat-approval-allow")
+
+(defun %cards-shown (page n)
+  (%within page (format nil "document.querySelectorAll('.px-chat-approval').length === ~D && !!document.querySelector('~A')"
+                        n +open-allow+)))
+
+(defun %fill (page)
+  "Fill the transcript, so that a new card lands where the last one was."
+  (dotimes (i 2)
+    (%send-in page "#chat" "fill")
+    (is-true (%within page (format nil "document.querySelector('.px-chat-stop').hidden && document.querySelectorAll('.px-chat-reply:not(.px-chat-draft)').length === ~D" (1+ i))))))
+
+(defun %at (page selector)
+  "The middle of the first element SELECTOR matches, as X and Y."
+  (let ((at (%js-in page (format nil "(r => [r.left + r.width / 2, r.top + r.height / 2])(document.querySelector('~A').getBoundingClientRect())" selector))))
+    (values (aref at 0) (aref at 1))))
+
+(test more-clicks-on-allow-do-not-answer-the-next-question
+  "Clicks at one spot, 60 ms or so apart, from the answer to the first question on. The second card's
+Allow comes up under them, and is not used until it has been there for a second."
+  (with-scripted-chat (page ran)
+    (%fill page)
+    (%send-in page "#chat" "buy 2")
+    (is-true (%cards-shown page 1))
+    (is (equal "true" (%js-in page (format nil "document.querySelector('~A').getAttribute('aria-disabled')" +open-allow+)))
+        "a card that has just appeared can be answered")
+    (is-true (%within page (%ready-expression +open-allow+)))
+    (multiple-value-bind (x y) (%at page +open-allow+)
+      (flet ((click () (%mouse page "mousePressed" x y) (%mouse page "mouseReleased" x y))
+             (under () (%js-in page (format nil "(e => !!e && e.matches('~A'))(document.elementFromPoint(~F, ~F))" +open-allow+ x y))))
+        (click)
+        (is-true (%cards-shown page 2))
+        (is-true (under) "the test needs the second Allow to be where the first was")
+        (loop repeat 8 do (click) (sleep 0.05))
+        ;; A press that began too soon, and ends when the button can be used.
+        (%mouse page "mousePressed" x y)
+        (is-true (%within page (%ready-expression +open-allow+)))
+        (%mouse page "mouseReleased" x y)
+        (sleep 0.7)
+        (is (eql 1 (funcall ran)))
+        (is-true (under) "the second question was answered")
+        ;; The control: the same click, now that the card has been there.
+        (click)
+        (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+        (is (eql 2 (funcall ran)))))))
+
+(test a-key-that-is-held-or-pressed-too-soon-does-not-answer
+  (with-scripted-chat (page ran)
+    (%send-in page "#chat" "buy 1")
+    (is-true (%cards-shown page 1))
+    (%js-in page (format nil "document.querySelector('~A').focus(), true" +open-allow+))
+    (is-true (%js-in page (format nil "document.activeElement.matches('~A')" +open-allow+))
+             "a user who has only a keyboard can reach the button while it waits")
+    (%key page "keyDown" "Enter" 13)
+    (is-true (%within page (%ready-expression +open-allow+)))
+    (dotimes (i 5) (%key page "keyDown" "Enter" 13 t))
+    (sleep 0.7)
+    (is (eql 0 (funcall ran)))
+    (%key page "keyUp" "Enter" 13)
+    (%key page "keyDown" "Enter" 13)
+    (%key page "keyUp" "Enter" 13)
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))))
+
+(test a-card-that-moves-or-is-out-of-view-waits-again
+  (with-scripted-chat (page ran)
+    (%fill page)
+    (%send-in page "#chat" "buy 1")
+    (is-true (%cards-shown page 1))
+    (is-true (%within page (%ready-expression +open-allow+)))
+    ;; Moved: the click comes before the script has looked again, so it has to look itself.
+    (is (eql 0 (progn (%js-in page (format nil "document.querySelector('.px-chat-log').scrollTop -= 20, document.querySelector('~A').click(), true" +open-allow+))
+                      (sleep 0.3)
+                      (funcall ran))))
+    (is-true (%within page (%ready-expression +open-allow+)))
+    ;; Scrolled out of view, for longer than the wait.
+    (%js-in page "document.querySelector('.px-chat-log').scrollTop = 0, true")
+    (sleep 1.6)
+    (is (null (%js-in page (%ready-expression +open-allow+))))
+    (%press page "#chat" "allow")
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))))
+
+(test an-open-card-stays-in-view-below-a-long-draft
+  (with-scripted-chat (page ran)
+    (%send-in page "#chat" "long 1")
+    (is-true (%cards-shown page 1))
+    (sleep 1)
+    (is (< 2900 (%js-in page "document.querySelector('.px-chat-draft').textContent.length")))
+    (is-true (%js-in page "(() => { const c = document.querySelector('.px-chat-approval-open').getBoundingClientRect(), l = document.querySelector('.px-chat-log').getBoundingClientRect(); return c.top >= l.top && c.bottom <= l.bottom; })()")
+             "the card is out of view")
+    (%press page "#chat" "allow")
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))
+    ;; The transcript is in the order a reload gives.
+    (flet ((order () (%js-in page "[...document.querySelectorAll('.px-chat-log > *')].filter(e => !e.hidden).map(e => e.className.split(' ')[1] || 'card').join()")))
+      (let ((live (order)))
+        (is (equal "px-chat-user,card,px-chat-reply" live))
+        (aion/cdp:navigate page (%js-in page "location.href"))
+        (is-true (%within page "document.querySelectorAll('.px-chat-reply:not(.px-chat-draft)').length === 1"))
+        (is (equal live (order)))))))
+
+(test the-card-shows-any-arguments-but-none-and-stays-short
+  (with-scripted-chat (page ran)
+    (flet ((shown (json)
+             (let ((n (%js-in page "document.querySelectorAll('.px-chat-approval').length")))
+               (%send-in page "#chat" (format nil "with ~A" json))
+               (is-true (%cards-shown page (1+ n)))
+               (%card-text page "#chat" "args")))
+           (done ()
+             (aion/cdp:click page ".px-chat-stop")
+             (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))))
+      (dolist (json '("5" "true" "false" "[]" "null" "\"text\""))
+        (is (equal json (shown json)) "~A is not shown" json)
+        (done))
+      (is (null (shown "{}")))
+      (done)
+      (let* ((json (format nil "[~{~D~^,~}]" (loop for i from 1 to 75 collect i)))
+             (whole (praxeon/approvals:visible-text (com.inuoe.jzon:stringify (%json-of json) :pretty t)))
+             (cut (shown json)))
+        (is (eql 9 (count #\Newline cut)))
+        (is (eql 0 (search cut whole)))
+        (is (equal (format nil "~D more characters are not shown." (- (length whole) (length cut)))
+                   (%card-text page "#chat" "hidden")))
+        (is-true (%js-in page "(() => { const t = [...document.querySelectorAll('.px-chat-approval-title')].pop().getBoundingClientRect(), l = document.querySelector('.px-chat-log').getBoundingClientRect(); return t.top >= l.top && t.bottom <= l.bottom; })()")
+                 "the title is out of view")
+        ;; The focus stays in the card when what had it is removed.
+        (let ((show ".px-chat-approval-open .px-chat-approval-show-all"))
+          (%js-in page (format nil "document.querySelector('~A').focus(), document.querySelector('~:*~A').click(), true" show))
+          (is (equal whole (%card-text page "#chat" "args")))
+          (is-true (%js-in page "document.activeElement.matches('.px-chat-approval-open .px-chat-approval-args')")))
+        (%press page "#chat" "decline")
+        (is-true (%within page "!document.querySelector('.px-chat-approval-open')"))
+        (is-true (%js-in page "document.activeElement.matches('.px-chat-approval-note')")
+                 "the focus is on ~A" (%js-in page "document.activeElement.className || document.activeElement.tagName"))
+        (is (equal "hidden" (%style page ".px-chat-approval-args" "overflowY")))))))
+
+(test a-card-taller-than-the-pane-is-shown-from-its-start
+  (with-scripted-chat (page ran :height 260)
+    (%fill page)
+    (%send-in page "#chat" (format nil "with [~{~D~^,~}]" (loop for i from 1 to 75 collect i)))
+    (is-true (%cards-shown page 1))
+    (sleep 1.6)
+    (is-true (%js-in page "(() => { const c = document.querySelector('.px-chat-approval-open').getBoundingClientRect(), l = document.querySelector('.px-chat-log').getBoundingClientRect(); return c.height > l.height && Math.abs(c.top - l.top) <= 2; })()"))
+    (is (null (%js-in page (%ready-expression +open-allow+))) "a button nobody has seen can be used")
+    (%press page "#chat" "allow")
+    (is-true (%within page "!document.querySelector('.px-chat-approval-open')"))
+    (is (eql 1 (funcall ran)))))
