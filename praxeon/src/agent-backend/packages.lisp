@@ -103,7 +103,7 @@
                 #:agent-backend #:backend-name #:backend-status #:status-state #:status-note
                 #:make-status #:open-session #:send-turn #:cancel-session-turn #:session-id
                 #:close-session #:make-turn-result #:backend-vendor #:backend-billed-p
-                #:backend-error #:backend-not-installed
+                #:backend-error #:backend-mcp-servers-not-started #:backend-not-installed
                 #:backend-not-logged-in #:backend-option-unsupported #:backend-turn-failed
                 #:backend-works-offline-p #:session-backend
                 #:*status-seconds* #:%get)
