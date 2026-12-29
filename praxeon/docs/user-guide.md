@@ -2503,6 +2503,14 @@ persona goes in the app's own rules, which come first and which no persona can c
 | `:too-long` | blocking over the budget, advisory over four fifths of it | For the longest locale. |
 | `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |
 
+**Build the agent's system prompt from the same text the check counts**, which is your rules, a blank line,
+and `(praxeon/persona:persona-instructions persona :locale locale)`. Nothing in praxeon builds an agent from
+a persona yet, so an app that writes its prompt another way has a length the check did not see.
+
+**Pass `:count-tokens` when a persona has text in a language not written in Latin letters.** The estimate
+divides the number of characters by `praxeon/prompt:*chars-per-token*`, and in such a language a token is
+likely to hold fewer characters, so the estimate is likely to be too low.
+
 `edit-persona` and `author-persona` refuse only the findings of `validate-persona`, so an app that wants
 the others to stop a save checks first. No check can say whether a persona contradicts the app's rules.
 
@@ -2547,6 +2555,43 @@ connection or pool, on Postgres or SQLite:
 Each row holds the definition's canonical text and is read back with `parse-persona`, so a
 stored persona keeps its version. `personas-ddl` returns the `CREATE TABLE` statement for an app
 that puts it in its own migrations instead of passing `:ensure t`.
+
+### Teams
+
+A team is a set of personas an app offers together. Its file has a persona's `format`, `id`, `locale`,
+`name`, `title`, `summary`, `accent` and `icon`, then `members`, the personas' ids, and an optional `lead`,
+the one a conversation starts with. Its one section, `brief`, is what every member is told as well:
+
+```
+format: 1
+id: desk
+locale: en
+name: The Desk
+title: Two editors
+summary: One edits and one checks facts.
+members: editor, checker
+lead: checker
+
+--- brief
+Work from the same draft.
+```
+
+```lisp
+(multiple-value-bind (personas teams) (praxeon/persona:load-persona-directory #p"/srv/app/")
+  (praxeon/persona:make-library :shipped personas :teams teams))   ; teams/*.team
+
+(praxeon/persona:persona-choices *personas* :team "desk")          ; its members, the lead first
+(praxeon/persona:persona-instructions persona :team (praxeon/persona:resolve-team *personas* "desk"))
+```
+
+- A member that a user has edited has the edit in the team too. `team-version` covers the team's own file
+  only, so record both versions with a turn.
+- `persona-choices` leaves out a member the caller may not see, so it can return an empty list, for
+  example for a user when every member is an operator's persona. An app shows no picker then.
+- A team gives its members no tool they do not have, and cannot change the app's rules.
+- `validate-team` and `check-team` return findings as `validate-persona` and `check-persona` do.
+- Teams come from an app's files. They cannot be edited or stored locally yet, and no work passes from one
+  member to another by itself.
 
 ### Choosing one
 

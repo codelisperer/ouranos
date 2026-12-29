@@ -17,8 +17,12 @@ its tag.
 - **`praxeon/persona:check-persona` finds what to fix in a persona before it is saved** (part of #1547): no
   role, an empty "must not", a locale without a role, tools or corpora the app does not offer, tools its rules
   exclude, a name another persona has, and instructions too long for the app's budget. The user guide's
-  "What a good definition holds" says what to write in each part. `persona-instructions` returns the text an
-  agent gets from a persona.
+  "What a good definition holds" says what to write in each part. `persona-instructions` returns a persona's
+  text for an agent's system prompt.
+- **`praxeon/persona` has teams of personas** (part of #1547): files `teams/*.team`, which
+  `load-persona-directory` returns as its second value, `make-library`'s `:teams`, and `persona-choices`'
+  `:team`, which gives a picker that team's members, the lead first. A team's `brief` is added to each
+  member's instructions with `persona-instructions`' `:team`. No persona's version changes.
 
 ## v0.1.10 — 2026-12-30
 
