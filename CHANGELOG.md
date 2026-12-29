@@ -86,8 +86,8 @@ its tag.
   took the first backend for not ready and went on to the second one.
 - **`praxeon/assistant`: the status no longer stays at `"vendor-consent-needed"` or
   `"billing-consent-needed"` after the user has agreed**, when a `:responder` or `:turns :agent` runs
-  the turns (part of #1608). A turn that succeeds clears it, for that user and
-  the persona whose turn recorded it.
+  the turns (part of #1608). A turn that succeeds clears it for that user and that persona. While
+  another persona's turns are still refused, the status stays at that persona's state.
 
 ## v0.1.9 — 2026-12-27
 

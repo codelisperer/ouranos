@@ -79,9 +79,10 @@
 ;;;;     commands): the CLI answers that the command is not available.
 ;;;;   - Idle sessions, sessions closed to make room, and turns past :TURN-SECONDS are closed or
 ;;;;     stopped by one reaper thread per assistant, each on a short thread of its own, so no
-;;;;     request waits for them and one that does not return cannot hold up the rest. Two closes
-;;;;     happen elsewhere: a turn that does not finish closes its own session on its own thread,
-;;;;     and CLOSE-BACKEND-SESSIONS, for an app that is stopping, closes every session on the
+;;;;     request waits for them and one that does not return cannot hold up the rest. Three closes
+;;;;     happen elsewhere: a turn that does not finish closes its own session on its own thread;
+;;;;     CLOSE-USER-SESSIONS closes one user's sessions on the thread that calls it; and
+;;;;     CLOSE-BACKEND-SESSIONS, for an app that is stopping, closes every session on the
 ;;;;     thread that calls it and stops the reaper.
 ;;;;   - :TURN-SECONDS covers the turn, not the opening of its session: a backend that does not
 ;;;;     return from OPEN-SESSION holds that request until it does.
@@ -199,8 +200,8 @@ only dots."
   (reaper nil)                                           ; the reaper's thread, while it runs
   (closed nil)                                           ; set by CLOSE-BACKEND-SESSIONS
   (apps (make-hash-table :test 'equal))                  ; persona id -> praxeon/web app
-  (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> its user key
-  (states (make-hash-table :test 'equal))                ; user key -> (state recorded-at agent)
+  (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> (user key . persona id)
+  (states (make-hash-table :test 'equal))                ; user key -> ((state recorded-at persona-id) ...)
   (checks (make-hash-table :test 'eq))                   ; backend -> its %CHECK
   (lock (sb-thread:make-mutex :name "praxeon-assistant")))
 
@@ -392,29 +393,49 @@ sign in again."
   (getf (%a-web-options a) :conversation-idle-seconds 1800))
 
 (defun %expired-p (a entry now)
-  "True when ENTRY, a recorded (STATE RECORDED-AT AGENT), no longer holds at NOW: a usage limit whose
+  "True when ENTRY, a recorded (STATE RECORDED-AT PERSONA-ID), no longer holds at NOW: a usage limit whose
 reset time has passed, or a signed-out or not-installed state recorded more than the
 conversations' idle time ago."
-  (destructuring-bind (state at agent) entry
-    (declare (ignore agent))
+  (destructuring-bind (state at persona) entry
+    (declare (ignore persona))
     (if (consp state)
         (<= (second state) now)
         (> (- now at) (%idle-seconds a)))))
 
+(defun %owner (a agent)
+  "The key of AGENT's user, its persona's id, and true; or three NILs. Caller holds A's lock."
+  (let ((owner (gethash agent (%a-agents a))))
+    (if owner (values (car owner) (cdr owner) t) (values nil nil nil))))
+
+(defun %set-states (a key entries)
+  "Make ENTRIES the states recorded for the user with KEY, and return them. Caller holds A's lock."
+  (if entries
+      (setf (gethash key (%a-states a)) entries)
+      (remhash key (%a-states a)))
+  entries)
+
 (defun %record (a agent condition)
   "Record for AGENT's user, with the time, what :CLASSIFY-ERROR says CONDITION means, if anything.
-Expired states of every user are removed at the same time, so the table holds only users whose
-turns failed recently."
+The new state goes first. It replaces what this persona's turns recorded, and whatever a turn with
+any persona recorded about the backend, which the personas share. A consent state that another
+persona recorded stays, because each persona may need its own. Expired states of every user are
+removed at the same time, so the table holds only users whose turns failed recently."
   (let ((state (ignore-errors (funcall (%a-classify-error a) condition))))
     (when (%state-p state)
       (let ((now (funcall (%a-clock a))))
         (sb-thread:with-mutex ((%a-lock a))
-          (multiple-value-bind (key found) (gethash agent (%a-agents a))
+          (multiple-value-bind (key persona found) (%owner a agent)
             (when found
-              (let ((states (%a-states a)) (old '()))
-                (maphash (lambda (k entry) (when (%expired-p a entry now) (push k old))) states)
-                (dolist (k old) (remhash k states))
-                (setf (gethash key states) (list state now agent))))))))))
+              (let ((all '()))
+                (maphash (lambda (k entries) (push (cons k entries) all)) (%a-states a))
+                (loop for (k . entries) in all
+                      do (%set-states a k (remove-if (lambda (e) (%expired-p a e now)) entries))))
+              (%set-states a key
+                           (cons (list state now persona)
+                                 (remove-if (lambda (e)
+                                              (or (equal persona (third e))
+                                                  (not (member (first e) +consent-states+))))
+                                            (gethash key (%a-states a))))))))))))
 
 ;;; A backend's last check: when it started, what it found, and the thread of a check still
 ;;; running, or NIL.
@@ -529,21 +550,17 @@ comparison and the removal are made under one hold of the lock."
           (recorded
             (let ((now (funcall (%a-clock a))))
               (sb-thread:with-mutex ((%a-lock a))
-                (let ((entry (gethash key (%a-states a))))
-                  (cond ((null entry) nil)
-                        ((%expired-p a entry now)
-                         (remhash key (%a-states a))
-                         nil)
-                        ((and (eq checked :ready) ready-at
-                              (member (car entry) '(:logged-out :not-installed :offline :unknown))
-                              (> ready-at (second entry)))
-                         (remhash key (%a-states a))
-                         nil)
-                        ;; CONSENT answers for these now.
-                        ((and (member (car entry) +consent-states+) (eq (%a-turns a) :backend))
-                         (remhash key (%a-states a))
-                         nil)
-                        (t (car entry))))))))
+                (flet ((over-p (entry)
+                         (or (%expired-p a entry now)
+                             (and (eq checked :ready) ready-at
+                                  (member (car entry) '(:logged-out :not-installed :offline :unknown))
+                                  (> ready-at (second entry)))
+                             ;; CONSENT answers for these now.
+                             (and (member (car entry) +consent-states+)
+                                  (eq (%a-turns a) :backend)))))
+                  ;; The latest of those that still hold.
+                  (car (first (%set-states a key
+                                           (remove-if #'over-p (gethash key (%a-states a)))))))))))
       ;; Any state but these three is a reason no backend can run, so it is the answer.
       (cond ((not (member checked '(nil :ready :unknown))) checked)
             (consent consent)
@@ -554,21 +571,21 @@ comparison and the removal are made under one hold of the lock."
 ;;; --- the personas' apps ----------------------------------------------------------------
 
 (defun %recorded (a agent)
-  "The state recorded for AGENT's user, with its time, or NIL."
+  "What a turn of AGENT's user with AGENT's persona recorded, or NIL."
   (sb-thread:with-mutex ((%a-lock a))
-    (multiple-value-bind (key found) (gethash agent (%a-agents a))
-      (and found (gethash key (%a-states a))))))
+    (multiple-value-bind (key persona found) (%owner a agent)
+      (and found (find persona (gethash key (%a-states a)) :key #'third :test #'equal)))))
 
 (defun %forget-consent-state (a agent entry)
   "Remove ENTRY, what %RECORDED returned before a turn that has now succeeded, when it is a consent
-state that AGENT's own turn recorded: the user has agreed since. One that a turn with another
-persona recorded stays, because that persona may need another consent, and so does one recorded in
-the meantime."
-  (when (and (member (first entry) +consent-states+) (eq agent (third entry)))
+state: the user has agreed since. One that a turn with another persona recorded stays, because that
+persona may need another consent, and so does one recorded in the meantime."
+  (when (member (first entry) +consent-states+)
     (sb-thread:with-mutex ((%a-lock a))
-      (multiple-value-bind (key found) (gethash agent (%a-agents a))
-        (when (and found (eq entry (gethash key (%a-states a))))
-          (remhash key (%a-states a)))))))
+      (multiple-value-bind (key persona found) (%owner a agent)
+        (declare (ignore persona))
+        (when found
+          (%set-states a key (remove entry (gethash key (%a-states a)) :test #'eq)))))))
 
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
@@ -590,7 +607,8 @@ that persona's turn recorded before it."
 ;;; true while one is being opened, so the cap counts it. USED-AT is the clock's time the last
 ;;; turn ended. TURN-STARTED is the real time the running turn started, or NIL when none runs, and
 ;;; TIMED-OUT is set when the reaper ended that turn at :TURN-SECONDS. ENDED is set when
-;;; CLOSE-USER-SESSIONS ran during the turn, so that a session the turn is still opening is not kept.
+;;; CLOSE-USER-SESSIONS ran during the turn: a session the turn is still opening is then not kept, no
+;;; turn is sent to a session that is open, and a reply that arrives all the same is not returned.
 (defstruct (%session (:constructor %make-session ()))
   (session nil) (opening nil) (used-at 0) (turn-started nil) (timed-out nil) (ended nil))
 
@@ -649,7 +667,7 @@ signals TOO-MANY-SESSIONS after leaving the lock, because a handler, such as the
 prompt. It starts without the conversation's earlier turns: the CLI keeps no transcript
 (--no-session-persistence), so there is nothing to resume."
   (let ((backend (%ready-backend a (sb-thread:with-mutex ((%a-lock a))
-                                     (gethash agent (%a-agents a)))))
+                                     (values (%owner a agent)))))
         (refusal nil))
     ;; Decided under the lock and signalled after it, because a handler may take the lock.
     (sb-thread:with-mutex ((%a-lock a))
@@ -828,7 +846,8 @@ does one that is still opening its session. The new session starts without the c
   (let ((open '()) (running '()))
     (sb-thread:with-mutex ((%a-lock assistant))
       (maphash (lambda (agent s)
-                 (multiple-value-bind (owner found) (gethash agent (%a-agents assistant))
+                 (multiple-value-bind (owner persona found) (%owner assistant agent)
+                   (declare (ignore persona))
                    (when (and found (equal owner key))
                      (when (%session-turn-started s) (setf (%session-ended s) t))
                      (when (%session-session s)
@@ -855,7 +874,7 @@ does one that is still opening its session. The new session starts without the c
                        :make-agent (lambda (key)
                                      (let ((agent (funcall (%a-agent-for a) id)))
                                        (sb-thread:with-mutex ((%a-lock a))
-                                         (setf (gethash agent (%a-agents a)) key))
+                                         (setf (gethash agent (%a-agents a)) (cons key id)))
                                        agent))
                        :responder (%responder a)
                        ;; The default runs the agent loop and returns its reply unchanged, so the
