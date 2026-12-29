@@ -717,16 +717,13 @@ yes."
     (if (or (null asking) (funcall gone-p))
         :decline
         (destructuring-bind (on-hold principal agent) asking
-          (flet ((over-p ()
-                   ;; A later turn has a list of its own.
-                   (or (funcall gone-p) (not (eq asking (%session-asking s))))))
-            (let ((approvals:*asker* (approvals:make-asker :gone-p #'over-p :seconds-left left)))
-              (let ((decision (funcall on-hold
-                                       (list* :principal principal :agent agent :vendor vendor
-                                              :untrusted (or (getf call :untrusted) :unknown)
-                                              (loop for (k v) on call by #'cddr
-                                                    unless (eq k :untrusted) append (list k v))))))
-                (if (and (eq decision :approve) (over-p)) :decline decision))))))))
+          ;; ON-HOLD says no once its turn has ended, so a later turn of S changes nothing here.
+          (let ((approvals:*asker* (approvals:make-asker :gone-p gone-p :seconds-left left)))
+            (funcall on-hold
+                     (list* :principal principal :agent agent :vendor vendor
+                            :untrusted (or (getf call :untrusted) :unknown)
+                            (loop for (k v) on call by #'cddr
+                                  unless (eq k :untrusted) append (list k v)))))))))
 
 (defun %with-door (door options)
   "OPTIONS, a session's, with DOOR's file named in the environment of each of its :MCP-SERVERS."

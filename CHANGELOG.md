@@ -50,13 +50,24 @@ its tag.
   `:confirm` then waits, and the events carry a new item kind, `approval`. The front end answers with
   `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
   Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
-  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
-  not yet those of a CLI backend. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
+  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop, and
+  those of a CLI backend as the next entry says. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
   Three things change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
   while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **A tool server that Claude Code or Codex started can ask the user in the chat** (part of #1618). Make
+  the server with `:on-hold (praxeon/mcp-server:ask-the-app)` and give `praxeon/assistant:make-assistant`
+  its `:approvals`. The assistant sets `PRAXEON_APPROVALS` in the environment of each server in
+  `:session-options`'s `:mcp-servers`, which replaces a value the app set there. The new system
+  `praxeon/approval-link` carries the question over 127.0.0.1. The call given to `:approvals` and
+  `:on-approval` has `:vendor`, and its `:untrusted` can be `:unknown`. The item's `untrusted` is then
+  `"unknown"`, for which `chat-fragment` has the label `:approval-untrusted-unknown`. An app with a
+  server that had its own `:on-hold` is not affected.
+- **`aion/private-directory`** makes a directory that only the user running the process can open, on
+  Unix and Windows, and signals `directory-not-private` when that cannot be proven. `hyperion/update`
+  uses it for its staging directory, which had the same code before.
 - **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
   tool's name, its arguments, the estimate, a warning when the conversation has content from outside
   it, and a button for each choice. The buttons work once they have been in view, in the same place, for

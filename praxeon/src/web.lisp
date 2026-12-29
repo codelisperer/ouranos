@@ -1467,7 +1467,8 @@ GET /api/conversations/ID/events carries it: \"kind\" is \"approval\", with \"id
 (the means), \"title\", \"text\", \"arguments\" (the JSON object), \"arguments_text\" (the same as text
 to show, complete, with each invisible or text-reordering character written as its escape),
 \"estimate\", \"untrusted\" (whether content from outside the conversation has entered it,
-in any turn, or may have been in the history its agent was made with), \"choices\" (objects with
+in any turn, or may have been in the history its agent was made with; the string \"unknown\" for a
+call from a CLI backend that praxeon cannot say it of, see `praxeon/assistant:make-assistant'), \"choices\" (objects with
 \"id\", \"label\" and \"allow\") and \"expires_at\" in Unix time. The title, the text and the labels are
 null when the app gave none. POST /api/conversations/ID/approvals/APPROVAL-ID with
 {\"answer\": CHOICE-ID} answers it: 200 when that was recorded, 409 with what was recorded when it

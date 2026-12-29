@@ -239,11 +239,14 @@ the wait another way, such as an interrupted one, declines it, and so does an as
     (unwind-protect
          (loop
            (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
-             (cond ((sb-thread:wait-on-semaphore
-                     (approval-decided approval)
-                     :timeout (max 0 (if *asker* (min left *asker-look-seconds*) left)))
+             ;; WAIT-ON-SEMAPHORE signals an error for a timeout of 0.
+             (cond ((if (plusp left)
+                        (sb-thread:wait-on-semaphore
+                         (approval-decided approval)
+                         :timeout (if *asker* (min left *asker-look-seconds*) left))
+                        (sb-thread:try-semaphore (approval-decided approval)))
                     (return))
-                   ((<= left 0) (setf reason :timeout) (return))
+                   ((not (plusp left)) (setf reason :timeout) (return))
                    ((and *asker* (funcall (asker-gone-p *asker*))) (return)))))
       (sb-thread:with-mutex ((desk-lock desk))
         (%record desk approval nil nil reason)))

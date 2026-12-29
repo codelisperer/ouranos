@@ -1695,6 +1695,14 @@ closed is declined, a later yes changes nothing, and another user's stays open."
           (is (not (eq :approve (%ask s))))
           (is (eql 1 (length (%of-kind app events "ann" "approval")))))))))
 
+(test an-answer-the-app-gives-after-the-turn-is-not-a-yes
+  "The app's function takes longer than the turn, and then returns a standing yes."
+  (with-asking (a app b :approvals (lambda (user call) (declare (ignore user call)) (sleep 2.5) :approve))
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "leave")
+      (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+      (is (not (eq :approve (sb-thread:join-thread (%left (first (%asking-sessions b)))
+                                                   :default :late :timeout 10)))))))
+
 (test a-question-closes-at-the-turn-s-limit
   (with-asking (a app b :approvals t :approval-seconds 100 :turn-seconds 2)
     (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "ask")

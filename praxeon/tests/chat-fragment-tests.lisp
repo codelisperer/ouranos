@@ -439,7 +439,8 @@ reverses the text after it.")
 
 (defun %card-host-app (default worded short refuse-one)
   "A page with three fragments, each on an app of its own. The answer route of /worded fails once,
-while the car of REFUSE-ONE is true, and its questions are marked untrusted."
+while the car of REFUSE-ONE is true, and its questions are marked untrusted. /short's are marked
+\"unknown\", as a CLI backend's can be."
   (lambda (env)
     (let* ((path (getf env :path-info))
            (cut (position #\/ path :start 1))
@@ -465,11 +466,13 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
             (t (let ((response (funcall app (list* :query-string
                                                    (format nil "who=ann~@[&~A~]" (getf env :query-string))
                                                    env))))
-                 (if (and (eq app worded) (search "/events" path))
+                 (if (and (or (eq app worded) (eq app short)) (search "/events" path))
                      (list (first response) (second response)
                            (list (cl-ppcre:regex-replace-all "\"untrusted\":false"
                                                              (format nil "~{~A~}" (third response))
-                                                             "\"untrusted\":true")))
+                                                             (if (eq app short)
+                                                                 "\"untrusted\":\"unknown\""
+                                                                 "\"untrusted\":true"))))
                      response)))))))
 
 (defun %buttons (page fragment)
@@ -602,6 +605,9 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                  (is (equal '("always") chosen))
                  ;; No answer in time.
                  (%send-in page "#short" "go")
+                 (is-true (%within page "document.querySelector('#short .px-chat-approval')"))
+                 (is (equal "The assistant may have read content from outside this conversation. Check the details before you allow it."
+                            (%card-text page "#short" "warning")))
                  (is-true (%decided-p page "#short" "There was no answer in time, so it was not done."))
                  (is (null (car ran-short)))
                  ;; Reloaded, each card is there with what was decided, and offers nothing.
