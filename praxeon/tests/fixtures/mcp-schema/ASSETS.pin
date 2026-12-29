@@ -1,0 +1,44 @@
+# The Model Context Protocol's published JSON Schemas, one per protocol revision (#1616).
+#
+# praxeon/mcp and praxeon/mcp-server's tests check every message the client and the server
+# write against these files (tests/mcp-schema.lisp). They are used by the tests only: no
+# system an app loads reads them.
+#
+# Each file is schema/REVISION/schema.json exactly as the specification's repository has it, at
+# commit b01915d4bbce59b39f65a36a89282f40e72921a4. The licence is upstream's LICENSE, copied
+# unchanged as mcp-schema.LICENSE: new contributions are Apache-2.0, and older ones not yet
+# relicensed are MIT.
+#
+# UPDATING: copy the files again from a later commit, unchanged, and put the new sha256 values,
+# the commit in each `url' and the date below. scripts/check-pins.lisp fails when a file does
+# not hash to its sha256. The checker signals an error for a schema keyword it does not know,
+# so a schema that starts using one fails the tests rather than passing unchecked.
+
+mcp-schema-2026-07-28    2026-07-28   sha256 5f1f428cc8902fd3c3ecacf35dba3c1befe968a37767cc5e25d035764981f039
+            file     2026-07-28.json
+            url      https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/b01915d4bbce59b39f65a36a89282f40e72921a4/schema/2026-07-28/schema.json
+            licence  Apache-2.0, with parts under MIT (mcp-schema.LICENSE)
+            advisories https://github.com/modelcontextprotocol/modelcontextprotocol/security/advisories
+            reviewed   2026-12-29
+
+mcp-schema-2025-11-25    2025-11-25   sha256 268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7
+            file     2025-11-25.json
+            url      https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/b01915d4bbce59b39f65a36a89282f40e72921a4/schema/2025-11-25/schema.json
+            licence  Apache-2.0, with parts under MIT (mcp-schema.LICENSE)
+            advisories https://github.com/modelcontextprotocol/modelcontextprotocol/security/advisories
+            reviewed   2026-12-29
+
+mcp-schema-2025-06-18    2025-06-18   sha256 af845e7e5b9d27107d1690f0936022546177a1403e63ffb11470135b296a2e01
+            file     2025-06-18.json
+            url      https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/b01915d4bbce59b39f65a36a89282f40e72921a4/schema/2025-06-18/schema.json
+            licence  Apache-2.0, with parts under MIT (mcp-schema.LICENSE)
+            advisories https://github.com/modelcontextprotocol/modelcontextprotocol/security/advisories
+            reviewed   2026-12-29
+
+mcp-schema-2025-03-26    2025-03-26   sha256 e720669548c8100a4282c49e580efd6ddf7f28899ea786fc8db251dbdb356131
+            file     2025-03-26.json
+            url      https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/b01915d4bbce59b39f65a36a89282f40e72921a4/schema/2025-03-26/schema.json
+            licence  Apache-2.0, with parts under MIT (mcp-schema.LICENSE)
+            advisories https://github.com/modelcontextprotocol/modelcontextprotocol/security/advisories
+            reviewed   2026-12-29
+

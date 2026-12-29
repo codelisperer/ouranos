@@ -571,7 +571,8 @@ written, and fail the call."
 
 (defun %find-era (client child)
   "Probe CHILD with `server/discover', as the stdio binding's \"Backward Compatibility\" says, and
-fall back to the `initialize' handshake for a legacy server."
+fall back to the `initialize' handshake for a legacy server. A DiscoverResult whose resultType is
+present and is not \"complete\" is invalid, as %RESULT-OF says, and fails the request as not run."
   (let* ((connection (client-connection client))
          (timeout (connection-timeout connection))
          (reply (handler-case
@@ -584,6 +585,11 @@ fall back to the `initialize' handshake for a legacy server."
                     (if (child-exited child) (error e) nil))))
          (result (and reply (gethash "result" reply)))
          (versions (and (hash-table-p result) (%get result "supportedVersions"))))
+    (when (hash-table-p result)
+      (multiple-value-bind (type present) (gethash "resultType" result)
+        (when (and present (not (equal type "complete")))
+          (%request-failed client "it answered server/discover with a kind of result this client does not know."
+                           '() :outcome :not-run))))
     (block decide
      (flet ((unsupported (offered)
              ;; OFFERED is what the server sent; only a vector's strings are kept.
