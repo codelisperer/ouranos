@@ -17,7 +17,7 @@
 ;;;;   max-turns     the result has subtype error_max_turns
 ;;;;   exit          exits with status 1 after reading the first message
 ;;;;   schema        the result carries structured_output {"answer": 42}
-;;;;   hang          reads the first message and then writes nothing for 60 seconds
+;;;;   hang          reads the first message, writes nothing for 60 seconds, and exits
 ;;;;   long-turn     a turn whose text has "long" writes a text delta and then lasts until an
 ;;;;                 `interrupt' control request, which ends it as Claude Code 2.1.358 does (#1562);
 ;;;;                 any other turn answers "answer N: TEXT"
@@ -134,7 +134,12 @@
                                  "response" (obj "still_queued" (vector))))))
     t))
 
+(defun exit-after (seconds)
+  "End this process SECONDS from now, so a test whose turn is never stopped fails and does not hang."
+  (sb-thread:make-thread (lambda () (sleep seconds) (record "gave up") (sb-ext:exit :code 1 :abort t))))
+
 (defun long-turn (n)
+  (exit-after 60)
   (send (obj "type" "stream_event"
              "event" (obj "type" "content_block_delta"
                           "delta" (obj "type" "text_delta" "text" "Drafting"))))
@@ -188,7 +193,7 @@
               (sleep 2)
               (result n "result" (format nil "slow answer ~D: ~A" n text)))
              ((equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
-             ((equal *mode* "hang") (sleep 60))
+             ((equal *mode* "hang") (sleep 60) (sb-ext:exit :code 1 :abort t))
              ((and (member *mode* '("long-turn" "deaf-once") :test #'equal) (search "long" text))
               (long-turn n))
              ((member *mode* '("long-turn" "deaf-once") :test #'equal)

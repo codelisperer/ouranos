@@ -362,9 +362,12 @@ the next turn, which no late cancel reaches, though its handle is bound too."
 (test a-cli-that-does-not-answer-the-interrupt-is-stopped
   "The stand-in reads nothing more during its turn, so its process is ended (#1562)."
   (with-session (session "hang" record)
-    (let ((process (cb::%session-process session)))
+    (let ((process (cb::%session-process session))
+          (started (get-internal-real-time)))
       (with-turn-cancel (cancel (progn (%await-line record "turn 1") (actor:cancel-turn cancel)))
         (is (eq :cancelled (%turn-outcome session "x"))))
+      ;; Well before the stand-in's 60 seconds.
+      (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30))
       (is (not (ab:session-open-p session)))
       (is (not (sb-ext:process-alive-p process))))))
 
