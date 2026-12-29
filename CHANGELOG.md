@@ -14,6 +14,21 @@ its tag.
 
 ### An app may have to act
 
+- **`hyperion/session`: requests that share a session no longer share one object** (part of #1505). This is what
+  can change for an app that uses `make-memory-store`:
+  - After `sign-in!` or `rotate-session`, a request still running on the old id keeps the old data, and what it
+    writes to the session is lost. A WebSocket from `hyperion/htmx-ws` opened before the rotation is closed with
+    1008 at its next message when it has `:store`, and keeps the old data when it has not.
+  - Values in the session are not copied, so one that is changed in place is still shared.
+  - Without `wrap-session`, use the session `sign-in!` returns. A session bound earlier from `ensure-session`
+    still has the old id, and writes to it are lost.
+  - `eq` does not tell whether two requests have the same session. Compare `session-id`.
+
+  With any store:
+  - `rotate-session` returns NIL as its second value, and changes nothing, when the session is no longer in the
+    store. An app that emits the cookie itself must expect that.
+  - A store of the app's own must return true from `store-del` when it removed the session, as the protocol
+    says. `rotate-session` now depends on it.
 - **While `PRAXEON_OFFLINE` is on, praxeon starts no vendor's command-line agent** (part of #1459).
   Before, the Claude Code and Codex backends did not read the setting, so an app with offline mode on
   could still send its turns to Anthropic or OpenAI. This closes the gap that the v0.1.9 section below
@@ -82,7 +97,15 @@ its tag.
   request open on it could take over the session. An app that uses `make-memory-store` and signs users in
   should take this version. A store in a database (`hyperion/session-db`) was not affected. Each request now
   has a session object of its own, and the requests of one session share what it holds until one of them
-  rotates it, so `eq` no longer tells whether two requests have the same session: compare `session-id`.
+  rotates it.
+- **`hyperion/session`: `rotate-session` no longer puts back a session that was ended** (part of #1505), with
+  either store. A request that was still running when `end-sessions` or `kill-session` ended its session could
+  bring the session back, still signed in, by calling `rotate-session`. `end-sessions` now also ends a session
+  that is rotated while it runs.
+- **`hyperion/session`: `sign-in!` removes `*privilege-scoped-keys*` from the request's own copy of the
+  session**, so another request can no longer put one back during the sign-in, such as a CSRF token its owner
+  knows. `sign-in-anew!` is new: it is `sign-in!` for a session that must keep nothing it held, and
+  `hyperion/oidc` uses it.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal

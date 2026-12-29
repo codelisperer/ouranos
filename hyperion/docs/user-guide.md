@@ -631,12 +631,28 @@ authentication, call `rotate-session`:
 
 It gives the session a fresh id, keeps its data bag, re-keys it in the store (new key in
 before old key out, so a concurrent lookup never finds a hole) and mutates the session **in
-place**, so the env and anything else already holding it stay live.
+place**, so this request's env and anything else in this request that holds it stay live.
+
+**Other requests that are still running on the old id do not follow** (#1505), after a `sign-in!` as after a
+`rotate-session`. They are sent no new cookie, they keep what the session held before, and what they write to
+the session from then on is lost. The values in the session are not copied, so a hash table or an object kept
+there is still shared: keep plain values, and replace them instead of changing them in place. A WebSocket opened with
+`hyperion/htmx-ws` before the rotation is closed with 1008 at its next message when it was given `:store`;
+without `:store` it stays open with the old session's data.
+
+**A session that has been ended is not put back.** When the session is no longer in the store, because
+`end-sessions` or `kill-session` ended it or another request rotated it first, `rotate-session` does nothing and
+its second value is `nil`. `sign-in!` still makes a session.
+
+`kill-session` given a session object also ends what that session became in another request, so a sign-out
+works while a sign-in finishes in another tab. A database store cannot know this: there, the session of a
+sign-in that finishes while a sign-out runs stays signed in, until the next sign-out or until it expires.
 
 `rotate-session` followed by `session-set` is **not** the same as `sign-in!`: it keeps every
 key in the data bag, including the ones in `*privilege-scoped-keys*`. `hyperion/csrf` registers
 its token there, so after a sign-in done by hand the CSRF token minted before the visitor
-authenticated is still valid (ADR-0019, decision 6). Use `sign-in!` for sign-in.
+authenticated is still valid (ADR-0019, decision 6). Use `sign-in!` for sign-in. `sign-in-anew!` is the
+same, but the session keeps nothing it held before; use it where another user may have been signed in.
 
 > **`reset-session` is not rotation either.** It wipes the data bag and **keeps the id**,
 > which is a restart of app state for a browser that stays attached. At a sign-in it reads
@@ -649,6 +665,10 @@ one plus a `Set-Cookie` **as a second value that you must emit yourself**. Prefe
 `wrap-session`: drop that second value and every request mints a new session —
 nothing persists, sign-in does nothing, and each handler still reads correctly on
 its own. Pass `:create nil` to look up without minting.
+
+Inside `wrap-session` with the same store, it returns the request's own session. Without `wrap-session`, each
+call returns another object. After `sign-in!` there, use the session `sign-in!` returns: the one from an
+earlier `ensure-session` still has the old id, and writes to it are lost.
 
 **REPL / dev management** — inspect and manage live sessions:
 

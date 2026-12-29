@@ -121,7 +121,7 @@ and true to allow the user. NIL as the second value refuses them, with the reaso
 app writes (values (list :user-id id) t), and a function that forgets the second value lets nobody in.
 Link the app's own user record to the issuer and AION/OIDC:IDENTITY-SUBJECT, not to an email address.
 
-The session gets a new id (HYPERION/SESSION:SIGN-IN!), so an id someone planted before the sign-in is
+The session gets a new id (HYPERION/SESSION:SIGN-IN-ANEW!), so an id someone planted before the sign-in is
 worth nothing after it. Everything it held is dropped, whoever was signed in before and however they
 signed in, so it holds what SESSION-DATA returned for this sign-in and nothing older. To carry something
 over, such as the basket of a visitor who was not signed in, SESSION-DATA reads it from ENV's session and
@@ -162,12 +162,11 @@ is WRAP-SESSION's default. With Strict the cookie is not sent and every sign-in 
               ;; the docstring.
               (let ((waiting (remove-if (lambda (p) (oidc:pending-expired-p provider p))
                                         (session:session-get session +pending-key+))))
-                (session:reset-session session)
-                (when waiting (session:session-set session +pending-key+ waiting)))
-              (apply #'session:sign-in! store env
-                     (append (list +user-key+ (%user provider identity)
-                                   +id-token-key+ (secret:reveal (oidc:identity-id-token identity)))
-                             data))
+                (apply #'session:sign-in-anew! store env
+                       (append (and waiting (list +pending-key+ waiting))
+                               (list +user-key+ (%user provider identity)
+                                     +id-token-key+ (secret:reveal (oidc:identity-id-token identity)))
+                               data)))
               (log:info "hyperion/oidc: signed in" :issuer (oidc:provider-issuer provider))
               (if on-success
                   (funcall on-success env identity)
@@ -179,7 +178,9 @@ is WRAP-SESSION's default. With Strict the cookie is not sent and every sign-in 
 browser to the provider to end the session there too, when PROVIDER has an address for that. Mount it
 for POST, inside WRAP-CSRF, so that another site cannot sign the user out.
 
-The app's session always ends, even when the provider cannot be reached. With AT-PROVIDER NIL only the
+The app's session always ends, even when the provider cannot be reached. With a memory store that holds
+too when a sign-in finishes in another request while this one runs. With a database store such a sign-in
+stays signed in, because nothing there connects its session to the old one. With AT-PROVIDER NIL only the
 app's session ends, and the next sign-in may need no password. AFTER is the path the browser goes to
 when it is not sent to the provider. When it is, the provider decides where it goes next: to the
 provider's POST-SIGN-OUT-URI when that is set and registered."

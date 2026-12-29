@@ -221,7 +221,7 @@
            #:memory-store #:make-memory-store
            #:ensure-session #:rotate-session #:new-id #:set-cookie-header
            ;; the privilege change, rotation included by construction (#120)
-           #:sign-in! #:*privilege-scoped-keys*
+           #:sign-in! #:sign-in-anew! #:*privilege-scoped-keys*
            #:*cookie-name* #:*cookie-max-age* #:*id-bits*
            ;; the middleware that owns the cookie, so a handler cannot drop it (pre-publication issue 207)
            #:wrap-session #:request-session #:+session-key+

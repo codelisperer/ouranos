@@ -200,6 +200,103 @@ person at that browser signs in, the slow request must get neither the new id no
           (is (equal "kept" (session:session-get (session:store-ref store new) :before)))
           (is (null (session:store-ref store planted))))))))
 
+(defclass interrupted-store (session:memory-store)
+  ((after-add :initform nil :accessor after-add)
+   (after-list :initform nil :accessor after-list))
+  (:documentation "A memory store that calls a function once, at a chosen moment, as another request could."))
+
+(defmethod session:store-add :after ((store interrupted-store) session)
+  (declare (ignore session))
+  (let ((f (shiftf (after-add store) nil))) (when f (funcall f))))
+
+(defmethod session:store-list :around ((store interrupted-store))
+  (prog1 (call-next-method)
+    (let ((f (shiftf (after-list store) nil))) (when f (funcall f)))))
+
+(defun %two-requests (store &rest data)
+  "Two requests of one session holding DATA: (values ONE TWO)."
+  (let ((one (session:ensure-session (%env) store)))
+    (loop for (k v) on data by #'cddr do (session:session-set one k v))
+    (values one (session:ensure-session (%env (%cookie-for (session:session-id one))) store))))
+
+(defun %signed-in (session) (list session:+session-key+ session))
+
+(test a-key-another-request-stores-during-a-sign-in-does-not-reach-the-new-session
+  "#1505: the scoped keys were removed while the data was still shared, so another request could put one
+back before the copy was taken."
+  (let ((session:*privilege-scoped-keys* '(:token)) (store (session:make-memory-store))
+        (target nil) (stop nil))
+    (let ((writer (sb-thread:make-thread
+                   (lambda () (loop until stop do (let ((s target)) (when s (session:session-set s :token 666))))))))
+      (unwind-protect
+           (dolist (sign-in (list #'session:sign-in! #'session:sign-in-anew!))
+             (is (= 0 (loop repeat 3000
+                            count (multiple-value-bind (one two) (%two-requests store)
+                                    (setf target two)
+                                    (funcall sign-in store (%signed-in one) :user-id 42)
+                                    (session:session-get one :token))))))
+        (setf stop t)
+        (sb-thread:join-thread writer :timeout 10)))))
+
+(test sign-in-anew-keeps-nothing-the-session-held
+  (let ((store (session:make-memory-store)))
+    (multiple-value-bind (one two) (%two-requests store :basket 1)
+      (session:sign-in-anew! store (%signed-in one) :user-id 42)
+      (let ((stored (session:store-ref store (session:session-id one))))
+        (is (equal '((:user-id . 42)) (session:session-alist stored))))
+      (is (= 1 (session:session-get two :basket)) "the other request keeps what it had"))))
+
+(test a-sign-out-ends-what-its-session-became
+  "#1505: a sign-out that came in with the old id, while another request rotated it."
+  (dolist (rotate (list (lambda (store s) (session:rotate-session store s))
+                        (lambda (store s) (session:sign-in! store (%signed-in s) :user-id 42))
+                        (lambda (store s) (session:rotate-session store s) (session:rotate-session store s))))
+    (let ((store (session:make-memory-store)))
+      (multiple-value-bind (one two) (%two-requests store :user-id 42)
+        (funcall rotate store one)
+        (is (= 1 (session:store-count store)) "control")
+        (is-true (session:kill-session store two))
+        (is (= 0 (session:store-count store)))))))
+
+(test a-session-that-was-ended-is-not-put-back-by-a-rotation
+  "#1505: END-SESSIONS revokes a session while one of its requests is running, and that request rotates it."
+  (flet ((check (store session set-cookie before)
+           (is (null set-cookie))
+           (is (equal before (session:session-id session)) "so WRAP-SESSION sends no cookie")
+           (is (= 0 (session:store-count store)))))
+    (let* ((store (make-instance 'interrupted-store))
+           (s (%two-requests store :user-id 42)) (id (session:session-id s)))
+      (is (= 1 (session:end-sessions store :user-id 42)))
+      (check store s (nth-value 1 (session:rotate-session store s)) id)
+      ;; ... and a new sign-in in that request does work.
+      (is (stringp (nth-value 1 (session:sign-in! store (%signed-in s) :user-id 43))))
+      (is (= 43 (session:session-get (session:store-ref store (session:session-id s)) :user-id))))
+    ;; Ended while the rotation has stored the new id and not yet removed the old one.
+    (let* ((store (make-instance 'interrupted-store))
+           (s (%two-requests store :user-id 42)) (id (session:session-id s)))
+      (setf (after-add store) (lambda () (session:end-sessions store :user-id 42)))
+      (check store s (nth-value 1 (session:rotate-session store s)) id))
+    ;; Rotated after END-SESSIONS read the store and before it removed the old id.
+    (let* ((store (make-instance 'interrupted-store)) (s (%two-requests store :user-id 42)))
+      (setf (after-list store) (lambda () (session:rotate-session store s)))
+      (is (= 1 (session:end-sessions store :user-id 42)))
+      (is (= 0 (session:store-count store))))))
+
+(test ensure-session-inside-wrap-session-returns-the-request-s-session
+  (let* ((store (session:make-memory-store))
+         (app (session:wrap-session
+               (lambda (env)
+                 (let ((s (session:ensure-session env store)))
+                   (is (eq s (session:request-session env)))
+                   (session:sign-in! store env :user-id 42)
+                   (session:session-set s :later 1)
+                   (is (not (eq s (session:ensure-session env (session:make-memory-store)))) "another store")
+                   (list 200 '() (list (session:session-id s)))))
+               store))
+         (id (first (third (funcall app (%env))))))
+    (is (= 1 (session:store-count store)))
+    (is (= 1 (session:session-get (session:store-ref store id) :later)))))
+
 (test requests-at-the-same-time-share-one-session
   (let* ((store (session:make-memory-store))
          (id (session:session-id (session:ensure-session (%env) store)))
