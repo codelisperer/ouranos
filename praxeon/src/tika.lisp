@@ -39,7 +39,7 @@ an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
 ;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is: a host that is not
 ;; allowed is refused here instead of at the first document.
 (defmethod initialize-instance :after ((parser tika-parser) &key)
-  (llm:check-offline-url (tika-base-url parser)))
+  (llm:check-provider-url (tika-base-url parser)))
 
 (defun make-tika-parser (base-url &key stay-local)
   "A TIKA-PARSER for the server at BASE-URL, for example \"http://127.0.0.1:9998\"."

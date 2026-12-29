@@ -439,3 +439,16 @@ with the check is not."
         "control: a send with no check is named")
     (is (null (%unchecked-send-sites (list (cons "x.lisp" checked))))
         "control: the same send with the check is not")))
+
+(test a-provider-whose-url-has-no-certain-host-is-refused-when-made
+  "The re-review of #1600: with offline mode off, http://::1:11434/v1 was sent without the rules for
+this machine, because the parse error was ignored. It is refused when the provider is made, and by
+LOCAL-REQUEST-ARGUMENTS for a URL that reaches it another way."
+  (with-model-env ()
+    (loop for (name . make) in (%offline-providers "http://::1:11434/v1")
+          do (signals error (funcall make) "~A" name))
+    (loop for (name . make) in (%offline-providers "http://[::1]:11434/v1")
+          do (is-true (funcall make) "~A at an address in brackets is made" name))
+    (is (equal '(:stay-local t :follow-redirects 0)
+               (llm:local-request-arguments "http://[::1]:11434/v1" nil)))
+    (signals error (llm:local-request-arguments "http://::1:11434/v1" nil))))

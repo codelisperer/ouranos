@@ -147,8 +147,8 @@ is not on PATH under its usual name. The backend's name is the vendor's, such as
 
 (defstruct (detection (:constructor %make-detection))
   "What DETECT-BACKENDS found for one vendor's CLI. STATE is the CLI's BACKEND-STATUS state:
-:READY (installed and signed in), :LOGGED-OUT (installed, not signed in), :NOT-INSTALLED or
-:UNKNOWN. SENTENCE says that in words an app can show, and NOTE is the backend's own advice, such
+:READY (installed and signed in), :LOGGED-OUT (installed, not signed in), :NOT-INSTALLED,
+:OFFLINE (not asked, because PRAXEON_OFFLINE is on) or :UNKNOWN. SENTENCE says that in words an app can show, and NOTE is the backend's own advice, such
 as how to sign in, or NIL. Neither holds anything the CLI printed."
   (vendor nil :type keyword)
   (title "" :type string)
@@ -161,6 +161,7 @@ as how to sign in, or NIL. Neither holds anything the CLI printed."
   (ecase state
     (:ready (format nil "~A is signed in." title))
     (:logged-out (format nil "~A is installed but not signed in." title))
+    (:offline (format nil "~A is not used while offline mode is on." title))
     (:not-installed (format nil "~A is not installed." title))
     (:unknown (format nil "~A did not say whether it is signed in." title))))
 
@@ -182,7 +183,13 @@ credential, and takes up to *STATUS-SECONDS* for each program it runs."
 SETTING, read from the environment when NIL, and the same API-KEYS: which CLI or API key will be
 used, that the one the setting names must be set up first, that the user must agree to another
 vendor or to per-token billing first, or that none is signed in. When DETECTIONS has nothing for
-the first vendor in the order, it says only that the vendor will be used if it is set up."
+the first vendor in the order, it says only that the vendor will be used if it is set up. While
+PRAXEON_OFFLINE is on, it says that no vendor's CLI or API key is used, whatever DETECTIONS hold."
+  (when (and (llm:offline-p)
+             (member (getf (if setting (backend-setting setting) (backend-setting)) :kind)
+                     '(:auto :subscription :api-key)))
+    (return-from detection-summary
+      "Offline mode is on (PRAXEON_OFFLINE), so no vendor's CLI or API key is used."))
   (let* ((from-environment (%from-environment-p setting))
          (parsed (if setting (backend-setting setting) (backend-setting)))
          (named (getf parsed :vendor))
@@ -298,14 +305,16 @@ FROM: to the change of vendor when they differ, and to per-token billing when BI
   (unless (equal from to) (%require-vendor-consent name from to vendor-consent))
   (when billing (%require-billing-consent name to consent)))
 
-(defun require-move-consent (first backend &key consent vendor-consent)
+(defun require-move-consent (first backend &key consent vendor-consent first-needs-consent)
   "Signal VENDOR-CHANGE-CONSENT-REQUIRED or BILLING-CONSENT-REQUIRED unless the user has agreed to
 run on BACKEND in place of FIRST, the first backend in the app's order. The rule is
 CHOOSE-BACKEND's, for a caller that has the backends already, such as praxeon/assistant: another
 vendor (BACKEND-VENDOR) needs VENDOR-CONSENT, and a backend billed per token (BACKEND-BILLED-P)
 needs CONSENT, both as CHOOSE-BACKEND takes them. FIRST itself needs neither, because the app chose
-it. Returns BACKEND."
-  (unless (eq first backend)
+it, unless FIRST-NEEDS-CONSENT is true: then it needs CONSENT when it is billed. That is for a FIRST
+the app's code did not choose, such as an API key named by PRAXEON_AGENT_BACKEND, whose candidate
+says :CONSENT-NEEDED (BACKEND-CANDIDATES). Returns BACKEND."
+  (when (or first-needs-consent (not (eq first backend)))
     (%require-consents (backend-name backend) (backend-vendor first) (backend-vendor backend)
                        :billing (backend-billed-p backend)
                        :consent consent :vendor-consent vendor-consent))
@@ -348,7 +357,10 @@ SKIP is a list of backend names to pass over, such as a
 subscription that has reached its usage limit.
 
 Emits :BACKEND-STATE for each backend it checks, and :BACKEND-FALLBACK when the backend chosen is
-not the first in the order. Signals NO-BACKEND-READY when none is ready."
+not the first in the order. Signals NO-BACKEND-READY when none is ready.
+
+While PRAXEON_OFFLINE is on, a vendor's CLI is never ready, and its status is :OFFLINE (#1459). No
+program is started, and the DETAIL of the condition signalled says that offline mode is why."
   (let* ((candidates (backend-candidates :setting setting :api-keys api-keys :commands commands))
          (named-p (not (eq :auto (getf (if setting (backend-setting setting) (backend-setting)) :kind))))
          (first-vendor (getf (first candidates) :vendor))
@@ -374,4 +386,4 @@ not the first in the order. Signals NO-BACKEND-READY when none is ready."
             (when (and named-p (eq candidate (first candidates)))
               (%require-setup name candidate status))))))
     (error 'no-backend-ready :statuses (nreverse statuses)
-                             :detail "no agent backend is ready")))
+                             :detail (%none-ready-detail))))

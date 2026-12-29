@@ -22,10 +22,11 @@ taken to be billed, so falling back to it needs consent.")
 
 (defstruct (status (:constructor make-status (state &key version note)))
   "What BACKEND-STATUS found. STATE is :NOT-INSTALLED, :LOGGED-OUT (installed, with no
-credentials for the way the backend is set to run), :READY or :UNKNOWN. VERSION is the
+credentials for the way the backend is set to run), :READY, :OFFLINE (PRAXEON_OFFLINE is on, and
+the backend was not asked, see BACKEND-WORKS-OFFLINE-P) or :UNKNOWN. VERSION is the
 backend's own version string, or NIL. NOTE is a sentence for the app's settings page, or NIL;
 it never holds an account's name, address or organisation."
-  (state :unknown :type (member :not-installed :logged-out :ready :unknown))
+  (state :unknown :type (member :not-installed :logged-out :ready :offline :unknown))
   (version nil)
   (note nil))
 
@@ -47,10 +48,51 @@ user is not billed this amount. STEPS is how many model calls the turn made."
   "How long BACKEND-STATUS waits for each program it runs, such as `claude --version', before it
 ends the program and reports :UNKNOWN. Those programs normally answer at once (#1546).")
 
+;;; --- offline mode (#1459) ---------------------------------------------------------------
+;;;
+;;; An agent backend runs a program praxeon did not write, and praxeon cannot see or limit where
+;;; that program connects. A vendor's CLI sends every turn to its vendor, and may contact it from a
+;;; status command too. So while PRAXEON_OFFLINE is on, praxeon starts none of them: the :AROUND
+;;; methods below stand in front of every backend's own methods, and also cover a backend an app
+;;; wrote. PRAXEON_OFFLINE_HOSTS makes no exception, because it lists hosts praxeon may send to.
+
+(defgeneric backend-works-offline-p (backend)
+  (:documentation "True when BACKEND may be used while PRAXEON_OFFLINE is on, because its turns and
+its status check send only to hosts CHECK-OFFLINE-URL allows. NIL by default, so a backend that
+says nothing is refused. The Claude Code and Codex backends answer NIL. A backend that runs a model on
+this machine, and checks its own URL, defines a method that returns true.")
+  (:method ((backend t)) nil))
+
+(defgeneric session-backend (session)
+  (:documentation "The backend that opened SESSION, or NIL when the session does not say. While
+PRAXEON_OFFLINE is on, SEND-TURN refuses a session whose backend is not known.")
+  (:method ((session t)) nil))
+
+(defparameter +offline-note+
+  "Offline mode is on (PRAXEON_OFFLINE), and praxeon cannot limit where this backend's program connects, so it is not started."
+  "What a status and a refusal say while PRAXEON_OFFLINE is on.")
+
+(defun %refused-offline-p (backend)
+  (and (llm:offline-p) (not (backend-works-offline-p backend))))
+
+(defun %refuse-offline (backend)
+  "Emit :BACKEND-STATE and signal BACKEND-OFFLINE-REFUSED for BACKEND, which may be NIL."
+  (let ((name (and backend (backend-name backend))))
+    (evt:emit :backend-state :backend name :state :offline)
+    (error 'backend-offline-refused :backend name :detail +offline-note+)))
+
 (defgeneric backend-status (backend)
   (:documentation "Whether BACKEND can run a turn now, as a STATUS. It runs no turn and spends
 nothing, opens no window and reads no credential file. A program it runs that has not answered
-within *STATUS-SECONDS* is ended, and the state is :UNKNOWN."))
+within *STATUS-SECONDS* is ended, and the state is :UNKNOWN.
+
+While PRAXEON_OFFLINE is on, a backend that does not work offline (BACKEND-WORKS-OFFLINE-P) is not
+asked: the state is :OFFLINE, and no program is run."))
+
+(defmethod backend-status :around (backend)
+  (if (%refused-offline-p backend)
+      (make-status :offline :note +offline-note+)
+      (call-next-method)))
 
 (defgeneric open-session (backend &key directory system-prompt append-system-prompt mcp-servers
                                        allowed-tools model json-schema resume max-turns)
@@ -67,20 +109,35 @@ record each turn returns in TURN-RESULT-STRUCTURED. RESUME is a SESSION-ID from 
 session to continue. MAX-TURNS bounds the model calls in one turn.
 
 A backend that cannot honour an option it was given signals BACKEND-OPTION-UNSUPPORTED rather
-than dropping it."))
+than dropping it.
+
+While PRAXEON_OFFLINE is on, a backend that does not work offline (BACKEND-WORKS-OFFLINE-P) signals
+BACKEND-OFFLINE-REFUSED, before any process starts."))
+
+(defmethod open-session :around (backend &key &allow-other-keys)
+  (when (%refused-offline-p backend) (%refuse-offline backend))
+  (call-next-method))
 
 (defgeneric send-turn (session text)
   (:documentation "Send TEXT, the user's message, to SESSION, run the turn, and return a
 TURN-RESULT. The turn's progress is emitted as PRAXEON/EVENT events while it runs. A failure is
-signalled as a BACKEND-ERROR."))
+signalled as a BACKEND-ERROR.
+
+When PRAXEON_OFFLINE was turned on after SESSION was opened, and its backend does not work offline,
+this sends nothing, closes SESSION, because its program could contact the vendor while it waits, and
+signals BACKEND-OFFLINE-REFUSED."))
 
 ;; Any condition SEND-TURN signals already names its backend, so the events are emitted here,
 ;; once, for every backend.
 (defmethod send-turn :around (session text)
   "Emit :BACKEND-STATE when the turn finds the user signed out (:LOGGED-OUT) or at a usage limit
 (:USAGE-LIMIT, with RESETS-AT as a universal time or NIL), before the condition goes on to the
-caller (#1546)."
-  (declare (ignore session text))
+caller (#1546). First, refuse the turn while offline (#1459)."
+  (declare (ignore text))
+  (let ((backend (session-backend session)))
+    (when (%refused-offline-p backend)
+      (ignore-errors (close-session session))
+      (%refuse-offline backend)))
   (handler-bind ((backend-not-logged-in
                    (lambda (c)
                      (evt:emit :backend-state :backend (backend-error-backend c) :state :logged-out)))
@@ -115,6 +172,11 @@ nothing."))
   (:documentation "The backend has no credentials for the way it is set to run, or they were
 refused, such as an API key the vendor answered 401 for."))
 
+(define-condition backend-offline-refused (backend-error) ()
+  (:documentation "PRAXEON_OFFLINE is on, and the backend runs a program whose connections praxeon
+cannot limit, such as a vendor's CLI, so no session was opened and no turn was sent (#1459). It says
+nothing about whether the user is signed in. Use a model on this machine, or turn offline mode off."))
+
 (define-condition backend-usage-limit (backend-error)
   ((resets-at :initarg :resets-at :initform nil :reader backend-usage-limit-resets-at)
    (window :initarg :window :initform nil :reader backend-usage-limit-window))
@@ -143,6 +205,11 @@ EXPECTED is what the app chose, ACTUAL what the backend reported, as it reported
   (:documentation "FIRST-READY-BACKEND found no backend ready. STATUSES pairs each backend's
 name with its STATUS, in the order the app gave."))
 
+(defun %none-ready-detail ()
+  "The DETAIL of NO-BACKEND-READY, which says so when offline mode is why."
+  (format nil "no agent backend is ready~:[~;: offline mode is on (PRAXEON_OFFLINE), so no vendor's CLI is started, on a subscription or an API key~]"
+          (llm:offline-p)))
+
 (defun first-ready-backend (backends)
   "The first of BACKENDS, in the app's order, whose status is :READY, and that status. Signals
 NO-BACKEND-READY when there is none. Praxeon does not reorder BACKENDS: moving from a
@@ -155,4 +222,4 @@ no consent either; PRAXEON/AGENT-BACKEND/CHOICE:CHOOSE-BACKEND does."
           (return-from first-ready-backend (values backend status)))
         (push (cons (backend-name backend) status) statuses)))
     (error 'no-backend-ready :statuses (nreverse statuses)
-                             :detail "no agent backend is ready")))
+                             :detail (%none-ready-detail))))

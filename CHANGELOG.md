@@ -14,6 +14,33 @@ its tag.
 
 ### An app may have to act
 
+- **While `PRAXEON_OFFLINE` is on, praxeon starts no vendor's command-line agent** (part of #1459).
+  Before, the Claude Code and Codex backends did not read the setting, so an app with offline mode on
+  could still send its turns to Anthropic or OpenAI. This closes the gap that the v0.1.9 section below
+  describes for those two backends and for the `claude` summarizer.
+  - `praxeon/agent-backend:open-session` signals the new `backend-offline-refused` before a process
+    starts. An open session signals it at its next turn and is closed.
+  - `backend-status` runs nothing and answers the new state `:offline`. An app that handles each state
+    of a status, a detection or a `:backend-state` event adds this one.
+  - `praxeon/assistant`'s status route answers with a new state, `"offline"`.
+  - `PRAXEON_OFFLINE_HOSTS` does not let a CLI run, because praxeon cannot see where it connects.
+  - **A backend an app wrote is refused while offline mode is on,** unless it defines methods on the new
+    `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
+  - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
+    the tool's output through unchanged.
+- **A provider's base URL is refused when its host is an IPv6 address without brackets or a name
+  with letters outside ASCII** (part of #1459). Making the provider signals an error, whether or not
+  `PRAXEON_OFFLINE` is on. Two forms that worked before are affected:
+  - `http://::1:11434/v1`: write `http://[::1]:11434/v1`;
+  - `https://bücher.example/v1`: write the host's `xn--` name, `https://xn--bcher-kva.example/v1`.
+
+  This covers chat, embedding, rerank and image providers, `praxeon/tika`'s parser and
+  `llama-server-tokenizer`. `praxeon/llm:parse-endpoint` refuses these URLs, and any other whose
+  host the HTTP client would read differently, so `check-offline-url` and the loopback rules never
+  judge a host other than the one a request goes to. `praxeon/llm:local-request-arguments` signals
+  that error too. Before, it sent a request to a URL that did not parse without the rules for this
+  machine. The error's text gives the reason and never any of the URL. A provider of an app's own
+  can call `praxeon/llm:check-provider-url` for the same check.
 - **`hyperion/server-uv` limits the octets of requests it holds over all connections**
   (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
   and it is never less than one largest request needs. A connection that would pass it is answered 503
@@ -40,6 +67,21 @@ its tag.
 
 ### Added
 
+- **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
+  is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
+  the URL of every request before its host is looked up. A check refuses by signalling an error; its
+  return value is ignored.
+- **`aion/evp:verify-rs256` and `aion/evp:verify-es256`** (part of #1505): check a signature with
+  OpenSSL, given a public key as a JSON Web Key carries it (`n` and `e`, or `x` and `y`, as octets).
+  They return `T` or `NIL`, and signal `aion/evp:key-refused` for a key that must not be used, such
+  as an RSA key shorter than 2048 bits. They are the first step of OpenID Connect sign-in.
+- **`praxeon/assistant:close-user-sessions` ends one user's agent-backend sessions** (part of #1608).
+  Call it with the assistant and the user's key after the user withdraws a consent. An open session
+  otherwise keeps running turns, because consents are asked for when a session opens.
+- **`praxeon/assistant:make-assistant` takes candidates from
+  `praxeon/agent-backend/choice:backend-candidates` in `:backend`**, alone or in a list (part of
+  #1608). An API key named by `PRAXEON_AGENT_BACKEND` then runs no turn until `:consent` returns true,
+  also when it is first in the list. `require-move-consent` takes `:first-needs-consent` for this.
 - **`praxeon/service`, an offline question-answering service, and the image that runs it**
   (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
   from the passages it finds with the id of every chunk the model was given, and answers `/healthz`
@@ -56,6 +98,19 @@ its tag.
 
 ### Fixed
 
+- **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
+  (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
+  broker's checks, so discovery, sign-in, refresh and revocation signal
+  `praxeon/conditions:offline-host-refused` for a host that is neither loopback nor in
+  `PRAXEON_OFFLINE_HOSTS`. Before, the broker did not read the setting. An app that avoided OAuth
+  token sources offline for this reason can use them. An authorization server at an internal address
+  also needs an `:address-policy` on the broker that permits that address.
+- **`praxeon/assistant`: a turn waits for a backend status check that is already running** (part of
+  #1608), for at most `*check-deadline-seconds*`. Before, a turn that started during the first check
+  took the first backend for not ready and went on to the second one.
+- **`praxeon/assistant`: the status no longer stays at `"vendor-consent-needed"` or
+  `"billing-consent-needed"` after the user has agreed**, when a `:responder` or `:turns :agent` runs
+  the turns (part of #1608). A turn that succeeds clears it for that user.
 - **`praxeon/tika` reads a document's markup without building a tree of it, and one reply at a time**
   (part of #1517), so dense or deeply nested markup no longer fills the heap or exhausts the control
   stack. One reply of 10 MB of short paragraphs took 2.8 GB of heap, and four at once ended a process

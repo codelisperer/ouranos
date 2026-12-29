@@ -10,7 +10,8 @@
 ;;;;                          "icon" or "initials", as `praxeon/persona:persona-choices' gives
 ;;;;                          them (#1547).
 ;;;;   GET  PREFIX/status     {"state": STATE, "resets_at": SECONDS or null}: STATE is "ready",
-;;;;                          "not-installed", "logged-out", "usage-limit" or "unknown", and
+;;;;                          "not-installed", "logged-out", "offline" (PRAXEON_OFFLINE is on,
+;;;;                          #1459), "usage-limit", a consent state or "unknown", and
 ;;;;                          RESETS_AT, for "usage-limit", the Unix time the limit resets.
 ;;;;   PREFIX/p/ID/...        persona ID's conversation: a `praxeon/web' app with :SURFACE
 ;;;;                          :SERVICE under the prefix PREFIX/p/ID (#1338), so
@@ -55,7 +56,11 @@
 ;;;;     VENDOR-CHANGE-CONSENT-REQUIRED or BILLING-CONSENT-REQUIRED, no session is opened, and the
 ;;;;     status route says "vendor-consent-needed" or "billing-consent-needed" until the consent
 ;;;;     is given or the first backend is ready. They are asked each time a session is opened; a
-;;;;     session already open is not closed when an answer changes.
+;;;;     session already open is not closed when an answer changes. An app whose user withdraws a
+;;;;     consent calls CLOSE-USER-SESSIONS.
+;;;;   - A turn that needs a session waits for a status check that is already running, so it does
+;;;;     not pass over the first backend only because its check has not finished. A status request
+;;;;     answers from the last check instead of waiting.
 ;;;;   - A NEW SESSION STARTS WITHOUT THE EARLIER TURNS. The CLI keeps no transcript, so a session
 ;;;;     that was closed cannot be resumed: the next turn's session has the system prompt and
 ;;;;     that turn only, while praxeon/web still shows the whole conversation to the user. A
@@ -86,6 +91,7 @@
 
 (cl:defpackage #:praxeon/assistant
   (:use #:cl)
+  (:import-from #:praxeon/agent-backend #:%none-ready-detail)
   (:local-nicknames (#:web #:praxeon/web)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
@@ -96,7 +102,7 @@
     under one prefix for an app's own chat panel (#1544).")
   (:export #:make-assistant #:assistant-app #:wrap-assistant #:clear-backend-state
            #:backend-error-state #:persona-id-p #:*check-seconds* #:*check-deadline-seconds*
-           #:close-backend-sessions #:backend-turn-timed-out #:too-many-sessions
+           #:close-backend-sessions #:close-user-sessions #:backend-turn-timed-out #:too-many-sessions
            #:*reap-seconds*))
 
 (in-package #:praxeon/assistant)
@@ -182,6 +188,7 @@ only dots."
 
 (defstruct (assistant (:constructor %make-assistant) (:conc-name %a-))
   prefix personas agent-for conversation-key default-persona backends classify-error
+  first-needs-consent                                    ; the first backend is an unasked API key
   responder stream-text web-options turns session-options consent vendor-consent
   (clock #'get-universal-time)
   (sessions (make-hash-table :test 'eq))                 ; agent -> its %SESSION
@@ -224,7 +231,11 @@ user's conversation with that persona. CONVERSATION-KEY is a function of the req
 returns the user's key, as `praxeon/web:make-app' takes it, or NIL to refuse the request.
 
 BACKEND, if given, is a `praxeon/agent-backend:agent-backend', or a list of them in the app's
-order; the status route's ?check=1 asks it for its state. TURNS says who runs each turn:
+order; the status route's ?check=1 asks it for its state. Each may also be a candidate, a plist
+from `praxeon/agent-backend/choice:backend-candidates'. Pass candidates when the order comes from
+PRAXEON_AGENT_BACKEND: a first candidate with :CONSENT-NEEDED, an API key the environment named,
+then runs no turn until CONSENT returns true. A first backend passed by itself needs no consent,
+because the app's code chose it. TURNS says who runs each turn:
 :BACKEND, a session of the first ready backend, one session per user's conversation with a
 persona; :AGENT, praxeon's own agent loop on the agent AGENT-FOR returns; :AUTO, the default,
 :BACKEND when BACKEND is given and RESPONDER is not, and :AGENT otherwise. SESSION-OPTIONS is a
@@ -235,7 +246,9 @@ VENDOR-CONSENT and CONSENT are for a list of backends. A turn moves from the fir
 vendor's only when VENDOR-CONSENT, called with the user's key and the two vendors, from and to,
 returns true, and to one billed per token only when CONSENT, called with the user's key and the
 vendor, returns true. The key is what CONVERSATION-KEY returned for that user. When NIL, the
-default, nobody has agreed. Without the consent the turn fails with
+default, nobody has agreed. Any answer but NIL is a yes, so a function that looks up a stored answer
+must return NIL for a stored \"no\". Both are called during a turn's start and during a status request,
+which wait for them, so they must return quickly. Without the consent the turn fails with
 `praxeon/agent-backend/choice:vendor-change-consent-required' or `billing-consent-required'. The
 vendors are what `praxeon/agent-backend:backend-vendor' returns.
 
@@ -260,9 +273,7 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
     (error "praxeon/assistant: :CONVERSATION-KEY must be a function of the request that returns the user's key, not ~S." conversation-key))
   (unless (or (null default-persona) (persona-id-p default-persona))
     (error "praxeon/assistant: :DEFAULT-PERSONA must be a persona's id, not ~S." default-persona))
-  (let ((backends (if (listp backend) backend (list backend))))
-    (unless (every (lambda (b) (typep b 'ab:agent-backend)) backends)
-      (error "praxeon/assistant: :BACKEND must be a praxeon/agent-backend:agent-backend or a list of them, not ~S." backend))
+  (multiple-value-bind (backends first-needs-consent) (%backends backend)
     (unless (member turns '(:auto :agent :backend))
       (error "praxeon/assistant: :TURNS must be :AUTO, :AGENT or :BACKEND, not ~S." turns))
     (when (eq turns :auto)
@@ -290,7 +301,8 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
              +web-option-keys+ web-options))
     (%make-assistant :prefix prefix :personas personas :agent-for agent-for
                      :conversation-key conversation-key :default-persona default-persona
-                     :backends backends :classify-error classify-error :responder responder
+                     :backends backends :first-needs-consent first-needs-consent
+                     :classify-error classify-error :responder responder
                      :stream-text stream-text :web-options web-options :clock clock
                      :turns turns :session-options session-options
                      :consent consent :vendor-consent vendor-consent
@@ -313,7 +325,8 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
 `praxeon/agent-backend:backend-not-logged-in', :NOT-INSTALLED for `backend-not-installed',
 (:USAGE-LIMIT RESET) for `backend-usage-limit' with the universal time it resets, and NIL for
 anything else, including a usage limit with no reset time, which no later request could end.
-For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NOT-INSTALLED.
+For `no-backend-ready', what the first backend's status says: :LOGGED-OUT, :NOT-INSTALLED or
+:OFFLINE. :OFFLINE for `backend-offline-refused', a turn refused because PRAXEON_OFFLINE is on.
 :UNKNOWN for BACKEND-TURN-TIMED-OUT. :VENDOR-CONSENT-NEEDED and :BILLING-CONSENT-NEEDED for
 `praxeon/agent-backend/choice:vendor-change-consent-required' and `billing-consent-required'."
   (typecase condition
@@ -322,12 +335,26 @@ For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NO
     (backend-turn-timed-out :unknown)
     (ab:no-backend-ready
      (let ((first (cdr (first (ab:no-backend-ready-statuses condition)))))
-       (and first (find (ab:status-state first) '(:logged-out :not-installed)))))
+       (and first (find (ab:status-state first) '(:logged-out :not-installed :offline)))))
+    (ab:backend-offline-refused :offline)
     (ab:backend-not-logged-in :logged-out)
     (ab:backend-not-installed :not-installed)
     (ab:backend-usage-limit (let ((reset (ab:backend-usage-limit-resets-at condition)))
                               (and (integerp reset) (list :usage-limit reset))))
     (t nil)))
+
+(defun %backends (given)
+  "The backends in GIVEN, make-assistant's :BACKEND, as a list, and true as a second value when the
+first is a candidate that needs consent to billing."
+  (flet ((candidate-p (x) (and (consp x) (eq (first x) :backend))))
+    (let ((items (if (and (listp given) (not (candidate-p given))) given (list given))))
+      (values (mapcar (lambda (item)
+                        (let ((b (if (candidate-p item) (getf item :backend) item)))
+                          (unless (typep b 'ab:agent-backend)
+                            (error "praxeon/assistant: :BACKEND must be a praxeon/agent-backend:agent-backend, a candidate from praxeon/agent-backend/choice:backend-candidates, or a list of them."))
+                          b))
+                      items)
+              (and (candidate-p (first items)) (getf (first items) :consent-needed) t)))))
 
 (defun clear-backend-state (assistant key)
   "Forget the state recorded for the user with KEY, for example after the app has seen that user
@@ -338,7 +365,7 @@ sign in again."
 (defparameter +consent-states+ '(:vendor-consent-needed :billing-consent-needed))
 
 (defun %state-p (state)
-  (or (member state '(:logged-out :not-installed :unknown))
+  (or (member state '(:logged-out :not-installed :offline :unknown))
       (member state +consent-states+)
       (and (consp state) (eq (first state) :usage-limit) (integerp (second state)))))
 
@@ -372,41 +399,56 @@ turns failed recently."
 ;;; A backend's last check: when it started, what it found, and the thread of a check still
 ;;; running, or NIL.
 (defstruct (%check (:constructor %make-check ()))
-  (at nil) (state :unknown) (thread nil))
+  (at nil) (state :unknown) (thread nil) (started 0))
 
-(defun %backend-check (a backend)
+(defun %wait-for-check (a c thread started)
+  "Wait for THREAD, the check of C that began at the real time STARTED, until it has run for
+*CHECK-DEADLINE-SECONDS*, and return C's state and time as %BACKEND-CHECK does. When it has not
+ended by then, they are the last finished check's."
+  (let ((left (- *check-deadline-seconds*
+                 (/ (- (get-internal-real-time) started) internal-time-units-per-second))))
+    (when (plusp left) (sb-thread:join-thread thread :default nil :timeout left))
+    (sb-thread:with-mutex ((%a-lock a)) (values (%check-state c) (%check-at c)))))
+
+(defun %backend-check (a backend &key wait)
   "BACKEND's state, :READY, :NOT-INSTALLED, :LOGGED-OUT or :UNKNOWN, and as a second value the
 time the check that found it started, or NIL when no check has finished. BACKEND-STATUS is called
 at most once in *CHECK-SECONDS*, and never while a call for BACKEND is still running; otherwise
 this is the last check's state. A clock that has gone back since the last check does not delay
 the next. A call runs in its own thread, and a request waits for it at most
 *CHECK-DEADLINE-SECONDS*, then answers :UNKNOWN. A call that signals finds :UNKNOWN. Only the
-state is kept, never the status's note or version."
+state is kept, never the status's note or version. With WAIT, a caller that finds a call running
+waits for it, for what is left of that time (%WAIT-FOR-CHECK)."
   (let ((now (funcall (%a-clock a)))
-        (thread nil))
+        (thread nil) (check nil) (running nil) (started 0))
     (sb-thread:with-mutex ((%a-lock a))
       (let ((c (or (gethash backend (%a-checks a))
                    (setf (gethash backend (%a-checks a)) (%make-check)))))
-        (when (or (%check-thread c)
-                  (and (%check-at c) (<= 0 (- now (%check-at c))) (< (- now (%check-at c)) *check-seconds*)))
-          (return-from %backend-check (values (%check-state c) (%check-at c))))
-        ;; THREAD-LIFETIME: independent. The check can outlive the request that started it, and
-        ;; later requests read its result, so it carries no request's context.
-        (setf thread
-              (sb-thread:make-thread
-               (lambda ()
-                 (aion/dynamic:unblock-interrupts)
-                 (let ((state :unknown))
-                   (unwind-protect
-                        (setf state (handler-case (ab:status-state (ab:backend-status backend))
-                                      (error () :unknown)))
-                     (sb-thread:with-mutex ((%a-lock a))
-                       (setf (%check-at c) now
-                             (%check-state c) state
-                             (%check-thread c) nil)))
-                   state))
-               :name "praxeon-assistant backend check")
-              (%check-thread c) thread)))
+        (setf check c running (and wait (%check-thread c)) started (%check-started c))
+        (unless running
+          (when (or (%check-thread c)
+                    (and (%check-at c) (<= 0 (- now (%check-at c))) (< (- now (%check-at c)) *check-seconds*)))
+            (return-from %backend-check (values (%check-state c) (%check-at c))))
+          ;; THREAD-LIFETIME: independent. The check can outlive the request that started it, and
+          ;; later requests read its result, so it carries no request's context.
+          (setf thread
+                (sb-thread:make-thread
+                 (lambda ()
+                   (aion/dynamic:unblock-interrupts)
+                   (let ((state :unknown))
+                     (unwind-protect
+                          (setf state (handler-case (ab:status-state (ab:backend-status backend))
+                                        (error () :unknown)))
+                       (sb-thread:with-mutex ((%a-lock a))
+                         (setf (%check-at c) now
+                               (%check-state c) state
+                               (%check-thread c) nil)))
+                     state))
+                 :name "praxeon-assistant backend check")
+                (%check-thread c) thread
+                (%check-started c) (get-internal-real-time)))))
+    ;; Outside the lock, which the check takes to store what it found.
+    (when running (return-from %backend-check (%wait-for-check a check running started)))
     (let ((state (sb-thread:join-thread thread :default :timeout
                                                :timeout *check-deadline-seconds*)))
       (if (eq state :timeout)
@@ -429,14 +471,15 @@ found a backend ready."
           (t (first states)))))
 
 (defun %require-consent (a key backend)
-  "BACKEND, when the user with KEY may run on it: it is A's first backend, or they have agreed to
-the move (`praxeon/agent-backend/choice:require-move-consent', whose conditions this signals). The
+  "BACKEND, when the user with KEY may run on it: it is A's first backend and needs no consent of its
+own, or they have agreed (`praxeon/agent-backend/choice:require-move-consent', whose conditions this signals). The
 app's functions get KEY, so an answer is that user's own. Called without A's lock."
   (flet ((for-user (function)
            (and function (lambda (&rest arguments) (apply function key arguments)))))
     (choice:require-move-consent (first (%a-backends a)) backend
                                  :consent (for-user (%a-consent a))
-                                 :vendor-consent (for-user (%a-vendor-consent a)))))
+                                 :vendor-consent (for-user (%a-vendor-consent a))
+                                 :first-needs-consent (%a-first-needs-consent a))))
 
 (defun %consent-state (a key)
   "What stops the user with KEY from running a turn on the first backend the last checks found
@@ -455,11 +498,11 @@ signals, or NIL. It starts no check. NIL when turns do not run on a backend."
            (error () :unknown)))))
 
 (defun %status (a key check)
-  "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, (:USAGE-LIMIT RESET),
+  "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, :OFFLINE, (:USAGE-LIMIT RESET),
 :VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, :UNKNOWN or :READY. The consents are asked for
 again at each request, from the backends' last checks, so an answer shows at once. With CHECK the
-backends are asked (%BACKEND-CHECK). A recorded signed-out or not-installed state is forgotten when a check that started after it was recorded found a backend
-ready, because the user has fixed it; a check from before the record says nothing about it. The
+backends are asked (%BACKEND-CHECK). A recorded signed-out, not-installed or offline state is
+forgotten when a check that started after it was recorded found a backend ready, because the user has fixed it; a check from before the record says nothing about it. The
 comparison and the removal are made under one hold of the lock."
   (multiple-value-bind (checked ready-at) (and check (%checked a))
     (let ((consent (%consent-state a key))
@@ -472,7 +515,7 @@ comparison and the removal are made under one hold of the lock."
                          (remhash key (%a-states a))
                          nil)
                         ((and (eq checked :ready) ready-at
-                              (member (car entry) '(:logged-out :not-installed :unknown))
+                              (member (car entry) '(:logged-out :not-installed :offline :unknown))
                               (> ready-at (cdr entry)))
                          (remhash key (%a-states a))
                          nil)
@@ -490,24 +533,44 @@ comparison and the removal are made under one hold of the lock."
 
 ;;; --- the personas' apps ----------------------------------------------------------------
 
+(defun %recorded (a agent)
+  "The state recorded for AGENT's user, with its time, or NIL."
+  (sb-thread:with-mutex ((%a-lock a))
+    (multiple-value-bind (key found) (gethash agent (%a-agents a))
+      (and found (gethash key (%a-states a))))))
+
+(defun %forget-consent-state (a agent entry)
+  "Remove ENTRY, what %RECORDED returned before a turn that has now succeeded, when it is a consent
+state: the user has agreed since. One that another turn recorded in the meantime stays."
+  (when (member (car entry) +consent-states+)
+    (sb-thread:with-mutex ((%a-lock a))
+      (multiple-value-bind (key found) (gethash agent (%a-agents a))
+        (when (and found (eq entry (gethash key (%a-states a))))
+          (remhash key (%a-states a)))))))
+
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
-condition that ends a turn offered to %RECORD first."
+condition that ends a turn offered to %RECORD first. A turn that succeeds ends a consent state
+recorded before it."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
-      (handler-bind ((error (lambda (c) (%record a agent c))))
-        (cond (inner (funcall inner agent message locale))
-              ((eq (%a-turns a) :backend) (%backend-turn a agent message))
-              (t (actor:run-turn agent message)))))))
+      (let ((recorded (%recorded a agent)))
+        (multiple-value-prog1
+            (handler-bind ((error (lambda (c) (%record a agent c))))
+              (cond (inner (funcall inner agent message locale))
+                    ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+                    (t (actor:run-turn agent message))))
+          (%forget-consent-state a agent recorded))))))
 
 ;;; --- turns on an agent backend (#1546) ---------------------------------------------------
 
 ;;; One user's conversation with one persona. SESSION is its open session or NIL; OPENING is
 ;;; true while one is being opened, so the cap counts it. USED-AT is the clock's time the last
 ;;; turn ended. TURN-STARTED is the real time the running turn started, or NIL when none runs, and
-;;; TIMED-OUT is set when the reaper ended that turn at :TURN-SECONDS.
+;;; TIMED-OUT is set when the reaper ended that turn at :TURN-SECONDS. ENDED is set when
+;;; CLOSE-USER-SESSIONS ran during the turn, so that a session the turn is still opening is not kept.
 (defstruct (%session (:constructor %make-session ()))
-  (session nil) (opening nil) (used-at 0) (turn-started nil) (timed-out nil))
+  (session nil) (opening nil) (used-at 0) (turn-started nil) (timed-out nil) (ended nil))
 
 (define-condition backend-turn-timed-out (ab:backend-error) ()
   (:documentation "A turn on an agent-backend session ran longer than the assistant's
@@ -524,10 +587,10 @@ a check for *CHECK-SECONDS*) found ready, for the user with KEY. Signals
 consent condition when it is not the first one and the user has not agreed (%REQUIRE-CONSENT)."
   (let ((states '()))
     (dolist (b (%a-backends a))
-      (let ((state (%backend-check a b)))
+      (let ((state (%backend-check a b :wait t)))
         (when (eq state :ready) (return-from %ready-backend (%require-consent a key b)))
         (push (cons (ab:backend-name b) (ab:make-status state)) states)))
-    (error 'ab:no-backend-ready :statuses (nreverse states) :detail "no agent backend is ready")))
+    (error 'ab:no-backend-ready :statuses (nreverse states) :detail (%none-ready-detail))))
 
 (defun %open-count (a)
   "How many sessions A holds open or is opening. Caller holds A's lock."
@@ -577,7 +640,7 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
                     :detail (format nil "~D agent-backend sessions are running turns"
                                     (%a-max-sessions a)))))
     (%ensure-reaper a)
-    (let ((session nil) (keep nil))
+    (let ((session nil) (keep nil) (ended nil))
       (unwind-protect
            (let ((prompt (actor:agent-system-prompt agent)))
              (setf session (apply #'ab:open-session backend
@@ -585,11 +648,13 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
                                           (%a-session-options a))))
              (sb-thread:with-mutex ((%a-lock a))
                (setf (%session-opening s) nil)
-               ;; CLOSE-BACKEND-SESSIONS may have run while this one was opening.
-               (unless (%a-closed a)
+               ;; CLOSE-BACKEND-SESSIONS or CLOSE-USER-SESSIONS may have run while this one was
+               ;; opening.
+               (setf ended (%session-ended s))
+               (unless (or (%a-closed a) ended)
                  (setf (%session-session s) session keep t)))
              (unless keep
-               (error "praxeon/assistant: the assistant's backend sessions have been closed."))
+               (error "praxeon/assistant: the ~:[assistant's~;user's~] backend sessions have been closed." ended))
              session)
         (unless keep
           (sb-thread:with-mutex ((%a-lock a)) (setf (%session-opening s) nil))
@@ -604,7 +669,8 @@ and the next turn opens a new one."
       (setf s (or (gethash agent (%a-sessions a))
                   (setf (gethash agent (%a-sessions a)) (%make-session)))
             (%session-turn-started s) (get-internal-real-time)
-            (%session-timed-out s) nil))
+            (%session-timed-out s) nil
+            (%session-ended s) nil))
     (unwind-protect
          (handler-bind ((error (lambda (c)
                                  (when (and (%session-timed-out s)
@@ -720,6 +786,25 @@ session fails, rather than opening one. Returns how many were open."
     ;; The reaper sees the flag at its next look, within *REAP-SECONDS*.
     (when (and reaper (not (eq reaper sb-thread:*current-thread*)))
       (sb-thread:join-thread reaper :default nil :timeout (+ 5 *reap-seconds*)))
+    (length open)))
+
+(defun close-user-sessions (assistant key)
+  "End the agent-backend sessions ASSISTANT holds for the user with KEY, which is what
+:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. For an app
+whose user withdraws a consent: call it after recording the answer, because the next turn opens a
+new session and asks for the consents again. A turn that is running fails, and so does one that is
+still opening its session. The new session starts without the conversation's earlier turns."
+  (let ((open '()))
+    (sb-thread:with-mutex ((%a-lock assistant))
+      (maphash (lambda (agent s)
+                 (multiple-value-bind (owner found) (gethash agent (%a-agents assistant))
+                   (when (and found (equal owner key))
+                     (when (%session-turn-started s) (setf (%session-ended s) t))
+                     (when (%session-session s)
+                       (push (%session-session s) open)
+                       (setf (%session-session s) nil)))))
+               (%a-sessions assistant)))
+    (dolist (session open) (ignore-errors (ab:close-session session)))
     (length open)))
 
 (defun %persona-app (a persona)

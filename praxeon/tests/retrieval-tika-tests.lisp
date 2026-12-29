@@ -334,7 +334,12 @@ is not allowed when they are called, as a provider's constructor does, and accep
         (loop for (name . make) in makers
               do (is (eq :returned
                          (%offline-refusal-reason (lambda () (funcall make "http://parse.example.invalid:9998"))))
-                     "control: ~A is made with offline off" name))))))
+                     "control: ~A is made with offline off" name)
+                 ;; A host that cannot be told is refused with offline off too (#1600's re-review).
+                 (is (eq :other (first (uiop:ensure-list
+                                        (%offline-refusal-reason
+                                         (lambda () (funcall make "http://::1:9998"))))))
+                     "~A at an IPv6 address without brackets" name))))))
 
 (test (an-offline-refusal-at-a-tika-or-tokenizer-request-is-signalled-as-itself :suite chunkers)
   "A Tika parser or a tokenizer made before PRAXEON_OFFLINE was turned on, at a host that is not
