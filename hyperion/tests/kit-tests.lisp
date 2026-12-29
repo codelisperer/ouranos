@@ -12,6 +12,7 @@
                     (#:tb #:hyperion/kit/toolbar)
                     (#:panel #:hyperion/kit/panel)
                     (#:dock #:hyperion/kit/dock)
+                    (#:pane #:hyperion/kit/pane)
                     (#:picker #:hyperion/kit/appearance)
                     (#:app #:hyperion/appearance)
                     (#:http #:hyperion/http)
@@ -933,3 +934,96 @@ detail, with null for one that follows the system."
     (is (search "'hy-appearance'" js))
     (is (search "removeAttribute" js))
     (is (search "aria-pressed" js))))
+
+;;; The pane that docks, floats and minimizes (#1544). What it does in a page is tested in a
+;;; browser, in pane-browser-tests.
+
+(defun %pane (&rest options)
+  "The document for a pane with an empty body and OPTIONS."
+  (%dom (lambda ()
+          (apply #'pane:pane "help" "Help"
+                 (append options (list :body (lambda () (spin:with-html (:div :id "contents")))))))))
+
+(defun %pane-root (dom) (plump:get-element-by-id dom "help"))
+
+(test the-pane-writes-what-the-app-saved-within-bounds
+  (flet ((saved (&rest saved)
+           (let ((root (%pane-root (%pane :saved saved))))
+             (mapcar (lambda (name) (%attr root name))
+                     '("data-posture" "data-reopen" "data-x" "data-y" "data-w" "data-h")))))
+    (is (equal '("docked" "docked" nil nil "380" "520") (saved)))
+    (is (equal '("floating" "floating" "10" "20" "400" "300")
+               (saved :posture :floating :x 10 :y 20 :w 400 :h 300)))
+    (is (equal '("minimized" "floating" nil nil "380" "520")
+               (saved :posture "Minimized" :reopen "floating")))
+    ;; The launcher never returns to :MINIMIZED.
+    (is (equal '("minimized" "docked" nil nil "380" "520")
+               (saved :posture "minimized" :reopen "minimized")))
+    ;; A settings file a person edited: out of range, the wrong type, a word that is no posture.
+    (is (equal '("docked" "docked" "0" "0" "260" "10000")
+               (saved :posture "sideways" :reopen 7 :x -1d300 :y -5 :w 1 :h (expt 10 40))))
+    (is (equal '("docked" "docked" nil nil "380" "520")
+               (saved :posture 12 :x "10 px" :y '(1) :w nil :h "\"><script>")))
+    (is (equal '("docked" "docked" "11" "4" "380" "520") (saved :x 10.6 :y 7/2 :w #c(1 2))))
+    (is (equal '("docked" "docked" "120" "3" "400" "520")
+               (saved :x "120" :y " 3.9 " :w "400" :h "1e3")))
+    (is (equal '("docked" "docked" nil nil "380" "520") (saved :x))))
+  ;; What is not a plist at all.
+  (dolist (saved (list "floating" 7 '(:x . 1)))
+    (is (equal "docked" (%attr (%pane-root (%pane :saved saved)) "data-posture"))))
+  ;; A posture the app no longer offers is not used.
+  (is (equal "docked" (%attr (%pane-root (%pane :postures '(:docked) :saved '(:posture :floating)))
+                             "data-posture"))))
+
+(test the-pane-s-controls-follow-the-postures-the-app-offers
+  (flet ((has (dom name)
+           (some (lambda (b) (%attr b name)) (%all dom "button"))))
+    (let ((dom (%pane)))
+      (is-true (has dom "data-hy-pane-toggle"))
+      (is-true (has dom "data-hy-pane-minimize"))
+      (is-true (has dom "data-hy-pane-open"))
+      (is-true (has dom "data-hy-pane-resize")))
+    (let ((dom (%pane :postures '(:docked))))
+      (is (null (%all dom "button")) "a pane that only docks has a control"))
+    (let ((dom (%pane :postures '(:floating :minimized))))
+      (is-false (has dom "data-hy-pane-toggle"))
+      (is-true (has dom "data-hy-pane-minimize"))
+      (is (equal "floating" (%attr (%pane-root dom) "data-posture"))))))
+
+(test the-pane-is-named-and-uses-none-of-bulma-s-class-names
+  (let* ((dom (%pane :header (lambda () (spin:with-html (:span :id "slot" "x")))
+                     :footer (lambda () (spin:with-html (:span :id "foot" "y")))
+                     :texts '(:float "Detach") :launcher-label "Open help" :nonce "n1"))
+         (root (%pane-root dom)))
+    (is (equal "complementary" (%attr root "role")))
+    (is (equal "Help" (string-trim '(#\Space #\Newline)
+                                  (plump:text (plump:get-element-by-id
+                                               dom (%attr root "aria-labelledby"))))))
+    (is (equal "Open help" (%attr (plump:get-element-by-id dom "help-launcher") "aria-label")))
+    (is (equal "help" (%attr (plump:get-element-by-id dom "help-launcher") "aria-controls")))
+    (is-true (plump:get-element-by-id dom "slot"))
+    (is-true (plump:get-element-by-id dom "foot"))
+    (is (null (%all dom "section")))
+    (is (equal "n1" (%attr (%one dom "script") "nonce")))
+    (is (search "Detach" (plump:text root)))
+    (dolist (tag '("div" "p" "button" "span"))
+      (dolist (element (%all dom tag))
+        (dolist (class (uiop:split-string (or (%attr element "class") "")))
+          (is (or (string= class "") (eql 0 (search "hy-pane" class)))
+              "<~A> has the class ~A" tag class))))))
+
+(test the-pane-refuses-what-it-cannot-write
+  (signals error (%dom (lambda () (pane:pane "help" "Help"))))    ; no body
+  (signals error (%dom (lambda () (pane:pane "a b" "Help" :body (lambda ())))))
+  (dolist (options '((:postures (:minimized)) (:postures (:docked :docked)) (:postures (:left))
+                     (:postures (:docked) :posture :floating) (:dock-id "a\"]") (:min-width 10)
+                     (:width 200) (:height 100) (:breakpoint "700") (:texts (:nope "x"))
+                     (:texts (:float 1))))
+    (signals error (apply #'%pane options))))
+
+(test the-pane-s-script-keeps-nothing-in-the-browser-and-leaves-htmx-alone
+  (let ((js (concatenate 'string (pane:pane-js) (plump:text (%one (%pane) "script")))))
+    (is (null (search "localStorage" js)))
+    (is (null (search "sessionStorage" js)))
+    (is (null (search "htmx =" js)))
+    (is (null (search "define(" js)))))

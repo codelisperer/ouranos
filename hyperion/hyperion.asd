@@ -403,7 +403,7 @@
   :perform (test-op (o c) (uiop:symbol-call :hyperion/desktop-ui/tests :run-tests)))
 
 (defsystem "hyperion/kit"
-  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), and the dock panel (#67)."
+  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), the dock panel (#67), and the pane that docks, floats and minimizes (#1544)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
@@ -421,6 +421,7 @@
                              (:file "toolbar")
                              (:file "panel")
                              (:file "dock")
+                             (:file "pane")
                              (:file "appearance"))))
   :in-order-to ((test-op (test-op "hyperion/kit/tests"))))
 
@@ -569,6 +570,8 @@
                ;; the unsaved-changes guard, driven through aion/cdp (#982)
                (:file "tests/unsaved-browser-tests")
                (:file "tests/kit-browser-tests")    ; uses the smoke page's browser helpers
+               ;; the pane that docks, floats and minimizes, driven through aion/cdp (#1544)
+               (:file "tests/pane-browser-tests")
                ;; htmx's SSE extension against sse-response, driven through aion/cdp (#1479)
                (:file "tests/sse-browser-tests")
                ;; htmx's WebSocket extension against hyperion/htmx-ws; after the SSE file,
