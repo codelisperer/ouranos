@@ -1195,3 +1195,124 @@ out of the first backend before the next one opens, and the second backend is no
     (is (null (%listed-turns second)))
     (is (equal "unknown" (%state app "ann" t)))
     (signals error (%backend-assistant second :consent "yes"))))
+
+;;; --- the consent rule's follow-ups (#1608) -----------------------------------------------------
+
+(defclass %gated-backend (%listed-backend)
+  ((entered :initform (sb-thread:make-semaphore) :reader %entered)
+   (gate :initform (sb-thread:make-semaphore) :reader %gate))
+  (:documentation "A listed backend whose status check waits until the test opens GATE."))
+(defmethod ab:backend-status ((b %gated-backend))
+  (sb-thread:signal-semaphore (%entered b))
+  (sb-thread:wait-on-semaphore (%gate b) :timeout 20)
+  (call-next-method))
+
+(defun %held-check (function)
+  "Call FUNCTION with an assistant, its first and second backend and a thread that is asking for the
+first one's state, while that check is held open. Every consent is given."
+  (let* ((first (make-instance '%gated-backend :name "a" :vendor :claude))
+         (second (%listed "b" :codex))
+         (a (%backend-assistant (list first second) :vendor-consent (constantly t)))
+         (asker (sb-thread:make-thread (lambda () (as::%backend-check a first)))))
+    (unwind-protect
+         (progn (is (sb-thread:wait-on-semaphore (%entered first) :timeout 10))
+                (funcall function a first second))
+      (sb-thread:signal-semaphore (%gate first) 10)
+      (sb-thread:join-thread asker :default nil :timeout 10))))
+
+(test a-turn-waits-for-a-status-check-that-is-running
+  "A second user's turn starts during the first check. It runs on the first backend, not the second."
+  (%held-check
+   (lambda (a first second)
+     (declare (ignore second))
+     ;; A status request does not wait.
+     (is (eq :unknown (as::%backend-check a first)))
+     (let ((turn (sb-thread:make-thread (lambda () (as::%ready-backend a "bo")))))
+       (is (eq :waiting (sb-thread:join-thread turn :default :waiting :timeout 0.5)))
+       (sb-thread:signal-semaphore (%gate first))
+       (is (eq first (sb-thread:join-thread turn :default :late :timeout 10)))))))
+
+(test a-turn-waits-for-a-running-check-no-longer-than-the-deadline
+  "The check never ends in time, so the turn goes on to the second backend."
+  (let ((deadline as:*check-deadline-seconds*))
+    (unwind-protect
+         (progn
+           (setf as:*check-deadline-seconds* 1)
+           (%held-check (lambda (a first second)
+                          (declare (ignore first))
+                          (is (eq second (as::%ready-backend a "bo"))))))
+      (setf as:*check-deadline-seconds* deadline))))
+
+(consent-test a-turn-that-succeeds-clears-a-consent-state-when-a-responder-runs-turns
+  "The responder refuses until the user has agreed. Another user's state is not touched."
+  (let* ((agreed '())
+         (b (%listed "a" :claude))
+         (app (%app (%backend-assistant
+                     b :responder
+                     (lambda (agent message locale)
+                       (declare (ignore agent locale))
+                       (unless (member message agreed :test #'equal)
+                         (error 'choice:billing-consent-required :backend "a" :vendor :claude
+                                                                 :detail "not agreed"))
+                       "Done.")))))
+    (is (equal "error" (%outcome app "ann" "One.")))
+    (is (equal "error" (%outcome app "bo" "Two.")))
+    (is (equal "billing-consent-needed" (%state app "ann")))
+    (push "One." agreed)
+    (is (equal "ok" (%outcome app "ann" "One.")))
+    (is (equal "ready" (%state app "ann")))
+    (is (equal "billing-consent-needed" (%state app "bo")))))
+
+(consent-test a-first-candidate-that-needs-consent-runs-no-turn-without-it
+  "As BACKEND-CANDIDATES gives it for an API key that PRAXEON_AGENT_BACKEND names."
+  (let* ((key (%listed "a-key" :claude :billed t))
+         (candidate (list :backend key :kind :api-key :vendor :claude :billing t :consent-needed t))
+         (agreed nil))
+    (dolist (given (list candidate (list candidate)))
+      (setf agreed nil (%listed-turns key) '())
+      (let ((app (%app (%backend-assistant given :consent (lambda (user vendor)
+                                                            (declare (ignore user vendor))
+                                                            agreed)))))
+        (is (equal "error" (%outcome app "ann" "Hello.")))
+        (is (null (%listed-turns key)))
+        (is (equal "billing-consent-needed" (%state app "ann")))
+        (setf agreed t)
+        (is (equal "ok" (%outcome app "ann" "Hello.")))
+        (is (equal "ready" (%state app "ann")))))
+    ;; The same key, chosen in the app's code.
+    (setf (getf candidate :consent-needed) nil)
+    (is (equal "ok" (%outcome (%app (%backend-assistant candidate)) "ann" "Hello.")))
+    (signals error (%backend-assistant (list :backend "a-key")))))
+
+(consent-test closing-one-user-s-sessions-asks-that-user-again
+  "Ann withdraws her consent. Bo's session stays open."
+  (let* ((second (%listed "b" :codex))
+         (agreed (list "ann" "bo"))
+         (a (%backend-assistant (list (%listed "a" :claude :state :logged-out) second)
+                                :vendor-consent (lambda (user from to)
+                                                  (declare (ignore from to))
+                                                  (member user agreed :test #'equal))))
+         (app (%app a)))
+    (is (equal "ok" (%outcome app "ann" "One.")))
+    (is (equal "ok" (%outcome app "bo" "Two.")))
+    (setf agreed (list "bo"))
+    (is (= 1 (as:close-user-sessions a "ann")))
+    (is (= 0 (as:close-user-sessions a "ann")))
+    (is (equal "error" (%outcome app "ann" "Three.")))
+    (is (equal "vendor-consent-needed" (%state app "ann")))
+    (is (equal '("Two." "One.") (%listed-turns second)))
+    (is (= 1 (as:close-user-sessions a "bo")))))
+
+(test closing-a-user-s-sessions-during-an-open-does-not-keep-the-new-one
+  "The session is closed as soon as it has opened, and the turn fails."
+  (let* ((b (make-instance '%slow-open-backend))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (let ((turn (sb-thread:make-thread (lambda () (%outcome app "ann" "Hello.")))))
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (is (= 0 (as:close-user-sessions a "ann")))
+           (sb-thread:signal-semaphore (%gate b))
+           (is (equal "error" (sb-thread:join-thread turn :default :late :timeout 30)))
+           (is (= 1 (%closed b))))
+      (as:close-backend-sessions a))))

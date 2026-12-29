@@ -451,7 +451,9 @@ The routes, all under the prefix:
   billing. Without a true answer the turn fails with
   `praxeon/agent-backend/choice:vendor-change-consent-required` or `billing-consent-required`, and
   the status is `"vendor-consent-needed"` or `"billing-consent-needed"`. With neither function,
-  nobody has agreed.
+  nobody has agreed. Any answer but `NIL` is a yes, so return `NIL` for a stored "no". A turn's
+  start and a status request both wait for these functions, with no time limit, so read a stored
+  answer in them and ask the user elsewhere.
 
   ```lisp
   (praxeon/assistant:make-assistant
@@ -460,6 +462,15 @@ The routes, all under the prefix:
    :vendor-consent (lambda (user from to) (agreed-to-change-p user from to)) ; the app's records
    ...)
   ```
+- When the order comes from `PRAXEON_AGENT_BACKEND`, pass
+  `(praxeon/agent-backend/choice:backend-candidates ...)` as `:backend`. If the setting names an API
+  key, it is the first candidate and is marked `:consent-needed`, so no turn runs on it until
+  `:consent` returns true. A backend passed by itself in first place is not asked about.
+- The consents are asked for when a session opens. A session that is already open keeps running
+  turns after the user withdraws a consent. To end it, record the answer and then call
+  `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
+  for that user. It closes that user's sessions, also one in the middle of a turn, and the next turn
+  asks again. The new session starts without the earlier turns.
 - A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
   and starts no check.
 - Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with

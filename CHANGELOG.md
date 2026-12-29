@@ -29,6 +29,25 @@ its tag.
   - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
     the tool's output through unchanged.
 
+### Added
+
+- **`praxeon/assistant:close-user-sessions` ends one user's agent-backend sessions** (part of #1608).
+  Call it with the assistant and the user's key after the user withdraws a consent. An open session
+  otherwise keeps running turns, because consents are asked for when a session opens.
+- **`praxeon/assistant:make-assistant` takes candidates from
+  `praxeon/agent-backend/choice:backend-candidates` in `:backend`**, alone or in a list (part of
+  #1608). An API key named by `PRAXEON_AGENT_BACKEND` then runs no turn until `:consent` returns true,
+  also when it is first in the list. `require-move-consent` takes `:first-needs-consent` for this.
+
+### Fixed
+
+- **`praxeon/assistant`: a turn waits for a backend status check that is already running** (part of
+  #1608), for at most `*check-deadline-seconds*`. Before, a turn that started during the first check
+  took the first backend for not ready and went on to the second one.
+- **`praxeon/assistant`: the status no longer stays at `"vendor-consent-needed"` or
+  `"billing-consent-needed"` after the user has agreed**, when a `:responder` or `:turns :agent` runs
+  the turns (part of #1608). A turn that succeeds clears it for that user.
+
 ## v0.1.9 — 2026-12-27
 
 ### An app may have to act
