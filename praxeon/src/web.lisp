@@ -790,28 +790,36 @@ error, and runs on no agent, neither one made from the expired grant nor the one
     (let ((terms (%grant-terms grant)))
       (unless (equal terms (conversation-built-with conv))
         (let ((agent (funcall (conversation-rebuild conv) grant)))
+          ;; The new agent may delegate to other agents than the ones whose content is in here.
+          (when (and (conversation-desk conv) (%conversation-untrusted-p conv))
+            (setf (conversation-started-untrusted conv) t))
           (actor:move-conversation (conversation-agent conv) agent)
           (setf (conversation-agent conv) agent
                 (conversation-built-with conv) terms))))))
 
 (defun %started-untrusted-p (agent)
-  "Whether the history AGENT was made with has content from outside the conversation, or may have.
-Only a recorded :CONVERSATION-TAINT of :CLEAN says that it has none, and a call in the history whose
-result may be untrusted outweighs that."
-  (let ((history (actor:agent-history agent)))
-    (and (some (lambda (m) (equal "user" (getf m :role))) history)
-         (or (not (eq :clean (actor:agent-conversation-taint agent)))
-             (funcall (actor:untrusted-window-predicate agent) history))
-         t)))
+  "Whether the history AGENT was made with, or that of an agent it can delegate to, has content from
+outside the conversation, or may have. Only a recorded :CONVERSATION-TAINT of :CLEAN says that a
+history has none, whoever wrote its messages, and a call in it whose result may be untrusted outweighs
+that."
+  (flet ((untrusted-p (agent)
+           (let ((history (actor:agent-history agent)))
+             (and history
+                  (or (not (eq :clean (actor:agent-conversation-taint agent)))
+                      (funcall (actor:untrusted-window-predicate agent) history))))))
+    (and (some #'untrusted-p (cons agent (actor:agent-delegates agent))) t)))
 
 (defun %conversation-untrusted-p (conv)
   "Whether content from outside CONV has entered it, in any turn, for its cards to say. The agent
 records that when a call returns such content, whatever its taint scope, so a call that is waiting, or
-that was not run, does not count."
-  (or (conversation-started-untrusted conv)
-      (and (member (actor:agent-conversation-taint (conversation-agent conv))
-                   '(:untrusted :delegated))
-           t)))
+that was not run, does not count. An agent it can delegate to counts too, because its answers come
+back here. For that one :DELEGATED does not: it says only that an agent of CONV wrote its task."
+  (let ((agent (conversation-agent conv)))
+    (or (conversation-started-untrusted conv)
+        (eq :delegated (actor:agent-conversation-taint agent))
+        (and (some (lambda (a) (eq :untrusted (actor:agent-conversation-taint a)))
+                   (cons agent (actor:agent-delegates agent)))
+             t))))
 
 (defun %turn (conv message locale &key turn grant)
   "Run one turn of CONV on this thread and publish how it went: the reply as shown and then a
