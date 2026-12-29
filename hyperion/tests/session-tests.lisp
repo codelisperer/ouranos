@@ -297,6 +297,49 @@ back before the copy was taken."
     (is (= 1 (session:store-count store)))
     (is (= 1 (session:session-get (session:store-ref store id) :later)))))
 
+(test two-cookies-on-one-store-are-two-sessions
+  "The admin part of a site has a cookie of its own, with stricter options, on the same store."
+  (let* ((store (session:make-memory-store)) (inner-id nil)
+         (admin (session:wrap-session
+                 (lambda (env)
+                   (let ((s (session:request-session env)))
+                     (is (eq s (session:ensure-session env store)) "no name given")
+                     (is (eq s (session:ensure-session env store :cookie-name "admin")))
+                     (session:sign-in! store env :user-id 1)
+                     (setf inner-id (session:session-id s))
+                     (list 200 '() '("ok"))))
+                 store :cookie-name "admin" :same-site "Strict" :path "/admin"))
+         (site-id nil)
+         (site (session:wrap-session
+                (lambda (env)
+                  (setf site-id (session:session-id (session:request-session env)))
+                  (funcall admin env))
+                store :cookie-name "site"))
+         (cookies (loop for (k v) on (second (funcall site (%env))) by #'cddr when (eq k :set-cookie) collect v)))
+    (is (string/= site-id inner-id))
+    (is (= 2 (length cookies)))
+    (is (equal (list "admin") (loop for c in cookies when (search inner-id c)
+                                    collect (subseq c 0 (position #\= c))))
+        "the admin sign-in is sent only in the admin cookie")
+    (is (null (session:session-get (session:store-ref store site-id) :user-id)))))
+
+(test a-step-up-in-a-request-whose-session-was-revoked-keeps-no-user
+  (let ((store (session:make-memory-store)))
+    (multiple-value-bind (one two) (%two-requests store :user-id 42 :basket 1)
+      (session:sign-in! store (%signed-in two) :level 2)
+      (is (= 1 (session:session-get two :basket)) "control: a live session keeps what it held")
+      (session:end-sessions store :user-id 42)
+      (dolist (s (list one two))
+        (session:sign-in! store (%signed-in s) :level 3)
+        (is (equal '((:level . 3)) (session:session-alist (session:store-ref store (session:session-id s)))))))))
+
+(test a-sign-out-follows-any-number-of-rotations
+  (let ((store (session:make-memory-store)))
+    (multiple-value-bind (one two) (%two-requests store)
+      (loop repeat 300000 do (session:rotate-session store one))
+      (is-true (session:kill-session store two))
+      (is (= 0 (session:store-count store))))))
+
 (test requests-at-the-same-time-share-one-session
   (let* ((store (session:make-memory-store))
          (id (session:session-id (session:ensure-session (%env) store)))

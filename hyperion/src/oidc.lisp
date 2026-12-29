@@ -178,9 +178,10 @@ is WRAP-SESSION's default. With Strict the cookie is not sent and every sign-in 
 browser to the provider to end the session there too, when PROVIDER has an address for that. Mount it
 for POST, inside WRAP-CSRF, so that another site cannot sign the user out.
 
-The app's session always ends, even when the provider cannot be reached. With a memory store that holds
-too when a sign-in finishes in another request while this one runs. With a database store such a sign-in
-stays signed in, because nothing there connects its session to the old one. With AT-PROVIDER NIL only the
+The app's session always ends, even when the provider cannot be reached. With a memory store that
+includes the session a sign-in in another request has given this browser while this one runs, if it was
+stored by the time this removes the old one. A sign-in that stores its session later stays signed in, and so
+does any with a database store, where nothing connects the new session to the old one. With AT-PROVIDER NIL only the
 app's session ends, and the next sign-in may need no password. AFTER is the path the browser goes to
 when it is not sent to the provider. When it is, the provider decides where it goes next: to the
 provider's POST-SIGN-OUT-URI when that is set and registered."

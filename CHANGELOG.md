@@ -25,6 +25,10 @@ its tag.
   - `eq` does not tell whether two requests have the same session. Compare `session-id`.
 
   With any store:
+  - After a change of address or password, call `rotate-session` on the current session first and then
+    `end-sessions` with it as `:except`. The guide had the two the other way round, which let another request
+    with the same session id rotate it in between and stay signed in.
+  - `sign-in!` keeps nothing from a session that is no longer in the store.
   - `rotate-session` returns NIL as its second value, and changes nothing, when the session is no longer in the
     store. An app that emits the cookie itself must expect that.
   - A store of the app's own must return true from `store-del` when it removed the session, as the protocol

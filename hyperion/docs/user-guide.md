@@ -642,11 +642,12 @@ without `:store` it stays open with the old session's data.
 
 **A session that has been ended is not put back.** When the session is no longer in the store, because
 `end-sessions` or `kill-session` ended it or another request rotated it first, `rotate-session` does nothing and
-its second value is `nil`. `sign-in!` still makes a session.
+its second value is `nil`. `sign-in!` still makes a session, which then holds what you pass and nothing older.
 
-`kill-session` given a session object also ends what that session became in another request, so a sign-out
-works while a sign-in finishes in another tab. A database store cannot know this: there, the session of a
-sign-in that finishes while a sign-out runs stays signed in, until the next sign-out or until it expires.
+`kill-session` given a session object also ends what that session became in another request, if the new
+session was stored by then. A sign-in in another tab that stores its session after that stays signed in, as
+one made after the sign-out would. A database store cannot connect the two sessions: there, any sign-in that
+finishes while a sign-out runs stays signed in, until the next sign-out or until it expires.
 
 `rotate-session` followed by `session-set` is **not** the same as `sign-in!`: it keeps every
 key in the data bag, including the ones in `*privilege-scoped-keys*`. `hyperion/csrf` registers
@@ -796,8 +797,11 @@ column and tables in `docs/migrations.md` section 5, or `:ensure t`.
   (mail old "A change of address was requested for your account."))
 (multiple-value-bind (user old revert) (auth:confirm-email-change *auth* token)
   (mail old (link "/revert-change" revert))         ; "your address was changed; undo it here"
-  (session:end-sessions sessions :user-id (auth:user-id user) :except current-session)
-  (session:rotate-session sessions current-session))
+  ;; Rotate first. In the other order, someone who holds the same id can rotate it in between and stay.
+  (let ((cookie (nth-value 1 (session:rotate-session sessions current-session))))
+    (session:end-sessions sessions :user-id (auth:user-id user) :except current-session)
+    (unless cookie                                  ; this session was ended meanwhile
+      (redirect "/sign-in"))))
 (auth:revert-email-change *auth* revert sessions)   ; restores the old address, ends every session
 
 ;; Password reset. Show the same page whether or not ISSUE-PASSWORD-RESET found an account.

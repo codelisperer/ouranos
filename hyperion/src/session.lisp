@@ -383,10 +383,10 @@ the plain (env -> response) shape; REQUEST-SESSION reads it.")
   "This request's session, or NIL when the app is not wrapped in WRAP-SESSION."
   (getf env +session-key+))
 
-(defconstant +store-key+ :hyperion.session-store
-  "Clack env key carrying the store WRAP-SESSION took this request's session from.")
+(defconstant +source-key+ :hyperion.session-source
+  "Clack env key saying where WRAP-SESSION took this request's session from: (STORE . COOKIE-NAME).")
 
-(defun ensure-session (env store &key (cookie-name *cookie-name*) (create t))
+(defun ensure-session (env store &key (cookie-name *cookie-name* cookie-name-given-p) (create t))
   "Resolve the browser's session for Clack request ENV against STORE. Returns
  (values SESSION SET-COOKIE): the session named by the request's cookie, or -- when
 absent/unknown and CREATE is true -- a freshly minted one; SET-COOKIE is a
@@ -404,9 +404,12 @@ To sign a visitor in, call SIGN-IN!, which rotates the id and discards privilege
 keys as part of the same call.
 
 Inside WRAP-SESSION with the same STORE, this returns the request's own session, the one REQUEST-SESSION
-returns. Without WRAP-SESSION every call returns another object, and a rotation through one of them does
+returns, unless COOKIE-NAME is given and is not the cookie that session came from. Without WRAP-SESSION every call returns another object, and a rotation through one of them does
 not reach the others: after SIGN-IN!, use the session SIGN-IN! returns."
-  (let ((mine (and (eq store (getf env +store-key+)) (request-session env))))
+  (let* ((source (getf env +source-key+))
+         (mine (and source (eq store (car source))
+                    (or (not cookie-name-given-p) (equal cookie-name (cdr source)))
+                    (request-session env))))
     (when (and mine (store-ref store (session-id mine)))
       (return-from ensure-session (values mine nil))))
   (let* ((id (http:cookie env cookie-name))
@@ -453,6 +456,8 @@ is then unchanged and STORE does not hold the new id."
                  (session-%id session) fresh)
            t)
           (t (store-del store fresh)
+             (bt:with-lock-held ((content-lock old))
+               (setf (content-next old) (delete fresh (content-next old) :key #'session-%id :test #'string=)))
              nil))))
 
 (defun rotate-session (store session &key (cookie-name *cookie-name*)
@@ -535,6 +540,11 @@ ALWAYS ROTATES, including when the request carried no session at all. A branch w
 one path through here that does not rotate, and the invariant worth having is that there is
 no such path.
 
+WHEN THE SESSION IS NO LONGER IN THE STORE, the new one holds DATA and nothing older (#1505). END-SESSIONS
+may have revoked it while this request was running, and what it held, a :USER-ID above all, must not come
+back with a step-up that does not pass one. A sign-in that finished in another tab first has the same
+effect.
+
 The SET-COOKIE returned carries this function\'s defaults. Under WRAP-SESSION it is
 redundant -- the middleware sees the id change and emits the cookie with ITS options, which
 is where cookie policy belongs; this value is for an app driving sessions without it."
@@ -547,18 +557,18 @@ is not the same, because another request with the old id can store something bet
   (%sign-in store env data t))
 
 (defun %sign-in (store env data anew)
-  (let* ((session (or (request-session env)
-                      (ensure-session env store)))
-         ;; This request's own copy comes first. What is removed from it cannot be put back by another
-         ;; request that holds the old id, and it is stored with DATA already in it.
-         (content (if anew
-                      (%make-content :created (session-created session) :dirty t)
-                      (%copied-content session)))
-         (bag (content-data content)))
-    (dolist (k *privilege-scoped-keys*) (remhash k bag))
-    (loop for (k v) on data by #'cddr do (setf (gethash k bag) v))
-    (setf (content-dirty content) t)
-    (%rekey store session content :reset-created t :even-if-ended t)
+  (let ((session (or (request-session env)
+                     (ensure-session env store))))
+    ;; The content is this request's own before anything is removed from it, so another request that holds
+    ;; the old id cannot put a key back, and it is stored with DATA already in it.
+    (flet ((rekey (content even-if-ended)
+             (let ((bag (content-data content)))
+               (dolist (k *privilege-scoped-keys*) (remhash k bag))
+               (loop for (k v) on data by #'cddr do (setf (gethash k bag) v)))
+             (setf (content-dirty content) t)
+             (%rekey store session content :reset-created t :even-if-ended even-if-ended)))
+      (or (and (not anew) (rekey (%copied-content session) nil))
+          (rekey (%make-content) t)))
     (values session (set-cookie-header (session-id session)))))
 
 ;;; ------------------------------------------------------------------------
@@ -673,7 +683,7 @@ ENSURE-SESSION refuses an expired session whether or not a sweep has run."
   (lambda (env)
     (multiple-value-bind (session minted) (ensure-session env store :cookie-name cookie-name)
       (let* ((entry-id (session-id session))
-             (response (funcall app (list* +session-key+ session +store-key+ store env)))
+             (response (funcall app (list* +session-key+ session +source-key+ (cons store cookie-name) env)))
              (owed (or (and minted t)
                        (not (string= entry-id (session-id session))))))
         ;; WRITE BACK WHAT THE HANDLER CHANGED (#230). A store that returns a fresh object
@@ -727,15 +737,21 @@ ENSURE-SESSION refuses an expired session whether or not a sweep has run."
   "Evict a session from STORE by id or by the session object. Returns T if present.
 
 Given a session OBJECT, this also evicts what that session became when another request rotated it, so a
-sign-out ends the user's session even when a sign-in or a rotation finishes while it runs (#1505). That
-is known only when the requests share one memory store. With a store that builds an object for each
-request, such as the database store, only the object's own id is evicted."
+sign-out reaches the user's session although a sign-in or a rotation gave it a new id while the sign-out
+was running (#1505). It reaches one that had stored its new session by then. A sign-in that stores it
+afterwards stays signed in, as one made after the sign-out does.
+
+The link is known only when the requests share one memory store. With a store that builds an object for
+each request, such as the database store, only the object's own id is evicted."
   (if (session-p id-or-session)
-      (let ((present (store-del store (session-id id-or-session)))
-            (content (session-content id-or-session)))
-        (dolist (next (bt:with-lock-held ((content-lock content)) (copy-list (content-next content))))
-          (when (kill-session store next) (setf present t)))
-        (and present t))
+      (let ((present nil) (waiting (list id-or-session)))
+        ;; A loop, because a session can have been rotated any number of times.
+        (loop while waiting
+              do (let* ((session (pop waiting)) (content (session-content session)))
+                   (when (store-del store (session-id session)) (setf present t))
+                   (dolist (next (bt:with-lock-held ((content-lock content)) (copy-list (content-next content))))
+                     (push next waiting))))
+        present)
       (store-del store id-or-session)))
 
 (defun kill-sessions (store &optional predicate)
@@ -759,7 +775,8 @@ has gone already, the store is read once more."
   "Evict every session in STORE whose data holds VALUE under KEY (compared with EQUAL), except
 EXCEPT (a session or a session id), and return how many were evicted. This is how an app ends
 one user's sessions: KEY is the key it gave SIGN-IN!, usually :USER-ID, and VALUE the user's id
-(#690). Pass the current session as EXCEPT to keep it, and rotate it with ROTATE-SESSION.
+(#690). To keep the current session, first give it a new id with ROTATE-SESSION, and then pass it as EXCEPT.
+In the other order, another request that holds the same id can rotate it in between and stay signed in.
 
 VALUE must not be NIL: every session that never had KEY set would match it.
 
