@@ -280,15 +280,19 @@ other request with REPLY."
 
 (test llm-local-request-arguments-decides-by-the-endpoint-s-host
   "A loopback URL gets :STAY-LOCAL T and :FOLLOW-REDIRECTS 0 whatever the provider's setting; any
-other URL, including one that does not parse, gets the provider's setting and nothing else."
+other URL gets the provider's setting and nothing else. One that does not parse is refused, because
+whether it is on this machine is not known (#1600's re-review); before, it was sent as if it were not."
   (dolist (url '("http://127.0.0.1:8080/v1" "https://localhost/v1" "http://[::1]:11434/v1"))
     (dolist (stay-local '(nil t))
       (is (equal '(:stay-local t :follow-redirects 0) (llm:local-request-arguments url stay-local))
           "~A, stay-local ~A" url stay-local)))
-  (dolist (url '("https://api.example.invalid/v1" "http://192.168.1.5:8080/v1" "not a url"))
+  (dolist (url '("https://api.example.invalid/v1" "http://192.168.1.5:8080/v1"))
     (dolist (stay-local '(nil t))
       (is (equal (list :stay-local stay-local) (llm:local-request-arguments url stay-local))
-          "~A, stay-local ~A" url stay-local))))
+          "~A, stay-local ~A" url stay-local)))
+  (dolist (url '("not a url" "http://::1:11434/v1"))
+    (dolist (stay-local '(nil t))
+      (signals error (llm:local-request-arguments url stay-local) "~A, stay-local ~A" url stay-local))))
 
 (test a-provider-at-a-loopback-endpoint-follows-no-redirect
   "A local server answers each call with a 307: to a host off the machine, to a second local

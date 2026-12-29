@@ -27,7 +27,7 @@ request, as with an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
 
 ;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is.
 (defmethod initialize-instance :after ((tokenizer llama-server-tokenizer) &key)
-  (llm:check-offline-url (tokenizer-base-url tokenizer)))
+  (llm:check-provider-url (tokenizer-base-url tokenizer)))
 
 (defun make-llama-server-tokenizer (base-url id &key stay-local)
   "A LLAMA-SERVER-TOKENIZER for the server at BASE-URL, for example \"http://127.0.0.1:8080\",

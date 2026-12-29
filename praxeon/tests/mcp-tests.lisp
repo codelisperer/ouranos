@@ -2719,3 +2719,75 @@ and fails another way."
           (is (not (eq :refused (first (%offline-outcome (lambda () (mcp:list-tools (mcp:make-client connection)))))))
               "a server on 127.0.0.1 is not refused")
           (is (plusp (length (th:server-requests s))) "the local server received the request"))))))
+
+(test while-offline-an-oauth-broker-sends-only-to-allowed-hosts
+  "The ruling on #1459: OAUTH-TOKEN-SOURCE holds its broker to offline mode's rule. A token whose
+server's metadata is at a host that is not allowed is refused, and the host is not looked up. The app's own
+sign-in with the same broker is refused too. A sign-in and a call at 127.0.0.1 work. Control: with
+PRAXEON_OFFLINE off the host is looked up."
+  (let* ((lookups '())
+         (broker (aion/oauth/tests::%broker
+                  :resolve (lambda (host &rest more) (declare (ignore more)) (push host lookups) nil)))
+         (resource "https://mcp.example.invalid/mcp")
+         (source (mcp:oauth-token-source broker))
+         (connection (mcp:make-connection :name "docs" :url resource :per-user t :token-source source)))
+    (mcp:oauth-token-source broker)
+    (is (= 1 (length (aion/oauth:broker-url-checks broker))) "a second source adds no second check")
+    (aion/oauth:put-token (aion/oauth:broker-store broker) "u1" "docs"
+                          (aion/oauth:make-token-set
+                           :access (aion/secret:make-secret "t") :resource resource
+                           :issuer "https://login.example.invalid" :client-id "c"
+                           :token-endpoint "https://login.example.invalid/token"
+                           :metadata-url "https://mcp.example.invalid/prm"))
+    (flet ((token () (%offline-outcome (lambda () (mcp:token-for source connection "u1"))))
+           (sign-in ()
+             (%offline-outcome (lambda () (aion/oauth:start-sign-in broker "u1" "docs" resource)))))
+      (%call-with-offline "1"
+        (lambda ()
+          (is (equal '(:refused "mcp.example.invalid") (token)))
+          (is (equal '(:refused "mcp.example.invalid") (sign-in)))
+          (is (null lookups) "nothing was looked up: ~S" lookups)))
+      (%call-with-offline nil
+        (lambda ()
+          (is (eq :other (first (token))))
+          (is (equal '("mcp.example.invalid") lookups) "control: with offline off it is looked up")))))
+  ;; An MCP call whose server is allowed and whose token is not to be had offline: the refusal
+  ;; reaches the caller as itself, and nothing is sent to the server.
+  (th:with-server (s (lambda (request stream)
+                       (declare (ignore request))
+                       (th:write-response stream 500 '() "no")))
+    (let* ((url (th:server-url s "/mcp"))
+           (broker (aion/oauth/tests::%broker))
+           (client (mcp:make-client (mcp:make-connection :name "docs" :url url :per-user t
+                                                         :token-source (mcp:oauth-token-source broker)))))
+      (aion/oauth:put-token (aion/oauth:broker-store broker) "u1" "docs"
+                            (aion/oauth:make-token-set
+                             :access (aion/secret:make-secret "t") :resource url
+                             :issuer "https://login.example.invalid" :client-id "c"
+                             :token-endpoint "https://login.example.invalid/token"
+                             :metadata-url "https://login.example.invalid/prm"))
+      (%call-with-offline "1"
+        (lambda ()
+          (is (equal '(:refused "login.example.invalid")
+                     (%offline-outcome (lambda () (mcp:list-tools client :principal "u1")))))
+          (is (null (th:server-requests s)) "nothing was sent to the MCP server")))))
+  (with-oauth-mcp (as fake url) (:rotate t) (:tools (%tools "a"))
+    (%call-with-offline "1"
+      (lambda ()
+        (is (equal '("a") (mapcar #'mcp:tool-name
+                                  (mcp:list-tools (%signed-in-oauth-client as url) :principal "u1")))
+            "an authorization server on 127.0.0.1 is allowed"))))
+  ;; The server refuses a good token, and the refresh would go to a host that is not allowed: the
+  ;; refusal reaches the caller. Control: with offline off the refresh is attempted.
+  (with-oauth-mcp (as fake url) (:rotate t) (:tools (%tools "a"))
+    (multiple-value-bind (client broker) (%signed-in-oauth-client as url)
+      (let* ((store (aion/oauth:broker-store broker))
+             (tokens (aion/oauth:get-token store "u1" "docs")))
+        (setf (aion/oauth:token-set-token-endpoint tokens) "https://login.example.invalid/token")
+        (aion/oauth:put-token store "u1" "docs" tokens)
+        (clrhash (aion/oauth/tests::as-access as))
+        (flet ((outcome () (%offline-outcome (lambda () (mcp:list-tools client :principal "u1")))))
+          (%call-with-offline "1"
+            (lambda () (is (equal '(:refused "login.example.invalid") (outcome)))))
+          (%call-with-offline nil
+            (lambda () (is (eq :other (first (outcome)))))))))))

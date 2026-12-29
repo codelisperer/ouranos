@@ -28,6 +28,19 @@ its tag.
     `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
   - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
     the tool's output through unchanged.
+- **A provider's base URL is refused when its host is an IPv6 address without brackets or a name
+  with letters outside ASCII** (part of #1459). Making the provider signals an error, whether or not
+  `PRAXEON_OFFLINE` is on. Two forms that worked before are affected:
+  - `http://::1:11434/v1`: write `http://[::1]:11434/v1`;
+  - `https://bücher.example/v1`: write the host's `xn--` name, `https://xn--bcher-kva.example/v1`.
+
+  This covers chat, embedding, rerank and image providers, `praxeon/tika`'s parser and
+  `llama-server-tokenizer`. `praxeon/llm:parse-endpoint` refuses these URLs, and any other whose
+  host the HTTP client would read differently, so `check-offline-url` and the loopback rules never
+  judge a host other than the one a request goes to. `praxeon/llm:local-request-arguments` signals
+  that error too. Before, it sent a request to a URL that did not parse without the rules for this
+  machine. The error's text gives the reason and never any of the URL. A provider of an app's own
+  can call `praxeon/llm:check-provider-url` for the same check.
 
 ### Added
 
@@ -41,6 +54,14 @@ its tag.
   not yet those of a CLI backend, and `chat-fragment` does not show the question yet.
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
+- **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
+  is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
+  the URL of every request before its host is looked up. A check refuses by signalling an error; its
+  return value is ignored.
+- **`aion/evp:verify-rs256` and `aion/evp:verify-es256`** (part of #1505): check a signature with
+  OpenSSL, given a public key as a JSON Web Key carries it (`n` and `e`, or `x` and `y`, as octets).
+  They return `T` or `NIL`, and signal `aion/evp:key-refused` for a key that must not be used, such
+  as an RSA key shorter than 2048 bits. They are the first step of OpenID Connect sign-in.
 - **`praxeon/assistant:close-user-sessions` ends one user's agent-backend sessions** (part of #1608).
   Call it with the assistant and the user's key after the user withdraws a consent. An open session
   otherwise keeps running turns, because consents are asked for when a session opens. A turn that is
@@ -53,6 +74,13 @@ its tag.
 
 ### Fixed
 
+- **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
+  (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
+  broker's checks, so discovery, sign-in, refresh and revocation signal
+  `praxeon/conditions:offline-host-refused` for a host that is neither loopback nor in
+  `PRAXEON_OFFLINE_HOSTS`. Before, the broker did not read the setting. An app that avoided OAuth
+  token sources offline for this reason can use them. An authorization server at an internal address
+  also needs an `:address-policy` on the broker that permits that address.
 - **`praxeon/assistant`: a turn waits for a backend status check that is already running** (part of
   #1608), for at most `*check-deadline-seconds*` for each backend it tries. Before, a turn that started during the first check
   took the first backend for not ready and went on to the second one.

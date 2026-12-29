@@ -42,6 +42,7 @@
   (:export
    ;; the broker
    #:broker #:make-broker #:broker-store #:broker-redirect-uri
+   #:broker-url-checks #:add-url-check
    ;; the store protocol
    #:store #:memory-store #:make-memory-store
    #:get-token #:put-token #:delete-token

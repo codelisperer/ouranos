@@ -521,7 +521,7 @@ as a generic function so that a test can answer in its place without a network."
 
 ;; Checked when made, while PRAXEON_OFFLINE is on (#1459); see the method on PROVIDER.
 (defmethod initialize-instance :around ((p embedding-provider) &key)
-  (%check-offline-provider (call-next-method)))
+  (%check-provider (call-next-method)))
 
 (defmethod provider-endpoint ((p remote-embedding-provider))
   (parse-endpoint (embedding-base-url p)))

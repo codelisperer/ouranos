@@ -230,7 +230,7 @@
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection
    #:make-provider-from-env #:register-provider-impl #:env-setting #:offline-p
-   #:offline-hosts #:check-offline-url #:provider-url
+   #:offline-hosts #:check-offline-url #:check-provider-url #:provider-url
    ;; vendor-specific fields in a provider's request body (#1172)
    #:*extra-body* #:supports-extra-body-p #:provider-extra-body
    ;; #758: the #719 mapping of a failed HTTP request, for a module that calls a service itself

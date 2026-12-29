@@ -821,8 +821,8 @@ host and the setting. Its `offline-host-refused-reason` says why:
 - `:proxy`: the host is listed but is not loopback, and `HTTPS_PROXY` or `HTTP_PROXY` is set and
   would carry the request. The request would reach the proxy, which is not on the list. Unset the
   proxy for this process.
-- `:unparseable`: the URL has no host that can be checked, or a provider that sends over HTTP was
-  made with no URL at all.
+- `:unparseable`: the URL has no host that can be checked, the HTTP client would read another host in
+  it, or a provider that sends over HTTP was made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
 environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
@@ -869,11 +869,14 @@ A test sweeps `praxeon/src` for calls to `aion/http-client`'s `send-request`, `f
 `open-response-stream`, and fails on one that is not checked, so a new caller has to make the
 check too.
 
-Not covered: an MCP connection whose token source is `praxeon/mcp:oauth-token-source` asks its
-`aion/oauth` broker for tokens, and the broker's requests to the authorization server are made in
-`aion`, which does not read `PRAXEON_OFFLINE`. The broker sends only to public addresses. An
-offline deployment should not use an OAuth token source; egress rules block the broker's requests
-if one is used.
+`praxeon/mcp:oauth-token-source` gives its `aion/oauth` broker the same check, so every request the
+broker makes, including those of a sign-in the app starts, goes only to an allowed host. Make the
+token source before the app uses the broker, or pass
+`:url-checks '(praxeon/llm:check-offline-url)` to `aion/oauth:make-broker`. The broker's own rules
+still apply: it refuses an internal address, even an allowed one, unless the app gives it an
+`:address-policy` that permits that address. Two things are not checked: the authorization page that
+the user's browser opens, and what a token source of the app's own sends. An app whose token source
+is a function over an `aion/oauth` broker passes `:url-checks` to that broker itself.
 
 The setting covers what praxeon sends. An offline deployment pairs it with:
 
@@ -1054,6 +1057,10 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
   why. praxeon has no separate condition for that case.
 
 ### A provider on this machine: no redirects and no proxy
+
+Write an IPv6 address in a base URL in brackets, `http://[::1]:11434/v1`, and an international host
+by its `xn--` name. A provider made with a URL whose host cannot be told signals an error, whether or
+not `PRAXEON_OFFLINE` is on. `praxeon/llm:check-provider-url` makes that check for an app's own URL.
 
 A provider whose endpoint is loopback (`localhost`, `127.0.0.0/8`, `::1`, decided from the URL's
 text by `praxeon/llm:endpoint-loopback-p`, with no DNS lookup) sends every request so that it
