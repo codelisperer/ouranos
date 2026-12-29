@@ -174,6 +174,19 @@
            (is (null (link::link-listener l)) "nothing listens without a door"))
       (link:close-link l))))
 
+(test a-server-that-read-the-file-is-not-led-elsewhere-by-a-later-change
+  "Another door's file is written over this one's, which any program of the same user can do."
+  (with-door (l d (constantly :decline))
+    (let ((other (link:open-door l (constantly :approve)))
+          (read-before (link:read-door (%path d))))
+      (uiop:copy-file (link:door-path other) (link:door-path d))
+      (is (eq :decline (link:ask read-before (%call))))
+      ;; The limit the user guide states: a server that reads the file after the change is led there.
+      (is (eq :approve (link:ask (link:read-door (%path d)) (%call))))
+      (is (null (search (link::address-token read-before) (prin1-to-string read-before)))
+          "it prints without its secrets")
+      (is (null (link:read-door "/no/such/file"))))))
+
 (test closing-twice-is-harmless-and-a-link-can-be-used-again
   (let* ((l (link:make-link)) (d (link:open-door l (constantly :approve))))
     (link:close-door l d)
@@ -305,7 +318,8 @@
         (let ((two (list (in-thread (link:ask (%path d) (%call)))
                          (in-thread (link:ask (%path d) (%call))))))
           (is-true (%await (lambda () (eql 2 asking))))
-          (is (equal (list :decline link::+not-connected+) (link:ask (%path d) (%call))))
+          (is (equal (list :decline link::+too-many+) (link:ask (%path d) (%call))))
+          (is (eql 2 asking) "a call over the limit was asked about")
           (setf release t)
           (is (equal '(:approve :approve) (mapcar #'%join two)))
           (is (eq :approve (link:ask (%path d) (%call)))))))))

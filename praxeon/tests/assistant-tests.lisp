@@ -1678,6 +1678,23 @@ closed is declined, a later yes changes nothing, and another user's stays open."
     (is (equal "stale" (%ask-path (first (%asking-sessions b)))) "the app's own value was changed")
     (is (null (link::link-listener (as::%a-link a))))))
 
+(test a-server-is-told-of-no-app-when-no-door-can-be-made
+  "And not of the app that an older or an inherited value names."
+  (let ((open-door #'link:open-door))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'link:open-door)
+                 (lambda (link decide) (declare (ignore link decide)) (error "no private directory")))
+           (with-asking (a app b :approvals t)
+             (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "ask")
+               (%turn-end app events "ann" cursor)
+               (is (search ":decline" (gethash "text" (first (last (%of-kind app events "ann" "assistant"))))))
+               (is (null (%of-kind app events "ann" "approval"))))
+             (is (equal '((("PRAXEON_APPROVALS" . "") ("A" . "b")) (("PRAXEON_APPROVALS" . "")))
+                        (mapcar (lambda (server) (getf server :environment))
+                                (getf (%asking-options (first (%asking-sessions b))) :mcp-servers))))))
+      (setf (fdefinition 'link:open-door) open-door))))
+
 (test a-question-closes-with-its-turn
   "The turn ends while the server still waits."
   (with-asking (a app b :approvals t)

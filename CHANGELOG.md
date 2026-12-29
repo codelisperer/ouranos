@@ -30,7 +30,8 @@ its tag.
 - **A tool server that Claude Code or Codex started can ask the user in the chat** (part of #1618). Make
   the server with `:on-hold (praxeon/mcp-server:ask-the-app)` and give `praxeon/assistant:make-assistant`
   its `:approvals`. The assistant sets `PRAXEON_APPROVALS` in the environment of each server in
-  `:session-options`'s `:mcp-servers`, which replaces a value the app set there. The new system
+  `:session-options`'s `:mcp-servers`, which replaces a value the app set there. Every one of those
+  servers must be trusted: the user guide says what one could do. The new system
   `praxeon/approval-link` carries the question over 127.0.0.1. The call given to `:approvals` and
   `:on-approval` has `:vendor`, and its `:untrusted` can be `:unknown`. The item's `untrusted` is then
   `"unknown"`, for which `chat-fragment` has the label `:approval-untrusted-unknown`. An app with a

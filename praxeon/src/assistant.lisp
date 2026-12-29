@@ -725,9 +725,11 @@ yes."
                             (loop for (k v) on call by #'cddr
                                   unless (eq k :untrusted) append (list k v)))))))))
 
-(defun %with-door (door options)
-  "OPTIONS, a session's, with DOOR's file named in the environment of each of its :MCP-SERVERS."
-  (if (null door)
+(defun %with-door (a door options)
+  "OPTIONS, a session's, with DOOR's file named in the environment of each of its :MCP-SERVERS. When A
+has :APPROVALS and there is no door, the name is empty, so that no server asks the app that an
+inherited or an older value names. Without :APPROVALS, OPTIONS as they are."
+  (if (not (getf (%a-approval-options a) :approvals))
       options
       (loop for (k v) on options by #'cddr
             append (list k (if (eq k :mcp-servers)
@@ -736,7 +738,7 @@ yes."
 
 (defun %server-with-door (door server)
   (let ((name "PRAXEON_APPROVALS"))
-    (list* :environment (acons name (uiop:native-namestring (link:door-path door))
+    (list* :environment (acons name (if door (uiop:native-namestring (link:door-path door)) "")
                                (remove name (getf server :environment) :key #'car :test #'equal))
            (loop for (k v) on server by #'cddr
                  unless (eq k :environment) append (list k v)))))
@@ -781,7 +783,7 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
              (setf door (%open-door a s backend)
                    session (apply #'ab:open-session backend
                                   (append (and (plusp (length prompt)) (list :system-prompt prompt))
-                                          (%with-door door (%a-session-options a)))))
+                                          (%with-door a door (%a-session-options a)))))
              (sb-thread:with-mutex ((%a-lock a))
                (when door (setf (gethash session (%a-doors a)) door))
                (setf (%session-opening s) nil)

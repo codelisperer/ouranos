@@ -487,19 +487,35 @@ the same rules decide. What is particular to these turns:
   is no `:vendor`, so `(getf call :vendor)` is `NIL`.
 - **Time limits.** `expires_at` is the earlier of `:approval-seconds` and what is left of the turn's
   `:turn-seconds`, and the card closes when the turn ends. Codex also stops waiting for a tool after
-  `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default, so keep `:approval-seconds` below that.
+  `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
+  stops waiting for a stdio server after 30 minutes without an answer, unless
+  `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MCP_TOOL_TIMEOUT` or the server's `timeout` says otherwise; we
+  have not measured it. Keep `:approval-seconds` below these. The server does not see that the CLI has
+  stopped waiting. A yes that comes later in the same turn runs a call that the model was told had failed.
+- **`:on-approval` records the answer, not that the tool ran.** If the server ends just before the user
+  answers, `:on-approval` can be told of a yes, and the chat shows it, while nothing runs. Record what a
+  tool did in the tool.
 
 How the server finds the app: for each session, the assistant writes a small file that only this user
 of the machine can open, and sets `PRAXEON_APPROVALS` in the environment of every server in
 `:mcp-servers` to its path. The file holds a port of 127.0.0.1 and two secrets for that session. Closing
 the session deletes the file and ends its secrets. If the file cannot be made so that only this user can
-open it, the app logs a warning and the server's `:confirm` calls are declined. A server that starts
+open it, the app logs a warning, the variable is set to the empty string, and the server's `:confirm`
+calls are declined. `ask-the-app` reads the file once, when it is called, so call it when the server
+starts and not when its image is built. A server that starts
 another server, or that passes calls on to the app by a way of its own, gives the path to `ask-the-app`
 as its argument.
 
-Two limits. Every server in `:mcp-servers` gets the path, also one that somebody else wrote, and could
-show the user a question, so list only servers you trust. And another program that runs as the same user
-of the machine can read the file. Such a program can show a question too, but it cannot answer one.
+What this does not protect against:
+
+- **Every server in `:mcp-servers` must be one you trust.** Each gets the path. It can show the user a
+  question, and it can change the file so that another server that starts later asks it instead of the
+  app, and gets a yes that the user never gave.
+- **Any other program that runs as the same user of the machine can do the same.** So do not give the CLI
+  a tool that writes files outside its project, or one that runs any command.
+- **On a machine that several people use, another user can keep the questions from being asked,** by
+  opening many connections to the port. Those calls are declined. That user cannot see or answer a
+  question.
 
 ### Several chats on one origin, each under its own path (`:prefix`)
 

@@ -746,5 +746,7 @@ reports whether the turn has read untrusted content."
   (if (uiop:getenvp "PRAXEON_APPROVALS")
       (skip "PRAXEON_APPROVALS is set here")
       (is (eq :decline (first (funcall (srv:ask-the-app) (list :name "x" :arguments nil))))))
+  ;; What the assistant sets when it could make no file (assistant-tests.lisp).
+  (is (eq :decline (first (funcall (srv:ask-the-app "") (list :name "x" :arguments nil)))))
   (is (eq :decline (first (funcall (srv:ask-the-app "/no/such/file")
                                    (list :name "x" :arguments nil))))))

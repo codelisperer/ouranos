@@ -24,8 +24,10 @@
 ;;;; ONLY THE APP'S YES, READ TO THE END, IS A YES. A missing file, a closed connection, a line that
 ;;;; is not as above, and any error are all a no.
 ;;;;
-;;;; WHAT IT DOES NOT PROTECT AGAINST: another program of the same user, which can read the file. Such
-;;;; a program can also run the tool itself.
+;;;; WHAT IT DOES NOT PROTECT AGAINST: another program of the same user. It can read the file, and ask.
+;;;; It can also write the file, and so name a port of its own, where it answers yes for the user. A
+;;;; server reads the file once, when it starts (READ-DOOR), so a later change does nothing to it, but
+;;;; one made before that does. Every server of a session is told the path, so each must be trusted.
 ;;;;
 ;;;; Reads wait in SB-SYS:WAIT-UNTIL-FD-USABLE before each receive, because on Windows neither a
 ;;;; stream's timeout nor a deadline ends a receive that has begun (#188).
@@ -39,7 +41,7 @@
                     (#:sock #:sb-bsd-sockets))
   (:documentation "Lets a tool server that a CLI started ask the app before it runs a call (#1618).")
   (:export #:make-link #:open-door #:close-door #:close-link #:door #:door-path #:door-open-p
-           #:ask
+           #:ask #:read-door
            #:*hello-seconds* #:*call-seconds* #:*max-call-octets* #:*max-waiting-connections*
            #:*max-questions*))
 
@@ -60,6 +62,7 @@
 (defparameter +look-seconds+ 0.25 "How often a waiting thread looks at whether it should end.")
 
 (defparameter +not-connected+ "Not run: this tool needs the user's confirmation, and the app that could ask for it cannot be reached.")
+(defparameter +too-many+ "Not run: this tool needs the user's confirmation, and too many calls are waiting for one already.")
 (defparameter +too-long+ "Not run: the call is too long to show to the user for confirmation.")
 
 ;;; --- sockets -----------------------------------------------------------------------------
@@ -276,19 +279,21 @@ through it is declined. The listener stops with the last door. Doing it again ch
              (ignore-errors (sock:socket-close socket)))))
 
 (defun %door-for (link octets)
-  "The open door whose token OCTETS are, with one more question counted, or NIL. Every door is
-compared, so the time says nothing about which one it was."
+  "The open door whose token OCTETS are, or NIL. The second value is true when one more question was
+counted, and NIL when the door has *MAX-QUESTIONS* open. Every door is compared, so the time says
+nothing about which one it was."
   (sb-thread:with-mutex ((link-lock link))
     (let ((found nil))
       (dolist (door (link-doors link))
         (when (%same-secret-p octets (door-token door)) (setf found door)))
-      (when (and found (< (door-questions found) *max-questions*))
-        (incf (door-questions found))
-        found))))
+      (values found
+              (when (and found (< (door-questions found) *max-questions*))
+                (incf (door-questions found))
+                t)))))
 
 (defun %serve (link socket)
   "Answer one connection, and close it."
-  (let ((door nil) (counted t))
+  (let ((door nil) (asking nil) (counted t))
     (flet ((hello-over ()
              (when counted
                (sb-thread:with-mutex ((link-lock link)) (decf (link-waiting link)))
@@ -296,21 +301,32 @@ compared, so the time says nothing about which one it was."
       (unwind-protect
            (handler-case
                (progn
-                 (setf door (%door-for link (%receive-line socket +max-hello-octets+
-                                                           (%deadline *hello-seconds*))))
-                 (hello-over)
-                 (if door
-                     (progn
-                       (%send-line socket (%octets (door-reply door)))
-                       (%answer door socket))
-                     (log:warn "approval link: a connection was closed, because it had no valid token or its session has too many questions open")))
+                 (setf (values door asking)
+                       (%door-for link (%receive-line socket +max-hello-octets+
+                                                      (%deadline *hello-seconds*))))
+                 (cond ((null door)
+                        (log:warn "approval link: a connection was closed, because it had no valid token"))
+                       (asking
+                        (hello-over)
+                        (%send-line socket (%octets (door-reply door)))
+                        (%answer door socket))
+                       ;; It stays counted as waiting, so that these are limited too.
+                       (t (log:warn "approval link: a call was declined, because its session has too many questions open")
+                          (%send-line socket (%octets (door-reply door)))
+                          (when (%receive-line socket *max-call-octets* (%deadline *call-seconds*))
+                            (%send-answer socket nil +too-many+)))))
              (error (e)
                (log:warn "approval link: a question failed, so the call is not run"
                          :condition (type-of e))))
         (hello-over)
-        (when door
+        (when asking
           (sb-thread:with-mutex ((link-lock link)) (decf (door-questions door))))
         (ignore-errors (sock:socket-close socket))))))
+
+(defun %send-answer (socket allow text)
+  (%send-line socket (%octets (jzon:stringify
+                               (alexandria:plist-hash-table (list "allow" allow "text" (or text 'null))
+                                                            :test #'equal)))))
 
 (defun %answer (door socket)
   "Read the call from SOCKET, decide it, and send the answer."
@@ -324,51 +340,65 @@ compared, so the time says nothing about which one it was."
                (allow (and (eq decision :approve) (not (gone-p))))
                (text (and (consp decision) (eq (first decision) :decline) (stringp (second decision))
                           (second decision))))
-          (%send-line socket
-                      (%octets (jzon:stringify
-                                (alexandria:plist-hash-table (list "allow" allow "text" (or text 'null))
-                                                             :test #'equal)))))))))
+          (%send-answer socket allow text))))))
 
 ;;; --- the server's side -------------------------------------------------------------------
 
+(defstruct (address (:constructor %make-address (port token reply)))
+  "What a server needs to reach the app: what the file of a door holds."
+  port token reply)
+
+(defmethod print-object ((a address) stream)   ; the default would print the secrets
+  (print-unreadable-object (a stream :type t :identity t)))
+
+(defun read-door (path)
+  "What the file at PATH, a native name, says about reaching the app, for ASK, or NIL when it cannot
+be read. A server calls this once, when it starts, so that a program that changes the file later does
+not answer its questions."
+  (handler-case (%read-door-file path)
+    (error (e)
+      (log:warn "approval link: the file that says how to reach the app could not be read"
+                :condition (type-of e))
+      nil)))
+
 (defun %read-door-file (path)
-  "The port, the token and the reply secret in the file at PATH."
   (let ((o (jzon:parse (uiop:read-file-string (uiop:parse-native-namestring path)
                                               :external-format :utf-8))))
     (flet ((field (name type)
              (let ((v (and (hash-table-p o) (gethash name o))))
                (if (typep v type) v (error "praxeon/approval-link: the file is not one of ours")))))
-      (values (field "port" '(integer 1 65535)) (field "token" 'string) (field "reply" 'string)))))
+      (%make-address (field "port" '(integer 1 65535)) (field "token" 'string)
+                     (field "reply" 'string)))))
 
-(defun ask (path call)
-  "Ask the app about CALL, the plist an :ON-HOLD function gets, through the door whose file is at
-PATH, a native name, and wait for the answer: :APPROVE, :DECLINE, or (:DECLINE text) with the text for
-the model. Never signals an error: whatever goes wrong is a (:DECLINE text)."
+(defun ask (door call)
+  "Ask the app about CALL, the plist an :ON-HOLD function gets, through DOOR, which is what READ-DOOR
+returned or the native name of the file, and wait for the answer: :APPROVE, :DECLINE, or
+(:DECLINE text) with the text for the model. Never signals an error: whatever goes wrong is a (:DECLINE text)."
   (handler-case
       (let* ((json (actor:held-call-to-json call)) (octets (%octets json)))
         (when (> (length octets) *max-call-octets*) (return-from ask (list :decline +too-long+)))
         ;; A string with half of a surrogate pair has no UTF-8, so the app would show something else.
         (unless (string= json (%string octets)) (return-from ask :decline))
-        (multiple-value-bind (port token reply) (%read-door-file path)
-          (let ((socket (%tcp-socket)))
-            (unwind-protect
-                 (progn
-                   (sock:socket-connect socket #(127 0 0 1) port)
-                   (%send-line socket (%octets token))
-                   (unless (%same-secret-p (%receive-line socket +max-hello-octets+
-                                                          (%deadline *hello-seconds*))
-                                           reply)
-                     (error "praxeon/approval-link: the port does not belong to the app"))
-                   (%send-line socket octets)
-                   (let* ((line (%receive-line socket +max-answer-octets+ nil))
-                          (answer (and line (jzon:parse (%string line)))))
-                     (cond ((not (hash-table-p answer)) (list :decline +not-connected+))
-                           ((eq t (gethash "allow" answer)) :approve)
-                           ((and (stringp (gethash "text" answer))
-                                 (plusp (length (gethash "text" answer))))
-                            (list :decline (gethash "text" answer)))
-                           (t :decline))))
-              (ignore-errors (sock:socket-close socket))))))
+        (let ((address (if (address-p door) door (%read-door-file door)))
+              (socket (%tcp-socket)))
+          (unwind-protect
+               (progn
+                 (sock:socket-connect socket #(127 0 0 1) (address-port address))
+                 (%send-line socket (%octets (address-token address)))
+                 (unless (%same-secret-p (%receive-line socket +max-hello-octets+
+                                                        (%deadline *hello-seconds*))
+                                         (address-reply address))
+                   (error "praxeon/approval-link: the port does not belong to the app"))
+                 (%send-line socket octets)
+                 (let* ((line (%receive-line socket +max-answer-octets+ nil))
+                        (answer (and line (jzon:parse (%string line)))))
+                   (cond ((not (hash-table-p answer)) (list :decline +not-connected+))
+                         ((eq t (gethash "allow" answer)) :approve)
+                         ((and (stringp (gethash "text" answer))
+                               (plusp (length (gethash "text" answer))))
+                          (list :decline (gethash "text" answer)))
+                         (t :decline))))
+            (ignore-errors (sock:socket-close socket)))))
     (error (e)
       (log:warn "approval link: the app could not be asked, so the call is not run"
                 :condition (type-of e))
