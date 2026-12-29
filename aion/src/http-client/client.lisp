@@ -191,28 +191,49 @@ instead when URL's host is loopback and the request's CONNECT-ADDRESS is not. Si
 anything connects, and for a redirect instead of following it or returning the 3xx."))
 
 (define-condition request-malformed (http-error) ()
-  (:documentation "A request's URL, or a header's name or value, holds a character that would end the
-line it is written on, so the text after it would be read as another header or another request.
-Signalled before anything connects. The report names the header and never its value."))
+  (:documentation "A request's URL, or a header's name or value, holds something that cannot be written
+into a request's head: a line break or a NUL, after which the rest would be read as another header or
+another request; in a header's value, a character above U+00FF; in a header's name, anything but a letter,
+a digit and the punctuation RFC 9110 allows; in the URL, a host that is not printable ASCII. Signalled before anything connects. The report names the header and never its value."))
 
-(defun %ends-a-line-p (value)
-  "Whether VALUE, as it is written into a request's head, holds a CR, an LF or a NUL (RFC 9110,
-section 5.5)."
-  (find-if (lambda (c) (member (char-code c) '(0 10 13))) (princ-to-string value)))
+(defun %field-codes (value)
+  "The character codes VALUE is written into a request's head with: its octets, or its text's codes."
+  (if (typep value '(vector (unsigned-byte 8)))
+      value
+      (map 'vector #'char-code (princ-to-string value))))
+
+(defun %value-problem (value)
+  "Why VALUE cannot be a header's value, or NIL. A character above U+00FF is refused too: dexador
+writes the low eight bits of each character, so U+010A goes out as an LF, and no other encoding is
+defined for a header (RFC 9110, section 5.5)."
+  (let ((codes (%field-codes value)))
+    (cond ((find-if (lambda (code) (member code '(0 10 13))) codes) "holds a line break or a NUL")
+          ((find-if (lambda (code) (> code 255)) codes) "holds a character above U+00FF"))))
 
 (defun %refuse-malformed (req)
-  "Signal REQUEST-MALFORMED unless REQ's URL and headers each stay on their own line. The clients that
-write the head, this one's own and dexador, write a header's value as it is given."
-  (when (%ends-a-line-p (request-url req))
+  "Signal REQUEST-MALFORMED unless REQ's URL and headers can each be written on a line of their own. The
+clients that write the head, this one's own and dexador, write a header's value as it is given."
+  (when (find-if (lambda (c) (member (char-code c) '(0 10 13))) (request-url req))
     (error 'request-malformed :detail "the request's URL holds a line break or a NUL"))
   (dolist (header (request-headers req))
     (when (consp header)
-      (let ((name (princ-to-string (car header))))
-        (when (or (%ends-a-line-p name) (find #\: name) (find #\Space name) (zerop (length name)))
+      (let ((name (car header)) (problem (%value-problem (cdr header))))
+        (unless (and (typep name '(or string symbol))
+                     (plusp (length (string name))) (every #'%token-char-p (string name)))
           (error 'request-malformed :detail (format nil "a header's name is not usable: ~S" name)))
-        (when (%ends-a-line-p (cdr header))
-          (error 'request-malformed
-                 :detail (format nil "the value of the header ~A holds a line break or a NUL" name)))))))
+        (when problem
+          (error 'request-malformed :detail (format nil "the value of the header ~A ~A" name problem)))))))
+
+(defun %sendable-url (url)
+  "URL with its path and query as %ENCODE-TARGET writes them for a pinned request, for dexador, which
+writes the low eight bits of each character. The scheme and authority must be printable ASCII already: a
+host name with other characters is sent in its A-label form."
+  (let* ((scheme (search "://" url))
+         (target (or (position-if (lambda (c) (find c "/?#")) url :start (if scheme (+ scheme 3) 0))
+                     (length url))))
+    (unless (every (lambda (c) (<= #x21 (char-code c) #x7E)) (subseq url 0 target))
+      (error 'request-malformed :detail "the request's URL holds a host that is not printable ASCII"))
+    (concatenate 'string (subseq url 0 target) (%encode-target (subseq url target)))))
 
 (defun %refuse-unless-stays-local (req &optional from)
   "Signal STAY-LOCAL-REFUSED when REQ is marked :STAY-LOCAL and would go somewhere that is not
@@ -971,6 +992,7 @@ would need an address of its own -- so it is already outside this question."
   ;; BEFORE ANYTHING IS RESOLVED OR CONNECTED: a :STAY-LOCAL request to a host that is not
   ;; loopback goes nowhere (#1212).
   (%refuse-unless-stays-local req)
+  (%refuse-malformed req)
   (when (and *%watch* (not (request-connect-address req)))
     (return-from %http (%http-under-deadline req)))
   (if (and (or (%credential-bearing-p (request-headers req))
@@ -1034,7 +1056,7 @@ has no response to hand back, so it signals HTTP-ERROR directly."
           (multiple-value-bind (body status headers)
               (if (request-connect-address req)
                   (%request-pinned req)
-                  (apply #'dex:request url (%dex-args req)))
+                  (apply #'dex:request (%sendable-url url) (%dex-args req)))
             (response status headers body))
         (http-error (e) (error e))
         (dexador.error:http-request-failed (e)

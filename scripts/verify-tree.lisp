@@ -401,11 +401,11 @@ decision someone made, not an accident -- which is the difference that matters."
     :aion/schedule/uv
     ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
     :aion/folder-watch
+    ;; The offline question-answering service (#1517): a program that serves on server-uv.
+    :praxeon/service
     ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
     ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
     ;; built on, declares no server and is in +SYSTEMS+.
-    ;; The offline question-answering service (#1517): a program that serves on server-uv.
-    :praxeon/service
     :praxeon/examples/ouranos-ide)
   "The libuv-backed systems. Absent from +SYSTEMS+ because they need
 scripts/build-libuv.lisp to have run first, so on a machine without it their absence is
@@ -434,12 +434,12 @@ not evidence of anything.")
     ;; compiled; nothing EXERCISED it, so elise hand-rolled a sleep loop around a blocking
     ;; entry that did not exist and no check count ever moved.
     :praxeon/web/tests
+    ;; The offline service's suite (#1517). It needs Postgres as well as libuv.
+    :praxeon/service/tests
     ;; The Ouranos IDE example's suite (#1218), here with the example because it starts the IDE
     ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
     ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in
     ;; +TEST-SYSTEMS+.
-    ;; The offline service's suite (#1517). It needs Postgres as well as libuv.
-    :praxeon/service/tests
     :praxeon/examples/ouranos-ide/tests)
   "Their suites -- real checks over a real libuv, verified by nothing automatic until CI.")
 

@@ -408,11 +408,21 @@ and have tests of their own."
     (is (= 200 (%ingest base "bad" "<html><body><p>This text is mended.</p></body></html>")))
     (is (eq t (%get (nth-value 1 (%ask base "When is my payout sent?")) "searched_everything")))))
 
-(def-test a-document-nested-too-deeply-is-refused-and-the-service-goes-on (:suite with-database)
+(def-test a-deeply-nested-document-is-taken-in-and-the-service-goes-on (:suite with-database)
   (with-service (base requests)
-    (is-error (422 "document_unreadable")
-              (%ingest base "deep" (format nil "<html><body>~{~A~}x" (loop repeat 300000 collect "<div>"))))
+    (is (= 200 (%ingest base "deep" (format nil "<html><body>~{~A~}x" (loop repeat 300000 collect "<div>")))))
     (is (= 200 (%ingest base "handbook" +handbook+)))))
+
+(def-test a-document-s-name-can-be-in-any-script (:suite with-database)
+  (with-service (base requests)
+    (is (= 200 (%ingest base "x" +handbook+ :query "&name=%E4%B8%8A%E6%B5%B7.pdf")))
+    (is (string= "attachment; filename*=UTF-8''%E4%B8%8A%E6%B5%B7.pdf"
+                 (th:request-header (first (%to "/rmeta/html" requests)) "Content-Disposition")))))
+
+(defun %refused-p (socket)
+  "Whether the server has answered or closed SOCKET. A server still waiting for the body has done neither."
+  (handler-case (and (nth-value 1 (sb-bsd-sockets:socket-receive socket nil 1 :dontwait t :peek t)) t)
+    (error () t)))
 
 (def-test unfinished-uploads-do-not-fill-the-memory (:suite with-database)
   "Clients that send most of a large document to a Host that is not allowed, and stop. The body is read
@@ -438,6 +448,9 @@ before the Host is looked at, so the server's own bound is what holds."
                                     stream)
                     (write-sequence (make-array (- body 10) :element-type '(unsigned-byte 8)) stream)
                     (finish-output stream)))))
+             (is-true (loop repeat 100 thereis (some #'%refused-p sockets) do (sleep 0.1))
+                      "the uploads over the limit were refused, and not held")
+             (is-false (every #'%refused-p sockets) "control: those within it are being read")
              (dolist (s sockets) (ignore-errors (sb-bsd-sockets:socket-close s)))
              (setf sockets '())
              (is (loop repeat 100 thereis (eql 200 (ignore-errors (%ingest base "handbook" +handbook+)))

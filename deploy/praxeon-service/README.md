@@ -31,6 +31,10 @@ It needs these, each reached over plain HTTP or the Postgres protocol inside the
 **It does not authenticate its callers**, so it listens on loopback until `PRAXEON_SERVICE_HOST`
 says otherwise. Put a proxy that authenticates callers and terminates TLS in front of it.
 
+**Its Lisp heap is 4 GB**, fixed when the image is built, so give the container about 5 GB of memory.
+At the default settings, four documents that each came back from Tika as 16 MB of very dense markup,
+the most the service reads, took up to 1.4 GB of the heap when they were sent at once.
+
 It checks its settings before it listens. It refuses to start, with a message that names the
 setting to fix, when:
 

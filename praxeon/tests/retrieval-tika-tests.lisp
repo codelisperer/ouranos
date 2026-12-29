@@ -89,7 +89,14 @@ is NIL) and the key-value pairs in EXTRA, then an embedded document."
         (rt:parse-document parser octets :name "a\\\".pdf")
         (is (string= "attachment; filename=\"a.pdf\""
                      (aion/test-http:request-header (first (car seen)) "Content-Disposition"))
-            "a backslash or a quote cannot end the quoted string")))))
+            "a backslash or a quote cannot end the quoted string")
+        (rt:parse-document parser octets
+                           :name (format nil "~C~C a.pdf" (code-char #x4E0A) (code-char #x6D77)))
+        (is (string= "attachment; filename*=UTF-8''%E4%B8%8A%E6%B5%B7%20a.pdf"
+                     (aion/test-http:request-header (first (car seen)) "Content-Disposition"))
+            "a name beyond ASCII is percent-encoded, so none of its characters is written as a line break")
+        (signals cnd:deliberation-failure
+          (rt:parse-document parser octets :content-type (format nil "a~Cb" (code-char #x10A))))))))
 
 (test (a-long-document-is-read-and-one-over-the-limit-is-refused :suite chunkers)
   "The JSON reader's own limit on a string, 1,048,576 characters, refused any document of more."
@@ -103,15 +110,41 @@ is NIL) and the key-value pairs in EXTRA, then an embedded document."
           (let ((praxeon/tika:*max-reply-octets* 1000000))
             (signals cnd:provider-request-failed (parse))))))))
 
-(test (a-document-nested-too-deeply-is-a-condition-and-not-the-end-of-the-process :suite chunkers)
+(test (a-deeply-nested-document-is-read :suite chunkers)
+  "Nothing recurs over the markup. Reading it as a tree exhausted the control stack."
   (let ((deep (format nil "<html><body>~{~A~}x" (loop repeat 300000 collect "<div>"))))
     (multiple-value-bind (handler seen) (%tika-server 200 (%tika-reply deep))
       (declare (ignore seen))
       (aion/test-http:with-server (s handler)
-        (dotimes (i 2)
-          (signals cnd:provider-request-failed
-            (rt:parse-document (praxeon/tika:make-tika-parser (aion/test-http:server-url s "/"))
-                               (make-array 1 :element-type '(unsigned-byte 8)))))))))
+        (is (string= "x" (rt:parsed-document-text
+                          (rt:parse-document (praxeon/tika:make-tika-parser (aion/test-http:server-url s "/"))
+                                             (make-array 1 :element-type '(unsigned-byte 8))))))))))
+
+(test (reading-dense-markup-allocates-little-for-each-character :suite chunkers)
+  "Four replies of ten megabytes of <p>a</p>, each read as a tree, filled a heap of 4 GB."
+  (let* ((n 200000)
+         (xhtml (with-output-to-string (s)
+                  (write-string "<html><body>" s)
+                  (dotimes (i n) (write-string "<p>a</p>" s))
+                  (write-string "</body></html>" s)))
+         (before (sb-ext:get-bytes-consed)))
+    (is (= (- (* 3 n) 2) (length (praxeon/tika:xhtml-text xhtml))))
+    (let ((each (floor (- (sb-ext:get-bytes-consed) before) (length xhtml))))
+      (is (< each 200) "~D octets allocated for each character of markup" each))))
+
+(test (xhtml-the-reader-passes-over-or-takes-as-text :suite chunkers)
+  (flet ((text (body) (praxeon/tika:xhtml-text (format nil "<html><head><title>no</title></head><body>~A</body></html>" body))))
+    (is (string= "ab" (text "a<!-- <p>no</p> -->b")))
+    (is (string= "a < b" (text "a &lt; b")))
+    (is (string= "a < b" (text "a < b")) "a < that starts no tag")
+    (is (string= "ab" (text "a<span title=\"x > y\">b</span>")) "a > in an attribute")
+    (is (string= "a<p>b" (text "a<![CDATA[<p>]]>b")))
+    (is (string= "ab" (text "a<script>if (1 < 2) { \"<p>\" }</script>b")))
+    (is (string= "ab" (text "a<style/>b")) "an element that closes itself")
+    (is (string= (format nil "a~%~%b") (text "<P>a</P><DIV>b</DIV>")) "names in any case")
+    (is (string= (format nil "# a b~%~%c") (text "<h1>a <b>b</b></h1>c")))
+    (is (string= "a" (praxeon/tika:xhtml-text "a<p")) "a document that ends inside a tag")
+    (is (string= "a" (text "a</p></p></div>")) "end tags with nothing open")))
 
 (test (a-tika-parser-reads-a-pathname-and-sends-its-bytes :suite chunkers)
   (multiple-value-bind (handler seen) (%tika-server 200 (%tika-reply "<html><body><p>x</p></body></html>"))

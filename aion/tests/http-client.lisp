@@ -3700,6 +3700,15 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
             (signals http:request-malformed (send :value bad :pinned pinned))
             (signals http:request-malformed (send :name bad :pinned pinned))
             (signals http:request-malformed (send :path (concatenate 'string "/" bad) :pinned pinned)))
+          ;; dexador writes the low eight bits of a character, so these two went out as LF and CR.
+          (dolist (code '(#x10A #x10D #x4E0A))
+            (let ((bad (format nil "a~CX-Evil: 1" (code-char code))))
+              (signals http:request-malformed (send :value bad :pinned pinned))
+              (signals http:request-malformed (send :name (remove #\: (remove #\Space bad)) :pinned pinned))))
+          (dolist (code '(0 10 13))
+            (let ((octets (make-array 3 :element-type '(unsigned-byte 8) :initial-contents (list 97 code 98))))
+              (signals http:request-malformed (send :value octets :pinned pinned))
+              (signals http:request-malformed (send :name octets :pinned pinned))))
           (signals http:request-malformed (send :name "a: b" :pinned pinned))
           (signals http:request-malformed (send :name "" :pinned pinned)))
         (signals http:request-malformed
@@ -3709,3 +3718,25 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
           (is (null (search "secret" (princ-to-string e))) "the value is not in the report")
           (is-true (search "x-name" (princ-to-string e))))
         (is (= 2 (car seen)) "only the two controls reached the server")))))
+
+(test a-url-is-percent-encoded-and-a-host-that-is-not-ascii-is-refused
+  "The path is sent the same way whichever client writes it."
+  (dolist (pinned '(nil t))
+    (let ((paths '()) (values '()))
+      (with-server (s (lambda (path head stream)
+                        (push path paths) (push head values)
+                        (%write-response stream 200 '() "ok")))
+        (flet ((send (path &optional (value "v"))
+                 (http:send-request
+                  (http:make-request :url (concatenate 'string (%local s "/") path)
+                                     :headers (list (cons "X-Name" value))
+                                     :connect-address (and pinned "127.0.0.1"))
+                  '())))
+          (send (format nil "a~Cb?q=~C&r=%20 c" (code-char #x10A) (code-char #x4E0A)))
+          (is (equal "/a%C4%8Ab?q=%E4%B8%8A&r=%20%20c" (first paths)) "~S" paths)
+          (send "x" (map '(vector (unsigned-byte 8)) #'char-code "plain"))
+          (is-true (search "plain" (princ-to-string (first values))) "a value given as octets is sent")
+          (send "x" (string (code-char 233))))
+        (is (= 3 (length paths)) "one request for each call, so nothing was read as another"))))
+  (signals http:request-malformed
+    (http:send-request (http:make-request :url (format nil "http://a~Cb.example.invalid/" (code-char #x10A))) '())))

@@ -641,6 +641,114 @@ enough of them ended the process."
         (setf srv:*max-body-octets* max-body srv:*max-buffered-octets* max-held
               srv:*max-chunk-overhead-octets* overhead)))))
 
+(test a-connection-that-sends-ahead-of-its-answer-does-not-fill-the-limit
+  "One client posts, and while its handler works sends a second body as large as the limit. The rest of
+that body waits in the network, another client is answered meanwhile, and both posts are answered."
+  (let* ((gate (sb-thread:make-semaphore)) (entered (sb-thread:make-semaphore))
+         (max-body srv:*max-body-octets*) (max-held srv:*max-buffered-octets*)
+         (overhead srv:*max-chunk-overhead-octets*) (size 8000000) (server nil) (socket nil) (writer nil))
+    (unwind-protect
+         (progn
+           (setf srv:*max-body-octets* size srv:*max-buffered-octets* 1 srv:*max-chunk-overhead-octets* 1000
+                 server (srv:start (lambda (env)
+                                     (when (equal "/slow" (getf env :path-info))
+                                       (sb-thread:signal-semaphore entered)
+                                       (sb-thread:wait-on-semaphore gate :timeout 20))
+                                     (list 200 +ok+ (list (format nil "got ~D" (getf env :content-length)))))
+                                   :port 0 :workers 2))
+           (let ((port (srv:server-port server)))
+             (multiple-value-bind (s stream) (%unfinished-post port 5 5)
+               (declare (ignore stream))
+               (sock:socket-close s))
+             (setf socket (make-instance 'sock:inet-socket :type :stream :protocol :tcp))
+             (sock:socket-connect socket #(127 0 0 1) port)
+             (let ((stream (sock:socket-make-stream socket :input t :output t :buffering :full :timeout 20
+                                                           :element-type '(unsigned-byte 8))))
+               (flet ((post (path n last)
+                        (write-sequence (sb-ext:string-to-octets
+                                         (format nil "POST ~A HTTP/1.1~C~CHost: x~C~CConnection: ~A~C~CContent-Length: ~D~C~C~C~C"
+                                                 path #\Return #\Newline #\Return #\Newline
+                                                 (if last "close" "keep-alive") #\Return #\Newline n
+                                                 #\Return #\Newline #\Return #\Newline))
+                                        stream)
+                        (write-sequence (make-array n :element-type '(unsigned-byte 8) :initial-element 97) stream)
+                        (finish-output stream)))
+                 (post "/slow" 5 nil)
+                 (is-true (sb-thread:wait-on-semaphore entered :timeout 10))
+                 (setf writer (sb-thread:make-thread (lambda () (ignore-errors (post "/next" size t)))))
+                 (sleep 0.5)
+                 (is (< (srv:server-buffered-octets server) 500000)
+                     "~D octets are held" (srv:server-buffered-octets server))
+                 (is (= 200 (status-of (get* port "GET / HTTP/1.1" "Host: x"))) "another client is answered")
+                 (sb-thread:signal-semaphore gate)
+                 (let ((answer (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)))
+                   (loop for b = (ignore-errors (read-byte stream nil nil)) while b
+                         do (vector-push-extend (code-char b) answer))
+                   (is-true (search "got 5" answer))
+                   (is-true (search (format nil "got ~D" size) answer) "the second body arrived whole"))))
+             (is-true (%until (lambda () (zerop (srv:server-buffered-octets server)))))))
+      (sb-thread:signal-semaphore gate)
+      (when socket (ignore-errors (sock:socket-close socket)))
+      (when writer (sb-thread:join-thread writer :default nil :timeout 10))
+      (when server (srv:stop server))
+      (setf srv:*max-body-octets* max-body srv:*max-buffered-octets* max-held
+            srv:*max-chunk-overhead-octets* overhead))))
+
+(test a-small-request-is-answered-while-large-bodies-fill-the-limit
+  (let ((state (hyperion/server-uv::%make-conn-state)) (saved srv:*max-buffered-octets*))
+    (unwind-protect
+         (let ((limit (progn (setf srv:*max-buffered-octets* 1) (hyperion/server-uv::%buffered-limit))))
+           (flet ((room-p (held n)
+                    (setf (hyperion/server-uv::held-octets (hyperion/server-uv::conn-state-held state)) held)
+                    (hyperion/server-uv::%room-for-p state n)))
+             (is-true (room-p (- limit 100) 100))
+             (is-true (room-p limit 100) "a small request")
+             (is-false (room-p limit (1+ srv:*max-head-octets*)) "a large one")
+             (is-false (room-p (+ limit (floor limit 8)) 100) "and small ones are bounded too")
+             (setf (hyperion/server-uv::conn-state-held-here state) srv:*max-head-octets*)
+             (is-false (room-p limit 100) "nor a connection that already holds a head's worth")))
+      (setf srv:*max-buffered-octets* saved))))
+
+(test a-request-that-arrives-during-a-streamed-response-waits-for-its-end
+  (let* ((gate (sb-thread:make-semaphore))
+         (server (srv:start (lambda (env)
+                              (if (equal "/stream" (getf env :path-info))
+                                  (list 200 +ok+ (lambda (write)
+                                                   (funcall write "first-half ")
+                                                   (sb-thread:wait-on-semaphore gate :timeout 10)
+                                                   (funcall write "second-half")))
+                                  (list 200 +ok+ '("the-next-answer"))))
+                            :port 0 :workers 2))
+         (socket (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (progn
+           (sock:socket-connect socket #(127 0 0 1) (srv:server-port server))
+           (let ((stream (sock:socket-make-stream socket :input t :output t :buffering :full :timeout 20
+                                                         :element-type '(unsigned-byte 8)))
+                 (answer (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)))
+             (labels ((get-it (path connection)
+                        (write-sequence (sb-ext:string-to-octets
+                                         (format nil "GET ~A HTTP/1.1~C~CHost: x~C~CConnection: ~A~C~C~C~C" path
+                                                 #\Return #\Newline #\Return #\Newline connection
+                                                 #\Return #\Newline #\Return #\Newline))
+                                        stream)
+                        (finish-output stream))
+                      (read-to (text)
+                        (loop until (and text (search text answer))
+                              for b = (ignore-errors (read-byte stream nil nil)) while b
+                              do (vector-push-extend (code-char b) answer))))
+               (get-it "/stream" "keep-alive")
+               (read-to "first-half")
+               (get-it "/next" "close")
+               (sleep 0.3)
+               (sb-thread:signal-semaphore gate)
+               (read-to nil)
+               (let ((half (search "second-half" answer)) (next (search "the-next-answer" answer)))
+                 (is-true (and half next (< half next)) "the answers came as ~S" answer)))))
+      (sb-thread:signal-semaphore gate)
+      (ignore-errors (sock:socket-close socket))
+      (srv:stop server))))
+
 (test a-body-counts-until-its-handler-returns-even-when-the-client-has-gone
   (let* ((gate (sb-thread:make-semaphore)) (entered (sb-thread:make-semaphore))
          (server (srv:start (lambda (env) (declare (ignore env))

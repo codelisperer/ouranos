@@ -837,7 +837,7 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
   then cited passages they did not use.
 - An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
   503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
-  document whose text is more than 32 MiB once Tika has read it is 422 `document_unreadable`.
+  document whose text is more than 16 MiB once Tika has read it is 422 `document_unreadable`.
 
 **There is one shared set of documents.** Any caller who can reach the service can read and cite text
 from every document in it, and can replace any document by sending another under the same id. It keeps

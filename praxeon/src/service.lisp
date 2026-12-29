@@ -418,7 +418,7 @@ caller's to fix; Tika not answering is not."
                   ;; 200 is a reply that records an exception in the document itself; Tika answers
                   ;; 422 for one it cannot parse and 415 for a type it does not take.
                   (if (member (cnd:provider-request-failed-status c) '(200 415 422))
-                      (%refuse-request 422 "document_unreadable" "The document could not be parsed. It may be encrypted, damaged, of a type Tika does not read, nested too deeply, or hold more text than the service takes.")
+                      (%refuse-request 422 "document_unreadable" "The document could not be parsed. It may be encrypted, damaged, of a type Tika does not read, or hold more text than the service takes.")
                       (error c))))))
     (when (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
       (%refuse-request 422 "document_has_no_text" "No text was found in the document. A scanned document needs optical character recognition first."))

@@ -763,8 +763,7 @@
                "spinneret" "parenscript")
   :components ((:file "src/chat-ui")))
 
-;;; An assistant with personas, each its own praxeon/web conversation, served as a JSON API under
-;;; one prefix for an app's own chat panel (#1544). Opt-in.
+;;; The offline question-answering service (#1517), the program deploy/praxeon-service runs.
 (defsystem "praxeon/service"
   :description "The offline question-answering service: documents in over HTTP, and answers from them by local models (#1517)."
   :author "Bob <eternal.recursion@proton.me>"
@@ -791,6 +790,8 @@
   :components ((:module "tests" :components ((:file "service-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/service/tests :run-tests)))
 
+;;; An assistant with personas, each its own praxeon/web conversation, served as a JSON API under
+;;; one prefix for an app's own chat panel (#1544). Opt-in.
 (defsystem "praxeon/assistant"
   :description "An assistant with personas, served as a JSON API under one prefix for an app's own chat panel."
   :author "Bob <eternal.recursion@proton.me>"

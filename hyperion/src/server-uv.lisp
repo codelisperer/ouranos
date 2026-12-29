@@ -290,8 +290,11 @@ body of each request a handler is working on. *MAX-BODY-OCTETS* bounds one body;
 clients sending bodies at once, or sending most of one and stopping, filled the heap and ended the
 process.
 
-A connection whose next octets would pass the limit is answered 503 and closed, which frees what it
-held, and the others go on. If a response is already owed on it, it is closed without another answer.
+Any other connection whose next octets would pass the limit is answered 503 and closed,
+which frees what it held, and the others go on. If a response is already owed on it, it is closed without another answer.
+A connection that holds no more than *MAX-HEAD-OCTETS* may pass the limit by up to an eighth of it, so
+small requests, a health check among them, are still answered while large bodies fill the limit. While an
+answer is owed on a connection, reading from it stops once *MAX-HEAD-OCTETS* of later requests are here.
 The limit is never less than what one request of the largest allowed size needs, whatever this is set
 to. The heap in use is larger than the count, because buffers are copied as they grow and the old ones
 wait for the garbage collector: 51 clients that each sent 49 MB of a body and stopped, against a 4 GB
@@ -1181,7 +1184,8 @@ left, and it is what every client renders as a truncated response -- the same an
       ;; everything between the head and the last piece is answered to nobody else. A
       ;; pipelined request that arrived meanwhile is in the buffer, and %RESUME below is
       ;; where it gets served.
-      (setf (conn-state-in-flight state) nil)
+      (setf (conn-state-in-flight state) nil
+            (conn-state-streaming state) nil)
       (if (conn-state-done state)
           nil
           (ecase (%file-outcome fo)
@@ -1338,6 +1342,9 @@ different situations reach it, and they get different answers -- see %IDLE-EXPIR
   (held (make-held))
   (held-here 0)
   (body-here 0)
+  ;; Reading has stopped because the peer sent more than one request's worth ahead of the answer
+  ;; it is owed. See %HOLD-BACK.
+  (held-back nil)
   ;; A streamed response is being written on this connection. IN-FLIGHT is already NIL by
   ;; then, so without this an open stream would look like an idle keep-alive connection
   ;; to a draining STOP, which closes those at once (#388).
@@ -1430,9 +1437,37 @@ returns even when the peer has gone. A finished connection's buffer is given up 
       (setf (conn-state-held-here state) now)
       (sb-ext:atomic-incf (held-octets (conn-state-held state)) change))))
 
+(defun %answering-p (state)
+  "Whether an answer is owed on STATE's connection: a request is with its handler, or a streamed response
+is being written."
+  (or (conn-state-in-flight state) (conn-state-streaming state)))
+
 (defun %room-for-p (state n)
-  "Whether the server may hold N more octets."
-  (<= (+ (held-octets (conn-state-held state)) n) (%buffered-limit)))
+  "Whether the server may hold N more octets for STATE's connection. An eighth beyond the limit is kept
+for connections that hold no more than one head's worth, so a health check is still answered while large
+bodies fill the rest."
+  (let ((all (+ (held-octets (conn-state-held state)) n)) (limit (%buffered-limit)))
+    (or (<= all limit)
+        (and (<= (+ (conn-state-held-here state) n) *max-head-octets*)
+             (<= all (+ limit (floor limit 8)))))))
+
+(defun %hold-back (conn state)
+  "Stop reading from CONN while an answer is owed on it and more than *MAX-HEAD-OCTETS* of later requests
+are already here, so one connection cannot take the whole of *MAX-BUFFERED-OCTETS* behind a slow request.
+The peer's writes wait. %READ-ON starts reading again."
+  (when (and (%answering-p state)
+             (not (conn-state-done state))
+             (not (conn-state-upgraded state))
+             (not (conn-state-held-back state))
+             (> (fill-pointer (conn-state-buffer state)) *max-head-octets*))
+    (setf (conn-state-held-back state) t)
+    (ignore-errors (net:pause-reading conn))))
+
+(defun %read-on (conn state)
+  (when (conn-state-held-back state)
+    (setf (conn-state-held-back state) nil)
+    (unless (conn-state-closed state)
+      (ignore-errors (net:resume-reading conn)))))
 
 (defun %append-octets (state chunk)
   (let* ((buf (conn-state-buffer state))
@@ -1610,6 +1645,8 @@ already ended its side, otherwise when it does or after a grace period. Once onl
   (%settle state)
   (unless (or (conn-state-closed state) (conn-state-shutdown state))
     (setf (conn-state-shutdown state) :pending)
+    ;; The peer's end-of-stream is what ends the connection from here, so it has to be read.
+    (%read-on conn state)
     (handler-case
         (%shutdown-write conn
                          :on-complete (lambda (size)
@@ -1661,6 +1698,8 @@ dispatcher a request completes INSIDE %SERVE-ONE, and %COMPLETE calls back here;
 the guard that recurses once per pipelined request, so a peer choosing how deeply to
 pipeline would be choosing this server's stack depth.
 
+A request that arrives while a streamed response is being written waits in the buffer for its end.
+
 The idle timer is armed only when the connection is genuinely idle -- not while a request
 is in flight, because a connection waiting on its own handler is not a peer that has gone
 quiet, and closing it for inactivity would be closing it for being busy."
@@ -1668,10 +1707,11 @@ quiet, and closing it for inactivity would be closing it for being busy."
     (setf (conn-state-draining state) t)
     (unwind-protect
          (loop while (and (not (conn-state-done state))
-                          (not (conn-state-in-flight state))
+                          (not (%answering-p state))
                           (%serve-one conn app state)))
       (setf (conn-state-draining state) nil))
-    (unless (or (conn-state-done state) (conn-state-in-flight state))
+    (unless (or (conn-state-done state) (%answering-p state))
+      (%read-on conn state)
       (%idle-arm conn state))))
 
 (defun %serve (conn app state chunk)
@@ -1686,7 +1726,7 @@ next write -- which never comes, because the peer is waiting for the responses."
         ;; Taken over after a 101 (#376): the octets belong to the new protocol.
         (upgraded (%upgraded-data upgraded chunk))
         ((not (%room-for-p state (length chunk)))
-         (if (or (conn-state-in-flight state) (conn-state-streaming state))
+         (if (%answering-p state)
              ;; A response is owed or being written, so another one here would be read as its
              ;; answer. Close, which is what a peer that sends this much ahead gets.
              (progn (log:warn "server-uv: connection closed, the server holds too many octets of requests")
@@ -1696,7 +1736,8 @@ next write -- which never comes, because the peer is waiting for the responses."
          (%append-octets state chunk)
          (%idle-cancel state)
          (%resume conn app state)
-         (%settle state))))))
+         (%settle state)
+         (%hold-back conn state))))))
 
 (defun %serve-one (conn app state)
   "Serve at most one request from the front of the buffer.
@@ -1882,6 +1923,9 @@ written into a closed socket."
     ;; closes the connection, and says so (#388).
     (when (car (conn-state-drain state)) (setf keep-alive nil))
     (unless (conn-state-done state)
+      ;; Set before the response is written, because a stream can end before this returns, and its end
+      ;; clears it.
+      (setf (conn-state-streaming state) t)
       (let ((kept
               (cond
                 ((typep result 'condition)
@@ -1908,7 +1952,8 @@ written into a closed socket."
         ;; owns the connection until %STREAM-FINISH ends it -- resuming would start the
         ;; next pipelined request underneath a response still being written, and closing
         ;; would truncate the one we just promised.
-        (cond ((eq kept :streaming) (setf (conn-state-streaming state) t))
+        (unless (eq kept :streaming) (setf (conn-state-streaming state) nil))
+        (cond ((eq kept :streaming))
               ;; :UPGRADED: the connection is no longer HTTP's to resume or close (#376).
               ((eq kept :upgraded))
               (kept (%resume conn app state))
@@ -2320,6 +2365,9 @@ NIL after a 500 when the response cannot take the connection over."
                          (coerce buffer '(simple-array (unsigned-byte 8) (*))))))
          (setf (fill-pointer buffer) 0
                (conn-state-upgraded state) u)
+         ;; Those octets are the new protocol's now, which has a limit of its own.
+         (%settle state)
+         (%read-on conn state)
          (%upgraded-post u (lambda () (funcall (upgrade-on-open upgrade) u)))
          (when rest (%upgraded-data u rest))
          :upgraded)))))
