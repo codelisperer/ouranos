@@ -740,6 +740,78 @@ the turn-ended item and the conversation's texts."
     (values (%turn-end app events user cursor)
             (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user user))))))
 
+(defun %stop-while-drafting (app events user)
+  "Post Stop for USER's turn with \"lead\" once its draft is there. Returns the answer's member."
+  (is-true (await (lambda ()
+                    (stringp (gethash "draft" (or (nth-value 1 (%json-call app :get events :user user
+                                                                                :query "after=0"))
+                                                  (make-hash-table)))))
+                  :timeout 30)
+           "no draft was shown")
+  (gethash "cancelled" (nth-value 1 (%json-call app :post "/assistant/p/lead/api/cancel" :user user))))
+
+(test stop-ends-a-cli-s-turn-and-keeps-the-conversation
+  "#1562: Stop interrupts the turn in the CLI. The next message goes to the same process, as its
+second message, so the persona still has the conversation."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "long-turn" record :auth :api-key)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "a long one")
+           (is (eq t (%stop-while-drafting app events "u1")))
+           (is (equal "cancelled" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (member "interrupt" (%lines record) :test #'equal))
+           (is (equal "ok" (gethash "outcome"
+                                    (%turn-end app events "u1"
+                                               (%send app (substitute-events events) "u1" "next")))))
+           (is (member "answer 2: next" (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user "u1")))
+                       :test #'equal))
+           (is (eql 1 (count "args" (%lines record) :test #'equal)) "a second CLI was started"))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test stop-ends-a-turn-of-a-backend-that-cannot-keep-its-session-and-closes-it
+  "#1562: the backend says nothing of SESSION-OPEN-P, so its session is closed and the next message
+opens another."
+  (let* ((b (make-instance '%asking-backend))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "wait")
+           (is-true (await (lambda () (%asking-sessions b))))
+           (sleep 0.3)
+           (%json-call app :post "/assistant/p/lead/api/cancel" :user "u1")
+           (is (equal "cancelled" (gethash "outcome" (%turn-end app events "u1" cursor :timeout 20))))
+           (is (%asking-closed (first (%asking-sessions b)))))
+      (as:close-backend-sessions a))))
+
+(test a-stop-while-the-session-opens-sends-no-message
+  "#1562: the turn is stopped once the session is open."
+  (let* ((b (make-instance '%slow-open-backend))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (%json-call app :post "/assistant/p/lead/api/cancel" :user "u1")
+           (sb-thread:signal-semaphore (%gate b))
+           (is (equal "cancelled" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (eql 0 (%turns b))))
+      (as:close-backend-sessions a))))
+
+(test a-turn-past-its-deadline-closes-a-session-that-could-go-on
+  "#1562: only a Stop keeps the session. The reaper also cancels with an interrupt."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "long-turn" record :auth :api-key) :turn-seconds 2))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "a long one")
+           (is (equal "error" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (member "interrupt" (%lines record) :test #'equal))
+           (is-true (await (lambda () (member "eof" (%lines record) :test #'equal)) :timeout 20)))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
 (test a-turn-after-a-failed-one-opens-a-fresh-session-without-resume
   "#1578: the CLI keeps no transcript, so after a turn fails the next turn opens a new session
 that does not ask to resume. The stand-in refuses any --resume, as the CLI refuses an id it has

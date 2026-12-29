@@ -23,6 +23,9 @@
 ;;;; (--tools ""), so the agent has the app's MCP tools and nothing else, and calls only those
 ;;;; named in ALLOWED-TOOLS.
 ;;;;
+;;;; CANCEL-SESSION-TURN writes the `interrupt' control request to the CLI's stdin, which ends the turn
+;;;; and keeps the process; a CLI that does not end the turn is stopped (#1562).
+;;;;
 ;;;; No thread is started: SEND-TURN reads the process's output on the caller's thread. The
 ;;;; process's stderr is discarded.
 
@@ -134,7 +137,13 @@ tell. :READY otherwise."
    (made-directory :initarg :made-directory :reader %session-made-directory)
    (id :initform nil :accessor %session-id)
    (lock :initform (sb-thread:make-mutex :name "claude session") :reader %session-lock)
-   (cancelled :initform nil :accessor %session-cancelled)
+   ;; Held while a line is written to the CLI's input, by a turn or by a cancel.
+   (input-lock :initform (sb-thread:make-mutex :name "claude session input") :reader %session-input-lock)
+   ;; The four below are read and written with STATE-LOCK held.
+   (state-lock :initform (sb-thread:make-mutex :name "claude session state") :reader %session-state-lock)
+   (turn-number :initform 0 :accessor %session-turn-number)
+   (in-turn :initform nil :accessor %session-in-turn)
+   (cancelled :initform nil :accessor %session-cancelled)   ; the number of the last turn cancelled
    (closed :initform nil :accessor %session-closed))
   (:documentation "A session with the Claude Code CLI: one running `claude -p' process."))
 
@@ -253,7 +262,7 @@ CLI gets no ANTHROPIC_API_KEY at all."
 (defun %end-session (session)
   "Stop SESSION's process and mark the session closed. Returns within twice *KILL-SECONDS*; a
 process that has still not exited then is left unclosed rather than waited for."
-  (setf (%session-closed session) t)
+  (sb-thread:with-mutex ((%session-state-lock session)) (setf (%session-closed session) t))
   (let ((process (%session-process session)))
     (if (%stop-process process)
         (ignore-errors (sb-ext:process-close process))
@@ -314,109 +323,181 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
         '())))
 
 (defun %write-message (session text)
-  (let ((in (sb-ext:process-input (%session-process session))))
-    (write-line (jzon:stringify (%object "type" "user"
-                                         "message" (%object "role" "user" "content" text)))
-                in)
-    (finish-output in)))
+  (sb-thread:with-mutex ((%session-input-lock session))
+    (let ((in (sb-ext:process-input (%session-process session))))
+      (write-line (jzon:stringify (%object "type" "user"
+                                           "message" (%object "role" "user" "content" text)))
+                  in)
+      (finish-output in))))
+
+(defun %closed-p (session)
+  (sb-thread:with-mutex ((%session-state-lock session)) (%session-closed session)))
+
+(defun %cancelled-p (session number)
+  (sb-thread:with-mutex ((%session-state-lock session)) (eql (%session-cancelled session) number)))
+
+(defmethod session-open-p ((session claude-session))
+  (and (not (%closed-p session)) (sb-ext:process-alive-p (%session-process session))))
 
 (defmethod send-turn ((session claude-session) text)
   (check-type text string)
   (sb-thread:with-mutex ((%session-lock session))
-    (when (%session-closed session)
+    (when (%closed-p session)
       (%fail session :exited "the session is closed"))
-    (let ((backend (backend-name (%session-backend session)))
-          (started (get-internal-real-time))
-          (limit nil)
-          (answer '()))
-      (handler-case (%write-message session text)
-        (error ()
-          (%end-session session)
-          (%fail session :exited "the Claude Code CLI is not running")))
-      (loop
-        (let ((line (handler-case (read-line (sb-ext:process-output (%session-process session)) nil)
-                      (error () nil))))
-          (unless line
-            (let ((cancelled (%session-cancelled session)))
-              (%end-session session)
-              (if cancelled
-                  (%fail session :cancelled "the turn was cancelled")
-                  (%fail session :exited "the Claude Code CLI exited during the turn"))))
-          (let* ((message (handler-case (jzon:parse line) (error () nil)))
-                 (type (%get message "type")))
-            (cond
-              ((and (equal type "system") (equal (%get message "subtype") "init"))
-               (setf (%session-id session) (%get message "session_id"))
-               (let ((source (%get message "apiKeySource"))
-                     (expected (%expected-key-source (%session-backend session))))
-                 (unless (equal source expected)
-                   (%end-session session)
-                   (error 'backend-auth-mismatch :backend backend :expected expected
-                                                 :actual source
-                                                 :detail "the Claude Code CLI was about to use another credential than the one the app asked for")))
-               (evt:emit :backend-session :backend backend :session-id (%session-id session)
-                                          :model (%get message "model")))
-              ((equal type "stream_event")
-               (when (equal "text_delta" (%get message "event" "delta" "type"))
-                 (evt:emit :text-delta :text (%get message "event" "delta" "text"))))
-              ((equal type "assistant")
-               (let ((content (%get message "message" "content")))
-                 (when (vectorp content)
-                   (loop for block across content
-                         do (cond ((equal "text" (%get block "type"))
-                                   (push (%get block "text") answer))
-                                  ((equal "tool_use" (%get block "type"))
-                                   (evt:emit :tool-call :id (%get block "id") :name (%get block "name")
-                                                        :arguments (%get block "input")
-                                                        :source (list :backend backend))))))))
-              ((equal type "user")
-               (let ((content (%get message "message" "content")))
-                 (when (vectorp content)
-                   (loop for block across content
-                         when (equal "tool_result" (%get block "type"))
-                           do (apply #'evt:emit :tool-result :id (%get block "tool_use_id")
-                                     :content (%result-content-text (%get block "content"))
-                                     :source (list :backend backend)
-                                     (when (eq t (%get block "is_error")) (list :is-error t)))))))
-              ((equal type "rate_limit_event")
-               (setf limit (%get message "rate_limit_info"))
-               (evt:emit :rate-limit :backend backend :status (%get limit "status")
-                                     :window (%get limit "rateLimitType")
-                                     :resets-at (%universal-time (%get limit "resetsAt"))))
-              ((equal type "result")
-               (let ((usage (%usage message))
-                     (ms (round (* 1000 (- (get-internal-real-time) started))
-                                internal-time-units-per-second)))
-                 (when usage
-                   (evt:emit :usage :input (getf usage :input) :output (getf usage :output)
-                                    :cache-read (getf usage :cache-read)
-                                    :cache-write (getf usage :cache-write)))
-                 (log:info "praxeon/agent-backend: turn" :backend backend :ms ms
-                                                         :steps (%get message "num_turns")
-                                                         :error (and (eq t (%get message "is_error")) t))
-                 (when (or (eq t (%get message "is_error"))
-                           (not (equal "success" (%get message "subtype"))))
-                   (%turn-failure session message limit))
-                 (return
-                   (make-turn-result
-                    :text (let ((result (%get message "result")))
-                            (if (stringp result)
-                                result
-                                (format nil "~{~A~}" (reverse answer))))
-                    :structured (%get message "structured_output")
-                    :session-id (or (%get message "session_id") (%session-id session))
-                    :input (getf usage :input) :output (getf usage :output)
-                    :cache-read (getf usage :cache-read) :cache-write (getf usage :cache-write)
-                    :cost (getf usage :cost)
-                    :steps (%get message "num_turns"))))))))))))
+    (let ((number (sb-thread:with-mutex ((%session-state-lock session))
+                    (setf (%session-in-turn session) t)
+                    (incf (%session-turn-number session)))))
+      (unwind-protect (%run-turn session text number)
+        (sb-thread:with-mutex ((%session-state-lock session))
+          (setf (%session-in-turn session) nil))))))
+
+(defun %run-turn (session text number)
+  "Send TEXT as SESSION's turn NUMBER and read the CLI's output to the turn's result."
+  (let ((backend (backend-name (%session-backend session)))
+        (started (get-internal-real-time))
+        (limit nil)
+        (answer '()))
+    (handler-case (%write-message session text)
+      (error ()
+        (%end-session session)
+        (%fail session :exited "the Claude Code CLI is not running")))
+    (loop
+      (let ((line (handler-case (read-line (sb-ext:process-output (%session-process session)) nil)
+                    (error () nil))))
+        (unless line
+          (let ((cancelled (%cancelled-p session number)))
+            (%end-session session)
+            (if cancelled
+                (%fail session :cancelled "the turn was cancelled")
+                (%fail session :exited "the Claude Code CLI exited during the turn"))))
+        (let* ((message (handler-case (jzon:parse line) (error () nil)))
+               (type (%get message "type")))
+          (cond
+            ((and (equal type "system") (equal (%get message "subtype") "init"))
+             (setf (%session-id session) (%get message "session_id"))
+             (let ((source (%get message "apiKeySource"))
+                   (expected (%expected-key-source (%session-backend session))))
+               (unless (equal source expected)
+                 (%end-session session)
+                 (error 'backend-auth-mismatch :backend backend :expected expected
+                                               :actual source
+                                               :detail "the Claude Code CLI was about to use another credential than the one the app asked for")))
+             (evt:emit :backend-session :backend backend :session-id (%session-id session)
+                                        :model (%get message "model")))
+            ((equal type "stream_event")
+             (when (equal "text_delta" (%get message "event" "delta" "type"))
+               (evt:emit :text-delta :text (%get message "event" "delta" "text"))))
+            ((equal type "assistant")
+             (let ((content (%get message "message" "content")))
+               (when (vectorp content)
+                 (loop for block across content
+                       do (cond ((equal "text" (%get block "type"))
+                                 (push (%get block "text") answer))
+                                ((equal "tool_use" (%get block "type"))
+                                 (evt:emit :tool-call :id (%get block "id") :name (%get block "name")
+                                                      :arguments (%get block "input")
+                                                      :source (list :backend backend))))))))
+            ((equal type "user")
+             (let ((content (%get message "message" "content")))
+               (when (vectorp content)
+                 (loop for block across content
+                       when (equal "tool_result" (%get block "type"))
+                         do (apply #'evt:emit :tool-result :id (%get block "tool_use_id")
+                                   :content (%result-content-text (%get block "content"))
+                                   :source (list :backend backend)
+                                   (when (eq t (%get block "is_error")) (list :is-error t)))))))
+            ((equal type "rate_limit_event")
+             (setf limit (%get message "rate_limit_info"))
+             (evt:emit :rate-limit :backend backend :status (%get limit "status")
+                                   :window (%get limit "rateLimitType")
+                                   :resets-at (%universal-time (%get limit "resetsAt"))))
+            ((equal type "result")
+             (let ((usage (%usage message))
+                   (ms (round (* 1000 (- (get-internal-real-time) started))
+                              internal-time-units-per-second)))
+               (when usage
+                 (evt:emit :usage :input (getf usage :input) :output (getf usage :output)
+                                  :cache-read (getf usage :cache-read)
+                                  :cache-write (getf usage :cache-write)))
+               (log:info "praxeon/agent-backend: turn" :backend backend :ms ms
+                                                       :steps (%get message "num_turns")
+                                                       :error (and (eq t (%get message "is_error")) t))
+               ;; Whatever the result says: an interrupted turn's is an error with the subtype
+               ;; error_during_execution, and one that ended just before it is a success.
+               (when (%cancelled-p session number)
+                 (%fail session :cancelled "the turn was cancelled"))
+               (when (or (eq t (%get message "is_error"))
+                         (not (equal "success" (%get message "subtype"))))
+                 (%turn-failure session message limit))
+               (return
+                 (make-turn-result
+                  :text (let ((result (%get message "result")))
+                          (if (stringp result)
+                              result
+                              (format nil "~{~A~}" (reverse answer))))
+                  :structured (%get message "structured_output")
+                  :session-id (or (%get message "session_id") (%session-id session))
+                  :input (getf usage :input) :output (getf usage :output)
+                  :cache-read (getf usage :cache-read) :cache-write (getf usage :cache-write)
+                  :cost (getf usage :cost)
+                  :steps (%get message "num_turns")))))))))))
+
+(defparameter *interrupt-again-seconds* 0.5
+  "How long after one interrupt, with the turn still running, the next is sent.")
+
+(defun %turn-running-p (session number)
+  "Whether turn NUMBER is in progress."
+  (sb-thread:with-mutex ((%session-state-lock session))
+    (and (%session-in-turn session) (eql (%session-turn-number session) number))))
+
+(defun %interrupt (session number seconds)
+  "Ask the CLI to stop turn NUMBER, if it is still in progress: the interrupt control request, after
+which the CLI ends the turn with a result and waits for the next message (measured on 2.1.358,
+#1562). The turn is looked at with the input lock held, which the next turn takes to write its
+message, so an interrupt never comes after the message of a later turn. Gives up after SECONDS when
+that lock is not free or the interrupt cannot be written, as when the CLI does not read its input."
+  (when (sb-thread:grab-mutex (%session-input-lock session) :timeout seconds)
+    (unwind-protect
+         (when (%turn-running-p session number)
+           (let ((in (sb-ext:process-input (%session-process session))))
+             (ignore-errors
+              (sb-sys:with-deadline (:seconds seconds)
+                (write-line (jzon:stringify
+                             (%object "type" "control_request"
+                                      "request_id" (format nil "interrupt-~D-~D" number
+                                                           (get-internal-real-time))
+                                      "request" (%object "subtype" "interrupt")))
+                            in)
+                (finish-output in)))))
+      (sb-thread:release-mutex (%session-input-lock session)))))
 
 (defmethod cancel-session-turn ((session claude-session))
-  "Stop the CLI, with the processes it started. Claude Code has no way, over this interface, to
-stop a turn and keep the process, so the session ends; a new session can RESUME its id when it
-was opened with RESUME or, later, with persistence. A CLI that has not exited *KILL-SECONDS*
-after SIGTERM is killed, so this returns within twice *KILL-SECONDS* (#1578)."
-  (setf (%session-cancelled session) t)
-  (%stop-process (%session-process session))
+  "Interrupt the turn in progress, which keeps the process and the conversation for later turns
+(#1562). The CLI answers an interrupt it reads before it has begun the turn and then runs the turn
+all the same (measured on 2.1.358), so the interrupt is sent again until the turn ends. When it has
+not ended within *KILL-SECONDS*, the CLI is stopped with the processes it started, and the session
+ends. A CLI that has not exited *KILL-SECONDS* after SIGTERM is killed, so this returns within three
+times *KILL-SECONDS* (#1578). Does nothing when no turn is in progress, and never stops a turn that
+starts after it was called."
+  (let ((number (sb-thread:with-mutex ((%session-state-lock session))
+                  (when (and (%session-in-turn session) (not (%session-closed session)))
+                    (setf (%session-cancelled session) (%session-turn-number session))))))
+    (when number
+      (loop with deadline = (+ (get-internal-real-time)
+                               (round (* *kill-seconds* internal-time-units-per-second)))
+            for left = (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)
+            while (and (plusp left) (%turn-running-p session number))
+            do (%interrupt session number left)
+               (loop repeat (ceiling (min left *interrupt-again-seconds*) 0.05)
+                     while (%turn-running-p session number)
+                     do (sleep 0.05)))
+      ;; Marked closed in the same hold of the lock as the check, so no later turn can start on the
+      ;; process that is about to be stopped. SEND-TURN, whose turn this is, releases the rest.
+      (when (sb-thread:with-mutex ((%session-state-lock session))
+              (when (and (%session-in-turn session) (eql (%session-turn-number session) number)
+                         (not (%session-closed session)))
+                (setf (%session-closed session) t)))
+        (%stop-process (%session-process session)))))
   session)
 
 (defparameter *close-seconds* 5
@@ -424,7 +505,7 @@ after SIGTERM is killed, so this returns within twice *KILL-SECONDS* (#1578)."
 the process.")
 
 (defmethod close-session ((session claude-session))
-  (unless (%session-closed session)
+  (unless (%closed-p session)
     (let ((process (%session-process session)))
       (ignore-errors (close (sb-ext:process-input process)))
       (loop repeat (* 10 *close-seconds*)

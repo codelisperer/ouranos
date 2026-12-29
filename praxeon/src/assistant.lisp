@@ -87,9 +87,12 @@
 ;;;;   - :TURN-SECONDS covers the turn, not the opening of its session: a backend that does not
 ;;;;     return from OPEN-SESSION holds that request until it does.
 ;;;;
-;;;; STOP. POST PREFIX/p/ID/api/cancel stops a turn that praxeon's own agent loop runs. It does
-;;;; not yet interrupt a turn run by an agent-backend session, such as the Claude Code CLI's
-;;;; (#1562): the turn is shown as stopped, and the backend runs it to its end.
+;;;; STOP. POST PREFIX/p/ID/api/cancel stops the running turn, whether praxeon's own agent loop runs
+;;;; it or an agent-backend session does, such as the Claude Code CLI's (#1562). For a session,
+;;;; AB:SEND-TURN stops it, because PRAXEON/WEB binds PRAXEON/ACTOR:*TURN-CANCEL* around the turn. The
+;;;; session is kept when it can take another turn, so the conversation goes on from there. Otherwise
+;;;; it is closed, and the next message opens a new one. A Stop while the session is still being opened takes effect once it is open, and no message
+;;;; is sent.
 
 (cl:defpackage #:praxeon/assistant
   (:use #:cl)
@@ -807,9 +810,10 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
 
 (defun %backend-turn (a agent message)
   "Run one turn of AGENT's conversation on its backend session, opening one first if it has
-none, and return the reply. When the turn does not finish, for any reason, the session is closed,
-and the next turn opens a new one."
-  (let (s (completed nil))
+none, and return the reply. When the turn does not finish, the session is closed, and the next turn
+opens a new one, which has none of the conversation so far (%OPEN-SESSION). A turn the user stopped is
+the exception: its session is kept when it can take another turn (AB:SESSION-OPEN-P, #1562)."
+  (let (s (completed nil) (stopped nil))
     (sb-thread:with-mutex ((%a-lock a))
       (setf s (or (gethash agent (%a-sessions a))
                   (setf (gethash agent (%a-sessions a)) (%make-session)))
@@ -830,13 +834,21 @@ and the next turn opens a new one."
              ;; Before the turn, because an app's own backend may take a turn on a closed session;
              ;; and after it, because the reply may have been finished just before the close.
              (%check-not-ended a s)
-             (let ((result (ab:send-turn session message)))
+             (let ((result (handler-bind ((ab:backend-turn-failed
+                                            (lambda (c)
+                                              (when (eq (ab:backend-turn-failed-reason c) :cancelled)
+                                                (setf stopped (ignore-errors
+                                                               (ab:session-open-p session)))))))
+                             (ab:send-turn session message))))
                (%check-not-ended a s)
                (setf completed t)
                (ab:turn-result-text result))))
       (let ((stale nil))
         (sb-thread:with-mutex ((%a-lock a))
-          (unless completed
+          (unless (or completed
+                      ;; The reaper and CLOSE-USER-SESSIONS cancel a turn to end its session.
+                      (and stopped (not (%session-timed-out s)) (not (%session-ended s))
+                           (not (%a-closed a))))
             (setf stale (%session-session s) (%session-session s) nil))
           (setf (%session-turn-started s) nil
                 (%session-asking s) nil
