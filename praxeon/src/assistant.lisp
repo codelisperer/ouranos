@@ -521,14 +521,20 @@ signals, or NIL. It starts no check. NIL when turns do not run on a backend."
            (choice:billing-consent-required () :billing-consent-needed)
            (error () :unknown)))))
 
+(defun %all-offline-p (a)
+  "Whether offline mode is on and none of A's backends may be used in it. Nothing is asked or run."
+  (and (praxeon/llm:offline-p) (%a-backends a)
+       (notany #'ab:backend-works-offline-p (%a-backends a))))
+
 (defun %status (a key check)
   "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, :OFFLINE, (:USAGE-LIMIT RESET),
 :VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, :UNKNOWN or :READY. The consents are asked for
 again at each request, from the backends' last checks, so an answer shows at once. With CHECK the
-backends are asked (%BACKEND-CHECK). A recorded signed-out, not-installed or offline state is
+backends are asked (%BACKEND-CHECK). Without it the answer is :OFFLINE when no backend may be used in
+offline mode, which needs no check to know. A recorded signed-out, not-installed or offline state is
 forgotten when a check that started after it was recorded found a backend ready, because the user has fixed it; a check from before the record says nothing about it. The
 comparison and the removal are made under one hold of the lock."
-  (multiple-value-bind (checked ready-at) (and check (%checked a))
+  (multiple-value-bind (checked ready-at) (cond (check (%checked a)) ((%all-offline-p a) :offline))
     (let ((consent (%consent-state a key))
           (recorded
             (let ((now (funcall (%a-clock a))))

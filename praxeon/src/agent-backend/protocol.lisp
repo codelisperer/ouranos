@@ -114,7 +114,9 @@ than dropping it.
 While PRAXEON_OFFLINE is on, a backend that does not work offline (BACKEND-WORKS-OFFLINE-P) signals
 BACKEND-OFFLINE-REFUSED, before any process starts."))
 
-(defmethod open-session :around (backend &key &allow-other-keys)
+;; &REST and not &KEY &ALLOW-OTHER-KEYS, which would turn off the check for a misspelled option.
+(defmethod open-session :around (backend &rest options)
+  (declare (ignore options))
   (when (%refused-offline-p backend) (%refuse-offline backend))
   (call-next-method))
 

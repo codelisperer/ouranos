@@ -43,7 +43,8 @@ its tag.
     starts. An open session signals it at its next turn and is closed.
   - `backend-status` runs nothing and answers the new state `:offline`. An app that handles each state
     of a status, a detection or a `:backend-state` event adds this one.
-  - `praxeon/assistant`'s status route answers with a new state, `"offline"`.
+  - `praxeon/assistant`'s status route answers with a new state, `"offline"`, with `?check=1` or
+    without it.
   - `PRAXEON_OFFLINE_HOSTS` does not let a CLI run, because praxeon cannot see where it connects.
   - **A backend an app wrote is refused while offline mode is on,** unless it defines methods on the new
     `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
