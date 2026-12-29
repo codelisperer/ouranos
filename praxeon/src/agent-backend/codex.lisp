@@ -36,11 +36,26 @@
 ;;;;     ask for as "disabled". Otherwise the session ends with CODEX-MCP-SERVERS-NOT-OFF before
 ;;;;     any turn, so a server from a source this code does not know about is refused rather than
 ;;;;     let through. The condition gives a count, never the names.
+;;;;   - code_mode_host stays on, because every model the CLI listed when this was measured reaches
+;;;;     MCP tools only through the JavaScript it runs, and with it off no tool can be called (#1617).
+;;;;     That JavaScript has no `require', `process' or `fetch', and an `import' is refused, but it
+;;;;     can call apply_patch, which compares a patch with the file it names before the sandbox
+;;;;     refuses the write. The two refusals differ, so the model could confirm a guessed line of a
+;;;;     file and learn whether the file exists. The thread is therefore started with no
+;;;;     environments, and then apply_patch reads no file.
+;;;;   - `thread/start' must report that the thread has no environments. Otherwise the session ends
+;;;;     with CODEX-ENVIRONMENT-NOT-OFF before any turn, so a Codex version that ignores the
+;;;;     setting, or does not report it, is refused.
 ;;;;   - during a turn, a startup notification from such a server, or an item from a tool the
 ;;;;     backend turns off, such as one that runs a command or changes a file, ends the session,
 ;;;;     whichever thread the item is on.
 ;;;; The thread runs with the sandbox read-only, approvals never asked for, and nothing kept on
 ;;;; disk (ephemeral). A request from app-server, such as an approval, is declined.
+;;;;
+;;;; THE APP'S OWN MCP SERVERS. ALLOWED-TOOLS is the app's consent, so each of its servers is
+;;;; configured to approve its tools: with approvals never asked for, Codex otherwise refuses a
+;;;; tool that is not marked read-only. `enabled_tools' limits a server to the tools named. A
+;;;; server that did not start ends the session with BACKEND-MCP-SERVERS-NOT-STARTED (#1617).
 ;;;;
 ;;;; THE MODEL. The user's configuration can name a model their plan refuses (measured, #1534), so
 ;;;; when the app gives no :MODEL the session passes the one `model/list' marks isDefault.
@@ -66,17 +81,24 @@ kind of sign-in for local use, development and open-source apps only; see this f
 (defmethod backend-billed-p ((backend codex-backend)) nil)
 
 (defparameter +disabled-features+
-  '("apps" "plugins" "computer_use" "hooks" "shell_tool" "unified_exec" "code_mode_host"
+  '("apps" "plugins" "computer_use" "hooks" "shell_tool" "unified_exec"
     "image_generation" "browser_use" "browser_use_external" "view_image" "goals" "multi_agent"
     "multi_agent_v2" "tool_suggest" "sleep_tool" "skill_mcp_dependency_install")
   "The Codex features each session turns off with --disable: the ones that start MCP servers the
 app did not ask for (apps, plugins, computer_use), run the user's hooks, or give the model a tool
 of Codex's own, such as its shell (shell_tool, unified_exec) or sub-agents (multi_agent,
-multi_agent_v2). Measured on codex-cli 0.179.0 (#1546 comment 7950975563).")
+multi_agent_v2). Measured on codex-cli 0.179.0 (#1546 comment 7950975563). code_mode_host is not
+among them, because MCP tools are called through it; see this file's header (#1617).")
 
 (defparameter *open-seconds* 30
   "How long OPEN-SESSION waits for each answer from app-server before it ends the process and
-signals BACKEND-TURN-FAILED with reason :ERROR.")
+signals BACKEND-TURN-FAILED with reason :ERROR. Each of the app's MCP servers is given 5 seconds
+less than this to start, and at least 1, so that a slow one is reported by name with
+BACKEND-MCP-SERVERS-NOT-STARTED rather than as an app-server that did not answer.")
+
+(defparameter *tool-seconds* 600
+  "How long Codex waits for one call of a tool of the app's MCP servers, in whole seconds. It is
+long because a tool can wait for a person to approve the action.")
 
 (defparameter *turn-silence-seconds* nil
   "How long SEND-TURN waits for the next message from app-server during a turn, or NIL for no
@@ -94,6 +116,11 @@ the process.")
   (:documentation "MCP servers the session did not ask for were not turned off, such as servers
 from the user's own Codex configuration. COUNT is how many. The session is ended before any turn.
 The servers' names are part of the user's configuration and are not given."))
+
+(define-condition codex-environment-not-off (backend-error) ()
+  (:documentation "Codex did not report that the thread has no environment, which is what gives its
+apply_patch tool access to files. The Codex CLI may be a version that handles the setting
+differently from the one this backend was measured on. The session is ended before any turn."))
 
 (defparameter +removed-variables+ '("OPENAI_" "CODEX_API_KEY")
   "Variables of this process left out of app-server's environment, by prefix, compared without
@@ -378,7 +405,8 @@ or NIL when it is not named that way."
 (defun %own-server-config (servers allowed-tools)
   "The thread's mcp_servers entries for SERVERS, OPEN-SESSION's MCP-SERVERS, each limited to the
 tools ALLOWED-TOOLS names for it, and the list of their names. A server none of ALLOWED-TOOLS
-names gets no tools, as on the Claude backend, where a tool not named cannot be called."
+names gets no tools, as on the Claude backend, where a tool not named cannot be called. A tool
+that is named needs no further approval, because ALLOWED-TOOLS is the app's."
   (let ((table (make-hash-table :test #'equal))
         (names '()))
     (dolist (server servers)
@@ -388,6 +416,9 @@ names gets no tools, as on the Claude backend, where a tool not named cannot be 
         (push name names)
         (setf (gethash name table)
               (apply #'%object "command" (first command) "args" (coerce (rest command) 'vector)
+                     "default_tools_approval_mode" "approve"
+                     "tool_timeout_sec" *tool-seconds*
+                     "startup_timeout_sec" (max 1 (floor (- *open-seconds* 5)))
                      "enabled_tools"
                      (coerce (loop for tool in allowed-tools
                                    for (server-name tool-name) = (multiple-value-list (%mcp-name-parts tool))
@@ -425,10 +456,12 @@ Nothing else from the configuration is kept."
       (loop for model across models
             when (eq t (%get model "isDefault")) return (%get model "model")))))
 
-(defun %servers-not-off (session)
-  "How many MCP servers `mcpServerStatus/list' reports for the thread that the session did not
-ask for and that are not \"disabled\"."
-  (let ((count 0) (cursor nil) (seen '()))
+(defun %server-problems (session)
+  "What `mcpServerStatus/list' reports for the thread, as two values: how many MCP servers the
+session did not ask for are not \"disabled\", and the names of the session's own that are not
+\"connected\" or are not listed. app-server answers once each server has started or failed to
+(measured on 0.179.0, #1617)."
+  (let ((count 0) (cursor nil) (seen '()) (missing (%session-own-servers session)))
     (loop
       (let ((answer (%open-request session "mcpServerStatus/list"
                                    (apply #'%object "threadId" (%session-thread-id session)
@@ -437,22 +470,28 @@ ask for and that are not \"disabled\"."
         (let ((data (%get answer "data")))
           (when (vectorp data)
             (loop for server across data
-                  unless (or (member (%get server "name") (%session-own-servers session) :test #'equal)
-                             (equal (%get server "runtimeStatus") "disabled"))
-                    do (incf count))))
+                  for name = (%get server "name")
+                  for status = (%get server "runtimeStatus")
+                  do (cond ((not (member name (%session-own-servers session) :test #'equal))
+                            (unless (equal status "disabled") (incf count)))
+                           ((equal status "connected")
+                            (setf missing (remove name missing :test #'equal)))))))
         (setf cursor (%get answer "nextCursor"))
-        (unless (stringp cursor) (return count))
+        (unless (stringp cursor) (return (values count missing)))
         (when (member cursor seen :test #'equal)
           (%end-session session)
           (%fail session :error "codex app-server repeated a page of mcpServerStatus/list"))
         (push cursor seen)))))
 
 (defun %start (session &key system-prompt append-system-prompt mcp-servers allowed-tools model)
-  "Initialize app-server, check the sign-in, turn off the user's MCP servers, start the thread
-and check that those servers are off. Signals, with the session ended, on any failure."
+  "Initialize app-server, check the sign-in, turn off the user's MCP servers, start the thread,
+and check that it has no environment, that those servers are off and that the session's own have
+started. Signals, with the session ended, on any failure."
   (%open-request session "initialize"
                  (%object "clientInfo" (%object "name" "praxeon" "title" "praxeon"
-                                                "version" "0.1")))
+                                                "version" "0.1")
+                          ;; Without this app-server refuses thread/start's "environments".
+                          "capabilities" (%object "experimentalApi" t)))
   (%send session (%object "jsonrpc" "2.0" "method" "initialized"))
   (let ((account (%get (%open-request session "account/read" (%object)) "account")))
     (cond ((not (hash-table-p account))
@@ -479,6 +518,8 @@ and check that those servers are off. Signals, with the session ended, on any fa
                       (apply #'%object "cwd" (namestring (%session-directory session))
                              "modelProvider" "openai"
                              "sandbox" "read-only" "approvalPolicy" "never" "ephemeral" t
+                             ;; No access to files, for apply_patch; see this file's header.
+                             "environments" (vector)
                              "config" (%object "mcp_servers" own "web_search" "disabled"
                                                ;; Sub-agents' tools, such as spawn_agent.
                                                "agents" (%object "enabled" nil))
@@ -495,12 +536,24 @@ and check that those servers are off. Signals, with the session ended, on any fa
             (%end-session session)
             (%fail session nil "Codex would send the turns to a model provider other than OpenAI"
                    'backend-auth-mismatch :expected "openai" :actual provider)))
-        (let ((count (%servers-not-off session)))
+        (let ((environments (%get thread "thread" "environments")))
+          (unless (and (vectorp environments) (not (stringp environments)) (zerop (length environments)))
+            (%end-session session)
+            (error 'codex-environment-not-off
+                   :backend (%name session)
+                   :detail "Codex did not report that its access to files is off, so the session was not opened; the Codex CLI's version may be one praxeon does not support")))
+        (multiple-value-bind (count not-started) (%server-problems session)
           (when (plusp count)
             (%end-session session)
             (error 'codex-mcp-servers-not-off
                    :backend (%name session) :count count
-                   :detail (format nil "~D MCP server~:P the session did not ask for ~:*~[~;was~:;were~] not turned off" count))))
+                   :detail (format nil "~D MCP server~:P the session did not ask for ~:*~[~;was~:;were~] not turned off" count)))
+          (when not-started
+            (%end-session session)
+            (error 'backend-mcp-servers-not-started
+                   :backend (%name session) :servers not-started
+                   :detail (format nil "MCP server~P ~{~S~^, ~} did not start"
+                                   (length not-started) not-started))))
         (evt:emit :backend-session :backend (%name session) :session-id (%session-thread-id session)
                                    :model (or model (%get thread "model")))))))
 

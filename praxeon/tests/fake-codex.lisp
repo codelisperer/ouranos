@@ -34,6 +34,10 @@
 ;;;;   late-usage     no token usage during a turn; after its turn/completed, a usage update for
 ;;;;                  that turn with 5555 input tokens
 ;;;;   provider       thread/start reports the model provider "custom" whatever it was asked
+;;;;   environment-ignored     thread/start reports a local environment although it was given none
+;;;;   environment-unreported  thread/start reports null for the thread's environments
+;;;;   own-failed     mcpServerStatus/list reports the server "app", from the thread's config, as failed
+;;;;   own-missing    mcpServerStatus/list does not report the server "app"
 ;;;;   cursor-loop    mcpServerStatus/list always gives the same next cursor
 ;;;;   auth           the turn fails with codexErrorInfo {httpConnectionFailed: {httpStatusCode: 401}}
 ;;;;   limit          a rate-limit update with rateLimitReachedType, then the turn fails with
@@ -113,6 +117,7 @@
 
 (defvar *disabled* '() "The server names the thread's config turned off.")
 (defvar *added* '() "The server names the thread's config added and left on.")
+(defvar *experimental* nil "Whether `initialize' declared experimentalApi.")
 (defvar *turns* 0)
 (defvar *thread* "thr-1")
 
@@ -247,6 +252,20 @@ interrupt is answered with an error whose id is null."
     (setf (gethash "user-two" h) (obj "command" "user-two-command"))
     h))
 
+(defun runtime-status (name)
+  (cond ((member name *disabled* :test #'equal) "disabled")
+        ((and (equal *mode* "own-failed") (equal name "app")) "failed")
+        (t "connected")))
+
+(defun thread-environments (params)
+  "The environments thread/start reports: none when PARAMS gives an empty list, the local one when
+it gives no list, as 0.179.0 does (#1617), unless the mode says otherwise."
+  (let ((given (get* params "environments")))
+    (cond ((equal *mode* "environment-unreported") 'null)
+          ((and (vectorp given) (zerop (length given)) (not (equal *mode* "environment-ignored")))
+           (vector))
+          (t (vector (obj "environmentId" "local" "cwd" "/nowhere" "runtimeWorkspaceRoots" (vector)))))))
+
 (loop for line = (read-line *standard-input* nil)
       while line
       do (let* ((m (parse line))
@@ -257,6 +276,7 @@ interrupt is answered with an error whose id is null."
            (unless (equal *mode* "silent")
              (cond
                ((equal method "initialize")
+                (setf *experimental* (eq t (get* params "capabilities" "experimentalApi")))
                 (answer id (obj "userAgent" "codex/0.179.0" "codexHome" "/nowhere" "platformOs" "test")))
                ((equal method "account/read")
                 (answer id (obj "requiresOpenaiAuth" t
@@ -272,6 +292,12 @@ interrupt is answered with an error whose id is null."
                ((equal method "model/list")
                 (answer id (obj "data" (vector (obj "model" "other-model" "isDefault" nil)
                                                (obj "model" "default-model" "isDefault" t)))))
+               ;; As 0.179.0 does (#1617).
+               ((and (equal method "thread/start") (nth-value 1 (gethash "environments" params))
+                     (not *experimental*))
+                (send (obj "jsonrpc" "2.0" "id" id
+                           "error" (obj "code" -32600
+                                        "message" "thread/start.environments requires experimentalApi capability"))))
                ((equal method "thread/start")
                 (let ((servers (get* params "config" "mcp_servers")))
                   (record "thread ~A" (stringify params))
@@ -284,7 +310,8 @@ interrupt is answered with an error whose id is null."
                                    (push k *disabled*)
                                    (unless (gethash k (configured-servers)) (push k *added*))))
                              servers)))
-                (answer id (obj "thread" (obj "id" *thread*)
+                (answer id (obj "thread" (obj "id" *thread*
+                                              "environments" (thread-environments params))
                                 "model" (or (get* params "model") "a-model-the-plan-refuses")
                                 "modelProvider" (if (equal *mode* "provider")
                                                     "custom"
@@ -292,12 +319,13 @@ interrupt is answered with an error whose id is null."
                ((equal method "mcpServerStatus/list")
                 (let ((names (append '("user-one" "user-two") (reverse *added*)
                                      (and (equal *mode* "hidden-server") '("user-hidden")))))
+                  (when (equal *mode* "own-missing")
+                    (setf names (remove "app" names :test #'equal)))
                   (dolist (name names)
-                    (record "listed ~A ~A" name (if (member name *disabled* :test #'equal) "disabled" "connected")))
+                    (record "listed ~A ~A" name (runtime-status name)))
                   (answer id (obj "data" (coerce (loop for name in names
                                                        collect (obj "name" name
-                                                                    "runtimeStatus" (if (member name *disabled* :test #'equal)
-                                                                                        "disabled" "connected")))
+                                                                    "runtimeStatus" (runtime-status name)))
                                                  'vector)
                                   "nextCursor" (and (equal *mode* "cursor-loop") "c1")))))
                ((equal method "turn/start") (run-turn id params))

@@ -62,6 +62,20 @@ its tag.
 
 ### Fixed
 
+- **An agent on `praxeon/agent-backend/codex` can call the tools an app gives it in
+  `:mcp-servers`** (part of #1617). Before, it could chat, but every tool call failed.
+  - `+disabled-features+` no longer has `code_mode_host`. Codex's models call MCP tools through it.
+  - A tool named in `:allowed-tools` runs without a further approval. Codex refused each one that was
+    not marked read-only.
+  - The thread is started with no environments, so Codex's `apply_patch` tool reads no file.
+    `open-session` signals the new `codex-environment-not-off` when Codex does not report that, as a
+    later Codex version might not.
+  - `open-session` signals the new `praxeon/agent-backend:backend-mcp-servers-not-started`, with the
+    servers' names, when one of the app's own MCP servers did not start. Before, the session opened
+    without that server's tools. A server has 25 seconds to start: 5 less than
+    `praxeon/agent-backend/codex:*open-seconds*`.
+  - The new `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default, is how long Codex waits for
+    one tool call.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal
