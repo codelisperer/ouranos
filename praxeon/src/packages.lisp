@@ -408,6 +408,7 @@
    ;; holding a call until the user decides (#531)
    #:held-turn #:held-turn-id #:held-turn-principal #:held-turn-agent #:held-turn-calls
    #:held-turn-expires-at #:held-turn-to-json #:held-turn-from-json
+   #:held-call-to-json #:held-call-from-json
    #:continue-turn #:abandon-held-turn
    #:wrong-principal #:held-turn-mismatch #:held-turn-mismatch-reason
    #:held-turn-required #:held-turn-required-ids

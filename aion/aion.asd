@@ -1061,6 +1061,23 @@
                              (:file "random"))))
   :in-order-to ((test-op (test-op "aion/random/tests"))))
 
+(defsystem "aion/private-directory"
+  :description "A directory that only the user running this process can open, checked after it is made (#1618)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  ;; aion/random for a name nobody can guess. sb-posix, an SBCL contrib, on Unix only; on Windows
+  ;; it runs whoami, icacls and PowerShell, so no library is needed there either.
+  :depends-on ("aion/random" (:feature :unix (:require :sb-posix)))
+  :components ((:file "src/private-directory/private-directory"))
+  :in-order-to ((test-op (test-op "aion/private-directory/tests"))))
+
+(defsystem "aion/private-directory/tests"
+  :description "Tests for aion/private-directory: who can open the directory, read back from the system."
+  :depends-on ("aion/private-directory" "fiveam")
+  :components ((:file "tests/private-directory"))
+  :perform (test-op (o c) (uiop:symbol-call :aion/private-directory/tests :run-tests)))
+
 (defsystem "aion/random/tests"
   :description "Tests for aion/random: shape, range, uniqueness, and no modulo bias."
   :depends-on ("aion/random" "fiveam")

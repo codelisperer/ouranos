@@ -23,6 +23,7 @@
   (:local-nicknames (#:up #:hyperion/update)
                     (#:sig #:aion/signature)
                     (#:platform #:aion/platform)
+                    (#:priv #:aion/private-directory)
                     (#:base64 #:cl-base64))
   (:export #:run-tests))
 
@@ -1577,7 +1578,7 @@ discovering it the way an attacker would."
 (defun principal-sids-of (principals)
   "PRINCIPALS with every alias replaced by the SID it denotes, and anything unresolvable
 left as it was."
-  (let ((resolved (up::%principal-sids principals)))
+  (let ((resolved (priv::%principal-sids principals)))
     (mapcar (lambda (p) (or (cdr (assoc p resolved :test #'string-equal)) p)) principals)))
 
 #+win32
@@ -1588,11 +1589,11 @@ left as it was."
   ;; it is what says "these ACEs are ours, not the parent's".
   (let ((dir (up::%staging-directory)))
     (unwind-protect
-         (let ((principals (up::%staging-dacl dir)))
+         (let ((principals (priv::%directory-dacl dir)))
            (is (not (null principals))
                "the staging directory's DACL could not be read at all")
            ;; Nobody outside {this user, SYSTEM, Administrators}.
-           (is (null (up::%unexpected-acl-principals dir (up::%current-user-sid)))
+           (is (null (priv::%unexpected-acl-principals dir (priv::%current-user-sid)))
                "the staging directory grants access to an unexpected principal: ~A"
                (icacls-grants dir))
            (is (member "SY" principals :test #'string-equal)
@@ -1601,7 +1602,7 @@ left as it was."
            ;; read `(member (%current-user-sid) principals)' until pre-publication issue 446, which is false on
            ;; any account SDDL abbreviates -- it was failing on the CI runner beside the
            ;; refusal it was supposed to be the control for.
-           (is (member (up::%current-user-sid) (principal-sids-of principals)
+           (is (member (priv::%current-user-sid) (principal-sids-of principals)
                        :test #'string-equal)
                "the user this process runs as is not on its own staging directory's DACL: ~S"
                principals))
@@ -1615,7 +1616,7 @@ READ FROM THE SAM, not from the SDDL resolution this fixture is here to check. A
 built the expected answer with the code under test would make the adversarial case come out
 right for the same reason the common one does, and the test would pass while asserting
 nothing. `Get-LocalUser' is a different lookup against a different store."
-  (let ((out (up::%run-capture
+  (let ((out (priv::%run-capture
               "powershell"
               '("-NoProfile" "-Command"
                 "(Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' } | Select-Object -First 1).SID.Value"))))
@@ -1642,12 +1643,12 @@ nothing. `Get-LocalUser' is a different lookup against a different store."
                                      (uiop:temporary-directory)))))
           (ensure-directories-exist dir)
           (unwind-protect
-               (let ((path (up::%acl-path dir)))
-                 (up::%run-capture "icacls" (list path "/inheritance:r"
+               (let ((path (priv::%acl-path dir)))
+                 (priv::%run-capture "icacls" (list path "/inheritance:r"
                                                   "/grant:r" (format nil "*~A:(OI)(CI)F" admin)
                                                   "/grant:r" "*S-1-5-18:(OI)(CI)F"
                                                   "/grant:r" "*S-1-5-32-544:(OI)(CI)F"))
-                 (let ((principals (up::%staging-dacl dir)))
+                 (let ((principals (priv::%directory-dacl dir)))
                    (is (not (null principals)) "the DACL just written could not be read back")
                    (cond
                      ((member admin principals :test #'string-equal)
@@ -1659,17 +1660,17 @@ nothing. `Get-LocalUser' is a different lookup against a different store."
                       (is (member "LA" principals :test #'string-equal)
                           "granting the built-in Administrator did not produce an alias to resolve: ~S"
                           principals)
-                      (is (equal admin (cdr (assoc "LA" (up::%principal-sids '("LA"))
+                      (is (equal admin (cdr (assoc "LA" (priv::%principal-sids '("LA"))
                                                    :test #'string-equal)))
                           "LA did not resolve to the account the SAM calls RID 500")
-                      (is (null (up::%unexpected-acl-principals dir admin))
+                      (is (null (priv::%unexpected-acl-principals dir admin))
                           "the account that was granted is reported as a stranger: ~S~%~A"
-                          (up::%unexpected-acl-principals dir admin) (icacls-grants dir))
+                          (priv::%unexpected-acl-principals dir admin) (icacls-grants dir))
                       ;; THE ADVERSARIAL DIRECTION, in the same directory. A helper that
                       ;; makes the user's own grant resolve would make Everyone's resolve
                       ;; too, and Everyone has to keep being refused.
-                      (up::%run-capture "icacls" (list path "/grant" "*S-1-1-0:(OI)(CI)F"))
-                      (let ((unexpected (up::%unexpected-acl-principals dir admin)))
+                      (priv::%run-capture "icacls" (list path "/grant" "*S-1-1-0:(OI)(CI)F"))
+                      (let ((unexpected (priv::%unexpected-acl-principals dir admin)))
                         (is (member "WD" unexpected :test #'string-equal)
                             "Everyone stopped being unexpected once aliases resolve: ~S~%~A"
                             unexpected (icacls-grants dir)))))))
@@ -1685,13 +1686,13 @@ nothing. `Get-LocalUser' is a different lookup against a different store."
          (progn
            ;; Control first: as created, it is clean. Without this the refusal below could
            ;; be the directory having been bad all along rather than the grant doing it.
-           (is (null (up::%unexpected-acl-principals dir (up::%current-user-sid)))
+           (is (null (priv::%unexpected-acl-principals dir (priv::%current-user-sid)))
                "the directory was already writable by others before the test granted it")
            (uiop:run-program (list "icacls" (string-right-trim '(#\\ #\/)
                                                                (uiop:native-namestring dir))
                                    "/grant" "*S-1-1-0:(OI)(CI)F")
                              :output nil :error-output nil :ignore-error-status t)
-           (let ((unexpected (up::%unexpected-acl-principals dir (up::%current-user-sid))))
+           (let ((unexpected (priv::%unexpected-acl-principals dir (priv::%current-user-sid))))
              ;; THE GRANT LANDED. An assertion that the check refuses is worth nothing if
              ;; the thing it was supposed to refuse never got there.
              (is (member "WD" unexpected :test #'string-equal)
@@ -1735,7 +1736,7 @@ nothing. `Get-LocalUser' is a different lookup against a different store."
   ;; The one genuinely unit-level check here, and it earns its place: an S: (audit) section
   ;; says who is WATCHED, not who may write. Reading it as a DACL would refuse any machine
   ;; with auditing configured -- a refusal nobody could act on, on a correctly set up host.
-  (let ((principals (up::%sddl-dacl-principals
+  (let ((principals (priv::%sddl-dacl-principals
                      "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)S:AI(AU;OICISAFA;FA;;;WD)")))
     (is (equal '("BA" "SY") principals)
         "the audit section leaked into the DACL principals: ~S" principals)))

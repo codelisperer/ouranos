@@ -641,6 +641,7 @@
                ;; through the shared client and nothing here names dexador. It still
                ;; arrives transitively, which is the point: declared where it is used.
                "aion/random" "com.inuoe.jzon" "cl-base64"
+               "aion/private-directory"   ; the staging directory's permissions, set and checked (#1618)
                ;; sb-posix for the Linux strategy (#251): chmod, link and rename(2), which the
                ;; AppImage replacement needs and CL does not provide, and for the private
                ;; staging directory. Unix only, as in cons: SBCL's Windows sb-posix is thinner,
@@ -668,6 +669,7 @@
   ;; in for a source can state it (pre-publication issue 332). An SBCL contrib, so nothing new is pulled in.
   :depends-on ("aion/fs" "hyperion/update" "aion/platform"   ; update-client-tests.lisp calls platform:
                "aion/random"   ; ...and aion/random:random-hex, for a fresh ACL test directory (#166)
+               "aion/private-directory"   ; the Windows access lists the staging tests read back
                "fiveam" "aion/signature" "cl-base64"
                (:require "sb-bsd-sockets")
                ;; sb-posix for update-appimage-tests.lisp, which checks file modes and makes a
