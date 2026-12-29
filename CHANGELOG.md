@@ -12,6 +12,18 @@ its tag.
 
 ## Unreleased
 
+### Changed
+
+- **`praxeon/agent-backend/codex`: a session is refused when an MCP server it did not ask for was
+  starting, also when that server is off a moment later** (part of #1617). Before, `open-session`
+  could accept it while it waited for the app's own servers. It signals `codex-mcp-servers-not-off`
+  as before.
+- **`praxeon/agent-backend/codex`: `open-session` asks for the servers' statuses less often while the
+  app's servers start** (part of #1617). The pause doubles from 0.2 to 2 seconds, so opening can take
+  up to 2 seconds longer.
+- **The praxeon user guide says that Codex runs two copies of an app's MCP server at once** (part of
+  #1617). An app acts if its server takes a lock or changes a database when it starts.
+
 ## v0.1.10 — 2026-12-30
 
 ### An app may have to act

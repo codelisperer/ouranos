@@ -92,13 +92,17 @@
   (with-codex-session (session "ok" record)
     (let ((arguments (%recorded record "arg ")))
       (is (equal "app-server" (first arguments)))
-      (dolist (feature cx:+disabled-features+)
+      ;; Written out here, so that a name taken out of +DISABLED-FEATURES+ fails. The shell is among
+      ;; them (#1546 comment 7950975563); the last five are those a user can turn on (#1617).
+      (dolist (feature '("apps" "plugins" "computer_use" "hooks" "shell_tool" "unified_exec"
+                         "image_generation" "browser_use" "browser_use_external" "view_image" "goals"
+                         "multi_agent" "multi_agent_v2" "tool_suggest" "sleep_tool"
+                         "skill_mcp_dependency_install"
+                         "host_skills_read" "config_tools" "request_permissions_tool"
+                         "multi_env_copy_file" "deferred_executor"))
         (is (search (list "--disable" feature) arguments :test #'equal)
             "~A is not turned off" feature))
-      ;; The shell is among them (#1546 comment 7950975563).
-      (is (member "shell_tool" cx:+disabled-features+ :test #'equal))
-      (is (member "unified_exec" cx:+disabled-features+ :test #'equal))
-      (is (member "multi_agent_v2" cx:+disabled-features+ :test #'equal))
+      (is (eql (length cx:+disabled-features+) (count "--disable" arguments :test #'equal)))
       ;; MCP tools are called through this one, so turning it off left none that could be (#1617).
       (is (search '("--enable" "code_mode_host") arguments :test #'equal))
       (is (not (search '("--disable" "code_mode_host") arguments :test #'equal))))))
@@ -339,6 +343,41 @@ configuration was read, is caught by the check after thread/start, before any tu
              (cx:codex-mcp-servers-not-off (e) (setf failure e)))
            (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
            (is (eql 1 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-a-server-that-was-starting-is-refused-though-it-is-off-a-moment-later
+  "The app's own server is still starting, so the statuses are asked for again; the other one has run
+by then. Control: one that Codex had not looked at yet, and that is off, is no problem."
+  (flet ((open-it (mode record)
+           (ab:open-session (%codex mode record)
+                            :mcp-servers '((:name "app" :command ("app-server-program")))
+                            :allowed-tools '("mcp__app__lookup"))))
+    (let ((record (%fresh-record)) (failure nil))
+      (unwind-protect
+           (progn
+             (handler-case (ab:close-session (open-it "hidden-brief" record))
+               (cx:codex-mcp-servers-not-off (e) (setf failure e)))
+             (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
+             (is (eql 1 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal))))
+        (ignore-errors (delete-file record))))
+    (let ((record (%fresh-record)))
+      (unwind-protect
+           (let ((session (open-it "hidden-late" record)))
+             (is (equal "thr-1" (ab:session-id session)))
+             (is (eql 4 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal)))
+             (ab:close-session session))
+        (ignore-errors (delete-file record))))))
+
+(test codex-a-server-that-stays-starting-is-asked-about-less-and-less-often
+  "The wait here is five seconds, which at a fixed 0.2 seconds was about 25 requests (#1617)."
+  (let ((record (%fresh-record)) (cx:*server-start-seconds* 2))
+    (unwind-protect
+         (progn
+           (signals ab:backend-mcp-servers-not-started
+             (ab:open-session (%codex "own-stuck" record)
+                              :mcp-servers '((:name "app" :command ("app-server-program")))
+                              :allowed-tools '("mcp__app__lookup")))
+           (is (<= 3 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal) 7)))
       (ignore-errors (delete-file record)))))
 
 (test codex-a-configured-server-left-on-is-refused
