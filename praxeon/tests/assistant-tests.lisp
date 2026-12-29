@@ -619,6 +619,41 @@ and a second turn goes to the same session."
   "The messages path of the conversation whose events path is EVENTS."
   (concatenate 'string (subseq events 0 (- (length events) (length "events"))) "messages"))
 
+#-win32
+(test while-offline-no-cli-runs-a-turn-and-the-status-says-offline
+  "A turn asked for while PRAXEON_OFFLINE is on is refused, and the status route says \"offline\", with
+a check and without one, not \"ready\" (#1459). Once the setting is off, a later check forgets it. The
+session was open before the setting was turned on, and the stand-in records no second turn."
+  (let* ((now 1000)
+         (record (%record-file))
+         (before (uiop:getenv "PRAXEON_OFFLINE"))
+         (a (%backend-assistant (%claude "ok" record :auth :api-key) :clock (lambda () now)))
+         (app (as:assistant-app a)))
+    (flet ((turns () (count-if (lambda (line) (uiop:string-prefix-p "turn" line))
+                               (uiop:read-file-lines record)))
+           (state (&optional check) (gethash "state" (%status app "u1" check))))
+      (unwind-protect
+           (progn
+             (%say app "lead" "u1" "hello")
+             (is (eql 1 (turns)) "control: the CLI ran a turn")
+             (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
+             (%say app "lead" "u1" "again")
+             (is (eql 1 (turns)) "no turn reached the CLI")
+             (is (equal "offline" (state)))
+             (setf now 1100)
+             (is (equal "offline" (state t)))
+             (%say app "editor" "u1" "a new session")
+             (is (eql 1 (turns)))
+             (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "0" 1)
+             (setf now 1200)
+             (is (equal "ready" (state t)))
+             (is (equal "ready" (state))))
+        (if before
+            (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" before 1)
+            (uiop:symbol-call :sb-posix :unsetenv "PRAXEON_OFFLINE"))
+        (as:close-backend-sessions a)
+        (ignore-errors (delete-file record))))))
+
 (test a-signed-out-cli-makes-the-status-logged-out-for-that-user
   "#1546: a turn refused because the CLI is not signed in makes the status route say
 \"logged-out\" for that user only. The CLI here runs on an API key and the turn is refused, so a

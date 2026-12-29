@@ -12,6 +12,23 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **While `PRAXEON_OFFLINE` is on, praxeon starts no vendor's command-line agent** (part of #1459).
+  Before, the Claude Code and Codex backends did not read the setting, so an app with offline mode on
+  could still send its turns to Anthropic or OpenAI. This closes the gap that the v0.1.9 section below
+  describes for those two backends and for the `claude` summarizer.
+  - `praxeon/agent-backend:open-session` signals the new `backend-offline-refused` before a process
+    starts. An open session signals it at its next turn and is closed.
+  - `backend-status` runs nothing and answers the new state `:offline`. An app that handles each state
+    of a status, a detection or a `:backend-state` event adds this one.
+  - `praxeon/assistant`'s status route answers with a new state, `"offline"`.
+  - `PRAXEON_OFFLINE_HOSTS` does not let a CLI run, because praxeon cannot see where it connects.
+  - **A backend an app wrote is refused while offline mode is on,** unless it defines methods on the new
+    `backend-works-offline-p`, returning true, and `session-backend`, returning a session's backend.
+  - `praxeon/claude-code`'s hook does not start the `claude` CLI while offline mode is on. It passes
+    the tool's output through unchanged.
+
 ## v0.1.9 — 2026-12-27
 
 ### An app may have to act

@@ -96,6 +96,11 @@ rules, such as a Kubernetes NetworkPolicy or a firewall, still block outbound tr
 service. The setting makes a misconfigured URL fail at startup. The egress rules are what keep
 traffic inside the boundary.
 
+**Programs praxeon starts.** While `PRAXEON_OFFLINE` is on, no vendor's command-line agent, such as
+Claude Code or Codex, is started, for a turn or for a status check, because praxeon cannot see where it
+connects (#1459). An MCP server the app runs over stdio is a program of the app's choosing. Praxeon does
+start it, and does not check where it connects.
+
 ## Cryptography inside the service
 
 Each use below was read at `main` 16161bf6. The systems the service loads are `praxeon`,

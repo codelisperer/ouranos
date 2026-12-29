@@ -150,7 +150,7 @@ prints, on stdout and stderr, is read for the word ChatGPT only and then discard
 ;;; --- the session and its messages -------------------------------------------------------------
 
 (defclass codex-session ()
-  ((backend :initarg :backend :reader %session-backend)
+  ((backend :initarg :backend :reader %session-backend :reader session-backend)
    (process :initarg :process :reader %session-process)
    (directory :initarg :directory :reader %session-directory)
    (made-directory :initarg :made-directory :reader %session-made-directory)

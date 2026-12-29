@@ -10,7 +10,8 @@
 ;;;;                          "icon" or "initials", as `praxeon/persona:persona-choices' gives
 ;;;;                          them (#1547).
 ;;;;   GET  PREFIX/status     {"state": STATE, "resets_at": SECONDS or null}: STATE is "ready",
-;;;;                          "not-installed", "logged-out", "usage-limit" or "unknown", and
+;;;;                          "not-installed", "logged-out", "offline" (PRAXEON_OFFLINE is on,
+;;;;                          #1459), "usage-limit", a consent state or "unknown", and
 ;;;;                          RESETS_AT, for "usage-limit", the Unix time the limit resets.
 ;;;;   PREFIX/p/ID/...        persona ID's conversation: a `praxeon/web' app with :SURFACE
 ;;;;                          :SERVICE under the prefix PREFIX/p/ID (#1338), so
@@ -86,6 +87,7 @@
 
 (cl:defpackage #:praxeon/assistant
   (:use #:cl)
+  (:import-from #:praxeon/agent-backend #:%none-ready-detail)
   (:local-nicknames (#:web #:praxeon/web)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
@@ -313,7 +315,8 @@ from +WEB-OPTION-KEYS+. CLOCK returns the universal time, for tests."
 `praxeon/agent-backend:backend-not-logged-in', :NOT-INSTALLED for `backend-not-installed',
 (:USAGE-LIMIT RESET) for `backend-usage-limit' with the universal time it resets, and NIL for
 anything else, including a usage limit with no reset time, which no later request could end.
-For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NOT-INSTALLED.
+For `no-backend-ready', what the first backend's status says: :LOGGED-OUT, :NOT-INSTALLED or
+:OFFLINE. :OFFLINE for `backend-offline-refused', a turn refused because PRAXEON_OFFLINE is on.
 :UNKNOWN for BACKEND-TURN-TIMED-OUT. :VENDOR-CONSENT-NEEDED and :BILLING-CONSENT-NEEDED for
 `praxeon/agent-backend/choice:vendor-change-consent-required' and `billing-consent-required'."
   (typecase condition
@@ -322,7 +325,8 @@ For `no-backend-ready', what the first backend's status says: :LOGGED-OUT or :NO
     (backend-turn-timed-out :unknown)
     (ab:no-backend-ready
      (let ((first (cdr (first (ab:no-backend-ready-statuses condition)))))
-       (and first (find (ab:status-state first) '(:logged-out :not-installed)))))
+       (and first (find (ab:status-state first) '(:logged-out :not-installed :offline)))))
+    (ab:backend-offline-refused :offline)
     (ab:backend-not-logged-in :logged-out)
     (ab:backend-not-installed :not-installed)
     (ab:backend-usage-limit (let ((reset (ab:backend-usage-limit-resets-at condition)))
@@ -338,7 +342,7 @@ sign in again."
 (defparameter +consent-states+ '(:vendor-consent-needed :billing-consent-needed))
 
 (defun %state-p (state)
-  (or (member state '(:logged-out :not-installed :unknown))
+  (or (member state '(:logged-out :not-installed :offline :unknown))
       (member state +consent-states+)
       (and (consp state) (eq (first state) :usage-limit) (integerp (second state)))))
 
@@ -455,11 +459,11 @@ signals, or NIL. It starts no check. NIL when turns do not run on a backend."
            (error () :unknown)))))
 
 (defun %status (a key check)
-  "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, (:USAGE-LIMIT RESET),
+  "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, :OFFLINE, (:USAGE-LIMIT RESET),
 :VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, :UNKNOWN or :READY. The consents are asked for
 again at each request, from the backends' last checks, so an answer shows at once. With CHECK the
-backends are asked (%BACKEND-CHECK). A recorded signed-out or not-installed state is forgotten when a check that started after it was recorded found a backend
-ready, because the user has fixed it; a check from before the record says nothing about it. The
+backends are asked (%BACKEND-CHECK). A recorded signed-out, not-installed or offline state is
+forgotten when a check that started after it was recorded found a backend ready, because the user has fixed it; a check from before the record says nothing about it. The
 comparison and the removal are made under one hold of the lock."
   (multiple-value-bind (checked ready-at) (and check (%checked a))
     (let ((consent (%consent-state a key))
@@ -472,7 +476,7 @@ comparison and the removal are made under one hold of the lock."
                          (remhash key (%a-states a))
                          nil)
                         ((and (eq checked :ready) ready-at
-                              (member (car entry) '(:logged-out :not-installed :unknown))
+                              (member (car entry) '(:logged-out :not-installed :offline :unknown))
                               (> ready-at (cdr entry)))
                          (remhash key (%a-states a))
                          nil)
@@ -527,7 +531,7 @@ consent condition when it is not the first one and the user has not agreed (%REQ
       (let ((state (%backend-check a b)))
         (when (eq state :ready) (return-from %ready-backend (%require-consent a key b)))
         (push (cons (ab:backend-name b) (ab:make-status state)) states)))
-    (error 'ab:no-backend-ready :statuses (nreverse states) :detail "no agent backend is ready")))
+    (error 'ab:no-backend-ready :statuses (nreverse states) :detail (%none-ready-detail))))
 
 (defun %open-count (a)
   "How many sessions A holds open or is opening. Caller holds A's lock."

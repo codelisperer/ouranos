@@ -458,6 +458,33 @@ answers in time is read. The stand-ins are sh scripts, so this skips on Windows.
                   (hook:select-lines (make-instance 'hook:claude-cli :program (uiop:native-namestring quick))
                                   "prompt" 10))))))))
 
+#-win32
+(test the-summarizer-does-not-start-the-claude-cli-while-offline
+  "The prompt holds a tool's output, and the CLI sends it to Anthropic (#1459). The stand-in writes a
+file when it runs, so a start would be seen; the control, with offline mode off, sees it."
+  (with-directory (dir)
+    (let ((program (merge-pathnames "claude.sh" dir))
+          (ran (merge-pathnames "ran" dir))
+          (before (uiop:getenv "PRAXEON_OFFLINE")))
+      (with-open-file (s program :direction :output)
+        (format s "#!/bin/sh~%echo ran > '~A'~%cat > /dev/null~%echo '{\"structured_output\":{\"keep\":[{\"from\":1,\"to\":2}]}}'~%"
+                (uiop:native-namestring ran)))
+      (uiop:symbol-call :sb-posix :chmod (uiop:native-namestring program) #o755)
+      (flet ((ask () (hook:select-lines (make-instance 'hook:claude-cli
+                                                       :program (uiop:native-namestring program))
+                                        "prompt" 10)))
+        (unwind-protect
+             (progn
+               (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
+               (signals hook:summarizer-offline (ask))
+               (is (null (probe-file ran)) "the CLI was not started")
+               (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "0" 1)
+               (is (equal '((1 . 2)) (ask)))
+               (is-true (probe-file ran) "control"))
+          (if before
+              (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" before 1)
+              (uiop:symbol-call :sb-posix :unsetenv "PRAXEON_OFFLINE")))))))
+
 (test the-summarizer-call-cannot-run-hooks-or-tools
   "The flags that keep the summarizer's own session from running this hook, any tool or any MCP
 server. A change that drops one fails here rather than in a user's session."
