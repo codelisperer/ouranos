@@ -30,6 +30,8 @@
 document.addEventListener('pane:change', e => window.changes.push(Object.assign({id: e.target.id}, e.detail)));
 requestAnimationFrame(function look() { const p = document.getElementById('help'); if (!p || getComputedStyle(p).visibility === 'hidden') { requestAnimationFrame(look); return; } const r = p.getBoundingClientRect(); window.firstFrame = [p.dataset.shown, r.left, r.top, p.parentNode.id || p.parentNode.nodeName]; });")
 
+(defparameter +long-title+ "A title that is far too long to fit in the header of a narrow pane")
+
 (defun %pane-side ()
   (spinneret:with-html
     (:div :id "side" (:div :id "dock"))))
@@ -39,11 +41,12 @@ requestAnimationFrame(function look() { const p = document.getElementById('help'
     (:div :id "contents"
       (:div :id "log" :style "height: 100px; overflow: auto" (:div :style "height: 2000px" "log"))
       (:textarea :id "message")
+      (:div :id "pop" :popover "auto" "A menu")
       (:div :id "question" :hidden t (:button :type "button" :id "yes" "Yes")))))
 
 (defun %pane-page (query)
-  "A host page with the pane #help. QUERY's parameters are its :SAVED, and dock=no leaves the
-docking element out."
+  "A host page with the pane #help. QUERY's parameters are its :SAVED. dock=no leaves the docking
+element out, and long=yes gives the pane a long title and no :HEADER."
   (flet ((q (name) (cdr (assoc name query :test #'string=)))
          (n (value) (and value (parse-integer value :junk-allowed t))))
     (spinneret:with-html-string
@@ -60,9 +63,10 @@ docking element out."
           (unless (equal (q "dock") "no") (%pane-side))
           (:button :type "button" :id "swap" :hx-get "/pane/side" :hx-target "#side"
                    :hx-swap "outerHTML" "Swap")
-          (pane:pane "help" "Help" :body #'%pane-body :dock-id "dock"
-                     :header (lambda () (spinneret:with-html
-                                          (:button :type "button" :id "extra" "Extra")))
+          (pane:pane "help" (if (q "long") +long-title+ "Help") :body #'%pane-body :dock-id "dock"
+                     :header (unless (q "long")
+                               (lambda () (spinneret:with-html
+                                            (:button :type "button" :id "extra" "Extra"))))
                      :focus "#message" :attention "#question, .asking"
                      :saved (list :posture (q "posture") :reopen (q "reopen")
                                   :x (n (q "x")) :y (n (q "y")) :w (n (q "w")) :h (n (q "h"))))
@@ -145,6 +149,9 @@ docking element out."
   (flet ((event (type)
            (aion/cdp:send page "Input.dispatchKeyEvent"
                           :params (aion/cdp:json-object "type" type "key" key "code" key
+                                                        ;; Chrome closes a popover by this code.
+                                                        "windowsVirtualKeyCode"
+                                                        (if (string= key "Escape") 27 0)
                                                         "modifiers" (if shift 8 0)))))
     (event "rawKeyDown")
     (when up (event "keyUp"))))
@@ -165,7 +172,7 @@ docking element out."
      (is (equalp #("floating" 1152 752 "BODY") (%first-frame page)))
      (is (equal '(1152 752 400 300) (%pane-box page)))
      (funcall load "posture=floating&x=-5000&y=-50&w=400&h=300")
-     (is (equal '(-352 0 400 300) (%pane-box page)))
+     (is (equal '(0 0 400 300) (%pane-box page)))
      ;; What cannot be used is ignored.
      (funcall load "posture=sideways&x=left&w=1&h=99999")
      (is (equal "docked" (%pane-shown page)))
@@ -340,7 +347,8 @@ docking element out."
      (funcall load "posture=docked&x=100&y=100&w=400&h=300")
      (aion/cdp:type-text page "#message" "half a sentence")
      (%js page "window.log.scrollTop = 700, window.oldSide = document.getElementById('side'), true")
-     (sleep 0.2)
+     ;; The pane notes a scroll position when the browser reports it, at its next frame.
+     (is-true (%sse-within page "window.log.hyPaneScroll && window.log.hyPaneScroll.top === 700"))
      (dotimes (i 2)
        (%js page "document.getElementById('swap').click(), true")
        (is-true (%sse-within page "document.getElementById('side') !== window.oldSide && document.getElementById('dock').contains(window.node)")
@@ -400,3 +408,68 @@ docking element out."
      (%js page "document.getElementById('log').classList.remove('asking'), true")
      (is-true (%sse-within page "!document.getElementById('help-launcher').hasAttribute('data-waiting')")
               "a class that stopped matching :attention was not seen"))))
+
+(test the-pane-s-buttons-are-reachable-beside-a-long-title
+  (%call-with-pane-page
+   (lambda (page load)
+     (funcall load "long=yes&posture=floating&x=100&y=100&w=260&h=300")
+     (is (equal +long-title+ (%js page "document.getElementById(document.getElementById('help').getAttribute('aria-labelledby')).textContent.trim()"))
+         "the pane's name holds more than its title")
+     (dolist (button '("toggle" "minimize" "resize"))
+       (is-true (%js page "(b => { const r = b.getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === b; })(document.querySelector('[data-hy-pane-~A]'))" button)
+                "the ~A button cannot be clicked" button)))))
+
+(test the-pane-can-be-reached-when-its-side-panel-is-hidden
+  (%call-with-pane-page
+   (lambda (page load)
+     ;; Minimized from a side panel that is then hidden.
+     (funcall load "posture=docked")
+     (aion/cdp:click page "[data-hy-pane-minimize]")
+     (%js page "document.getElementById('side').hidden = true, document.getElementById('side').style.display = 'none', document.getElementById('question').hidden = false, true")
+     (is-true (%sse-within page "document.getElementById('help-waiting').textContent === 'A question is waiting'")
+              "the launcher does not say that something waits in a pane minimized from a hidden panel")
+     (is (eql 1900 (%js page "window.log.scrollTop = 1e6, window.log.scrollTop"))
+         "a transcript in it cannot scroll to its end")
+     ;; On a narrow window a docked pane goes to the edge while the side panel is not shown.
+     (aion/cdp:set-viewport page 500 800)
+     (aion/cdp:click page "#help-launcher")
+     (is (equal '(0 60 500 740) (%pane-box page)))
+     (%js page "document.getElementById('side').hidden = false, document.getElementById('side').style.display = '', true")
+     (is-true (%sse-within page "document.getElementById('dock').contains(window.node)"))
+     (%js page "document.getElementById('side').style.display = 'none', document.getElementById('side').hidden = true")
+     (is-true (%sse-within page "window.node.dataset.place === 'edge'"))
+     (is (equal '(0 60 500 740) (%pane-box page))))))
+
+(test the-pane-keeps-focus-and-gives-escape-to-what-is-open-in-it
+  (%call-with-pane-page
+   (lambda (page load)
+     ;; The message box is disabled: opening focuses the pane.
+     (funcall load "posture=minimized&reopen=floating&x=100&y=100&w=400&h=400")
+     (%js page "document.getElementById('message').disabled = true")
+     (aion/cdp:click page "#help-launcher")
+     (is (equal "help" (%focused page)))
+     ;; Escape closes a popover in the pane, and only the next one minimizes.
+     (%js page "document.getElementById('message').disabled = false, document.getElementById('message').focus(), document.getElementById('pop').showPopover(), true")
+     (%key page "Escape")
+     (is (equal "floating" (%pane-shown page)) "Escape minimized the pane while a popover was open in it")
+     (is-true (%sse-within page "!document.getElementById('pop').matches(':popover-open')"))
+     (%key page "Escape")
+     (is (equal "minimized" (%pane-shown page)))
+     ;; Escape in a drag puts the pane back and tells the page nothing.
+     (funcall load "posture=floating&x=200&y=150&w=400&h=300")
+     (%js page "document.getElementById('message').focus(), true")
+     (let ((let-go (%drag page '(220 165) '(320 265))))
+       (is (equal '(300 250 400 300) (%pane-box page)))
+       (%key page "Escape")
+       (is (equal '(200 150 400 300) (%pane-box page)))
+       (is (equal "floating" (%pane-shown page)))
+       (funcall let-go))
+     (is (equal '(200 150 400 300) (%pane-box page)))
+     (is (eql 0 (%changes page)))
+     ;; The page swaps the side panel while the user types in the pane docked there.
+     (funcall load "posture=docked")
+     (aion/cdp:type-text page "#message" "half a sentence")
+     (%js page "document.getElementById('message').setSelectionRange(4, 6), window.oldSide = document.getElementById('side'), htmx.trigger('#swap', 'click'), true")
+     (is-true (%sse-within page "document.getElementById('side') !== window.oldSide && document.getElementById('dock').contains(window.node)"))
+     (is (equal "message" (%focused page)) "the message box lost focus when the panel was swapped")
+     (is (equalp #(4 6) (%js page "(m => [m.selectionStart, m.selectionEnd])(document.getElementById('message'))"))))))

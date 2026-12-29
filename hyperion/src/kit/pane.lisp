@@ -68,7 +68,7 @@ replace them, for its own wording or language.")
   "The largest position or size, in pixels, that PANE writes from :SAVED.")
 
 (defconstant +grip+ 48
-  "How many pixels of the floating pane's header stay inside the window, at least.")
+  "How many pixels of the floating pane's header stay inside the window's right and bottom edges.")
 
 ;;; --- what the app saved -------------------------------------------------------------------
 
@@ -77,11 +77,25 @@ replace them, for its own wording or language.")
   (and (typep value '(or string (and symbol (not null))))
        (find value +postures+ :test #'string-equal)))
 
+(defun %number-in (text)
+  "The whole part of the decimal number TEXT is, as \"120\" or \"-3.5\", or NIL."
+  (let* ((text (string-trim " " text))
+         (dot (or (position #\. text) (length text))))
+    (and (<= (length text) 20)
+         (every #'digit-char-p (subseq text (min (length text) (1+ dot))))
+         (ignore-errors (parse-integer text :end dot)))))
+
 (defun %pixels (value low)
-  "VALUE as a whole number between LOW and +LARGEST+, or NIL when it is not a real number."
-  (and (realp value)
-       (not (and (floatp value) (sb-ext:float-nan-p value)))
-       (round (max low (min +largest+ value)))))
+  "VALUE, a real number or a string that is one, as a whole number between LOW and +LARGEST+. NIL
+when it is neither."
+  (let ((number (if (stringp value) (%number-in value) value)))
+    (and (realp number)
+         (not (and (floatp number) (sb-ext:float-nan-p number)))
+         (round (max low (min +largest+ number))))))
+
+(defun %plist-or-nil (value)
+  "VALUE when it is a plist, or NIL."
+  (and (listp value) (evenp (or (ignore-errors (list-length value)) 1)) value))
 
 (defun %opened-posture (wanted postures)
   "WANTED when it is a posture other than :MINIMIZED that POSTURES has, or the first such one."
@@ -100,7 +114,7 @@ replace them, for its own wording or language.")
                    (num (el name)
                      (let ((n (parse-float (attr el name))))
                        (if (is-na-n n) nil n)))
-                   (between (v low high) (chain *math (max low (chain *math (min high v)))))
+                   (between (v low high) (chain *math (min high (chain *math (max low v)))))
                    (put (el name value)
                      ;; Only a change is written, so that watching the page for changes ends.
                      (if (= value nil)
@@ -122,21 +136,21 @@ replace them, for its own wording or language.")
                    (dock-of (el)
                      (let ((id (attr el "data-dock")))
                        (if id (chain document (get-element-by-id id)) nil)))
-                   ;; Where a floating pane goes in this window: at least +GRIP+ pixels of its
-                   ;; header inside, and no larger than the window unless its minimum is.
+                   ;; Where a floating pane goes in this window, which it is no larger than. It stops
+                   ;; at the left and the top, and +GRIP+ pixels from the right and the bottom, so the
+                   ;; part of its header that shows is the title's end, by which it can be dragged.
                    (geometry (el)
                      (let* ((vw (@ html client-width))
                             (vh (@ window inner-height))
-                            (min-w (num el "data-min-w"))
-                            (min-h (num el "data-min-h"))
-                            (w (between (num el "data-w") min-w (chain *math (max min-w vw))))
-                            (h (between (num el "data-h") min-h (chain *math (max min-h vh))))
+                            (w (between (num el "data-w") (num el "data-min-w") vw))
+                            (h (between (num el "data-h") (num el "data-min-h") vh))
                             (x (num el "data-x"))
                             (y (num el "data-y")))
                        (create w w h h
-                               x (between (if (= x nil) (- vw w 16) x) (- ,+grip+ w) (- vw ,+grip+))
-                               y (between (if (= y nil) (- vh h 16) y)
-                                          0 (chain *math (max 0 (- vh ,+grip+)))))))
+                               x (chain *math (max 0 (between (if (= x nil) (- vw w 16) x)
+                                                              0 (- vw ,+grip+))))
+                               y (chain *math (max 0 (between (if (= y nil) (- vh h 16) y)
+                                                              0 (- vh ,+grip+)))))))
                    (place (el)
                      (let ((g (if (= (shown el) "docked") nil (geometry el)))
                            (style (@ el style)))
@@ -144,32 +158,50 @@ replace them, for its own wording or language.")
                              (@ style top) (if g (+ (@ g y) "px") "")
                              (@ style width) (if g (+ (@ g w) "px") "")
                              (@ style height) (if g (+ (@ g h) "px") ""))))
-                   ;; Move EL into PARENT, before NEXT, keeping its focus and scroll positions.
-                   (move (el parent next)
-                     (let ((focused (@ document active-element))
-                           (inside (chain *array (from (chain el (query-selector-all "*")))))
-                           (was-in (@ el is-connected)))
-                       (when was-in
-                         (chain inside (for-each (lambda (e) (setf (@ e hy-pane-top) (@ e scroll-top))))))
-                       (chain parent (insert-before el next))
-                       (chain inside (for-each (lambda (e)
-                                                 (when (@ e hy-pane-top)
-                                                   (setf (@ e scroll-top) (@ e hy-pane-top))))))
-                       (when (and focused (not (= focused (@ document active-element)))
-                                  (chain el (contains focused)))
-                         (chain focused (focus (create prevent-scroll t))))))
-                   (settle (el posture)
-                     (let ((home (marker el))
-                           (dock (if (= posture "docked") (dock-of el) nil)))
-                       (cond (dock
-                              (unless (= (@ el parent-node) dock) (move el dock nil)))
-                             ;; Minimized, it stays where it is, so nothing in it is disturbed.
-                             ((and (= posture "minimized") (@ el is-connected)) nil)
-                             (home
-                              (unless (= (@ el parent-node) (@ home parent-node))
-                                (move el (@ home parent-node) (@ home next-sibling)))))
-                       (put el "data-place"
-                            (cond (dock "dock") ((= posture "docked") "edge") (t nil)))))
+                   ;; Note where E is scrolled to. At its end, it is the end that is kept, because a
+                   ;; transcript is another height when the pane is another width.
+                   ;; One that is not drawn answers 0, so what was noted before stays.
+                   (note (e)
+                     (when (> (@ e client-height) 0)
+                       (setf (@ e hy-pane-scroll)
+                             (create top (@ e scroll-top) left (@ e scroll-left)
+                                     end (and (> (@ e scroll-top) 0)
+                                              (>= (+ (@ e scroll-top) (@ e client-height) 2)
+                                                  (@ e scroll-height)))))))
+                   (inside (el) (chain *array (from (chain el (query-selector-all "*")))))
+                   ;; The docking element to use. On a narrow window, a side panel is often out of
+                   ;; sight, and a pane in it could not be reached; then the window's edge is used.
+                   (usable-dock (el)
+                     (let ((dock (dock-of el)))
+                       (if (and dock (narrow el) (= (@ (chain dock (get-client-rects)) length) 0))
+                           nil
+                           dock)))
+                   (place-of (el)
+                     (cond ((not (= (shown el) "docked")) nil)
+                           ((usable-dock el) "dock")
+                           (t "edge")))
+                   ;; Put EL in the element its posture needs. True when it moved. Only a docked pane
+                   ;; is in the docking element, whose tab may be hidden.
+                   (settle (el)
+                     (let* ((home (marker el))
+                            (place (place-of el))
+                            (parent (if (= place "dock") (dock-of el) (and home (@ home parent-node))))
+                            (moves (and parent (not (= (@ el parent-node) parent)))))
+                       (when moves
+                         (when (@ el is-connected) (chain (inside el) (for-each note)))
+                         (chain parent (insert-before el (if (= place "dock") nil (@ home next-sibling)))))
+                       (put el "data-place" place)
+                       moves))
+                   (restore (el focused)
+                     (chain (inside el)
+                            (for-each (lambda (e)
+                                        (let ((kept (@ e hy-pane-scroll)))
+                                          (when (and kept (or (@ kept top) (@ kept left)))
+                                            (setf (@ e scroll-top) (if (@ kept end) (@ e scroll-height) (@ kept top))
+                                                  (@ e scroll-left) (@ kept left)))))))
+                     (when (and focused (not (= focused (@ document active-element)))
+                                (chain el (contains focused)))
+                       (chain focused (focus (create prevent-scroll t)))))
                    (launcher (el) (chain document (get-element-by-id (+ (@ el id) "-launcher"))))
                    ;; The launcher, and what it says about something waiting in the pane.
                    (mark (el)
@@ -179,7 +211,9 @@ replace them, for its own wording or language.")
                             (selector (attr el "data-attention"))
                             (waiting (and selector
                                           (chain *array (from (chain el (query-selector-all selector)))
-                                                 (some (lambda (e) (not (chain e (closest "[hidden]"))))))))
+                                                 (some (lambda (e)
+                                                         (let ((hider (chain e (closest "[hidden]"))))
+                                                           (not (and hider (chain el (contains hider))))))))))
                             (text (attr el "data-waiting-text")))
                        (when button
                          (put button "hidden" (if minimized nil ""))
@@ -194,8 +228,9 @@ replace them, for its own wording or language.")
                      (let* ((posture (shown el))
                             (floating (= posture "floating"))
                             (header (chain el (query-selector "[data-hy-pane-header]")))
-                            (toggle (chain el (query-selector "[data-hy-pane-toggle]"))))
-                       (settle el posture)
+                            (toggle (chain el (query-selector "[data-hy-pane-toggle]")))
+                            (focused (@ document active-element))
+                            (moved (settle el)))
                        (put el "data-shown" posture)
                        (put el "data-narrow" (if (narrow el) "true" nil))
                        (put el "inert" (if (= posture "minimized") "" nil))
@@ -215,12 +250,14 @@ replace them, for its own wording or language.")
                            (when (= (attr html "data-hy-pane-docked") (@ el id))
                              (put html "data-hy-pane-docked" nil)))
                        (place el)
+                       (when moved (restore el focused))
                        ;; The stylesheet hides a pane that has not been put in its place yet.
                        (put el "data-ready" "true")
                        (mark el))))
             (setf (@ window hy-pane)
                   (create lay lay place place geometry geometry mark mark shown shown
-                          marker marker dock-of dock-of offers offers put put
+                          marker marker dock-of dock-of place-of place-of offers offers put put
+                          note note restore restore
                           launcher launcher))))))))
 
 (defun %first-layout-js (id)
@@ -291,8 +328,11 @@ and h, the floating card's place and size in pixels."
                        (when (= (attr el "data-posture") "minimized")
                          (change el (attr el "data-reopen")))
                        (let ((selector (attr el "data-focus")))
-                         (chain (or (and selector (chain el (query-selector selector))) el)
-                                (focus))))
+                         (let ((target (if selector (chain el (query-selector selector)) nil)))
+                           (when target (chain target (focus)))
+                           ;; There may be none, or one that is disabled.
+                           (unless (and target (= (@ document active-element) target))
+                             (chain el (focus))))))
                      (floating (el) (and el (= (chain p (shown el)) "floating")))
                      ;; Put the floating pane at X, Y with size W, H, as near as the window allows.
                      (move-to (el x y w h)
@@ -319,6 +359,19 @@ and h, the floating card's place and size in pixels."
                          (let ((d drag))
                            (setf drag nil)
                            (when (@ d moved) (tell (@ d el))))))
+                     ;; Escape in a drag: the pane goes back, and nothing is told.
+                     (undo ()
+                       (let ((d drag))
+                         (setf drag nil)
+                         (chain (@ d saved) (for-each (lambda (pair)
+                                                        (chain p (put (@ d el) (aref pair 0) (aref pair 1))))))
+                         (chain p (place (@ d el)))))
+                     (popover-open (el)
+                       ;; An older browser does not know the selector, and has no popovers.
+                       (let ((found nil))
+                         (try (setf found (chain el (query-selector ":popover-open:not([popover=manual])")))
+                              (:catch (err) nil))
+                         found))
                      (keys-done ()
                        (when keyed
                          (let ((el keyed))
@@ -327,8 +380,9 @@ and h, the floating card's place and size in pixels."
                      ;; On a phone the on-screen keyboard covers the bottom of the window. These
                      ;; two properties keep a pane at the edge inside the part that is visible.
                      (fit-view ()
+                       ;; A page zoomed with two fingers has a smaller visible part too, and is left alone.
                        (let ((v (@ window visual-viewport)))
-                         (when v
+                         (when (and v (< (chain *math (abs (- (@ v scale) 1))) 0.01))
                            (chain panes
                                   (for-each
                                    (lambda (el)
@@ -367,10 +421,15 @@ and h, the floating card's place and size in pixels."
                                                 false)
                                                (t
                                                 (when (or (not was-in)
-                                                          (and (= (chain p (shown el)) "docked")
-                                                               (not (= (attr el "data-place")
-                                                                       (if dock "dock" "edge")))))
-                                                  (chain p (lay el)))
+                                                          (not (= (attr el "data-place")
+                                                                  (chain p (place-of el)))))
+                                                  (let ((focused (@ el hy-pane-focused)))
+                                                    (chain p (lay el))
+                                                    (unless was-in
+                                                      (chain p (restore el
+                                                                        (if (= (@ document active-element)
+                                                                               (@ document body))
+                                                                            focused nil))))))
                                                 ;; htmx drops its own listeners from what it removes.
                                                 (when (and (not was-in) (@ window htmx))
                                                   (chain window htmx (process el)))
@@ -411,6 +470,8 @@ and h, the floating card's place and size in pixels."
                       (when (and (floating el) handle (= (@ e button) 0) (not drag))
                         (setf drag (create el el id (@ e pointer-id) x (@ e client-x) y (@ e client-y)
                                            size (if corner t false) from (chain p (geometry el))
+                                           saved (chain (array "data-x" "data-y" "data-w" "data-h")
+                                                        (map (lambda (name) (array name (attr el name)))))
                                            moved false))
                         ;; Capture sends every later event of this pointer here, even when it
                         ;; leaves the window.
@@ -434,7 +495,11 @@ and h, the floating card's place and size in pixels."
               (on document "keydown"
                   (lambda (e)
                     (let ((el (from-event e "[data-hy-pane]")))
-                      (when (and (floating el) (not (@ e default-prevented)) (not (@ e is-composing)))
+                      (when (and drag (= (@ e key) "Escape"))
+                        (chain e (prevent-default))
+                        (undo))
+                      (when (and (floating el) (not (@ e default-prevented)) (not (@ e is-composing))
+                                 (not (@ e alt-key)) (not (@ e ctrl-key)) (not (@ e meta-key)))
                         (let* ((step (if (@ e shift-key) 64 16))
                                (key (@ e key))
                                (dx (cond ((= key "ArrowLeft") (- step)) ((= key "ArrowRight") step) (t 0)))
@@ -443,7 +508,8 @@ and h, the floating card's place and size in pixels."
                                (corner (chain e target (has-attribute "data-hy-pane-resize"))))
                           (cond ((= key "Escape")
                                  (when (and (chain p (offers el "minimized"))
-                                            (not (from-event e "dialog[open]")))
+                                            (not (from-event e "dialog[open]"))
+                                            (not (popover-open el)))
                                    (chain e (prevent-default))
                                    (keys-done)
                                    (minimize el)))
@@ -456,14 +522,31 @@ and h, the floating card's place and size in pixels."
               ;; One pane:change when the arrow key is let go, however long it was held.
               (on document "keyup" keys-done)
               (on document "focusout" keys-done)
-              ;; A detached element loses its scroll positions, so they are noted as they change.
+              ;; A detached element loses its scroll positions, so they are noted when the browser
+              ;; reports them, which is at its next frame.
               (chain document
                      (add-event-listener
                       "scroll"
                       (lambda (e)
                         (when (from-event e "[data-hy-pane]")
-                          (setf (@ e target hy-pane-top) (@ e target scroll-top))))
+                          (chain p (note (@ e target)))))
                       t))
+              ;; What had focus in a pane, for when the page takes the pane out with its docking
+              ;; element. Taking it out can blur it first, so a blur counts only if, a moment
+              ;; later, the pane is still in the page and focus is somewhere else.
+              (on document "focusin"
+                  (lambda (e)
+                    (chain panes (for-each (lambda (el)
+                                             (setf (@ el hy-pane-focused)
+                                                   (if (chain el (contains (@ e target))) (@ e target) nil)))))))
+              (on document "focusout"
+                  (lambda (e)
+                    (let ((el (from-event e "[data-hy-pane]")))
+                      (when el
+                        (set-timeout (lambda ()
+                                       (unless (chain el (contains (@ document active-element)))
+                                         (setf (@ el hy-pane-focused) nil)))
+                                     0)))))
               (on window "resize" lay-all)
               (when (@ window visual-viewport)
                 (on (@ window visual-viewport) "resize" fit-view)
@@ -471,7 +554,7 @@ and h, the floating card's place and size in pixels."
               (chain (new (*mutation-observer check))
                      (observe (@ document document-element)
                               (create child-list t subtree t attributes t
-                                      attribute-filter (array "hidden" "class"))))
+                                      attribute-filter (array "hidden" "class" "disabled" "aria-hidden"))))
               (check)))))))))
 
 ;;; --- the markup -----------------------------------------------------------------------------
@@ -520,7 +603,8 @@ and h, the floating card's place and size in pixels."
                            (launcher-label title) (launcher-icon #'%chat-icon)
                            texts nonce)
   "Write a pane and its launcher into SPINNERET:*HTML*. Put them at the end of the page's <body>,
-outside the docking element and outside anything the page swaps, and include PANE-JS once.
+outside the docking element and outside anything the page swaps, and include PANE-JS once. A page
+has one pane: two would use the same places. An <iframe> in the pane loads again when it moves.
 
 ID names the pane: a letter followed by letters, digits, hyphens and underscores. TITLE is shown in
 its header and names it for screen readers. BODY, HEADER and FOOTER are functions that write into
@@ -530,11 +614,14 @@ the contents. Only BODY scrolls.
 POSTURES is what the app offers, some of +POSTURES+; one of :DOCKED and :FLOATING has to be
 there. POSTURE is the one the pane starts in when nothing was saved. DOCK-ID is the id of the
 page's element that a docked pane goes into, and fills. Without it, or on a page that has no such
-element, a docked pane is against the right edge of the window, below --hy-pane-top.
+element, a docked pane is against the right edge of the window, below --hy-pane-top. It is there too
+in a window narrower than BREAKPOINT while the docking element is not shown. In a wider window, a
+docked pane is hidden with the docking element, so an app that puts it in a tab shows that tab when
+pane:change says the pane was docked.
 
 SAVED is what the app kept from the last pane:change event, a plist with any of :POSTURE, :REOPEN,
-:X, :Y, :W and :H. It may come from a file a person can edit, so a value that is not usable is
-ignored and a number out of range is brought into it. A posture may be a string.
+:X, :Y, :W and :H. It may come from a file a person can edit, so what is not usable is ignored and a
+number out of range is brought into it. Postures and numbers may be strings.
 
 WIDTH and HEIGHT are the floating card's size until the user changes it, and MIN-WIDTH and
 MIN-HEIGHT the smallest it can be. In a window narrower than BREAKPOINT, a floating pane shows as
@@ -543,10 +630,10 @@ docked, and its saved posture stays :FLOATING; NIL turns that off.
 FOCUS is a CSS selector for the element in the pane that gets focus when it is opened, such as a
 message box. ATTENTION is a CSS selector for something in the pane that waits for the user; while
 one is there and not hidden, the launcher says so. The pane looks again when an element is added or
-removed and when a class or `hidden' changes, so the selector can use those. LAUNCHER-LABEL names the launcher, TITLE by
-default, and LAUNCHER-ICON is a function that writes its icon, a chat bubble by default. TEXTS
-replaces any of +PANE-TEXTS+. NONCE goes on the pane's one inline script, for a
-Content-Security-Policy that uses nonces.
+removed and when a class, `hidden', `disabled' or `aria-hidden' changes, so the selector can use
+those. LAUNCHER-LABEL names the launcher, TITLE by default, and LAUNCHER-ICON is a function that
+writes its icon, a chat bubble by default. TEXTS replaces any of +PANE-TEXTS+. NONCE goes on the
+pane's one inline script, for a Content-Security-Policy that uses nonces.
 
 While the page's <html> element has the attribute data-hy-pane-off, no pane and no launcher shows."
   (check-type title string)
@@ -559,9 +646,8 @@ While the page's <html> element has the attribute data-hy-pane-off, no pane and 
   (check-type attention (or null string))
   (check-type nonce (or null string))
   (%check id dock-id postures posture width height min-width min-height breakpoint texts)
-  (unless (and (listp saved) (evenp (length saved)))
-    (error "A pane's :SAVED must be a plist with any of :POSTURE, :REOPEN, :X, :Y, :W and :H."))
-  (let* ((now (let ((kept (%posture-of (getf saved :posture))))
+  (let* ((saved (%plist-or-nil saved))
+         (now (let ((kept (%posture-of (getf saved :posture))))
                 (if (member kept postures) kept posture)))
          (reopen (%opened-posture (if (eq now :minimized) (%posture-of (getf saved :reopen)) now)
                                   postures))
@@ -588,12 +674,13 @@ While the page's <html> element has the attribute data-hy-pane-off, no pane and 
               :data-posture (name now) :data-shown (name now) :data-reopen (name reopen)
               :data-postures (format nil "~{~A~^ ~}" (mapcar #'name postures))
               :data-dock dock-id :data-place (when (eq now :docked) "edge")
-              :data-x (%pixels (getf saved :x) (- +largest+)) :data-y (%pixels (getf saved :y) 0)
+              :data-x (%pixels (getf saved :x) 0) :data-y (%pixels (getf saved :y) 0)
               :data-w w :data-h h :data-min-w min-width :data-min-h min-height
               :data-breakpoint breakpoint
               :data-focus focus :data-attention attention :data-waiting-text (text :waiting)
           (:div :class "hy-pane-header" :data-hy-pane-header "true" :data-move-text (text :move)
-            (:p :class "hy-pane-title" :id title-id title)
+            ;; A <div>, because Spinneret leaves out </p>, and a <button> does not end a paragraph.
+            (:div :class "hy-pane-title" :id title-id title)
             (when header (:div :class "hy-pane-slot" (funcall header)))
             (when (and (member :docked postures) (member :floating postures))
               (:button :type "button" :class "hy-pane-control" :data-hy-pane-toggle "true"

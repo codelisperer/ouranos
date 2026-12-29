@@ -960,11 +960,17 @@ detail, with null for one that follows the system."
     (is (equal '("minimized" "docked" nil nil "380" "520")
                (saved :posture "minimized" :reopen "minimized")))
     ;; A settings file a person edited: out of range, the wrong type, a word that is no posture.
-    (is (equal '("docked" "docked" "-10000" "0" "260" "10000")
+    (is (equal '("docked" "docked" "0" "0" "260" "10000")
                (saved :posture "sideways" :reopen 7 :x -1d300 :y -5 :w 1 :h (expt 10 40))))
     (is (equal '("docked" "docked" nil nil "380" "520")
-               (saved :posture 12 :x "10" :y '(1) :w nil :h "\"><script>")))
-    (is (equal '("docked" "docked" "11" "4" "380" "520") (saved :x 10.6 :y 7/2 :w #c(1 2)))))
+               (saved :posture 12 :x "10 px" :y '(1) :w nil :h "\"><script>")))
+    (is (equal '("docked" "docked" "11" "4" "380" "520") (saved :x 10.6 :y 7/2 :w #c(1 2))))
+    (is (equal '("docked" "docked" "120" "3" "400" "520")
+               (saved :x "120" :y " 3.9 " :w "400" :h "1e3")))
+    (is (equal '("docked" "docked" nil nil "380" "520") (saved :x))))
+  ;; What is not a plist at all.
+  (dolist (saved (list "floating" 7 '(:x . 1)))
+    (is (equal "docked" (%attr (%pane-root (%pane :saved saved)) "data-posture"))))
   ;; A posture the app no longer offers is not used.
   (is (equal "docked" (%attr (%pane-root (%pane :postures '(:docked) :saved '(:posture :floating)))
                              "data-posture"))))
@@ -1012,7 +1018,7 @@ detail, with null for one that follows the system."
   (dolist (options '((:postures (:minimized)) (:postures (:docked :docked)) (:postures (:left))
                      (:postures (:docked) :posture :floating) (:dock-id "a\"]") (:min-width 10)
                      (:width 200) (:height 100) (:breakpoint "700") (:texts (:nope "x"))
-                     (:texts (:float 1)) (:saved (:x))))
+                     (:texts (:float 1))))
     (signals error (apply #'%pane options))))
 
 (test the-pane-s-script-keeps-nothing-in-the-browser-and-leaves-htmx-alone
