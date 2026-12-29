@@ -372,16 +372,22 @@ names none)."
   (host "" :type string)
   (port 0 :type (integer 1 65535)))
 
-(defun parse-endpoint (url)
+(defun parse-endpoint (url &optional (what "the URL"))
   "The ENDPOINT of URL, an http or https URL such as a provider's base URL. Signals an error when
 URL is not one, has no host, or names a port that is not a whole number from 1 to 65535. It also
 signals for an authority that HTTP clients read in different ways: one that contains a
 backslash, whitespace, a control character or more than one @, or a host outside brackets that
-contains [ or ]. Some clients treat a backslash as the start of the path, so
+contains [, ] or a colon: an IPv6 address must be in brackets, because \"http://::1:/\" has the host
+::1 when split at its last colon, and after AION/HTTP-CLIENT:FETCH-PUBLIC has written it out again
+it is read as the host \":\" and the port 1. The host has to be the one AION/HTTP-CLIENT:URL-HOST
+reads too, because that is the host a request connects to. Some clients treat a backslash as the start of the path, so
 \"http://evil.com\\@127.0.0.1/\" goes to evil.com there, while reading the text after the @ as
-the host would call it a loopback address."
+the host would call it a loopback address.
+
+The error's text is WHAT, which says which URL this is, and the reason. It never holds any of the
+URL: a malformed one may carry a password or a key anywhere, or be a key given in the URL's place."
   (flet ((refuse (why)
-           (error "praxeon/llm: ~S is not an http or https URL with a host: ~A." url why)))
+           (error "praxeon/llm: ~A is not an http or https URL with a host: ~A." what why)))
     (unless (stringp url) (refuse "it is not a string"))
     (let* ((sep (or (search "://" url) (refuse "it has no scheme")))
            (scheme (string-downcase (subseq url 0 sep)))
@@ -410,10 +416,16 @@ the host would call it a loopback address."
               (let ((colon (position #\: authority :from-end t)))
                 (when (find-if (lambda (c) (find c "[]")) authority)
                   (refuse "a host outside brackets contains [ or ]"))
+                (when (and colon (< (position #\: authority) colon))
+                  (refuse "an IPv6 address has to be in brackets"))
                 (if colon
                     (values (subseq authority 0 colon) (subseq authority (1+ colon)))
                     (values authority nil))))
         (when (string= host "") (refuse "it has no host"))
+        (when (or (find #\[ host) (find #\] host))
+          (refuse "its host contains [ or ]"))
+        (unless (equalp host (http:url-host url))
+          (refuse "the HTTP client reads another host in it"))
         (let ((port (cond ((or (null port-text) (string= port-text "")) default)
                           ((and (<= (length port-text) 5) (every #'digit-char-p port-text)
                                 (<= 1 (parse-integer port-text) 65535))
@@ -839,9 +851,12 @@ is written once.
 
 WHILE PRAXEON_OFFLINE IS ON (#1459), this first calls CHECK-OFFLINE-URL, which signals
 OFFLINE-HOST-REFUSED for a host that is not allowed, and a request to an allowed host that is not
-loopback is made with :FOLLOW-REDIRECTS 0 too, so it reaches only the host that was checked."
+loopback is made with :FOLLOW-REDIRECTS 0 too, so it reaches only the host that was checked.
+
+Signals PARSE-ENDPOINT's error for a URL it refuses. Whether such a URL is on this machine is not
+known, so sending it as if it were not would drop the two rules above without a word."
   (check-offline-url url)
-  (cond ((endpoint-loopback-p (ignore-errors (parse-endpoint url)))
+  (cond ((endpoint-loopback-p (parse-endpoint url))
          (list :stay-local t :follow-redirects 0))
         ;; While offline, a request reaches only the host CHECK-OFFLINE-URL allowed (#1459).
         ((offline-p) (list :stay-local stay-local :follow-redirects 0))
@@ -2903,21 +2918,31 @@ no name is resolved."
                     :url url :host (endpoint-host endpoint) :reason :proxy)))))
   url)
 
-(defun %check-offline-provider (p)
-  "CHECK-OFFLINE-URL for where provider P sends, when PRAXEON_OFFLINE is on (#1459). A provider
-that does not send over HTTP, such as one that runs in this process, is not checked (PROVIDER-URL's
-second value). One that does is checked even when its URL is NIL, so CHECK-OFFLINE-URL refuses a
+(defun check-provider-url (url &optional (what "the provider's base URL"))
+  "The check a provider's URL gets when the provider is made: CHECK-OFFLINE-URL, and then, for a
+URL that is given, PARSE-ENDPOINT, whose error is signalled whether or not PRAXEON_OFFLINE is on.
+So a URL whose host cannot be told, such as \"http://::1:11434/v1\" without brackets, is refused
+where it was written and not at the first request (#1459). NIL passes while PRAXEON_OFFLINE is off.
+WHAT is what the error calls the URL. Returns URL."
+  (check-offline-url url)
+  (when url (parse-endpoint url what))
+  url)
+
+(defun %check-provider (p)
+  "CHECK-PROVIDER-URL for where provider P sends (#1459). A provider that does not send over HTTP,
+such as one that runs in this process, is not checked (PROVIDER-URL's second value). One that does
+is checked even when its URL is NIL, so that while PRAXEON_OFFLINE is on CHECK-OFFLINE-URL refuses a
 missing URL as :UNPARSEABLE, as it refuses one that does not parse."
-  (when (offline-p)
-    (multiple-value-bind (url http) (provider-url p)
-      (when http (check-offline-url url))))
+  (multiple-value-bind (url http) (provider-url p)
+    (when http
+      (check-provider-url url (format nil "the base URL of the ~(~A~) provider" (type-of p)))))
   p)
 
 ;;; Each kind of provider is checked when it is made, after every INITIALIZE-INSTANCE method has
 ;;; filled in its URL: an :AROUND method on the base class runs outside the subclasses' :AFTER
 ;;; methods, which is where OPENAI-CONNECTION sets its base URL (#1459).
 (defmethod initialize-instance :around ((p provider) &key)
-  (%check-offline-provider (call-next-method)))
+  (%check-provider (call-next-method)))
 
 (defun %setting-or-default (impl setting found default variables)
   "FOUND, a setting read for backend IMPL, or else DEFAULT, or else signal

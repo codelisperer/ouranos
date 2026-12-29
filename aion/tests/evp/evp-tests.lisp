@@ -403,3 +403,125 @@ SB-EXT:*INIT-HOOKS* still holds the address and the library from before the save
                      "control: without the hook the library from before the save is still held: ~A"
                      out))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+;;; --- signatures (#1505) -------------------------------------------------------------------
+
+(defun %base64url (text)
+  "The octets TEXT encodes in base64url without padding."
+  (let ((alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        (out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer t))
+        (bits 0) (count 0))
+    (loop for c across text
+          do (setf bits (logior (ash bits 6) (position c alphabet)))
+             (incf count 6)
+             (when (>= count 8)
+               (decf count 8)
+               (vector-push-extend (ldb (byte 8 count) bits) out)
+               (setf bits (ldb (byte count 0) bits))))
+    out))
+
+(defparameter *rfc7515-rs256*
+  (concatenate 'string "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlL"
+               "mNvbS9pc19yb290Ijp0cnVlfQ.cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7"
+               "AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4BAynRFdiuB--"
+               "f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K0GarZRmB_eSN9383LcOLn6_dO--"
+               "xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqvhJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhW"
+               "kWywlVmtVrBp0igcN_IoypGlUPQGe77Rw")
+  "The complete JWS of RFC 7515, appendix A.2, signed with RS256.")
+
+(defparameter *rfc7515-rsa-n*
+  (concatenate 'string "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-"
+               "Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-"
+               "pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-"
+               "bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-"
+               "UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-"
+               "DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ")
+  "The modulus of the key of RFC 7515, appendix A.2. Its exponent is AQAB, 65537.")
+
+(defparameter *rfc7515-es256*
+  (concatenate 'string "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlL"
+               "mNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-"
+               "F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q")
+  "The complete JWS of RFC 7515, appendix A.3, signed with ES256.")
+
+(defparameter *rfc7515-ec-x* "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU")
+(defparameter *rfc7515-ec-y* "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0")
+
+(defun %signed-part-and-signature (jws)
+  "The octets JWS's signature covers, and the signature."
+  (let ((dot (position #\. jws :from-end t)))
+    (values (%octets (subseq jws 0 dot)) (%base64url (subseq jws (1+ dot))))))
+
+(defun %changed (octets index)
+  "A copy of OCTETS with the lowest bit of the octet at INDEX changed."
+  (let ((copy (copy-seq octets)))
+    (setf (aref copy index) (logxor 1 (aref copy index)))
+    copy))
+
+(test verify-rs256-accepts-the-published-example-and-nothing-near-it
+  "RFC 7515, appendix A.2. Each refusal changes one thing of the call that is accepted."
+  (with-libcrypto
+    (multiple-value-bind (message signature) (%signed-part-and-signature *rfc7515-rs256*)
+      (let ((n (%base64url *rfc7515-rsa-n*)) (e (%base64url "AQAB")))
+        (is (eq t (evp:verify-rs256 message signature :n n :e e)))
+        (is (eq t (evp:verify-rs256 message signature :n (concatenate 'vector #(0 0) n) :e e))
+            "leading zero octets in the modulus do not matter")
+        (is (null (evp:verify-rs256 (%changed message 0) signature :n n :e e)) "another message")
+        (is (null (evp:verify-rs256 message (%changed signature 200) :n n :e e)) "another signature")
+        (is (null (evp:verify-rs256 message signature :n (%changed n 100) :e e)) "another key")
+        (is (null (evp:verify-rs256 message signature :n n :e #(3))) "another exponent")
+        (is (null (evp:verify-rs256 message (subseq signature 1) :n n :e e)) "a short signature")
+        (is (null (evp:verify-rs256 message #() :n n :e e)) "no signature")
+        (is (null (evp:verify-rs256 message (concatenate 'vector #(0) signature) :n n :e e))
+            "a signature with an octet in front")
+        (is (eq t (evp:verify-rs256 message signature :n n :e e))
+            "and the good one is still accepted after the refusals")))))
+
+(test verify-es256-accepts-the-published-example-and-nothing-near-it
+  "RFC 7515, appendix A.3. The signature is r and s, 32 octets each, as JWS writes it."
+  (with-libcrypto
+    (multiple-value-bind (message signature) (%signed-part-and-signature *rfc7515-es256*)
+      (let ((x (%base64url *rfc7515-ec-x*)) (y (%base64url *rfc7515-ec-y*)))
+        (is (eq t (evp:verify-es256 message signature :x x :y y)))
+        (is (null (evp:verify-es256 (%changed message 0) signature :x x :y y)) "another message")
+        (is (null (evp:verify-es256 message (%changed signature 0) :x x :y y)) "another r")
+        (is (null (evp:verify-es256 message (%changed signature 63) :x x :y y)) "another s")
+        (is (null (evp:verify-es256 message (subseq signature 0 63) :x x :y y)) "a short signature")
+        (is (null (evp:verify-es256 message #() :x x :y y)) "no signature")
+        (is (null (evp:verify-es256 message (make-array 64 :initial-element 0) :x x :y y))
+            "r and s both 0, which a broken verifier accepts for every message (CVE-2022-21449)")
+        (is (null (evp:verify-es256 message (make-array 64 :initial-element 255) :x x :y y))
+            "r and s larger than the curve's order")
+        (is (eq t (evp:verify-es256 message signature :x x :y y))
+            "and the good one is still accepted after the refusals")))))
+
+(test a-key-that-cannot-be-trusted-is-refused-before-the-check
+  "With the exponent 1 every message has a signature anyone can write, so it is not a key."
+  (with-libcrypto
+    (multiple-value-bind (message signature) (%signed-part-and-signature *rfc7515-rs256*)
+      (let ((n (%base64url *rfc7515-rsa-n*)) (e (%base64url "AQAB")))
+        (signals evp:key-refused (evp:verify-rs256 message signature :n n :e #(1)))
+        (signals evp:key-refused (evp:verify-rs256 message signature :n n :e #(4)))
+        (signals evp:key-refused (evp:verify-rs256 message signature :n n :e #()))
+        (signals evp:key-refused (evp:verify-rs256 message signature :n (subseq n 0 128) :e e)
+          "a 1024-bit modulus")
+        (signals evp:key-refused (evp:verify-rs256 message signature :n #() :e e))))
+    (multiple-value-bind (message signature) (%signed-part-and-signature *rfc7515-es256*)
+      (let ((x (%base64url *rfc7515-ec-x*)) (y (%base64url *rfc7515-ec-y*)))
+        (signals evp:key-refused (evp:verify-es256 message signature :x x :y (%changed y 31))
+          "a point that is not on the curve")
+        (signals evp:key-refused (evp:verify-es256 message signature :x (subseq x 1) :y y))))))
+
+(test signatures-made-by-ironclad-are-verified
+  "Ironclad shares no code with OpenSSL. It signs twenty messages with a new P-256 key, so r and s
+with a high first bit and with leading zero octets are both likely to be met, and OpenSSL checks
+them. The DER integers written for those two cases differ."
+  (with-libcrypto
+    (multiple-value-bind (private public) (ironclad:generate-key-pair :secp256r1)
+      (let* ((point (getf (ironclad:destructure-public-key public) :y))
+             (x (subseq point 1 33)) (y (subseq point 33 65)))
+        (dotimes (i 20)
+          (let* ((message (%octets (format nil "message ~D" i)))
+                 (digest (ironclad:digest-sequence :sha256 (coerce message '(simple-array (unsigned-byte 8) (*)))))
+                 (signature (ironclad:sign-message private digest)))
+            (is (eq t (evp:verify-es256 message signature :x x :y y)) "message ~D" i)))))))

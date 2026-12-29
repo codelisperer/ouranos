@@ -143,8 +143,10 @@
 ;;;;                           NIL. Enough for an app to tell the user when the limit resets
 ;;;; and, for an app's settings and status line (praxeon/agent-backend/choice, #1546):
 ;;;;   (:type :backend-state :backend .. :state .. [:vendor .. :kind .. :resets-at ..])
-;;;;                        -- STATE is :READY, :LOGGED-OUT, :NOT-INSTALLED or :UNKNOWN for a
-;;;;                           backend CHOOSE-BACKEND checked, with its VENDOR and KIND; or
+;;;;                        -- STATE is :READY, :LOGGED-OUT, :NOT-INSTALLED, :OFFLINE or
+;;;;                           :UNKNOWN for a backend CHOOSE-BACKEND checked, with its VENDOR
+;;;;                           and KIND; :OFFLINE when PRAXEON_OFFLINE is on and a session or a
+;;;;                           turn was refused for it (#1459); or
 ;;;;                           :LOGGED-OUT or :USAGE-LIMIT, with RESETS-AT a universal time or
 ;;;;                           NIL, when a turn found the user signed out or at a usage limit
 ;;;;   (:type :backend-fallback :from .. :to .. :billing ..)

@@ -375,6 +375,7 @@
   :components ((:file "tests/agent-backend-tests")
                (:file "tests/codex-backend-tests")
                (:file "tests/choice-tests")
+               (:file "tests/backend-offline-tests")   ; after both, whose helpers it uses (#1459)
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))
