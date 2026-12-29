@@ -549,10 +549,13 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                  ;; The transcript stays where the user scrolled it while the turn waits.
                  (%js-in page "document.querySelector('#default .px-chat-log').scrollTop = 0, true")
                  (sleep 1.2)
+                 (is (equal "Let me buy it." (%js-in page "document.querySelector('#default .px-chat-draft').textContent")))
                  (is (eql 0 (%js-in page "document.querySelector('#default .px-chat-log').scrollTop")))
+                 (is (eql 1 (%js-in page "document.querySelectorAll('#default .px-chat-approval-open').length")))
                  ;; Yes.
                  (aion/cdp:click page "#default .px-chat-approval-choices .px-chat-approval-allow")
                  (is-true (%decided-p page "#default" "Allowed."))
+                 (is (eql 0 (%js-in page "document.querySelectorAll('.px-chat-approval-open').length")))
                  (is-true (%shows page "#default" "reply" "said: bought"))
                  (is (equal (list arguments) (car ran)))
                  ;; No.

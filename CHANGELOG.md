@@ -51,12 +51,19 @@ its tag.
   `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
   Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
   its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
-  not yet those of a CLI backend, and `chat-fragment` does not show the question yet. Three things
+  not yet those of a CLI backend. `praxeon/chat-ui:chat-fragment` shows the question as a card, below. Three things
   change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
   while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
+  tool's name, its arguments, the estimate, a warning when the conversation has content from outside
+  it, and a button for each choice. More than 600 characters of arguments are cut, and the card says
+  how many are not shown and has a button that shows them all. The card has the class
+  `px-chat-approval-open` while it waits. Ten new `:labels` keys, all starting with `:approval-`,
+  replace its words. While a turn runs, the fragment scrolls to the end only when the reply's text
+  has changed, where before it did so at every poll, so a user can scroll up and read.
 - **`praxeon/actor:conversation-untrusted-p`** says whether content from outside the conversation has
   entered any turn of an agent's history, whatever its `:taint-scope`.
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its

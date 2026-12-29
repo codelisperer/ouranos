@@ -22,6 +22,10 @@
         (llm:make-completion :text (format nil "said: ~A" (or (getf result :content) (getf result :text)))
                              :stop-reason :end)
         (llm:make-completion
+         ;; Said before the call, so a conversation has a draft while its question waits.
+         :text (let ((said "Let me buy it."))
+                 (when llm:*on-text* (funcall llm:*on-text* said))
+                 said)
          :tool-calls (list (llm:make-tool-call :id "c1" :name "buy"
                                                :arguments (%json-of (%arguments p))))
          :stop-reason :tool-use))))

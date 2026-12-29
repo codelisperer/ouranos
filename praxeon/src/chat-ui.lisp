@@ -634,7 +634,8 @@ When the app asks before a tool runs (:APPROVALS, #1618), the transcript gets a 
 question, the tool's name, its arguments and a button for each choice, which posts
 API/api/conversations/ID/approvals/AID. More than 600 characters of arguments are cut, with the
 number of characters not shown and a button that shows all of them. The buttons are replaced by what
-was decided. An answer that could not be sent says so in the card, and the user can answer again."
+was decided. The card has the class px-chat-approval-open while it waits, so a host page can look
+for one. An answer that could not be sent says so in the card, and the user can answer again."
   (out:js-string
    '(funcall
      (lambda ()
@@ -744,8 +745,8 @@ was decided. An answer that could not be sent says so in the card, and the user 
                                 (ask (item)
                                   (let* ((el (chain document (create-element "div")))
                                          (title (or (@ item title) (label "approval-title")))
-                                         (card (create choice-list (@ item choices))))
-                                    (setf (@ el class-name) "px-chat-approval")
+                                         (card (create el el choice-list (@ item choices))))
+                                    (setf (@ el class-name) "px-chat-approval px-chat-approval-open")
                                     (chain el (set-attribute "role" "group"))
                                     (chain el (set-attribute "aria-label" title))
                                     (make el "p" "title" title)
@@ -787,6 +788,7 @@ was decided. An answer that could not be sent says so in the card, and the user 
                                                            (find (lambda (c) (= (@ c id) (@ item choice))))))
                                             (reason (@ item reason)))
                                         (chain (@ card choices) (remove))
+                                        (chain (@ card el) class-list (remove "px-chat-approval-open"))
                                         (setf (@ card note text-content)
                                               (+ (label (cond ((= reason "timeout") "approval-timeout")
                                                               ((not (= reason "user")) "approval-stopped")
