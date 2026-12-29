@@ -471,7 +471,7 @@ and h, the floating card's place and size in pixels."
               (chain (new (*mutation-observer check))
                      (observe (@ document document-element)
                               (create child-list t subtree t attributes t
-                                      attribute-filter (array "hidden"))))
+                                      attribute-filter (array "hidden" "class"))))
               (check)))))))))
 
 ;;; --- the markup -----------------------------------------------------------------------------
@@ -542,7 +542,8 @@ docked, and its saved posture stays :FLOATING; NIL turns that off.
 
 FOCUS is a CSS selector for the element in the pane that gets focus when it is opened, such as a
 message box. ATTENTION is a CSS selector for something in the pane that waits for the user; while
-one is there and not hidden, the launcher says so. LAUNCHER-LABEL names the launcher, TITLE by
+one is there and not hidden, the launcher says so. The pane looks again when an element is added or
+removed and when a class or `hidden' changes, so the selector can use those. LAUNCHER-LABEL names the launcher, TITLE by
 default, and LAUNCHER-ICON is a function that writes its icon, a chat bubble by default. TEXTS
 replaces any of +PANE-TEXTS+. NONCE goes on the pane's one inline script, for a
 Content-Security-Policy that uses nonces.

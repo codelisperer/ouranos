@@ -63,7 +63,7 @@ docking element out."
           (pane:pane "help" "Help" :body #'%pane-body :dock-id "dock"
                      :header (lambda () (spinneret:with-html
                                           (:button :type "button" :id "extra" "Extra")))
-                     :focus "#message" :attention "#question"
+                     :focus "#message" :attention "#question, .asking"
                      :saved (list :posture (q "posture") :reopen (q "reopen")
                                   :x (n (q "x")) :y (n (q "y")) :w (n (q "w")) :h (n (q "h"))))
           (:script (:raw (pane:pane-js)))
@@ -392,4 +392,11 @@ docking element out."
      (aion/cdp:click page "[data-hy-pane-minimize]")
      (%js page "document.getElementById('question').remove(), true")
      (is-true (%sse-within page "!document.getElementById('help-launcher').hasAttribute('data-waiting')"))
-     (is (equal "" (aion/cdp:text-of page "#help-waiting"))))))
+     (is (equal "" (aion/cdp:text-of page "#help-waiting")))
+     ;; Something that stays in the pane and says with a class that it waits.
+     (%js page "document.getElementById('log').classList.add('asking'), true")
+     (is-true (%sse-within page "document.getElementById('help-launcher').hasAttribute('data-waiting')")
+              "a class that began to match :attention was not seen")
+     (%js page "document.getElementById('log').classList.remove('asking'), true")
+     (is-true (%sse-within page "!document.getElementById('help-launcher').hasAttribute('data-waiting')")
+              "a class that stopped matching :attention was not seen"))))
