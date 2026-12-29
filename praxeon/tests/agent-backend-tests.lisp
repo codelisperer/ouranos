@@ -388,10 +388,12 @@ the next turn, which no late cancel reaches, though its handle is bound too."
 (defclass %late-session ()
   ((calls :initform 0 :accessor %late-calls)
    (stopped :initform (sb-thread:make-semaphore) :reader %late-stopped)
-   (heeds :initarg :heeds :reader %late-heeds))
+   (heeds :initarg :heeds :reader %late-heeds)
+   (deadline :initform nil :accessor %late-deadline))
   (:documentation "A session that does nothing on a cancel before the HEEDS'th for its turn, and one
 that has no backend to name."))
 (defmethod ab:cancel-session-turn ((s %late-session))
+  (setf (%late-deadline s) ab:*kill-seconds*)
   (when (>= (incf (%late-calls s)) (%late-heeds s)) (sb-thread:signal-semaphore (%late-stopped s))))
 (defmethod ab:send-turn ((s %late-session) text)
   (sb-thread:wait-on-semaphore (%late-stopped s) :timeout 20)
@@ -401,9 +403,11 @@ that has no backend to name."))
   "The first two cancels are lost, as one is that comes before the backend has recorded its turn. The
 session then returns a reply all the same, and SEND-TURN still says the turn was cancelled."
   (let ((session (make-instance '%late-session :heeds 3))
-        (ab::*cancel-again-seconds* 0.5))
+        (ab:*kill-seconds* 7))
     (with-turn-cancel (cancel (progn (sleep 0.2) (actor:cancel-turn cancel)))
       (is (eq :cancelled (%turn-outcome session "x"))))
+    ;; The cancel runs on another thread, under the deadline bound around SEND-TURN.
+    (is (eql 7 (%late-deadline session)))
     (is (eql 3 (%late-calls session)))
     (sleep 1)
     (is (eql 3 (%late-calls session)) "a cancel came after the turn had ended")))

@@ -132,6 +132,10 @@ with CANCEL-SESSION-TURN, and this signals BACKEND-TURN-FAILED with reason :CANC
 backend finished the turn all the same (#1562). With a handle that is already cancelled, nothing is
 sent."))
 
+(defparameter *kill-seconds* 2
+  "How long a CLI has to end a turn it is asked to interrupt before it is asked to exit, and then to
+exit before it is killed (#1578, #1562).")
+
 (defparameter *cancel-again-seconds* 0.5
   "How long after one CANCEL-SESSION-TURN returns, with the turn still running, the next is called.")
 
