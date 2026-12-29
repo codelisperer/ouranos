@@ -694,6 +694,84 @@ that body waits in the network, another client is answered meanwhile, and both p
       (setf srv:*max-body-octets* max-body srv:*max-buffered-octets* max-held
             srv:*max-chunk-overhead-octets* overhead))))
 
+(defun %call-with-early-sender (app head size function)
+  "Start a server for APP, send HEAD, and once APP has signalled its first semaphore send SIZE octets more
+from another thread. Then let APP go on, through its second semaphore, and call FUNCTION with the server,
+the client's stream and the sending thread. APP is called with the env and the two semaphores."
+  (let* ((entered (sb-thread:make-semaphore)) (gate (sb-thread:make-semaphore)) (writer nil)
+         (server (srv:start (lambda (env) (funcall app env entered gate)) :port 0 :workers 1))
+         (socket (make-instance 'sock:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (progn
+           (sock:socket-connect socket #(127 0 0 1) (srv:server-port server))
+           (let ((stream (sock:socket-make-stream socket :input t :output t :buffering :full :timeout 60
+                                                         :element-type '(unsigned-byte 8))))
+             (write-sequence (sb-ext:string-to-octets head) stream)
+             (finish-output stream)
+             (is-true (sb-thread:wait-on-semaphore entered :timeout 10))
+             (setf writer (sb-thread:make-thread
+                           (lambda ()
+                             (ignore-errors
+                              (write-sequence (make-array size :element-type '(unsigned-byte 8) :initial-element 97)
+                                              stream)
+                              (finish-output stream)
+                              :sent))))
+             (is-true (%until (lambda () (> (srv:server-buffered-octets server) srv:*max-head-octets*)))
+                      "control: the server holds octets sent early")
+             (sleep 0.3)
+             (is (< (srv:server-buffered-octets server) size) "control: and has stopped reading")
+             (sb-thread:signal-semaphore gate)
+             (funcall function server stream writer)))
+      (sb-thread:signal-semaphore gate)
+      (ignore-errors (sock:socket-close socket))
+      (when writer (sb-thread:join-thread writer :default nil :timeout 10))
+      (srv:stop server))))
+
+(test an-upgrade-gets-everything-its-client-sent-early
+  "The client sends 9 MB before the 101. All of it reaches the new protocol, and none of it counts as a
+request's octets any more although the connection stays open."
+  (let ((size 9000000) (got (list 0)))
+    (%call-with-early-sender
+     (lambda (env entered gate)
+       (declare (ignore env))
+       (sb-thread:signal-semaphore entered)
+       (sb-thread:wait-on-semaphore gate :timeout 20)
+       (list 101 (list :upgrade "x-test")
+             (srv:make-upgrade
+              (lambda (u)
+                (setf (srv:upgraded-on-data u) (lambda (u chunk) (declare (ignore u)) (incf (car got) (length chunk))))))))
+     (req "GET / HTTP/1.1" "Host: h" "Connection: Upgrade" "Upgrade: x-test")
+     size
+     (lambda (server stream writer)
+       (declare (ignore stream))
+       (is (eq :sent (sb-thread:join-thread writer :default nil :timeout 15)))
+       (is-true (%until (lambda () (= size (car got)))) "~D of ~D octets arrived" (car got) size)
+       (is (= 0 (srv:server-buffered-octets server)))))))
+
+(test a-connection-that-ends-after-its-answer-is-read-to-its-end
+  "The client sends 9 MB after a request with Connection: close. Once the answer is out the server reads and
+drops the rest, so the client's writes finish now and not when the server gives up waiting."
+  (let ((saved srv:*keep-alive-timeout-ms*))
+    (unwind-protect
+         (progn
+           (setf srv:*keep-alive-timeout-ms* 60000)
+           (%call-with-early-sender
+            (lambda (env entered gate)
+              (declare (ignore env))
+              (sb-thread:signal-semaphore entered)
+              (sb-thread:wait-on-semaphore gate :timeout 20)
+              (list 200 +ok+ '("the-answer")))
+            (req "GET / HTTP/1.1" "Host: h" "Connection: close")
+            9000000
+            (lambda (server stream writer)
+              (declare (ignore server))
+              (is (eq :sent (sb-thread:join-thread writer :default nil :timeout 15)))
+              (let ((answer (with-output-to-string (out)
+                              (loop for b = (ignore-errors (read-byte stream nil nil)) while b
+                                    do (write-char (code-char b) out)))))
+                (is-true (search "the-answer" answer))))))
+      (setf srv:*keep-alive-timeout-ms* saved))))
+
 (test a-small-request-is-answered-while-large-bodies-fill-the-limit
   (let ((state (hyperion/server-uv::%make-conn-state)) (saved srv:*max-buffered-octets*))
     (unwind-protect

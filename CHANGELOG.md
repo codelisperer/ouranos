@@ -118,9 +118,10 @@ its tag.
   reply one token at a time for the same reason.
 - **`praxeon/tika` sends a document name beyond ASCII as `filename*`** (part of #1517), percent-encoded
   as UTF-8, so Tika sees the name. Before, each character lost all but its low eight bits.
-- **`aion/http-client` percent-encodes a URL's path and query on every path** (part of #1517), as it did
+- **`aion/http-client` percent-encodes the path and query of every request's URL** (part of #1517), as it did
   for a request with a `:connect-address`. Before, a character beyond ASCII lost all but its low eight
-  bits.
+  bits. A redirect that this client follows itself, for a request with a credential, a body or `:stay-local`
+  and in `fetch-public`, may name its path in raw UTF-8. Redirects that dexador follows are not changed.
 - **`hyperion/server-uv` starts a request that arrives during a streamed response after that response
   ends** (part of #1517). Before, its answer was written into the middle of the streamed one. A client
   that sends a request before it has read the last answer, on one connection, could meet this.

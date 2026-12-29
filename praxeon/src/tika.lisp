@@ -222,13 +222,16 @@ that a paragraph which starts with # or ``` stays a paragraph."
     (make-string (max 3 (1+ longest)) :initial-element #\`)))
 
 (defun %tag-end (xhtml start)
-  "The position of the > that ends the tag at START, past any in a quoted attribute, or NIL."
+  "The position of the > that ends the tag at START, past any in a quoted attribute, or NIL. An attribute
+holds no <, so a quote that is still open at one was a stray character, and the first > ends the tag."
   (let ((quote nil))
-    (loop for i from start below (length xhtml)
+    (loop for i from (1+ start) below (length xhtml)
           for c = (char xhtml i)
-          do (cond (quote (when (char= c quote) (setf quote nil)))
+          do (cond ((and quote (char= c #\<)) (loop-finish))
+                   (quote (when (char= c quote) (setf quote nil)))
                    ((or (char= c #\") (char= c #\')) (setf quote c))
-                   ((char= c #\>) (return i))))))
+                   ((char= c #\>) (return-from %tag-end i))))
+    (and quote (position #\> xhtml :start start))))
 
 (defun %name-end (xhtml start end)
   (or (position-if-not (lambda (c) (or (alphanumericp c) (find c "-_:."))) xhtml :start start :end end) end))

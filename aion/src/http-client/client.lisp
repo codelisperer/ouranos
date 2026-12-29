@@ -794,6 +794,21 @@ x-goog-api-key came to be forwarded while Authorization was not (the review of #
              headers)
        t))
 
+(defun %location-url (location)
+  "LOCATION, a Location header's value, with every character from U+0080 to U+00FF in its path and query
+percent-encoded as one octet. A header is read as one character for each octet, so a server that sends
+/caf<C3><A9> gives two characters here, and encoding those as text would encode the name twice."
+  (flet ((path-start (from) (position-if (lambda (c) (find c "/?#")) location :start from)))
+    (let* ((first (path-start 0))
+           ;; After an authority, when there is one: the first / is then the first of two.
+           (target (or (if (and first (eql first (search "//" location))) (path-start (+ first 2)) first)
+                       (length location))))
+      (with-output-to-string (out)
+        (loop for c across location for i from 0
+              do (if (and (>= i target) (<= #x80 (char-code c) #xFF))
+                     (format out "%~2,'0X" (char-code c))
+                     (write-char c out)))))))
+
 (defun %redirect-target (response url)
   "The absolute URL a 3xx RESPONSE sends this request to, or NIL when it is not a redirect or
 names no Location.
@@ -804,7 +819,7 @@ stands: `/v2/x' from https://api.example.com/v1/x is https://api.example.com/v2/
     (let ((location (header-value (response-headers response) "location")))
       (when (and location (plusp (length location)))
         (ignore-errors
-         (quri:render-uri (quri:merge-uris (quri:uri location) (quri:uri url))))))))
+         (quri:render-uri (quri:merge-uris (quri:uri (%location-url location)) (quri:uri url))))))))
 
 (defun %redirect-method (method status)
   "The method the next hop uses. 301, 302 and 303 turn anything but GET and HEAD into a GET,

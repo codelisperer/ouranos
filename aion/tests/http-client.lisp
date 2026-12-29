@@ -1638,6 +1638,36 @@ FETCH-PUBLIC encodes each hop's URL before the request is made."
       (let ((line (let ((h (first (server-heads s)))) (subseq h 0 (position #\Return h)))))
         (is (string= "GET /a%20b HTTP/1.1" line) "the request line was ~S" line)))))
 
+(test a-redirect-to-a-path-beyond-ascii-is-not-encoded-twice
+  "The server names the path as raw UTF-8 octets, which are read as one character each."
+  (let ((raw (map 'string #'code-char (sb-ext:string-to-octets (format nil "/~C/x?q=~C" (code-char #x4E0A) (code-char #xE9))
+                                                               :external-format :utf-8))))
+    (flet ((target (location)
+             (http::%redirect-target (http::make-response :status 302 :headers (let ((h (make-hash-table :test 'equal)))
+                                                                                     (setf (gethash "location" h) location)
+                                                                                     h))
+                                     "http://h.test/a/b")))
+      (is (string= "http://h.test/%E4%B8%8A/x?q=%C3%A9" (target raw)))
+      (is (string= "http://other.test/%E4%B8%8A/x?q=%C3%A9"
+                   (target (concatenate 'string "http://other.test" raw))))
+      (is (string= "http://h.test/%E4%B8%8A" (target "/%E4%B8%8A")) "one already encoded is left as it is"))
+    (with-server (s (lambda (path head stream)
+                      (declare (ignore head))
+                      (if (string= path "/start")
+                          (%write-response stream 302 (list (cons "Location" raw)) "")
+                          (%write-response stream 200 '() "arrived"))))
+      (flet ((arrived-at (response)
+               (is (= 200 (http:response-status response)))
+               (let ((line (let ((h (first (server-heads s)))) (subseq h 0 (position #\Return h)))))
+                 (is (string= "GET /%E4%B8%8A/x?q=%C3%A9 HTTP/1.1" line) "the request line was ~S" line))))
+        ;; A credential makes this client follow the redirect itself.
+        (arrived-at (http:send-request (http:make-request :url (%local s "/start") :read-timeout 5
+                                                          :headers '(("authorization" . "Bearer x")))
+                                       '()))
+        (arrived-at (http:fetch-public (%local s "/start" "start.test")
+                                       :resolve (%resolver '(("start.test" "127.0.0.1")))
+                                       :address-policy #'%loopback-allowed :read-timeout 5))))))
+
 (test the-request-target-is-percent-encoded-outside-printable-ascii
   "F1: a space, a TAB, a control character, a Latin-1 character and one above U+00FF are each
 sent as their UTF-8 octets, percent-encoded; an existing escape and printable ASCII are kept."

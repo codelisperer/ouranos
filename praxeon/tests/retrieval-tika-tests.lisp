@@ -144,6 +144,8 @@ is NIL) and the key-value pairs in EXTRA, then an embedded document."
     (is (string= (format nil "a~%~%b") (text "<P>a</P><DIV>b</DIV>")) "names in any case")
     (is (string= (format nil "# a b~%~%c") (text "<h1>a <b>b</b></h1>c")))
     (is (string= "a" (praxeon/tika:xhtml-text "a<p")) "a document that ends inside a tag")
+    (is (string= (format nil "one~2%two~2%three") (text "<p>one</p><p class=\"x\"\">two</p><p title='a > b'>three</p>"))
+        "a stray quote in a tag drops nothing")
     (is (string= "a" (text "a</p></p></div>")) "end tags with nothing open")))
 
 (test (a-tika-parser-reads-a-pathname-and-sends-its-bytes :suite chunkers)
