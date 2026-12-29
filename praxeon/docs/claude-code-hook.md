@@ -221,7 +221,8 @@ link.
 One JSON line per event in `<cache dir>/hook.log`, with counts only: the category, the raw
 tokens, the tokens sent to the model when it was replaced, the decision and its reason, how the
 replacement was made (`grouped` or `selected`), the backend when a model was asked, the time taken, and for a backend failure the condition's type
-(`summarizer-timeout`, `summarizer-exit` or `summarizer-bad-reply`). To see your own rejection
+(`summarizer-timeout`, `summarizer-exit`, `summarizer-bad-reply`, or `summarizer-offline` when
+`PRAXEON_OFFLINE` is on and the `claude` CLI is not started). To see your own rejection
 rate:
 
 ```sh

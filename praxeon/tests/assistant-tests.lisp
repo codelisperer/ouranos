@@ -9,6 +9,7 @@
   (:use #:cl #:fiveam)
   (:local-nicknames (#:as #:praxeon/assistant)
                     (#:actor #:praxeon/actor)
+                    (#:llm #:praxeon/llm)
                     (#:ab #:praxeon/agent-backend)
                     (#:cb #:praxeon/agent-backend/claude)
                     (#:choice #:praxeon/agent-backend/choice)
@@ -637,6 +638,7 @@ session was open before the setting was turned on, and the stand-in records no s
              (%say app "lead" "u1" "hello")
              (is (eql 1 (turns)) "control: the CLI ran a turn")
              (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
+             (is (equal "offline" (state)) "before any turn was refused, and with no check")
              (%say app "lead" "u1" "again")
              (is (eql 1 (turns)) "no turn reached the CLI")
              (is (equal "offline" (state)))
@@ -1316,3 +1318,211 @@ first one's state, while that check is held open. Every consent is given."
            (is (equal "error" (sb-thread:join-thread turn :default :late :timeout 30)))
            (is (= 1 (%closed b))))
       (as:close-backend-sessions a))))
+
+;;; --- what the review of #1615 asked for ----------------------------------------------------------
+
+(test closing-a-user-s-sessions-stops-a-running-turn
+  "The CLI's turn is stopped rather than left to finish, so the turn fails."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "slow-text" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "hello")
+           (is (await (lambda ()
+                        (loop for s being the hash-values of (as::%a-sessions a)
+                                thereis (and (as::%session-session s) (as::%session-turn-started s))))
+                      :timeout 20))
+           (is (await (lambda () (member "turn 1" (%lines record) :test #'equal)) :timeout 20))
+           (is (= 1 (as:close-user-sessions a "ann")))
+           (let ((ended (%turn-end app events "ann" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended))))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(defclass %deaf-backend (%listed-backend)
+  ((entered :initform (sb-thread:make-semaphore) :reader %entered)
+   (gate :initform (sb-thread:make-semaphore) :reader %gate)
+   (calls :initform '() :accessor %calls))
+  (:documentation "A backend whose sessions finish a turn although it was cancelled or they were
+closed, as a backend an app wrote may."))
+(defclass %deaf-session (%listed-session) ())
+(defmethod ab:open-session ((b %deaf-backend) &key &allow-other-keys)
+  (make-instance '%deaf-session :backend b))
+(defmethod ab:cancel-session-turn ((s %deaf-session))
+  (push :cancel (%calls (%listed-backend-of s))))
+(defmethod ab:close-session :before ((s %deaf-session))
+  (push :close (%calls (%listed-backend-of s))))
+(defmethod ab:send-turn ((s %deaf-session) text)
+  (sb-thread:signal-semaphore (%entered (%listed-backend-of s)))
+  (sb-thread:wait-on-semaphore (%gate (%listed-backend-of s)) :timeout 20)
+  (ab:make-turn-result :text text))
+
+(test a-reply-that-arrives-after-the-user-s-sessions-were-closed-is-not-shown
+  "The backend ignores the cancel and returns a reply; the turn fails all the same."
+  (let* ((b (make-instance '%deaf-backend :name "deaf" :vendor :claude))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "hello")
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (is (= 1 (as:close-user-sessions a "ann")))
+           ;; The running turn is cancelled, and before its session is closed.
+           (is (equal '(:cancel :close) (reverse (%calls b))))
+           (sb-thread:signal-semaphore (%gate b))
+           (let ((ended (%turn-end app events "ann" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended))))))
+      (as:close-backend-sessions a))))
+
+(consent-test one-persona-s-success-keeps-another-persona-s-consent-state
+  "Turns run by a responder that refuses one persona and not the other."
+  (let* ((refuse t)
+         (app (%app (%backend-assistant
+                     (%listed "a" :claude)
+                     :responder (lambda (agent message locale)
+                                  (declare (ignore message locale))
+                                  (when (and refuse (equal "lead" (actor:agent-name agent)))
+                                    (error 'choice:billing-consent-required
+                                           :backend "a" :vendor :claude :detail "not agreed"))
+                                  "Done.")))))
+    (flet ((outcome (persona) (gethash "outcome" (%one-turn app persona "ann" "Hello."))))
+      (is (equal "error" (outcome "lead")))
+      (is (equal "ok" (outcome "editor")))
+      (is (equal "billing-consent-needed" (%state app "ann")))
+      (setf refuse nil)
+      (is (equal "ok" (outcome "lead")))
+      (is (equal "ready" (%state app "ann"))))))
+
+(consent-test each-persona-s-consent-state-is-kept
+  "Two personas are refused; the second one's success does not hide that the first still is. A state
+about the backend, which the personas share, is recorded once and replaces neither consent state."
+  (let* ((refused '("lead" "editor")) (out nil)
+         (a (%backend-assistant
+             (%listed "a" :claude)
+             :responder (lambda (agent message locale)
+                          (declare (ignore message locale))
+                          (when out (error 'ab:backend-not-logged-in :backend "a"))
+                          (when (member (actor:agent-name agent) refused :test #'equal)
+                            (error 'choice:billing-consent-required
+                                   :backend "a" :vendor :claude :detail "not agreed"))
+                          "Done.")))
+         (app (%app a)))
+    (flet ((outcome (persona) (gethash "outcome" (%one-turn app persona "ann" "Hello.")))
+           (recorded () (mapcar (lambda (e) (list (first e) (third e)))
+                                (gethash "ann" (as::%a-states a)))))
+      (is (equal "error" (outcome "lead")))
+      (is (equal "error" (outcome "editor")))
+      (is (equal '((:billing-consent-needed "editor") (:billing-consent-needed "lead")) (recorded)))
+      (setf refused '("lead"))
+      (is (equal "ok" (outcome "editor")))
+      (is (equal "billing-consent-needed" (%state app "ann")))
+      (setf out t)
+      (is (equal "error" (outcome "editor")))
+      (is (equal "logged-out" (%state app "ann")))
+      (is (equal '((:logged-out "editor") (:billing-consent-needed "lead")) (recorded)))
+      (setf out nil refused '())
+      (is (equal "ok" (outcome "lead")))
+      (is (equal '((:logged-out "editor")) (recorded))))))
+
+;;; --- asking before a tool runs (#1618) ----------------------------------------------------------
+
+(defclass %buyer (llm:provider) ()
+  (:documentation "Calls the buy tool once in a turn, and then says what it returned."))
+(defmethod llm:complete ((p %buyer) messages &key &allow-other-keys)
+  (let* ((content (getf (car (last messages)) :content))
+         (result (and (consp content)
+                      (find :tool-result content :key (lambda (part) (getf part :type))))))
+    (if result
+        (llm:make-completion :text "Finished." :stop-reason :end)
+        (llm:make-completion :tool-calls (list (llm:make-tool-call
+                                                :id "c1" :name "buy"
+                                                :arguments (make-hash-table :test 'equal)))
+                             :stop-reason :tool-use))))
+
+(test a-persona-s-tool-waits-for-its-user-s-answer
+  "MAKE-ASSISTANT's :APPROVALS reach each persona's conversation: the function gets the user's key,
+and the call runs once that user has said yes."
+  (let* ((ran 0) (asked '())
+         (app (as:assistant-app
+               (as:make-assistant
+                :personas +personas+ :conversation-key #'%key
+                :agent-for (lambda (id)
+                             (let ((agent (actor:make-agent :name id
+                                                            :provider (make-instance '%buyer))))
+                               (actor:register-means agent "buy" "Buys"
+                                                     (lambda (args) (declare (ignore args))
+                                                       (incf ran) "bought")
+                                                     :schema (make-hash-table :test 'equal)
+                                                     :confirm t)
+                               agent))
+                :approvals (lambda (user call) (push (list user (getf call :name)) asked) nil)
+                :approval-seconds 30))))
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "Buy.")
+      (let ((card (await (lambda ()
+                           (find "approval" (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                                      :query "after=0" :user "ann")))
+                                 :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
+        (is-true card)
+        (is (eql 0 ran))
+        (is (eql 200 (%json-call app :post
+                                 (format nil "~Aapprovals/~A"
+                                         (subseq events 0 (- (length events) (length "events")))
+                                         (gethash "id" card))
+                                 :user "ann" :json "{\"answer\":\"allow\"}")))
+        (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+        (is (eql 1 ran))
+        (is (equal '(("ann" "buy")) asked))))))
+
+(defun %buying-assistant (run)
+  "An assistant whose agent calls buy, which calls RUN, in each turn."
+  (as:make-assistant
+   :personas +personas+ :conversation-key #'%key :approvals t :approval-seconds 30
+   :agent-for (lambda (id)
+                (let ((agent (actor:make-agent :name id :provider (make-instance '%buyer))))
+                  (actor:register-means agent "buy" "Buys"
+                                        (lambda (args) (declare (ignore args)) (funcall run) "bought")
+                                        :schema (make-hash-table :test 'equal) :confirm t)
+                  agent))))
+
+(test closing-a-user-s-sessions-declines-the-open-question
+  "On praxeon's own loop, which has no backend session: the question of the user whose sessions are
+closed is declined, a later yes changes nothing, and another user's stays open."
+  (flet ((items (app events user kind)
+           (remove kind (coerce (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                          :query "after=0" :user user)))
+                                'list)
+                   :key (lambda (i) (gethash "kind" i)) :test-not #'equal))
+         (say (app events user card)
+           (%json-call app :post (format nil "~Aapprovals/~A"
+                                         (subseq events 0 (- (length events) (length "events")))
+                                         (gethash "id" card))
+                       :user user :json "{\"answer\":\"allow\"}")))
+    (dolist (close (list (lambda (a) (as:close-user-sessions a "ann")) #'as:close-backend-sessions))
+      (let* ((ran 0)
+             (assistant (%buying-assistant (lambda () (incf ran))))
+             (app (as:assistant-app assistant))
+             (all (eq close #'as:close-backend-sessions))
+             (anns (%post-message app "lead" "ann" "Buy."))
+             (bobs (%post-message app "lead" "bob" "Buy."))
+             (ann (await (lambda () (first (items app anns "ann" "approval")))))
+             (bob (await (lambda () (first (items app bobs "bob" "approval"))))))
+        (is (eql 0 (funcall close assistant)) "no backend session was open")
+        (is (eql 409 (say app anns "ann" ann)))
+        (is (equal "closed" (gethash "reason" (first (items app anns "ann" "approval-answered")))))
+        (is (eql (if all 409 200) (say app bobs "bob" bob)))
+        (is-true (await (lambda () (items app anns "ann" "turn-ended"))))
+        (is-true (await (lambda () (items app bobs "bob" "turn-ended"))))
+        (is (eql (if all 0 1) ran))
+        ;; The next turn asks again, unless the assistant is closed for good.
+        (%post-message app "lead" "ann" "Buy.")
+        (is-true (await (lambda () (or (rest (items app anns "ann" "approval"))
+                                       (rest (items app anns "ann" "turn-ended"))))))
+        (is (eql (if all 1 2) (length (items app anns "ann" "approval"))))
+        (as:close-backend-sessions assistant)))))
+
+(test make-assistant-refuses-approval-options-it-cannot-use
+  (flet ((make (&rest keys)
+           (apply #'as:make-assistant :personas +personas+ :conversation-key #'%key
+                                      :agent-for (constantly nil) keys)))
+    (signals error (make :approvals 1))
+    (signals error (make :on-approval (constantly nil)))
+    (signals error (make :approvals t :approval-seconds 0))))

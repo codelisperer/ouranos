@@ -152,7 +152,9 @@ than dropping it.
 While PRAXEON_OFFLINE is on, a backend that does not work offline (BACKEND-WORKS-OFFLINE-P) signals
 BACKEND-OFFLINE-REFUSED, before any process starts."))
 
-(defmethod open-session :around (backend &key &allow-other-keys)
+;; &REST and not &KEY &ALLOW-OTHER-KEYS, which would turn off the check for a misspelled option.
+(defmethod open-session :around (backend &rest options)
+  (declare (ignore options))
   (when (%refused-offline-p backend) (%refuse-offline backend))
   (call-next-method))
 
@@ -188,7 +190,10 @@ caller (#1546). First, refuse the turn while offline (#1459)."
 (defgeneric cancel-session-turn (session)
   (:documentation "Stop SESSION's turn in progress, from another thread. The SEND-TURN that is
 waiting signals BACKEND-TURN-FAILED with reason :CANCELLED. For a backend that cannot stop a
-turn without ending its process, the session ends, and a new one can RESUME its SESSION-ID."))
+turn without ending its process, the session ends, and a new one can RESUME its SESSION-ID.
+
+It should return soon and not wait for the turn: praxeon/assistant:close-user-sessions calls it for
+each of a user's running sessions in turn, so one that never returns keeps the others open."))
 
 (defgeneric session-id (session)
   (:documentation "SESSION's id for its conversation, or NIL before the backend has given one."))

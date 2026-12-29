@@ -51,11 +51,49 @@ its tag.
   - It runs while `PRAXEON_OFFLINE` is on, unlike the two CLIs.
 - `praxeon/examples/any-backend` is a terminal chat that runs on any of the backends by its
   setting alone (part of #1546).
+- **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
+  `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
+  `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
+  `:confirm` then waits, and the events carry a new item kind, `approval`. The front end answers with
+  `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
+  Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
+  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
+  not yet those of a CLI backend. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
+  Three things change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
+  while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
+  of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
+  would hold a server thread: use `POST .../conversations/ID/messages`. And
+  `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
+  tool's name, its arguments, the estimate, a warning when the conversation has content from outside
+  it, and a button for each choice. The buttons work once they have been in view, in the same place and
+  with nothing over them, for a second, so a double click does not answer the next question too. More than 600 characters or 10
+  lines of arguments are cut, and the card says how many characters are not shown and has a button that
+  shows them all. The card has the class `px-chat-approval-open` while it waits, and stays below the
+  reply being written. Ten new `:labels` keys, all starting with `:approval-`,
+  replace its words. While a turn runs, the fragment scrolls to the end only when the reply's text
+  has changed, where before it did so at every poll, so a user can scroll up and read.
+- **`praxeon/actor:agent-delegates`** returns the agents an agent can delegate to, at any depth: those
+  given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
+- **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
+  `:confirm` calls when `run-turn` is not given `:on-hold`.
 
 ### Changed
 
 - `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
   says when that vendor's CLI must be installed first (part of #1546).
+
+### Fixed
+
+- **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
+  fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
+- **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`
+  or `:turns :agent` runs the turns, a turn that succeeds clears the state its own persona recorded.
+  While another persona's turns are still refused, the status stays at that persona's state.
+- **`praxeon/agent-backend:open-session` refuses an option its backend does not take**, as before
+  v0.1.10, which ignored a misspelled one (part of #1459).
+- **`praxeon/assistant`'s status route answers `"offline"` without `?check=1` too**, when offline mode is
+  on and none of the backends may be used in it (part of #1459).
 
 ## v0.1.10 — 2026-12-30
 

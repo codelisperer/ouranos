@@ -374,6 +374,93 @@ the surface from the command line unless it is given one: `--service` selects `:
 `--server` `:ui`, and both together `:both`; with neither, it is `:ui`. An app whose own command
 line already uses `--service` or `--server` for something else passes `:surface` explicitly.
 
+### Asking the user before a tool runs (`:approvals`)
+
+A tool registered with `:confirm` (`docs/confirm.md`) is not run in the chat unless the app passes
+`:approvals` to `praxeon/web:make-app` or `praxeon/assistant:make-assistant` (#1618). With it, the
+call waits while the user whose conversation it is gets asked:
+
+```lisp
+(praxeon/assistant:make-assistant
+ :approvals (lambda (user call)          ; or T, for a card with no words of the app's
+              (if (always-allowed-p user (getf call :name))     ; the app's own records
+                  :approve
+                  (list :title "Publish this post?"
+                        :choices '((:id "once" :label "Publish" :allow t)
+                                   (:id "always" :label "Always publish" :allow t)
+                                   (:id "no" :label "Don't publish" :allow nil)))))
+ :on-approval (lambda (user call choice)
+                (when (equal choice "always") (allow-always user (getf call :name))))
+ ...)
+```
+
+`make-app` takes them with `:conversation-key` and `:surface :service`. What the front end sees:
+
+- **The question** is an item in the conversation's events, so it is there again after a reload:
+  `{"kind": "approval", "id": AID, "turn": N, "name": "publish", "title": ..., "text": ...,
+  "arguments": {...}, "arguments_text": "...", "estimate": {...}|null, "untrusted": true|false,
+  "choices": [{"id": "allow", "label": null, "allow": true}, ...], "expires_at": 1798560000}`.
+  `title`, `text` and the labels are `null` when the app gave none, and the front end uses its own.
+- **The answer** is `POST .../conversations/CID/approvals/AID` with `{"answer": CHOICE-ID}`.
+
+  | Status | Meaning |
+  |---|---|
+  | 200 | Recorded. |
+  | 409 | Already decided, by an earlier answer, Stop or the time limit. The body says how: `allowed`, `choice`, `reason`. |
+  | 400 | Not one of the choices. The question stays open. |
+  | 404 | This user's conversation has no such question. |
+- **How it was decided** is another item: `{"kind": "approval-answered", "id": AID, "turn": N,
+  "allowed": true|false, "choice": "once"|null, "reason": "user"|"timeout"|"stopped"|"closed"}`.
+
+Only a yes runs the call. It is declined when nobody answers in `:approval-seconds` (120 by default),
+when the user stops the turn, when the turn ends, and when one of the app's functions signals an
+error. `praxeon/assistant`'s `close-user-sessions` and `close-backend-sessions` decline what is being
+asked too, and the running turn can ask nothing more. A message that was already sent and waits for
+that turn to end starts a turn of its own afterwards, which can ask again. So an app that signs a user
+out also refuses their requests first, for example by returning NIL from `:conversation-key`, and then
+no answer from them is accepted. The assistant's `:turn-seconds` does not limit
+these turns, because it is for turns on a CLI backend, so a turn can last as long as its questions wait.
+
+A message must be sent with `POST .../conversations/CID/messages`. `POST /api/message` as JSON, which
+waits for the reply, gets 400 while `:approvals` is on. Such a request would hold a server thread for
+as long as the user takes to answer, and a few of them would hold every thread, so that no answer or
+Stop could be received.
+
+What a front end of your own must do:
+
+- Show `arguments_text`, and show all of it. If it is too long for the card, say how much is hidden
+  and let the user open the rest before answering. The model wrote these arguments.
+- Use `arguments_text` rather than `arguments`: characters that are invisible, or that reorder the
+  text around them, are written there as escapes such as `\u202e`.
+- Put every one of these strings into the page as text, not as HTML.
+- Take an answer only once the question has been in view, in the same place and with nothing over it,
+  for about a second. Two questions can follow each other, and the second click of a double click would
+  answer the second one. So would the second click on the Close button of a dialog.
+- When `untrusted` is true, warn that the assistant has read content from outside the conversation.
+
+`untrusted` covers the whole conversation: it is true when a tool has returned such content in any turn
+so far, because the model still sees it. When `:make-agent` gives the agent an earlier history, of any
+kind, praxeon knows only what the app recorded, so `untrusted` is true unless the agent was made with
+`:conversation-taint :clean`. An app whose conversations start with a greeting of its own passes
+`:clean` with it. An agent that this one can delegate to (`register-agent-as-means`) counts as well:
+its history, and what it has read. Store `(praxeon/actor:agent-conversation-taint agent)` beside the
+transcript after each turn, and pass it to `make-agent` with the history.
+
+The function given as `:approvals` gets the call as `:on-hold` does (`docs/confirm.md`). The call's
+`:untrusted` is about what counts under the agent's `:taint-scope`, and is not the card's `untrusted`.
+
+Whether a call is refused outright is a separate matter, and depends on the agent's `:taint-scope`. A
+tool with `:confirm` is refused after untrusted content unless it was registered with
+`:requires-user-intent nil` (`docs/confirm.md`). With the default scope, `:turn`, that is content read
+in the same turn only, and a call in the next turn is asked about with `untrusted` true. Make the agent
+with `:taint-scope :conversation` to refuse it in later turns as well, which we recommend for tools
+that spend money or change something outside the app.
+
+The arguments stay in the transcript, so an app that stores transcripts stores them as well.
+
+This covers turns that praxeon's own agent loop runs. A `praxeon/agent-backend` CLI, such as Claude
+Code, starts its tool servers itself, and they cannot ask in the chat yet.
+
 ### Several chats on one origin, each under its own path (`:prefix`)
 
 `make-app` takes `:prefix`, a path such as `"/assistant/helper"`, and the app then answers only
@@ -529,11 +616,12 @@ The routes, all under the prefix:
   `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
   `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
-  ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
-  and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
+  ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`,
+  `backend-offline-refused` and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
   is forgotten at its reset time, a sign-out after the conversations' idle time
   (`:conversation-idle-seconds`, 1800 by default), and `clear-backend-state` forgets a user's
-  state at once. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
+  state at once. While offline mode is on and none of the backends may be used in it, the state is
+  `"offline"` at every request. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
   check can start a process, so it runs at most once in 30 seconds per backend
   (`*check-seconds*`) and never while a check of that backend is still running; a request in
   between gets the state the last check found. A request waits for a check at most 10 seconds
@@ -560,7 +648,8 @@ The routes, all under the prefix:
 - When the order comes from `PRAXEON_AGENT_BACKEND`, pass
   `(praxeon/agent-backend/choice:backend-candidates ...)` as `:backend`. If the setting names an API
   key, it is the first candidate and is marked `:consent-needed`, so no turn runs on it until
-  `:consent` returns true. A backend passed by itself in first place is not asked about.
+  `:consent` returns true. With a `:responder` or `:turns :agent`, `:backend` feeds the status route
+  only, and the mark is not read. A backend passed by itself in first place is not asked about.
 - An agent on a CLI backend calls the app's own tools through an MCP server the app gives
   `open-session` in `:mcp-servers`, and only the tools `:allowed-tools` names. On Codex:
   - naming a tool there is the app's consent, so Codex runs it without asking again;
@@ -582,8 +671,8 @@ The routes, all under the prefix:
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
-  for that user. It closes that user's sessions, also one in the middle of a turn, and the next turn
-  asks again. The new session starts without the earlier turns.
+  for that user. It closes that user's sessions and the next turn asks again. A turn that is running
+  is stopped and fails. The new session starts without the earlier turns.
 - A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
   and starts no check.
 - Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with
@@ -614,6 +703,7 @@ and the backend runs it to its end (#1562).
 - **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
 - **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one after the same waits, counted with the failures, so a service that keeps answering 404 is asked six times at most. A successful poll resets the count, and so does sending a message or pressing Stop.
 - **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
+- **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
 - **Keys.** Enter sends, and Shift+Enter starts a new line.
 - **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.
 
@@ -628,7 +718,7 @@ and the backend runs it to its end (#1562).
 | `--px-chat-border` | the composer's borders | `--bulma-border` |
 | `--px-chat-radius` | the corners | `--bulma-radius` |
 
-The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language.
+The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language. The card's words are `:approval-title`, `:approval-allow`, `:approval-decline`, `:approval-untrusted`, `:approval-hidden` (which must have `{n}` where the number of characters goes), `:approval-show-all`, `:approval-allowed`, `:approval-declined`, `:approval-timeout` and `:approval-stopped`. A title, text or choice label that the app gives for one question comes before them.
 
 ### Talk to Elise in your language
 

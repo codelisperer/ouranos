@@ -765,6 +765,7 @@
                "praxeon/chat-ui" "hyperion/assets"  ; the bubble and embed tests (#67)
                "hyperion/assets/tests" "hyperion/test-ports"  ; the embed test's headless browser
                "aion/cdp"                    ; FIND-BROWSER names that browser (#1028)
+               "aion/dynamic"                ; unblock-interrupts in the #1618 tests' threads
                "aion/uv"                     ; %BROWSER-OR-SKIP asks whether libuv loads (#1544)
                "hyperion/server-uv" "fiveam" "aion/test-threads" "aion/log"
                "aion/signature" "com.inuoe.jzon"  ; the #67 tests mint grants and read JSON
@@ -775,6 +776,7 @@
                 :components ((:file "web-tests")
                              (:file "web-stream-tests")
                              (:file "web-service-tests")
+                             (:file "web-approval-tests")
                              (:file "web-prefix-tests")
                              (:file "chat-fragment-tests"))))
   :perform (test-op (op c)
@@ -822,7 +824,8 @@
   :license "MIT"
   :depends-on ("praxeon" "hyperion"          ; server, hot-reload, request utils, JS
                "aion/dynamic"                ; web.lisp wraps the turn thread in INHERITING
-               "aion/random"                 ; a session id (web-session.lisp, #67)
+               "aion/random"                 ; a session id (web-session.lisp, #67), an approval's id
+               "aion/log"                    ; approvals.lisp logs how a question was decided (#1618)
                "hyperion/assets"             ; vendored htmx/Bulma, embedded (no CDN)
                "praxeon/chat-ui"             ; the page's parts, shared with the embed panel
                "spinneret" "com.inuoe.jzon"  ; still used directly by the chat UI
@@ -858,7 +861,7 @@
                ;; and is why nothing is substituted here.
                )
   :serial t
-  :components ((:file "src/web-session") (:file "src/web"))
+  :components ((:file "src/web-session") (:file "src/approvals") (:file "src/web"))
   ;; An unregistered suite, an unrun suite and a passing suite are identical at the exit
   ;; code, so the suite is wired to the system it tests rather than left to be remembered.
   :in-order-to ((test-op (test-op "praxeon/web/tests"))))
