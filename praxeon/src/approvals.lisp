@@ -118,8 +118,9 @@ the user reads must not be able to differ from what will run."
         (error "praxeon/approvals: a card's :CHOICES must have one that does not allow the call.")))
     wording))
 
-(defun %card (approval call json wording seconds)
-  "The transcript item that asks about CALL. JSON is the text of its arguments."
+(defun %card (approval call json wording seconds untrusted)
+  "The transcript item that asks about CALL. JSON is the text of its arguments, and UNTRUSTED whether
+content from outside the conversation has entered it."
   (flet ((shown (text) (if text (visible-text text) 'null)))
     (let ((arguments (jzon:parse json)))
       (list :kind :approval :turn (approval-turn approval) :id (approval-id approval)
@@ -128,7 +129,7 @@ the user reads must not be able to differ from what will run."
             :arguments arguments
             :arguments_text (visible-text (jzon:stringify arguments :pretty t))
             :estimate (if (getf call :estimate) (%object (getf call :estimate)) 'null)
-            :untrusted (and (getf call :untrusted) t)
+            :untrusted (and untrusted t)
             :choices (map 'vector
                           (lambda (c) (%object (list :id (getf c :id) :label (shown (getf c :label))
                                                      :allow (and (getf c :allow) t))))
@@ -223,8 +224,8 @@ the wait another way, such as an interrupted one, declines it."
         (%record desk approval nil nil reason)))
     (approval-record approval)))
 
-(defun %open (desk turn call json wording)
-  "Publish the card for CALL, made in TURN. Returns the approval, or NIL and the text for the model when the
+(defun %open (desk turn call json wording untrusted)
+  "Publish the card for CALL, made in TURN. UNTRUSTED: see %CARD. Returns the approval, or NIL and the text for the model when the
 turn was stopped or has ended."
   (sb-thread:with-mutex ((desk-lock desk))
     (let ((refused (%refused-because-locked desk turn)))
@@ -233,13 +234,13 @@ turn was stopped or has ended."
           (let ((approval (%make-approval (aion/random:random-hex 128) turn
                                           (or (getf wording :choices) +default-choices+))))
             ;; Built first: if it cannot be written, there is no question to answer.
-            (let ((card (%card approval call json wording (desk-seconds desk))))
+            (let ((card (%card approval call json wording (desk-seconds desk) untrusted)))
               (setf (gethash (approval-id approval) (desk-approvals desk)) approval)
               (funcall (desk-publish desk) card))
             approval)))))
 
-(defun %decide (desk turn call)
-  "POLICY's answer for CALL, made in TURN, which may signal."
+(defun %decide (desk turn call untrusted)
+  "POLICY's answer for CALL, made in TURN, which may signal. UNTRUSTED: see POLICY."
   (let* ((arguments (getf call :arguments))
          (json (jzon:stringify arguments))
          (refused (%refused-because desk turn)))
@@ -264,7 +265,8 @@ turn was stopped or has ended."
            wording)
           (t
            (multiple-value-bind (approval refused)
-               (%open desk turn call json (%check-wording wording))
+               (%open desk turn call json (%check-wording wording)
+                      (or (getf call :untrusted) (funcall untrusted)))
              (if (null approval)
                  (list :decline refused)
                  (destructuring-bind (&key allowed choice reason) (%wait desk approval)
@@ -282,14 +284,10 @@ turn was stopped or has ended."
 
 (defun policy (desk turn &key (untrusted (constantly nil)))
   "A function for `praxeon/actor:run-turn's :ON-HOLD that asks DESK's user about the calls of TURN.
-A call is shown as untrusted when it says so itself, or when UNTRUSTED, a function of no arguments,
-returns true. An error, in the app's functions or here, declines the call."
+A card is marked untrusted when its call's :UNTRUSTED says that the turn is, or when UNTRUSTED, a
+function of no arguments, returns true. The app's functions get the call as it is. An error, in the app's functions or here, declines the call."
   (lambda (call)
-    (handler-case
-        (let ((call (copy-list call)))
-          (setf (getf call :untrusted)
-                (and (or (getf call :untrusted) (funcall untrusted)) t))
-          (%decide desk turn call))
+    (handler-case (%decide desk turn call untrusted)
       (error (e)
         (log:error "approval: failed, so the call is not run" :means (getf call :name)
                    :condition (type-of e))

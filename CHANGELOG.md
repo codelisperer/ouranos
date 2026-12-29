@@ -57,8 +57,6 @@ its tag.
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
-- **`praxeon/actor:conversation-untrusted-p`** says whether content from outside the conversation has
-  entered any turn of an agent's history, whatever its `:taint-scope`.
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`

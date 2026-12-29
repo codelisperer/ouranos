@@ -794,6 +794,25 @@ error, and runs on no agent, neither one made from the expired grant nor the one
           (setf (conversation-agent conv) agent
                 (conversation-built-with conv) terms))))))
 
+(defun %started-untrusted-p (agent)
+  "Whether the history AGENT was made with has content from outside the conversation, or may have.
+Only a recorded :CONVERSATION-TAINT of :CLEAN says that it has none, and a call in the history whose
+result may be untrusted outweighs that."
+  (let ((history (actor:agent-history agent)))
+    (and (some (lambda (m) (equal "user" (getf m :role))) history)
+         (or (not (eq :clean (actor:agent-conversation-taint agent)))
+             (funcall (actor:untrusted-window-predicate agent) history))
+         t)))
+
+(defun %conversation-untrusted-p (conv)
+  "Whether content from outside CONV has entered it, in any turn, for its cards to say. The agent
+records that when a call returns such content, whatever its taint scope, so a call that is waiting, or
+that was not run, does not count."
+  (or (conversation-started-untrusted conv)
+      (and (member (actor:agent-conversation-taint (conversation-agent conv))
+                   '(:untrusted :delegated))
+           t)))
+
 (defun %turn (conv message locale &key turn grant)
   "Run one turn of CONV on this thread and publish how it went: the reply as shown and then a
 :TURN-ENDED item. TURN is the id %PUBLISH-MESSAGE gave MESSAGE when the caller published it;
@@ -852,10 +871,7 @@ is not running yet, so a cancel does not reach it."
                                                 (approvals:policy
                                                  desk turn
                                                  :untrusted
-                                                 (lambda ()
-                                                   (or (conversation-started-untrusted conv)
-                                                       (actor:conversation-untrusted-p
-                                                        (conversation-agent conv)))))))
+                                                 (lambda () (%conversation-untrusted-p conv)))))
                                           (respond))
                                         (respond)))))))
                    (if (and (null reply) (actor:turn-cancelled-p cancel))
@@ -1206,7 +1222,7 @@ returns its desk."
     (when make-desk
       (setf (conversation-desk conv) (funcall make-desk (lambda (item) (%publish conv item)))
             (conversation-started-untrusted conv)
-            (actor:conversation-untrusted-p agent :restored t)))
+            (%started-untrusted-p agent)))
     (setf (conversation-turns conv)
           (count :user history :key (lambda (item) (getf item :kind))))
     conv))
@@ -1442,7 +1458,8 @@ needs :CONVERSATION-KEY and :SURFACE :SERVICE. The question is a transcript item
 GET /api/conversations/ID/events carries it: \"kind\" is \"approval\", with \"id\", \"turn\", \"name\"
 (the means), \"title\", \"text\", \"arguments\" (the JSON object), \"arguments_text\" (the same as text
 to show, complete, with each invisible or text-reordering character written as its escape),
-\"estimate\", \"untrusted\" (whether the turn had read outside content), \"choices\" (objects with
+\"estimate\", \"untrusted\" (whether content from outside the conversation has entered it,
+in any turn, or may have been in the history its agent was made with), \"choices\" (objects with
 \"id\", \"label\" and \"allow\") and \"expires_at\" in Unix time. The title, the text and the labels are
 null when the app gave none. POST /api/conversations/ID/approvals/APPROVAL-ID with
 {\"answer\": CHOICE-ID} answers it: 200 when that was recorded, 409 with what was recorded when it

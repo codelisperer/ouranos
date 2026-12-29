@@ -387,7 +387,6 @@
    #:means-entry-max-per-turn
    #:user-texts #:turn-untrusted-p #:turn-urls #:note-turn-urls #:mark-untrusted
    #:untrusted-window-predicate
-   #:conversation-untrusted-p
    ;; a thread's observations in the prompt in place of its observed messages (#317, step C)
    #:thread-memory #:attach-thread-memory #:agent-thread-memory #:thread-memory-observer
    #:thread-memory-replace-at #:*read-observed-messages-means* #:thread-observations-text

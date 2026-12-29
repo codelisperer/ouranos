@@ -415,7 +415,10 @@ call waits while the user whose conversation it is gets asked:
 Only a yes runs the call. It is declined when nobody answers in `:approval-seconds` (120 by default),
 when the user stops the turn, when the turn ends, and when one of the app's functions signals an
 error. `praxeon/assistant`'s `close-user-sessions` and `close-backend-sessions` decline what is being
-asked too, and the running turn can ask nothing more. The assistant's `:turn-seconds` does not limit
+asked too, and the running turn can ask nothing more. A message that was already sent and waits for
+that turn to end starts a turn of its own afterwards, which can ask again. So an app that signs a user
+out also refuses their requests first, for example by returning NIL from `:conversation-key`, and then
+no answer from them is accepted. The assistant's `:turn-seconds` does not limit
 these turns, because it is for turns on a CLI backend, so a turn can last as long as its questions wait.
 
 A message must be sent with `POST .../conversations/CID/messages`. `POST /api/message` as JSON, which
@@ -432,10 +435,14 @@ What a front end of your own must do:
 - Put every one of these strings into the page as text, not as HTML.
 - When `untrusted` is true, warn that the assistant has read content from outside the conversation.
 
-`untrusted` covers the whole conversation: it is true when any turn so far brought such content in,
-because the model still sees it. It is also true when praxeon cannot tell, which is when the agent was
-made with a history that has no tool calls, such as one rebuilt from text, and no
-`:conversation-taint :clean`.
+`untrusted` covers the whole conversation: it is true when a tool has returned such content in any turn
+so far, because the model still sees it. When `:make-agent` gives the agent an earlier history,
+praxeon knows only what the app recorded, so `untrusted` is true unless the agent was made with
+`:conversation-taint :clean`. Store `(praxeon/actor:agent-conversation-taint agent)` beside the
+transcript after each turn, and pass it to `make-agent` with the history.
+
+The function given as `:approvals` gets the call as `:on-hold` does (`docs/confirm.md`). The call's
+`:untrusted` is about what counts under the agent's `:taint-scope`, and is not the card's `untrusted`.
 
 Whether a call is refused outright is a separate matter, and depends on the agent's `:taint-scope`. A
 tool with `:confirm` is refused after untrusted content unless it was registered with
