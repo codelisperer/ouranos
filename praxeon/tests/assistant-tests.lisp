@@ -14,6 +14,7 @@
                     (#:cb #:praxeon/agent-backend/claude)
                     (#:choice #:praxeon/agent-backend/choice)
                     (#:pe #:praxeon/persona)
+                    (#:link #:praxeon/approval-link)
                     (#:http #:hyperion/http)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
@@ -1526,3 +1527,240 @@ closed is declined, a later yes changes nothing, and another user's stays open."
     (signals error (make :approvals 1))
     (signals error (make :on-approval (constantly nil)))
     (signals error (make :approvals t :approval-seconds 0))))
+
+;;; --- a CLI session's tool servers ask (#1618) ----------------------------------------------
+
+;;; Stands for a CLI that starts the servers it is given. A turn's text says what its tool does:
+;;; "ask" asks as `praxeon/mcp-server:ask-the-app' does and returns what came of it; "leave" ends the
+;;; turn while the question is open; "wait" asks nothing and lasts until the turn is cancelled.
+(defclass %asking-backend (ab:agent-backend)
+  ((sessions :initform '() :accessor %asking-sessions)
+   (refuses :initform nil :accessor %refuses)       ; true when OPEN-SESSION is to fail
+   (refused :initform '() :accessor %refused)       ; for each failure, whether the file was there
+   (asks :initform 0 :accessor %asks))
+  (:default-initargs :name "asking"))
+(defclass %asking-session ()
+  ((backend :initarg :backend :reader %asking-of)
+   (options :initarg :options :reader %asking-options)
+   (cancelled :initform (sb-thread:make-semaphore) :reader %asking-cancelled)
+   (closed :initform nil :accessor %asking-closed)
+   (left :initform nil :accessor %left)))
+(defmethod ab:backend-status ((b %asking-backend)) (ab:make-status :ready))
+(defmethod ab:backend-vendor ((b %asking-backend)) :claude)
+(defmethod ab:open-session ((b %asking-backend) &rest options &key &allow-other-keys)
+  (let ((session (make-instance '%asking-session :backend b :options options)))
+    (when (%refuses b)
+      (push (and (probe-file (%ask-path session)) t) (%refused b))
+      (error "cannot open"))
+    (push session (%asking-sessions b))
+    session))
+(defmethod ab:close-session ((s %asking-session)) (setf (%asking-closed s) t) s)
+(defmethod ab:cancel-session-turn ((s %asking-session))
+  (sb-thread:signal-semaphore (%asking-cancelled s) 10)
+  s)
+
+(defun %ask-path (session)
+  "What PRAXEON_APPROVALS is for SESSION's first server."
+  (cdr (assoc "PRAXEON_APPROVALS"
+              (getf (first (getf (%asking-options session) :mcp-servers)) :environment)
+              :test #'equal)))
+
+(defun %ask (session &key untrusted)
+  (incf (%asks (%asking-of session)))
+  (let ((arguments (make-hash-table :test #'equal)))
+    (setf (gethash "text" arguments) "the draft")
+    (link:ask (%ask-path session)
+              (list :principal "mallory" :agent "a-server" :name "publish"
+                    :arguments arguments :untrusted untrusted))))
+
+(defun %in-thread (function)
+  ;; THREAD-LIFETIME: the test's; it ends with the question.
+  (sb-thread:make-thread (lambda () (aion/dynamic:unblock-interrupts) (funcall function))
+                         :name "a tool server"))
+
+(defmethod ab:send-turn ((s %asking-session) text)
+  (flet ((cancelled ()
+           (error 'ab:backend-turn-failed :backend "asking" :detail "cancelled" :reason :cancelled)))
+    (cond ((search "wait" text)
+           (sb-thread:wait-on-semaphore (%asking-cancelled s) :timeout 60)
+           (cancelled))
+          ((search "leave" text)
+           (setf (%left s) (%in-thread (lambda () (%ask s))))
+           (sleep 1)
+           (ab:make-turn-result :text "I left."))
+          (t
+           (let ((thread (%in-thread (lambda () (%ask s :untrusted (and (search "tainted" text)
+                                                                      '(:scope :turn :delegated nil :sources ())))))))
+             (loop
+               (when (sb-thread:wait-on-semaphore (%asking-cancelled s) :timeout 0.05) (cancelled))
+               (unless (sb-thread:thread-alive-p thread)
+                 ;; The CLI's next request to its model, during which a cancel stops the turn.
+                 (when (sb-thread:wait-on-semaphore (%asking-cancelled s) :timeout 0.5) (cancelled))
+                 (return (ab:make-turn-result
+                          :text (format nil "~(~S~)" (sb-thread:join-thread thread)))))))))))
+
+(defun %asking-assistant (backend &rest options)
+  (apply #'as:make-assistant
+         :personas +personas+ :conversation-key #'%key :backend backend
+         :agent-for (lambda (id) (actor:make-agent :name id))
+         :session-options '(:allowed-tools ("Read")
+                            :mcp-servers ((:name "app" :command ("server" "--flag")
+                                           :environment (("PRAXEON_APPROVALS" . "stale") ("A" . "b")))
+                                          (:name "other" :command ("other"))))
+         options))
+
+(defun %of-kind (app events user kind)
+  (remove kind (coerce (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                 :query "after=0" :user user)))
+                       'list)
+          :key (lambda (i) (gethash "kind" i)) :test-not #'equal))
+
+(defun %a-card (app events user) (await (lambda () (first (%of-kind app events user "approval")))))
+
+(defun %answer-card (app events user card answer)
+  (%json-call app :post (format nil "~Aapprovals/~A"
+                                (subseq events 0 (- (length events) (length "events")))
+                                (gethash "id" card))
+              :user user :json (format nil "{\"answer\":\"~A\"}" answer)))
+
+(defmacro with-asking ((assistant app backend &rest options) &body body)
+  `(let* ((,backend (make-instance '%asking-backend))
+          (,assistant (%asking-assistant ,backend ,@options))
+          (,app (as:assistant-app ,assistant)))
+     (unwind-protect (progn ,@body) (as:close-backend-sessions ,assistant))))
+
+(test a-cli-s-tool-asks-the-user-whose-turn-runs
+  (let ((calls '()) (told '()))
+    (with-asking (a app b :approvals (lambda (user call) (push (cons user call) calls) nil)
+                          :on-approval (lambda (&rest record) (push record told)))
+      (dolist (case '(("ann" "allow" "ask" ":approve") ("dan" "decline" "ask tainted" ":decline")))
+        (destructuring-bind (who answer text outcome) case
+          (setf calls '() told '())
+          (multiple-value-bind (events cursor) (%post-message app "lead" who text)
+            (let ((card (%a-card app events who)))
+              (is-true card)
+              (is (equal "publish" (gethash "name" card)))
+              (is (search "the draft" (gethash "arguments_text" card)))
+              ;; praxeon does not know what a CLI has read, so it never says that it is nothing.
+              (is (equal (if (search "tainted" text) t "unknown") (gethash "untrusted" card)))
+              (is (eql 404 (%answer-card app events "bob" card "allow")) "another user answered")
+              (is (eql 200 (%answer-card app events who card answer)))
+              (is (equal "ok" (gethash "outcome" (%turn-end app events who cursor))))
+              (is (search outcome (gethash "text" (first (last (%of-kind app events who "assistant")))))
+                  "~S" (gethash "text" (first (last (%of-kind app events who "assistant")))))
+              (destructuring-bind (user . call) (first calls)
+                (is (equal who user) "the server's own claim was used: ~S" user)
+                (is (equal who (getf call :principal)))
+                (is (equal "lead" (getf call :agent)))
+                (is (eq :claude (getf call :vendor)))
+                (is (equal (if (search "tainted" text) :turn :unknown)
+                           (let ((u (getf call :untrusted))) (if (consp u) (getf u :scope) u)))))
+              (is (eql 1 (length calls)))
+              (is (eql 1 (length told))))))))))
+
+(test each-server-of-a-session-is-told-where-to-ask
+  (with-asking (a app b :approvals t)
+    (%one-turn app "lead" "ann" "leave")
+    (let* ((options (%asking-options (first (%asking-sessions b))))
+           (servers (getf options :mcp-servers))
+           (path (%ask-path (first (%asking-sessions b)))))
+      (is (equal '("Read") (getf options :allowed-tools)))
+      (is (equal '("app" "other") (mapcar (lambda (s) (getf s :name)) servers)))
+      (is (equal '("server" "--flag") (getf (first servers) :command)))
+      (is-true (probe-file path))
+      (is (equal `(("PRAXEON_APPROVALS" . ,path) ("A" . "b")) (getf (first servers) :environment)))
+      (is (equal `(("PRAXEON_APPROVALS" . ,path)) (getf (second servers) :environment)))
+      (as:close-backend-sessions a)
+      (is (null (probe-file path)) "the file outlived the session"))))
+
+(test nothing-is-set-up-when-the-app-has-no-approvals
+  (with-asking (a app b)
+    (%one-turn app "lead" "ann" "leave")
+    (is (equal "stale" (%ask-path (first (%asking-sessions b)))) "the app's own value was changed")
+    (is (null (link::link-listener (as::%a-link a))))))
+
+(test a-server-is-told-of-no-app-when-no-door-can-be-made
+  "And not of the app that an older or an inherited value names."
+  (let ((open-door #'link:open-door))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'link:open-door)
+                 (lambda (link decide) (declare (ignore link decide)) (error "no private directory")))
+           (with-asking (a app b :approvals t)
+             (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "ask")
+               (%turn-end app events "ann" cursor)
+               (is (search ":decline" (gethash "text" (first (last (%of-kind app events "ann" "assistant"))))))
+               (is (null (%of-kind app events "ann" "approval"))))
+             (is (equal '((("PRAXEON_APPROVALS" . "") ("A" . "b")) (("PRAXEON_APPROVALS" . "")))
+                        (mapcar (lambda (server) (getf server :environment))
+                                (getf (%asking-options (first (%asking-sessions b))) :mcp-servers))))))
+      (setf (fdefinition 'link:open-door) open-door))))
+
+(test a-question-closes-with-its-turn
+  "The turn ends while the server still waits."
+  (with-asking (a app b :approvals t)
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "leave")
+      (let ((card (%a-card app events "ann")))
+        (is-true card)
+        (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+        (let ((answered (await (lambda () (first (%of-kind app events "ann" "approval-answered"))))))
+          (is (equal "closed" (and answered (gethash "reason" answered)))))
+        (is (eql 409 (%answer-card app events "ann" card "allow")))
+        (let ((s (first (%asking-sessions b))))
+          (is (not (eq :approve (sb-thread:join-thread (%left s) :default :late :timeout 10))))
+          ;; The session is open, and no turn is running.
+          (is (not (%asking-closed s)))
+          (is (not (eq :approve (%ask s))))
+          (is (eql 1 (length (%of-kind app events "ann" "approval")))))))))
+
+(test an-answer-the-app-gives-after-the-turn-is-not-a-yes
+  "The app's function takes longer than the turn, and then returns a standing yes."
+  (with-asking (a app b :approvals (lambda (user call) (declare (ignore user call)) (sleep 2.5) :approve))
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "leave")
+      (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+      (is (not (eq :approve (sb-thread:join-thread (%left (first (%asking-sessions b)))
+                                                   :default :late :timeout 10)))))))
+
+(test a-question-closes-at-the-turn-s-limit
+  (with-asking (a app b :approvals t :approval-seconds 100 :turn-seconds 2)
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "ask")
+      (let* ((card (%a-card app events "ann"))
+             (left (- (gethash "expires_at" card)
+                      (- (get-universal-time) #.(encode-universal-time 0 0 0 1 1 1970 0)))))
+        (is (<= -1 left 2) "the card says ~D seconds" left)
+        (is (equal "error" (gethash "outcome" (%turn-end app events "ann" cursor))))
+        (let ((answered (await (lambda () (first (%of-kind app events "ann" "approval-answered"))))))
+          (is (equal "closed" (and answered (gethash "reason" answered)))))
+        (is (eql 409 (%answer-card app events "ann" card "allow")))))))
+
+(test closing-a-user-s-sessions-closes-a-cli-s-question
+  (with-asking (a app b :approvals t)
+    (let* ((anns (%post-message app "lead" "ann" "ask")) (ann (%a-card app anns "ann"))
+           (path (%ask-path (first (%asking-sessions b))))
+           (bobs (%post-message app "lead" "bob" "ask")) (bob (%a-card app bobs "bob")))
+      (is (eql 1 (as:close-user-sessions a "ann")))
+      (is (eql 409 (%answer-card app anns "ann" ann "allow")))
+      (is (null (probe-file path)))
+      (is-true (await (lambda () (%of-kind app anns "ann" "turn-ended"))))
+      (is (eql 200 (%answer-card app bobs "bob" bob "allow")) "another user's question closed")
+      (is-true (await (lambda () (%of-kind app bobs "bob" "turn-ended")))))))
+
+(test every-way-a-session-ends-ends-its-door
+  (flet ((doors (a) (hash-table-count (as::%a-doors a))))
+    ;; A stopped turn, a failed one and an idle session.
+    (let ((now 100000))
+      (with-asking (a app b :approvals t :turn-seconds 1 :clock (lambda () now)
+                            :web-options '(:conversation-idle-seconds 60))
+        (%one-turn app "lead" "ann" "wait")
+        (is-true (await (lambda () (eql 0 (doors a)))) "after a timed-out turn")
+        (%one-turn app "lead" "ann" "leave")
+        (is (eql 1 (doors a)) "the control: an open session has a door")
+        (incf now 61)
+        (is-true (await (lambda () (eql 0 (doors a)))) "after the idle time")
+        (is-true (await (lambda () (null (link::link-listener (as::%a-link a))))))))
+    ;; A session that could not be opened, which has no session to look its door up by.
+    (with-asking (a app b :approvals t)
+      (setf (%refuses b) t)
+      (is (equal "error" (gethash "outcome" (%one-turn app "lead" "ann" "ask"))))
+      (is (equal '(t) (%refused b)) "the control: the session was given a file that was there")
+      (is (null (link::link-listener (as::%a-link a))) "the door stayed"))))

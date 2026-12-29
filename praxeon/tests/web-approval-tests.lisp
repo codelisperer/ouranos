@@ -540,6 +540,43 @@ Every one of them calls buy when it is told to."
                      (actor:register-agent-as-means buyer lead)
                      lead)))))
 
+(test a-grant-that-changes-the-agent-keeps-and-looks-for-untrusted-content
+  "A new grant makes the conversation's agent again, with other agents to delegate to."
+  (labels ((agent (&rest options)
+             (apply #'actor:make-agent :provider (make-instance '%reader :arguments "{}") options))
+           (lead (&rest delegates)
+             (let ((lead (agent)))
+               (dolist (d delegates lead) (actor:register-agent-as-means lead d))))
+           (grant (capability)
+             (praxeon/ceiling::%make-grant :principal "ann" :capabilities (list capability)
+                                           :expires-at (+ (get-universal-time) 1000)))
+           (after (first &rest later)
+             ;; What the conversation's cards say with each agent in turn.
+             (let ((conv (web::%new-conversation "ann" first "Praxeon" (constantly "")
+                                                 :make-desk (constantly t)
+                                                 :rebuild (lambda (g) (declare (ignore g))
+                                                            (let ((next (pop later)))
+                                                              (if (functionp next) (funcall next) next))))))
+               (cons (web::%conversation-untrusted-p conv)
+                     (loop for capability in '("a" "b" "c") while later
+                           do (web::%apply-grant conv (grant capability))
+                           collect (web::%conversation-untrusted-p conv))))))
+    (let ((history (list (list :role "assistant" :content "Earlier: a page."))))
+      (is (equal '(nil nil) (after (lead (agent :name "x")) (lead (agent :name "y")))) "the control")
+      (is (equal '(nil t) (after (lead) (lead (agent :name "y" :history history))))
+          "a new delegate's history was not looked at")
+      (is (equal '(nil nil) (after (lead) (lead (agent :name "y" :history history
+                                                       :conversation-taint :clean)))))
+      ;; The agent that brought the content is gone, and its answers are still here.
+      (is (equal '(t t t) (after (lead (agent :name "x" :history history)) (lead) (lead))))
+      (is (equal '(t t) (after (lead (agent :name "x" :conversation-taint :untrusted)) (lead))))
+      ;; The same delegate as before: what this conversation told it is no restored history.
+      (let ((kept (agent :name "x")))
+        (is (equal '(nil nil) (after (lead kept)
+                                     (lambda ()
+                                       (setf (actor:agent-history kept) history)
+                                       (lead kept)))))))))
+
 (test a-card-counts-the-agents-the-conversation-can-delegate-to
   (is (equal '(nil) (%untrusted-in-turns (%delegating-app) "Buy")) "the control")
   (is (equal '(t) (%untrusted-in-turns (%delegating-app :conversation-taint :untrusted) "Buy")))

@@ -473,6 +473,7 @@ script answers its requests for a grant: see the hand-off in this file's header.
     ;; The question before a tool runs (#1618).
     :approval-title "Allow this action?" :approval-allow "Allow" :approval-decline "Don't allow"
     :approval-untrusted "The assistant has read content from outside this conversation, and that content may have asked for this. Check the details before you allow it."
+    :approval-untrusted-unknown "The assistant may have read content from outside this conversation. Check the details before you allow it."
     :approval-hidden "{n} more characters are not shown." :approval-show-all "Show all"
     :approval-allowed "Allowed." :approval-declined "Not allowed."
     :approval-timeout "There was no answer in time, so it was not done."
@@ -531,6 +532,7 @@ element it is put in, so the host sizes that element."
             :data-px-chat-approval-allow (label :approval-allow)
             :data-px-chat-approval-decline (label :approval-decline)
             :data-px-chat-approval-untrusted (label :approval-untrusted)
+            :data-px-chat-approval-untrusted-unknown (label :approval-untrusted-unknown)
             :data-px-chat-approval-hidden (label :approval-hidden)
             :data-px-chat-approval-show-all (label :approval-show-all)
             :data-px-chat-approval-allowed (label :approval-allowed)
@@ -591,7 +593,9 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            ".px-chat .px-chat-approval-choices{display:flex;flex-wrap:wrap;gap:.5rem}"
            ".px-chat .px-chat-approval button{margin:0;padding:.4rem .9rem;font:inherit;line-height:1.5;"
            "cursor:pointer;background:transparent;color:inherit;border:1px solid " +fragment-border+ ";"
-           "border-radius:" +fragment-radius+ "}"
+           ;; A host's rule that takes the pointer from every [aria-disabled=true] would keep a choice
+           ;; from ever being what a click hits, so from ever becoming usable.
+           "pointer-events:auto;border-radius:" +fragment-radius+ "}"
            ".px-chat .px-chat-approval button.px-chat-approval-allow{background:" +fragment-accent+ ";color:"
            +fragment-accent-text+ "}"
            ".px-chat .px-chat-approval button[aria-disabled=true]{opacity:.5;cursor:default}"
@@ -800,9 +804,12 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                   ;; now when the page was busy.
                                   (let* ((r (chain button (get-bounding-client-rect)))
                                          (l (chain log (get-bounding-client-rect)))
+                                         ;; Not the window's inner size, which a phone's browser may
+                                         ;; make smaller while the user has zoomed in.
+                                         (page (@ document document-element))
                                          (part (array (max (@ r left) (@ l left) 0) (max (@ r top) (@ l top) 0)
-                                                      (min (@ r right) (@ l right) (@ window inner-width))
-                                                      (min (@ r bottom) (@ l bottom) (@ window inner-height))))
+                                                      (min (@ r right) (@ l right) (@ page client-width))
+                                                      (min (@ r bottom) (@ l bottom) (@ page client-height))))
                                          (where (if (shown-p card button part)
                                                     (chain (array (@ r left) (@ r top) (@ r width))
                                                            (map (lambda (n) (chain *math (round n)))) (join " "))
@@ -889,7 +896,10 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                     (make el "p" "name" (@ item name))
                                     (when (@ item text) (make el "p" "text" (@ item text)))
                                     (when (@ item untrusted)
-                                      (make el "p" "warning" (label "approval-untrusted")))
+                                      (make el "p" "warning"
+                                            (label (if (= (@ item untrusted) "unknown")
+                                                       "approval-untrusted-unknown"
+                                                       "approval-untrusted"))))
                                     (let ((estimate (or (@ item estimate) (create))))
                                       (chain *object (keys estimate)
                                              (for-each (lambda (k)
