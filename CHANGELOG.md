@@ -12,6 +12,8 @@ its tag.
 
 ## Unreleased
 
+## v0.1.10 — 2026-12-30
+
 ### An app may have to act
 
 - **`hyperion/session`: requests that share a session no longer share one object** (part of #1505). This is what

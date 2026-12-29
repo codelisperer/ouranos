@@ -475,6 +475,11 @@ The routes, all under the prefix:
     `backend-mcp-servers-not-started`, with their names, when one did not. Codex tries each twice, for
     `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so a server that hangs is
     reported after about 50 seconds;
+  - Codex starts a server with only a few of the app's own environment variables: `HOME`, `PATH` and
+    `LC_CTYPE` on Linux, and on Windows `PATH`, `TEMP`, `USERPROFILE`, `APPDATA` and the other standard
+    system ones (measured with codex-cli 0.179.0; macOS was not measured). Pass anything else the server
+    needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`. A server
+    that stops without it is reported as not started;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
     access to files is off. That check cannot see a Codex version that reports it off and still reads
     files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex
