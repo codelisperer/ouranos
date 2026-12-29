@@ -457,9 +457,9 @@ running is declined during the next turn too, rather than asking in its name."
          :stop-reason :tool-use)
         (llm:make-completion :text "Done." :stop-reason :end))))
 
-(defun %reader-app (&key history taint)
+(defun %reader-app (&key history taint (buy-untrusted nil) (approvals t) on-approval)
   (web:make-app
-   :surface :service :approvals t
+   :surface :service :approvals approvals :on-approval on-approval
    :conversation-key (lambda (env) (hyperion/http:query-param env "who"))
    :make-agent (lambda (key)
                  (let ((agent (actor:make-agent :name key :history history :conversation-taint taint
@@ -468,7 +468,8 @@ running is declined during the next turn too, rather than asking in its name."
                                          :schema (%json-of "{\"type\":\"object\"}") :untrusted t)
                    (actor:register-means agent "buy" "Buys" (constantly "bought")
                                          :schema (%json-of "{\"type\":\"object\"}")
-                                         :confirm t :requires-user-intent nil)
+                                         :confirm t :requires-user-intent nil
+                                         :untrusted buy-untrusted)
                    agent))))
 
 (defun %untrusted-in-turns (app &rest messages)
@@ -497,4 +498,31 @@ was marked untrusted."
                     (list :role "assistant" :content "Hello."))))
     (is (equal '(t) (%untrusted-in-turns (%reader-app :history text) "Buy"))
         "a history rebuilt from text cannot say what it read")
-    (is (equal '(nil) (%untrusted-in-turns (%reader-app :history text :taint :clean) "Buy")))))
+    (is (equal '(nil) (%untrusted-in-turns (%reader-app :history text :taint :clean) "Buy"))))
+  (let ((call (list (list :role "user" :content "Look it up.")
+                    (list :role "assistant"
+                          :content (list (list :type :tool-use :id "c0" :name "buy"
+                                               :input (%json-of "{}"))))
+                    (list :role "user" :content (list (list :type :tool-result :id "c0"
+                                                            :content "bought")))
+                    (list :role "assistant" :content "Done."))))
+    (is (equal '(t) (%untrusted-in-turns (%reader-app :history call) "Buy"))
+        "a call in a restored history may have marked its own result as untrusted")
+    (is (equal '(nil) (%untrusted-in-turns (%reader-app :history call :taint :clean) "Buy")))))
+
+(test a-card-does-not-count-its-own-call-or-one-that-was-not-run
+  "Buy's own result is untrusted, as an MCP tool's is by default. %UNTRUSTED-IN-TURNS declines each
+call, so buy never runs and nothing untrusted enters the conversation."
+  (is (equal '(nil nil) (%untrusted-in-turns (%reader-app :buy-untrusted t) "Buy" "Buy"))))
+
+(test the-app-s-functions-get-the-call-s-own-description-of-its-content
+  (let* ((seen '())
+         (note (lambda (call) (push (mapcar (lambda (s) (getf s :means))
+                                            (getf (getf call :untrusted) :sources))
+                                    seen)))
+         (app (%reader-app :approvals (lambda (key call) (declare (ignore key))
+                                        (funcall note call) nil)
+                           :on-approval (lambda (key call choice) (declare (ignore key choice))
+                                          (funcall note call)))))
+    (is (equal '(t t) (%untrusted-in-turns app "Read and Buy" "Buy")))
+    (is (equal '(nil nil ("read") ("read")) seen))))
