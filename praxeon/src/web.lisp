@@ -20,6 +20,7 @@
 ;;;; (#1338), on the same conversations, turn runner and auth:
 ;;;;   - POST /api/conversations                 the id of the request's conversation
 ;;;;   - POST /api/conversations/:id/messages    start a turn; answers at once with a cursor
+;;;;   - POST /api/conversations/:id/approvals/:approval   answer a question, with :APPROVALS (#1618)
 ;;;;   - GET  /api/conversations/:id/events      with ?after=N, the items from N as JSON;
 ;;;;                                             without it, the same as a stream (:transport :sse)
 ;;;; :SERVICE serves these, POST /api/message and POST /api/cancel, and with grants the session
@@ -41,6 +42,7 @@
                     (#:chan #:hyperion/channel)  ; the per-conversation transcript
                     (#:ceiling #:praxeon/ceiling)  ; grants: the embed surface's auth (#67)
                     (#:ws #:praxeon/web-session)
+                    (#:approvals #:praxeon/approvals)  ; asking the user before a tool runs (#1618)
                     ;; Hyperion provides the generic web machinery (extracted
                     ;; from this file); praxeon/web keeps only the agent/chat UI.
                     (#:srv #:hyperion/server)
@@ -258,6 +260,12 @@ translator agent, or a locale-aware guardrail. Overridable via :responder."
   ;; make the principal's agent from another grant.
   (built-with nil)
   (rebuild nil)
+  ;; With MAKE-APP's :APPROVALS, the desk that asks this conversation's user before a means
+  ;; registered with :CONFIRM runs (#1618); otherwise NIL.
+  (desk nil)
+  ;; Whether the history the agent started with had, or may have had, content from outside the
+  ;; conversation. Kept only with a desk, whose cards say so.
+  (started-untrusted nil)
   ;; How many /api/events streams are reading this conversation. One that is being read is not
   ;; idle, though no request reaches it while the stream stays open.
   (streams 0)
@@ -326,10 +334,14 @@ draft with the Stop button hidden."
 
 (defun %cancel-running (conv)
   "Cancel CONV's running turn, if one is running. Returns T when there was one."
-  (let ((cancel (sb-thread:with-mutex ((conversation-state-lock conv))
-                  (conversation-cancel conv))))
+  (multiple-value-bind (cancel turn)
+      (sb-thread:with-mutex ((conversation-state-lock conv))
+        (values (conversation-cancel conv) (conversation-running conv)))
     (when cancel
       (actor:cancel-turn cancel)
+      ;; After the cancel, so a turn whose question is declined by this does not go on to another
+      ;; model call.
+      (when (conversation-desk conv) (approvals:stop-turn (conversation-desk conv) turn))
       t)))
 
 ;;; --------------------------------------------------------------------------
@@ -344,6 +356,9 @@ draft with the Stop button hidden."
 ;;;   (:kind :turn-ended :turn N :outcome :cancelled)           the viewer stopped the turn
 ;;;                                                             (POST /api/cancel), and no reply
 ;;;                                                             item was published for it
+;;;   (:kind :approval :turn N :id ID ...)                      a tool call waits for the viewer's
+;;;                                                             answer (praxeon/approvals, #1618)
+;;;   (:kind :approval-answered :turn N :id ID :allowed BOOLEAN :choice C :reason R)
 ;;;
 ;;; N is the turn the item belongs to, numbered from 1 in each conversation. Every turn
 ;;; ends with exactly one :TURN-ENDED item, so a reader can tell that a turn is over
@@ -775,9 +790,36 @@ error, and runs on no agent, neither one made from the expired grant nor the one
     (let ((terms (%grant-terms grant)))
       (unless (equal terms (conversation-built-with conv))
         (let ((agent (funcall (conversation-rebuild conv) grant)))
+          ;; The new agent may delegate to other agents than the ones whose content is in here.
+          (when (and (conversation-desk conv) (%conversation-untrusted-p conv))
+            (setf (conversation-started-untrusted conv) t))
           (actor:move-conversation (conversation-agent conv) agent)
           (setf (conversation-agent conv) agent
                 (conversation-built-with conv) terms))))))
+
+(defun %started-untrusted-p (agent)
+  "Whether the history AGENT was made with, or that of an agent it can delegate to, has content from
+outside the conversation, or may have. Only a recorded :CONVERSATION-TAINT of :CLEAN says that a
+history has none, whoever wrote its messages, and a call in it whose result may be untrusted outweighs
+that."
+  (flet ((untrusted-p (agent)
+           (let ((history (actor:agent-history agent)))
+             (and history
+                  (or (not (eq :clean (actor:agent-conversation-taint agent)))
+                      (funcall (actor:untrusted-window-predicate agent) history))))))
+    (and (some #'untrusted-p (cons agent (actor:agent-delegates agent))) t)))
+
+(defun %conversation-untrusted-p (conv)
+  "Whether content from outside CONV has entered it, in any turn, for its cards to say. The agent
+records that when a call returns such content, whatever its taint scope, so a call that is waiting, or
+that was not run, does not count. An agent it can delegate to counts too, because its answers come
+back here. For that one :DELEGATED does not: it says only that an agent of CONV wrote its task."
+  (let ((agent (conversation-agent conv)))
+    (or (conversation-started-untrusted conv)
+        (eq :delegated (actor:agent-conversation-taint agent))
+        (and (some (lambda (a) (eq :untrusted (actor:agent-conversation-taint a)))
+                   (cons agent (actor:agent-delegates agent)))
+             t))))
 
 (defun %turn (conv message locale &key turn grant)
   "Run one turn of CONV on this thread and publish how it went: the reply as shown and then a
@@ -806,12 +848,16 @@ is not running yet, so a cancel does not reach it."
         ;; The ledger stamps its usage lines with this clock, and they are written on the turn's
         ;; thread, so it is bound here as well as around the session exchange.
         (ceiling:*clock* (conversation-clock conv))
-        (cancel (actor:make-turn-cancel)))
+        (cancel (actor:make-turn-cancel))
+        (desk (conversation-desk conv)))
     (sb-thread:with-mutex ((conversation-turn-lock conv))
       (sb-thread:with-mutex ((conversation-state-lock conv))
         (setf (conversation-running conv) turn
-              (conversation-cancel conv) cancel))
+              (conversation-cancel conv) cancel)
+        ;; Under the state lock, so a Stop that finds this turn finds its desk open.
+        (when desk (approvals:begin-turn desk turn)))
       (flet ((end (item)
+               (when desk (approvals:end-turn desk))
                ;; The draft goes before the item that replaces it is published, so no update shows
                ;; both the draft and the reply.
                (sb-thread:with-mutex ((conversation-state-lock conv))
@@ -823,8 +869,19 @@ is not running yet, so a cancel does not reach it."
                  (let ((reply (evt:with-observer ((%progress-observer conv))
                                 (%apply-grant conv grant)
                                 (let ((actor:*turn-cancel* cancel))
-                                  (funcall (conversation-responder conv)
-                                           (conversation-agent conv) message locale)))))
+                                  (flet ((respond ()
+                                           (funcall (conversation-responder conv)
+                                                    (conversation-agent conv) message locale)))
+                                    (if desk
+                                        (let ((actor:*principal* (conversation-key conv))
+                                              (approvals:*close-turn* (approvals:closer desk turn))
+                                              (actor:*on-hold*
+                                                (approvals:policy
+                                                 desk turn
+                                                 :untrusted
+                                                 (lambda () (%conversation-untrusted-p conv)))))
+                                          (respond))
+                                        (respond)))))))
                    (if (and (null reply) (actor:turn-cancelled-p cancel))
                        (progn
                          (end nil)
@@ -844,6 +901,7 @@ is not running yet, so a cancel does not reach it."
                        (%publish conv (list :kind :turn-ended :turn turn :outcome :error
                                             :message (princ-to-string e)))
                        (values nil e)))))
+          (when desk (approvals:end-turn desk))
           (%set-status conv "")
           ;; Set while the turn lock is still held, so an expiry never sees the turn as neither
           ;; running nor ended.
@@ -881,13 +939,17 @@ past the user's message in CONV's transcript."
 ;;; Request parsing -- the raw-Clack utilities (body-string/form-param/wants-json/
 ;;; json) are now hyperion/http; only the agent-specific "pull the message" stays.
 ;;; --------------------------------------------------------------------------
-(defun %request-message (env)
+(defun %request-field (env name)
+  "The field NAME of ENV's body, a JSON object or a form, or NIL."
   (let ((body (http:body-string env))
         (ct (or (getf env :content-type) "")))
     (if (search "application/json" ct)
         (let ((obj (http:json-object body)))
-          (and obj (gethash "message" obj)))
-        (http:form-param body "message"))))
+          (and (hash-table-p obj) (values (gethash name obj))))
+        (http:form-param body name))))
+
+(defun %request-message (env)
+  (%request-field env "message"))
 
 ;;; --------------------------------------------------------------------------
 ;;; The Clack app
@@ -1089,6 +1151,25 @@ answer at once with 202 and the cursor just past the message."
           (declare (ignore thread))
           (%json-response 202 "cursor" next)))))
 
+(defun %handle-approval (env conv id)
+  "POST /api/conversations/:id/approvals/:approval: record the user's answer to the approval ID,
+{\"answer\": CHOICE-ID}. Only the first answer is recorded. A later one gets 409 with the answer
+that counts."
+  (let ((answer (%request-field env "answer"))
+        (desk (conversation-desk conv)))
+    (flet ((record (status record &rest more)
+             (destructuring-bind (&key allowed choice reason) record
+               (apply #'%json-response status "allowed" allowed "choice" (or choice 'null)
+                      "reason" (string-downcase reason) more))))
+      (multiple-value-bind (outcome record)
+          (approvals:answer desk id answer)
+        (ecase outcome
+          (:recorded (record 200 record))
+          (:already (record 409 record "error" "this question was already decided"))
+          (:not-a-choice
+           (%json-response 400 "error" "'answer' must be the id of one of the approval's choices"))
+          (:unknown (%json-response 404 "error" "no such approval")))))))
+
 (defun %handle-message (env conv dictionary &optional grant)
   (let ((message (%request-message env))
         ;; The POST carries no ?lang=; the locale rides the lang cookie set on GET
@@ -1097,6 +1178,10 @@ answer at once with 202 and the cursor just past the message."
     (cond
       ((or (null message) (string= message ""))
        (list 400 '(:content-type "text/plain") (list "missing 'message'")))
+      ;; A question would hold this request, and its server thread, until it is answered. A few of
+      ;; them would hold every thread, and then nobody's answer or Stop could be received.
+      ((and (http:wants-json env) (conversation-desk conv))
+       (%json-response 400 "error" "this service asks the user before some tools run, so a message cannot wait for its reply here: send it to POST /api/conversations/ID/messages and read the reply from /api/conversations/ID/events"))
       ;; REST client: synchronous JSON (blocks this request for the turn). The turn is
       ;; published like any other, so a page open on the same conversation shows it.
       ((http:wants-json env)
@@ -1131,16 +1216,21 @@ JSON client gets {\"cancelled\": true} when a turn was running and false when no
 
 (defun %new-conversation (key agent agent-name responder
                           &key built-with rebuild (clock #'get-universal-time) trusted-replies
-                               stream-text render-item)
+                               stream-text render-item make-desk)
   "A conversation over AGENT, for KEY, whose transcript starts with AGENT's history. Its next turn
 is numbered after the history's last. BUILT-WITH, REBUILD, CLOCK, TRUSTED-REPLIES, STREAM-TEXT and
-RENDER-ITEM: see the CONVERSATION slots."
+RENDER-ITEM: see the CONVERSATION slots. MAKE-DESK, a function of what publishes an item, or NIL,
+returns its desk."
   (let ((conv (make-conversation :key key :agent agent :agent-name agent-name
                                  :responder responder :built-with built-with :clock clock
                                  :rebuild rebuild :trusted-replies trusted-replies
                                  :stream-text stream-text :render-item render-item))
         (history (%history-items agent)))
     (dolist (item history) (%publish conv item))
+    (when make-desk
+      (setf (conversation-desk conv) (funcall make-desk (lambda (item) (%publish conv item)))
+            (conversation-started-untrusted conv)
+            (%started-untrusted-p agent)))
     (setf (conversation-turns conv)
           (count :user history :key (lambda (item) (getf item :kind))))
     conv))
@@ -1231,7 +1321,9 @@ not before, and max_seconds says how long it can last at most."
                       grant-verifier audience sessions
                       (conversation-idle-seconds 1800) (clock #'get-universal-time)
                       (transport :poll) embed-origins trusted-replies (stream-text :auto)
-                      render-item (surface :ui) (prefix ""))
+                      render-item (surface :ui) (prefix "")
+                      approvals on-approval
+                      (approval-seconds approvals:*default-approval-seconds*))
   "A Clack app exposing an agent: GET / (chat page), POST /api/message (HTMX or JSON),
 GET /api/progress (live-progress poll). One agent holds one conversation, so turns
 are serialized; the HTMX turn runs on a background thread so no handler blocks.
@@ -1368,6 +1460,38 @@ its connection closed, so the provider stops generating, and a tool call in prog
 first. The turn ends with a :TURN-ENDED item whose outcome is :CANCELLED, shown as \"Stopped.\",
 and no reply. See %TURN for how a custom responder is stopped.
 
+ASKING BEFORE A TOOL RUNS (#1618). With APPROVALS, a call of a means registered with :CONFIRM
+waits while the conversation's user is asked. Without it, the default, such a call is not run. It
+needs :CONVERSATION-KEY and :SURFACE :SERVICE. The question is a transcript item, so
+GET /api/conversations/ID/events carries it: \"kind\" is \"approval\", with \"id\", \"turn\", \"name\"
+(the means), \"title\", \"text\", \"arguments\" (the JSON object), \"arguments_text\" (the same as text
+to show, complete, with each invisible or text-reordering character written as its escape),
+\"estimate\", \"untrusted\" (whether content from outside the conversation has entered it,
+in any turn, or may have been in the history its agent was made with), \"choices\" (objects with
+\"id\", \"label\" and \"allow\") and \"expires_at\" in Unix time. The title, the text and the labels are
+null when the app gave none. POST /api/conversations/ID/approvals/APPROVAL-ID with
+{\"answer\": CHOICE-ID} answers it: 200 when that was recorded, 409 with what was recorded when it
+was already decided, 400 for something that is not a choice, and 404 for an approval this
+conversation does not have. An \"approval-answered\" item says how it was decided: \"allowed\",
+\"choice\" (null when nobody answered) and \"reason\", one of \"user\", \"timeout\", \"stopped\" and
+\"closed\". Only a yes runs the call: no answer in APPROVAL-SECONDS, 120 by default, POST
+/api/cancel, the end of the turn, and an error in one of the functions below all decline it.
+
+APPROVALS is T, or a function of the conversation's key and the call, the plist RUN-TURN's :ON-HOLD
+gets, called on the turn's thread. It returns NIL for a card with no words of the app's; a plist of
+:TITLE, :TEXT and :CHOICES, a list of plists of :ID, :LABEL and :ALLOW with at least one that does
+not allow; or a standing answer the app has stored, :APPROVE, :DECLINE or (:DECLINE text), and then
+nobody is asked. The default choices are \"allow\" and \"decline\". ON-APPROVAL, if given, is a
+function of the key, the call and the id of the choice the user made, called before the call runs,
+so the app can store an answer such as \"always\".
+
+While a turn runs, `praxeon/actor:*principal*' is bound to the conversation's key and
+`praxeon/actor:*on-hold*' to the function that asks. A RESPONDER that calls RUN-TURN with its own
+:ON-HOLD decides for itself, and nobody is asked here.
+
+The JSON form of POST /api/message, which waits for the reply, is refused with 400 while APPROVALS is
+given, because a question would hold its server thread. Use POST /api/conversations/ID/messages.
+
 SERVED UNDER A PREFIX (#1544). PREFIX, \"\" by default, is a path such as \"/assistant/helper\" that
 the app answers under: every route above, and the vendored assets, are then at PREFIX followed by
 the route, a request outside PREFIX is answered 404, and every URL the page, its fragments, its
@@ -1391,6 +1515,16 @@ could otherwise be started or stopped in the user's conversation from another si
          (error "praxeon/web: :PREFIX must be \"\" or a path such as \"/assistant/helper\": a `/' before each segment, none at the end, and segments of letters, digits, `-', `_' and `.'. Not ~S." prefix))
         ((and dev (string/= prefix ""))
          (error "praxeon/web: :DEV cannot be used with :PREFIX ~S. The hot-reload poller reads /api/reload-epoch and /api/dev-error, which are outside the prefix." prefix))
+        ((and approvals (not (and conversation-key (eq surface :service))))
+         (error "praxeon/web: :APPROVALS needs :CONVERSATION-KEY, which says whose answer counts, and :SURFACE :SERVICE."))
+        ((not (typep approvals '(or boolean function symbol)))
+         (error "praxeon/web: :APPROVALS must be T, NIL or a function of a conversation's key and a call, not ~S." approvals))
+        ((and on-approval (not approvals))
+         (error "praxeon/web: :ON-APPROVAL is used only with :APPROVALS."))
+        ((not (typep on-approval '(or function symbol)))
+         (error "praxeon/web: :ON-APPROVAL must be a function of a conversation's key, a call and a choice's id, not ~S." on-approval))
+        ((not (typep approval-seconds '(integer 1)))
+         (error "praxeon/web: :APPROVAL-SECONDS must be a whole number of seconds, at least 1, not ~S." approval-seconds))
         ((and conversation-key (not make-agent))
          (error "praxeon/web: :CONVERSATION-KEY needs :MAKE-AGENT, a function of a key that returns that conversation's agent."))
         ((and make-agent (not conversation-key) (not grant-verifier))
@@ -1439,7 +1573,14 @@ could otherwise be started or stopped in the user's conversation from another si
            (lambda (key agent) (%new-conversation key agent agent-name responder :clock clock
                                                    :trusted-replies trusted-replies
                                                    :stream-text stream-text
-                                                   :render-item render-item)))
+                                                   :render-item render-item
+                                                   :make-desk
+                                                   (and approvals
+                                                        (lambda (publish)
+                                                          (approvals:make-desk
+                                                           :publish publish :key key
+                                                           :ask approvals :on-approval on-approval
+                                                           :seconds approval-seconds))))))
          (shared (unless (or conversation-key grant-verifier) (funcall new-conversation nil agent)))
          (table (make-hash-table :test 'equal))  ; key -> %ENTRY
          (table-lock (sb-thread:make-mutex :name "praxeon-web-conversations"))
@@ -1689,6 +1830,16 @@ could otherwise be started or stopped in the user's conversation from another si
                                       conv
                                       (%handle-service-message env conv dictionary grant))))
                               :name :conversation-messages))
+              (when approvals
+                (router:route :post "/api/conversations/:id/approvals/:approval"
+                              (lambda (env)
+                                (let ((conv (funcall service-conversation env
+                                                     (funcall conversation-for env))))
+                                  (if (not (conversation-p conv))
+                                      conv
+                                      (%handle-approval env conv
+                                                        (router:path-param env "approval")))))
+                              :name :conversation-approvals))
               (when service-p
                 (router:route :get "/api/conversations/:id/events"
                               (lambda (env)
