@@ -44,6 +44,15 @@ its tag.
 
 ### Added
 
+- **`hyperion/kit/pane`, a panel the user docks, floats, drags, resizes and minimizes** (part of
+  #1544). `pane` writes the panel around whatever the app's `:body` writes, and its launcher;
+  `pane-js` is the script, once per page; the styles are in `kit.css`, themed with `--hy-pane-*`.
+  - Changing posture moves the one element and never writes its contents again. When the page swaps
+    the side panel (`:dock-id`) the pane is docked in, the same pane goes into the new one.
+  - The app keeps the state: it passes `:saved`, and the pane dispatches `pane:change`, with
+    `posture`, `reopen`, `x`, `y`, `w` and `h`, once per change. Nothing is kept in `localStorage`.
+  - `:attention` names what in the pane waits for the user; the launcher then shows it.
+  - `data-hy-pane-off` on `<html>` hides every pane.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
   is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
   the URL of every request before its host is looked up. A check refuses by signalling an error; its
