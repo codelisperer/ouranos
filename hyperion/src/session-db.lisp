@@ -98,7 +98,8 @@ store the same mnemosyne pool instead, the one the app passes to WRAP-CONNECTION
 ;;; statement Postgres's own 57P01 interrupts is aborted, and one sent to a connection already
 ;;; ended never runs. In that window the retry of STORE-DEL, STORE-SAVE or STORE-TOUCH reports
 ;;; the row as gone, and STORE-SWEEP counts only what it removed itself (Copilot's review of
-;;; #639). Not retrying them would leave a signed-in request failing after a restart, because
+;;; #639). SESS:ROTATE-SESSION then takes the session for one that was ended, so the user is signed out
+;;; (#1505); SESS:SIGN-IN! still signs the user in, with a session that holds nothing older. Not retrying them would leave a signed-in request failing after a restart, because
 ;;; WRAP-SESSION writes the session back on a pool connection the restart also ended.
 
 (defun %lost-p (condition connection)

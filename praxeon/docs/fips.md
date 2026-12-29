@@ -133,6 +133,10 @@ so that nobody adds one to the service without reading this document first:
 Each of these is security-relevant, so the service must not load any of them in a FIPS deployment
 until it is moved to OpenSSL.
 
+`hyperion/oidc` and `aion/oidc`, which sign an app's own users in with OpenID Connect (#1505), are not in
+that list: OpenSSL computes the PKCE challenge and checks the ID token's signature. Their state, nonce
+and verifier come from `aion/random`, so load `aion/random/openssl` as well.
+
 ## Signed grants and random numbers
 
 - **Signed grants are not used in a FIPS deployment.** Grants are signed with Ed25519, and

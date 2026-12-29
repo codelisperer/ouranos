@@ -202,10 +202,29 @@
  :upstream (:manual "https://platform.claude.com/docs/en/models/overview")
  :reviewed "2026-10-17")
 
+;; The revision the client and the server speak, and the schema their tests check it against
+;; (#1616), which must be the same revision.
 (:name "MCP protocol revision" :category :api
- :where ((:text "praxeon/src/mcp/client.lisp" "(defparameter +protocol-version+ \"" "\""))
+ :where ((:text "praxeon/src/mcp/client.lisp" "(defparameter +protocol-version+ \"" "\"")
+         (:text "praxeon/src/mcp-server/server.lisp" "(defparameter +protocol-version+ \"" "\"")
+         (:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2026-07-28"))
  :upstream (:manual "https://modelcontextprotocol.io/specification")
  :reviewed "2026-10-03")
+
+;; The schemas of the legacy revisions praxeon still speaks. Each is named by its revision and
+;; stays at it, so there is no newer release to take.
+(:name "MCP schema, revision 2025-11-25" :category :api
+ :where ((:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2025-11-25"))
+ :upstream (:manual "https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema/2025-11-25")
+ :reviewed "2026-12-29")
+(:name "MCP schema, revision 2025-06-18" :category :api
+ :where ((:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2025-06-18"))
+ :upstream (:manual "https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema/2025-06-18")
+ :reviewed "2026-12-29")
+(:name "MCP schema, revision 2025-03-26" :category :api
+ :where ((:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2025-03-26"))
+ :upstream (:manual "https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema/2025-03-26")
+ :reviewed "2026-12-29")
 
 (:name "Voyage default embedding model" :category :api
  :where ((:text "praxeon/src/embedding.lisp" "(%model-or-default \"voyage\" nil \"" "\""))

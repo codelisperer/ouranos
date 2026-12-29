@@ -419,45 +419,56 @@ and have tests of their own."
     (is (string= "attachment; filename*=UTF-8''%E4%B8%8A%E6%B5%B7.pdf"
                  (th:request-header (first (%to "/rmeta/html" requests)) "Content-Disposition")))))
 
-(defun %refused-p (socket)
-  "Whether the server has answered or closed SOCKET. A server still waiting for the body has done neither."
-  (handler-case (and (nth-value 1 (sb-bsd-sockets:socket-receive socket nil 1 :dontwait t :peek t)) t)
-    (error () t)))
+(defun %unfinished-upload (port body)
+  "A connection on which all but ten octets of a document of BODY octets were sent, to a Host that is not
+allowed. The second value is true when it could not be sent, because the server had closed the connection."
+  (let ((socket (usocket:socket-connect "127.0.0.1" port :element-type '(unsigned-byte 8))))
+    (handler-case
+        (let ((stream (usocket:socket-stream socket)))
+          (write-sequence (sb-ext:string-to-octets
+                           (format nil "POST /ingest?document=x HTTP/1.1~C~CHost: evil.example~C~CContent-Length: ~D~C~C~C~C"
+                                   #\Return #\Newline #\Return #\Newline body
+                                   #\Return #\Newline #\Return #\Newline))
+                          stream)
+          (write-sequence (make-array (- body 10) :element-type '(unsigned-byte 8)) stream)
+          (finish-output stream)
+          (values socket nil))
+      (error () (values socket t)))))
+
+(defun %answered-p (socket)
+  "Whether the server has answered or closed SOCKET. One that is still waiting for the body has done neither."
+  ;; Not SB-BSD-SOCKETS:SOCKET-RECEIVE with :DONTWAIT, which waits on Windows: it returned only when the
+  ;; server closed the connection, so every upload counted as refused.
+  (and (usocket:wait-for-input socket :timeout 0 :ready-only t) t))
 
 (def-test unfinished-uploads-do-not-fill-the-memory (:suite with-database)
   "Clients that send most of a large document to a Host that is not allowed, and stop. The body is read
 before the Host is looked at, so the server's own bound is what holds."
-  (let ((saved uv:*max-buffered-octets*) (body 400000) (sockets '()))
-    (unwind-protect
-         (with-service (base requests :changes (list "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" (princ-to-string body)))
-           ;; The largest allowed body here is the server's default of 10 MiB, which sets the least bound.
-           (setf uv:*max-buffered-octets* 1)
-           (let ((limit (hyperion/server-uv::%buffered-limit))
-                 (port (parse-integer base :start (1+ (position #\: base :from-end t)))))
-             (dotimes (i (+ 20 (ceiling limit body)))
-               (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-                 (push s sockets)
-                 (ignore-errors
-                  (sb-bsd-sockets:socket-connect s #(127 0 0 1) port)
-                  (let ((stream (sb-bsd-sockets:socket-make-stream s :output t :element-type '(unsigned-byte 8)
-                                                                     :buffering :full :timeout 5)))
-                    (write-sequence (sb-ext:string-to-octets
-                                     (format nil "POST /ingest?document=x HTTP/1.1~C~CHost: evil.example~C~CContent-Length: ~D~C~C~C~C"
-                                             #\Return #\Newline #\Return #\Newline body
-                                             #\Return #\Newline #\Return #\Newline))
-                                    stream)
-                    (write-sequence (make-array (- body 10) :element-type '(unsigned-byte 8)) stream)
-                    (finish-output stream)))))
-             (is-true (loop repeat 100 thereis (some #'%refused-p sockets) do (sleep 0.1))
-                      "the uploads over the limit were refused, and not held")
-             (is-false (every #'%refused-p sockets) "control: those within it are being read")
-             (dolist (s sockets) (ignore-errors (sb-bsd-sockets:socket-close s)))
-             (setf sockets '())
-             (is (loop repeat 100 thereis (eql 200 (ignore-errors (%ingest base "handbook" +handbook+)))
-                       do (sleep 0.1))
-                 "the service still takes a document")))
-      (dolist (s sockets) (ignore-errors (sb-bsd-sockets:socket-close s)))
-      (setf uv:*max-buffered-octets* saved))))
+  (let ((saved uv:*max-buffered-octets*) (body 400000) (sockets '()) (refused 0))
+    (flet ((close-all ()
+             (dolist (s (shiftf sockets '())) (ignore-errors (usocket:socket-close s)))))
+      (unwind-protect
+           (with-service (base requests :changes (list "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" (princ-to-string body)))
+             ;; The largest allowed body here is the server's default of 10 MiB, which sets the least bound.
+             (setf uv:*max-buffered-octets* 1)
+             (let* ((limit (hyperion/server-uv::%buffered-limit))
+                    (port (parse-integer base :start (1+ (position #\: base :from-end t))))
+                    (count (+ 20 (ceiling limit body))))
+               (dotimes (i count)
+                 (multiple-value-bind (socket failed) (%unfinished-upload port body)
+                   (push socket sockets)
+                   (when failed (incf refused))))
+               (flet ((refused () (max refused (count-if #'%answered-p sockets))))
+                 (is-true (loop repeat 100 thereis (plusp (refused)) do (sleep 0.1))
+                          "the uploads over the limit were refused, and not held")
+                 (is (< (refused) count) "control: those within it are being read, and ~D of ~D were refused"
+                     (refused) count))
+               (close-all)
+               (is (loop repeat 100 thereis (eql 200 (ignore-errors (%ingest base "handbook" +handbook+)))
+                         do (sleep 0.1))
+                   "the service still takes a document")))
+        (close-all)
+        (setf uv:*max-buffered-octets* saved)))))
 
 (def-test a-web-page-on-another-origin-is-refused (:suite with-database)
   "The service does not authenticate its callers, so a page the operator visits must not reach it."

@@ -77,6 +77,8 @@ in the log."
                                                (list* :stderr stderr keys))))))
        (unwind-protect (multiple-value-prog1 (progn ,@body) (setf ,finished t))
          (mcp:close-client ,client)
+         ;; Every message the server read is one the published schema allows (#1616).
+         (is (null (schema:client-problems (%received ,record))))
          (when (and (or (not ,finished) (zerop (%recorded-count ,record "start")))
                     (probe-file ,stderr))
            (%print-server-stderr ,mode ,stderr))
@@ -350,6 +352,17 @@ unsupported, and the server gets no initialize."
     (let ((e (%failure-of (lambda () (mcp:list-tools client)))))
       (is (eq :not-run (and e (cnd:tool-error-result-outcome e)))))
     (is (null (%received-method record "initialize")))))
+
+(test a-discover-result-of-a-kind-the-client-does-not-know-is-refused
+  "2026-07-28: a resultType the client does not recognize is invalid, for server/discover too. The
+server gets no other request (#1616)."
+  (with-stdio-client (client record "odd-result")
+    (let ((e (%failure-of (lambda () (mcp:list-tools client)))))
+      (is (eq :not-run (and e (cnd:tool-error-result-outcome e))))
+      (is-true (and e (search "a kind of result this client does not know"
+                              (cnd:tool-error-result-text e)))))
+    (is (null (%received-method record "initialize")))
+    (is (null (%received-method record "tools/list")))))
 
 (test a-legacy-local-server-gets-an-answer-to-its-ping
   "A legacy server may ping the client, which answers with an empty result."

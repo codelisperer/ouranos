@@ -41,3 +41,5 @@
 dokimasia/vendor/axe.min.js                 -text
 dokimasia/vendor/axe.LICENSE                -text
 dokimasia/vendor/axe.LICENSE-3RD-PARTY.txt  -text
+praxeon/tests/fixtures/mcp-schema/*.json              -text
+praxeon/tests/fixtures/mcp-schema/mcp-schema.LICENSE  -text
