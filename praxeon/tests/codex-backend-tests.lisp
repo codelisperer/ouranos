@@ -511,6 +511,14 @@ The limit on silence is there so that losing it fails this test rather than hold
         (is (not (member "eof" (%record-lines record) :test #'equal)))
         (is (sb-ext:process-alive-p (cx::%session-process session)))))))
 
+(test codex-cancelling-the-turn-s-handle-interrupts-the-turn-and-keeps-the-session
+  "#1562, as for Claude Code, by turn/interrupt."
+  (with-codex-session (session "hang" record)
+    (with-turn-cancel (cancel (progn (%await-line record "turn 1 hello") (actor:cancel-turn cancel)))
+      (is (eq :cancelled (%turn-outcome session "hello"))))
+    (is (member "turn/interrupt" (%recorded record "call ") :test #'equal))
+    (is (ab:session-open-p session))))
+
 (test codex-cancelling-a-turn-app-server-does-not-stop-ends-the-process
   (with-codex-session (session "deaf" record)
     (let* ((canceller (sb-thread:make-thread

@@ -424,6 +424,9 @@ hold of the state lock, so CLOSE-SESSION either sees the handle or is seen here.
           (sb-thread:with-mutex ((%session-state-lock session))
             (setf (%session-cancel session) nil)))))))
 
+(defmethod session-open-p ((session local-session))
+  (not (sb-thread:with-mutex ((%session-state-lock session)) (%session-closed session))))
+
 (defmethod cancel-session-turn ((session local-session))
   "Close the connection of the model call in progress, so llama-server stops generating. A tool
 call in progress finishes first. The session stays open and can take another turn."

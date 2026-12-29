@@ -328,21 +328,49 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon"
+               "praxeon/approval-link"   ; ask-the-app asks the app's user before a call (#1618)
                "aion/log"          ; tool name, duration and outcome, never arguments or results
                "com.inuoe.jzon")   ; JSON-RPC messages
   :serial t
   :components ((:module "src/mcp-server"
                 :serial t
                 :components ((:file "packages")
-                             (:file "server"))))
+                             (:file "server")
+                             (:file "ask"))))
   :in-order-to ((test-op (test-op "praxeon/mcp-server/tests"))))
+
+;;; How a tool server that a CLI started asks the app about a call. praxeon/assistant has the app's
+;;; end and praxeon/mcp-server the server's (#1618). It adds no library the tree lacks.
+(defsystem "praxeon/approval-link"
+  :description "Lets a tool server in another process ask the app before it runs a call, over 127.0.0.1 (#1618)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon"                  ; held-call-to-json, held-call-from-json
+               "alexandria"
+               "aion/dynamic"             ; unblock-interrupts, first in each thread (#541)
+               "aion/log"                 ; what went wrong, never a call or a secret
+               "aion/private-directory"   ; the directory that holds the secrets
+               "aion/random"              ; the secrets, and the files' names
+               "com.inuoe.jzon"
+               (:require "sb-bsd-sockets")
+               (:feature :unix (:require "sb-posix")))   ; the files' mode
+  :components ((:file "src/approval-link"))
+  :in-order-to ((test-op (test-op "praxeon/approval-link/tests"))))
+
+(defsystem "praxeon/approval-link/tests"
+  :description "praxeon/approval-link: both ends against each other, and each against a peer that does not follow the rules (#1618)."
+  :depends-on ("praxeon/approval-link" "praxeon" "aion/dynamic" "aion/private-directory"
+               "com.inuoe.jzon" "fiveam" (:require "sb-bsd-sockets")
+               (:feature :unix (:require "sb-posix")))   ; the files' mode, read back
+  :components ((:file "tests/approval-link-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/approval-link/tests :run-tests)))
 
 (defsystem "praxeon/mcp-server/tests"
   :description "praxeon/mcp-server through string streams, and over a pipe to a child process with a test client and praxeon/mcp's client (#1536)."
   ;; praxeon/mcp is the second, independent reader of what the server writes. log4cl, which
   ;; aion/log is built on, to put the log's setup back after the test that captures it.
   ;; tests/mcp-server-child.lisp is the program the pipe tests start; it is never loaded here.
-  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon/mcp/test-schema" "praxeon" "aion/log" "log4cl"
+  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon/approval-link" "praxeon/mcp/test-schema" "praxeon" "aion/log" "log4cl"
                "com.inuoe.jzon" "fiveam")
   :components ((:file "tests/mcp-server-tests")
                (:static-file "tests/mcp-server-child.lisp"))
@@ -801,7 +829,9 @@
   :license "MIT"
   :depends-on ("praxeon" "praxeon/web"       ; one praxeon/web service app per persona, under a prefix
                "praxeon/agent-backend"       ; the backend's state and the conditions that set it
+               "praxeon/approval-link"       ; a CLI's tool servers ask the user through it (#1618)
                "aion/dynamic"                ; unblock-interrupts in a backend check's thread
+               "aion/log"                    ; when no way to ask can be offered
                "com.inuoe.jzon")             ; the personas and status routes' JSON
   :components ((:file "src/assistant"))
   :in-order-to ((test-op (test-op "praxeon/assistant/tests"))))
@@ -809,6 +839,7 @@
 (defsystem "praxeon/assistant/tests"
   :description "Test suite for praxeon/assistant, driving its HTTP API directly."
   :depends-on ("praxeon/assistant" "praxeon" "praxeon/web" "praxeon/agent-backend"
+               "praxeon/approval-link"      ; the fake sessions ask as a tool server does (#1618)
                "praxeon/persona"            ; persona-choices with the request's caller (#1544)
                "aion/dynamic"               ; unblock-interrupts in the threads the tests start
                "hyperion" "com.inuoe.jzon" "fiveam")

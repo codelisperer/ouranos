@@ -7,6 +7,7 @@
                     (#:secret #:aion/secret)
                     (#:cnd #:praxeon/conditions)
                     (#:llm #:praxeon/llm)
+                    (#:actor #:praxeon/actor)
                     (#:evt #:praxeon/event))
   (:import-from #:praxeon/llm
                 #:list-models #:model-choice #:make-model-choice
@@ -35,7 +36,7 @@
    #:agent-backend #:backend-name #:backend-vendor #:backend-billed-p
    #:backend-status #:status #:make-status #:status-state #:status-version #:status-note
    #:*status-seconds* #:*kill-seconds*
-   #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+   #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session #:session-open-p
    #:first-ready-backend
    ;; the models a backend offers (#1546); PRAXEON/LLM's, for a backend or a provider
    #:list-models #:model-choice #:model-choice-id #:model-choice-label #:model-choice-default-p
@@ -64,7 +65,7 @@
   (:import-from #:praxeon/agent-backend
                 #:backend-vendor #:backend-billed-p
                 #:agent-backend #:backend-name #:backend-status #:status #:make-status
-                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session #:session-open-p
                 #:session-backend #:make-turn-result #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
                 #:backend-error #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
@@ -87,7 +88,7 @@
   (:import-from #:praxeon/agent-backend
                 #:backend-vendor #:backend-billed-p
                 #:agent-backend #:backend-name #:backend-status #:status #:make-status
-                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
+                #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session #:session-open-p
                 #:session-backend #:make-turn-result #:backend-error #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
                 #:backend-mcp-servers-not-started
@@ -112,7 +113,7 @@
   (:import-from #:praxeon/agent-backend
                 #:agent-backend #:backend-name #:backend-status #:status-state #:status-note
                 #:make-status #:open-session #:send-turn #:cancel-session-turn #:session-id
-                #:close-session #:make-turn-result #:backend-vendor #:backend-billed-p
+                #:close-session #:session-open-p #:make-turn-result #:backend-vendor #:backend-billed-p
                 #:backend-error #:backend-mcp-servers-not-started #:backend-not-installed
                 #:backend-not-logged-in #:backend-option-unsupported #:backend-turn-failed
                 #:backend-works-offline-p #:session-backend

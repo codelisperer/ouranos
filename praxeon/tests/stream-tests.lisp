@@ -426,6 +426,35 @@ before the :ANSWER, and the pieces joined are the answer."
         (is (< (position :text-delta events :key #'evt:event-type)
                (position :answer events :key #'evt:event-type)))))))
 
+(test on-cancel-calls-its-function-once-when-the-handle-is-cancelled
+  "#1562: on the thread that cancels, once however often it is cancelled, whatever another function
+does, and at once when the handle is already cancelled."
+  (let ((cancel (actor:make-turn-cancel)) (calls '()))
+    (actor:on-cancel cancel (lambda () (push (list :first sb-thread:*current-thread*
+                                                   (actor:turn-cancelled-p cancel))
+                                             calls)))
+    (actor:on-cancel cancel (lambda () (error "fails")))
+    (is (null calls))
+    (is (eq t (actor:cancel-turn cancel)))
+    (is (eq t (actor:cancel-turn cancel)))
+    (is (equal (list (list :first sb-thread:*current-thread* t)) calls))
+    (let ((token (actor:on-cancel cancel (lambda () (push :late calls)))))
+      (is (eq :late (first calls)))
+      (is (null (actor:remove-on-cancel cancel token))))
+    (is (eq t (actor:cancel-turn cancel)))
+    (is (eql 2 (length calls)))))
+
+(test a-function-taken-back-from-on-cancel-is-not-called
+  (let* ((cancel (actor:make-turn-cancel)) (calls '())
+         (same (lambda () (push :called calls)))
+         (first (actor:on-cancel cancel same)))
+    (actor:on-cancel cancel same)
+    ;; The token stands for one of the two, though both have the same function.
+    (is (eq t (actor:remove-on-cancel cancel first)))
+    (is (null (actor:remove-on-cancel cancel first)))
+    (actor:cancel-turn cancel)
+    (is (equal '(:called) calls))))
+
 (test cancelling-a-turn-during-a-model-call-ends-it-and-charges-what-was-spent
   "CANCEL-TURN while the provider is quiet closes its connection; RUN-TURN returns NIL and
 :CANCELLED after a :USAGE event with :CANCELLED T, no output count and an estimate of at least the

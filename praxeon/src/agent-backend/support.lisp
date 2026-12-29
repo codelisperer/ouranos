@@ -87,9 +87,6 @@ are NIL and :TIMEOUT. Signals %CANNOT-START when the program cannot be started."
   object)
 
 
-(defparameter *kill-seconds* 2
-  "How long the CLI has to exit after it is asked to stop before it is killed (#1578).")
-
 (defun %signal-group (process hard)
   "Ask PROCESS, and the processes it started, to stop; with HARD, kill them. SBCL starts each
 child as the leader of its own process group (measured), so on Unix the group is signalled, and a
