@@ -1,4 +1,4 @@
-;;;; evp.lisp --- SHA-256 through libcrypto's EVP interface (#1458, #1463).
+;;;; evp.lisp --- SHA-256 and signature checks through libcrypto's EVP interface (#1458, #1463).
 ;;;;
 ;;;; Every C function is looked up in the loaded libcrypto's own handle on its first call, rather
 ;;;; than linked by DEFCFUN when this file loads. That way this system loads on a machine without
@@ -16,11 +16,20 @@
 ;;;;   int EVP_DigestInit_ex2(EVP_MD_CTX *ctx, const EVP_MD *type, const OSSL_PARAM params[]);
 ;;;;   int EVP_DigestUpdate(EVP_MD_CTX *ctx, const void *d, size_t cnt);
 ;;;;   int EVP_DigestFinal_ex(EVP_MD_CTX *ctx, unsigned char *md, unsigned int *s);
+;;;;   EVP_PKEY *d2i_PUBKEY(EVP_PKEY **a, const unsigned char **pp, long length);
+;;;;   void EVP_PKEY_free(EVP_PKEY *key);
+;;;;   int EVP_DigestVerifyInit_ex(EVP_MD_CTX *ctx, EVP_PKEY_CTX **pctx, const char *mdname,
+;;;;                               OSSL_LIB_CTX *libctx, const char *props, EVP_PKEY *pkey,
+;;;;                               const OSSL_PARAM params[]);
+;;;;   int EVP_DigestVerify(EVP_MD_CTX *ctx, const unsigned char *sig, size_t siglen,
+;;;;                        const unsigned char *tbs, size_t tbslen);
+;;;;   void ERR_clear_error(void);
 ;;;;   int EVP_default_properties_is_fips_enabled(OSSL_LIB_CTX *libctx);
 ;;;;   unsigned long ERR_get_error(void);
 ;;;;   void ERR_error_string_n(unsigned long e, char *buf, size_t len);
 ;;;;   const char *OpenSSL_version(int type);       ; OPENSSL_VERSION is 0
-;;;; Each int-returning EVP call returns 1 on success.
+;;;; Each int-returning EVP call returns 1 on success. EVP_DigestVerify returns 0 for a signature
+;;;; that does not match, and a negative number for an error.
 
 (in-package #:aion/evp)
 
@@ -29,11 +38,11 @@
 (define-condition evp-unavailable (error)
   ((reason :initarg :reason :reader evp-unavailable-reason))
   (:report (lambda (c s)
-             (format s "aion/evp: the system's OpenSSL 3 libcrypto could not be loaded, so no digest is computed: ~A"
+             (format s "aion/evp: the system's OpenSSL 3 libcrypto could not be loaded, so no digest or signature check is done: ~A"
                      (evp-unavailable-reason c))))
   (:documentation "Signalled when libcrypto cannot be loaded, or does not define a function this
 system calls, such as EVP_MD_fetch in a library older than OpenSSL 3. REASON says which. There is
-no fallback to a hash outside OpenSSL."))
+no fallback to code outside OpenSSL."))
 
 (define-condition evp-failed (error)
   ((call :initarg :call :reader evp-failed-call)
@@ -43,6 +52,13 @@ no fallback to a hash outside OpenSSL."))
   (:documentation "Signalled when a libcrypto call reports failure. CALL names the C function.
 DETAIL is OpenSSL's error string for it, when OpenSSL queued one. On a host in FIPS mode,
 EVP_MD_fetch fails this way when the FIPS provider is not available."))
+
+(define-condition key-refused (error)
+  ((reason :initarg :reason :reader key-refused-reason))
+  (:report (lambda (c s) (format s "aion/evp: the public key is refused: ~A" (key-refused-reason c))))
+  (:documentation "Signalled by VERIFY-RS256 and VERIFY-ES256 for a public key no signature should
+be checked with. REASON says why. It is about the key, not the signature: a signature that does not
+match gives NIL."))
 
 ;;; --- loading ---------------------------------------------------------------------------
 
@@ -324,6 +340,148 @@ error when PATH cannot be read."
                        do (%update ctx buffer n)
                           (incf total n))))
               total))))
+
+;;; --- signatures (#1505) -------------------------------------------------------------------
+;;;
+;;; The key comes as the octets a JSON Web Key carries. It is written as a DER SubjectPublicKeyInfo
+;;; (RFC 5280, section 4.1) and read by d2i_PUBKEY, which every OpenSSL 3 has and which needs no
+;;; OSSL_PARAM structures. d2i_PUBKEY checks that an EC point is on its curve.
+
+(defun %octets-of (octets)
+  (coerce octets '(simple-array (unsigned-byte 8) (*))))
+
+(defun %der (tag &rest contents)
+  "The DER element with TAG whose content is CONTENTS, octet vectors, one after another."
+  (let* ((content (apply #'concatenate '(vector (unsigned-byte 8)) contents))
+         (n (length content)))
+    (concatenate '(vector (unsigned-byte 8))
+                 (list tag)
+                 (if (< n 128)
+                     (list n)
+                     (let ((size (ceiling (integer-length n) 8)))
+                       (cons (logior #x80 size)
+                             (loop for i from (1- size) downto 0 collect (ldb (byte 8 (* 8 i)) n)))))
+                 content)))
+
+(defun %without-leading-zeros (octets)
+  (subseq octets (or (position 0 octets :test-not #'eql) (length octets))))
+
+(defun %der-unsigned (octets)
+  "The DER INTEGER for the unsigned big-endian number OCTETS. DER integers are signed, so one whose
+first bit is 1 gets a zero octet in front, and no other leading zeros are allowed."
+  (let ((digits (%without-leading-zeros octets)))
+    (%der #x02 (if (or (zerop (length digits)) (logbitp 7 (aref digits 0))) #(0) #()) digits)))
+
+(defparameter +rsa-algorithm+
+  ;; SEQUENCE { OID 1.2.840.113549.1.1.1 rsaEncryption, NULL }
+  (%der #x30 #(#x06 #x09 #x2a #x86 #x48 #x86 #xf7 #x0d #x01 #x01 #x01) #(#x05 #x00)))
+
+(defparameter +p256-algorithm+
+  ;; SEQUENCE { OID 1.2.840.10045.2.1 ecPublicKey, OID 1.2.840.10045.3.1.7 prime256v1 }
+  (%der #x30 #(#x06 #x07 #x2a #x86 #x48 #xce #x3d #x02 #x01)
+        #(#x06 #x08 #x2a #x86 #x48 #xce #x3d #x03 #x01 #x07)))
+
+(defun %public-key-info (algorithm key)
+  "The SubjectPublicKeyInfo for KEY, octets, under ALGORITHM. The 0 is the BIT STRING's count of
+unused bits."
+  (%der #x30 algorithm (%der #x03 #(0) key)))
+
+(defun %call-with-public-key (der function)
+  "Call FUNCTION with the EVP_PKEY read from DER, a SubjectPublicKeyInfo, and free it on every
+exit. Signals KEY-REFUSED when OpenSSL does not accept the key."
+  (let ((der (%octets-of der)))
+    (cffi:with-pointer-to-vector-data (data der)
+      (let ((key (cffi:with-foreign-object (position :pointer)
+                   (setf (cffi:mem-ref position :pointer) data)
+                   (%call "d2i_PUBKEY" :pointer :pointer (cffi:null-pointer)
+                                                :pointer position :long (length der)))))
+        (when (cffi:null-pointer-p key)
+          (error 'key-refused :reason (or (%openssl-error) "OpenSSL does not accept it")))
+        (unwind-protect (funcall function key)
+          (%call "EVP_PKEY_free" :void :pointer key))))))
+
+(defun %verify-sha256 (der message signature)
+  "Whether SIGNATURE, in the form OpenSSL takes, is the signature of MESSAGE's SHA-256 digest by
+the key in DER. T or NIL."
+  (let ((message (%octets-of message)) (signature (%octets-of signature)))
+    (%call-with-public-key
+     der
+     (lambda (key)
+       (let ((ctx (%call "EVP_MD_CTX_new" :pointer)))
+         (when (cffi:null-pointer-p ctx)
+           (error 'evp-failed :call "EVP_MD_CTX_new" :detail (%openssl-error)))
+         (unwind-protect
+              (progn
+                (%check "EVP_DigestVerifyInit_ex"
+                        (%call "EVP_DigestVerifyInit_ex" :int
+                               :pointer ctx :pointer (cffi:null-pointer) :string "SHA256"
+                               :pointer (cffi:null-pointer) :pointer (cffi:null-pointer)
+                               :pointer key :pointer (cffi:null-pointer)))
+                (let ((result (cffi:with-pointer-to-vector-data (s signature)
+                                (cffi:with-pointer-to-vector-data (m message)
+                                  (%call "EVP_DigestVerify" :int
+                                         :pointer ctx :pointer s :size (length signature)
+                                         :pointer m :size (length message))))))
+                  (case result
+                    (1 t)
+                    ;; OpenSSL queues an error for some signatures that do not match. It is dropped
+                    ;; here, or the next failure on this thread would be reported with its text.
+                    (0 (%call "ERR_clear_error" :void) nil)
+                    (t (error 'evp-failed :call "EVP_DigestVerify" :detail (%openssl-error))))))
+           (%call "EVP_MD_CTX_free" :void :pointer ctx)))))))
+
+(defconstant +minimum-rsa-bits+ 2048)
+
+(defun %bits (octets)
+  "The number of bits in the unsigned big-endian number OCTETS."
+  (let ((digits (%without-leading-zeros octets)))
+    (if (zerop (length digits))
+        0
+        (+ (* 8 (1- (length digits))) (integer-length (aref digits 0))))))
+
+(defun verify-rs256 (message signature &key n e)
+  "Whether SIGNATURE is the RS256 signature of MESSAGE by the RSA public key N and E: RSASSA-PKCS1-v1_5
+with SHA-256 (RFC 7518, section 3.3), checked by libcrypto. T when it is and NIL when it is not.
+
+All four are vectors of octets. N and E are the modulus and the exponent as big-endian numbers, which
+is what a JSON Web Key's n and e hold once decoded from base64url. For a JSON Web Signature, MESSAGE
+is the ASCII text of its first two parts with the dot between them.
+
+Signals KEY-REFUSED for a key that no signature should be checked with: a modulus shorter than 2048
+bits, an exponent that is even or 1, or one OpenSSL does not accept. With the exponent 1 anyone can
+write a matching signature. Signals EVP-UNAVAILABLE when libcrypto cannot be loaded and EVP-FAILED
+when the check could not be made, as on a FIPS host whose provider refuses the key."
+  (let ((n (%octets-of n)) (e (%octets-of e)))
+    (when (< (%bits n) +minimum-rsa-bits+)
+      (error 'key-refused :reason (format nil "its modulus has ~D bits, fewer than ~D"
+                                          (%bits n) +minimum-rsa-bits+)))
+    (unless (and (> (%bits e) 1) (oddp (aref e (1- (length e)))))
+      (error 'key-refused :reason "its exponent is not an odd number of at least 3"))
+    ;; A signature is exactly as long as the modulus (RFC 8017, section 8.2.2, step 1).
+    (and (= (length signature) (ceiling (%bits n) 8))
+         (%verify-sha256 (%public-key-info +rsa-algorithm+
+                                           (%der #x30 (%der-unsigned n) (%der-unsigned e)))
+                         message signature))))
+
+(defun verify-es256 (message signature &key x y)
+  "Whether SIGNATURE is the ES256 signature of MESSAGE by the public key at the point X and Y: ECDSA on
+P-256 with SHA-256 (RFC 7518, section 3.4), checked by libcrypto. T when it is and NIL when it is not.
+
+All four are vectors of octets. SIGNATURE is r and s, 32 octets each, one after the other, as a JSON
+Web Signature carries it, and not the DER form OpenSSL's own tools write. X and Y are 32 octets each,
+which is what a JSON Web Key's x and y hold once decoded from base64url.
+
+Signals KEY-REFUSED when X or Y is not 32 octets, or the point is not on the curve; EVP-UNAVAILABLE
+when libcrypto cannot be loaded; and EVP-FAILED when the check could not be made."
+  (let ((x (%octets-of x)) (y (%octets-of y)) (signature (%octets-of signature)))
+    (unless (= 32 (length x) (length y))
+      (error 'key-refused :reason "its x and y are not 32 octets each"))
+    (let ((der (%public-key-info +p256-algorithm+
+                                 (concatenate '(vector (unsigned-byte 8)) #(4) x y))))
+      (and (= 64 (length signature))
+           (%verify-sha256 der message
+                           (%der #x30 (%der-unsigned (subseq signature 0 32))
+                                 (%der-unsigned (subseq signature 32))))))))
 
 (defun fips-enabled-p ()
   "True when libcrypto's default properties ask for the FIPS provider, as they do on a host in

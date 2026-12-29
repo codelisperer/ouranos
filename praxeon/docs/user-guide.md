@@ -484,7 +484,7 @@ The routes, all under the prefix:
   exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
   it, and otherwise the first persona.
 - `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
-  `"not-installed"`, `"logged-out"`, `"usage-limit"`, `"vendor-consent-needed"`,
+  `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
   `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
@@ -504,7 +504,9 @@ The routes, all under the prefix:
   billing. Without a true answer the turn fails with
   `praxeon/agent-backend/choice:vendor-change-consent-required` or `billing-consent-required`, and
   the status is `"vendor-consent-needed"` or `"billing-consent-needed"`. With neither function,
-  nobody has agreed.
+  nobody has agreed. Any answer but `NIL` is a yes, so return `NIL` for a stored "no". A turn's
+  start and a status request both wait for these functions, with no time limit, so read a stored
+  answer in them and ask the user elsewhere.
 
   ```lisp
   (praxeon/assistant:make-assistant
@@ -513,6 +515,15 @@ The routes, all under the prefix:
    :vendor-consent (lambda (user from to) (agreed-to-change-p user from to)) ; the app's records
    ...)
   ```
+- When the order comes from `PRAXEON_AGENT_BACKEND`, pass
+  `(praxeon/agent-backend/choice:backend-candidates ...)` as `:backend`. If the setting names an API
+  key, it is the first candidate and is marked `:consent-needed`, so no turn runs on it until
+  `:consent` returns true. A backend passed by itself in first place is not asked about.
+- The consents are asked for when a session opens. A session that is already open keeps running
+  turns after the user withdraws a consent. To end it, record the answer and then call
+  `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
+  for that user. It closes that user's sessions, also one in the middle of a turn, and the next turn
+  asks again. The new session starts without the earlier turns.
 - A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
   and starts no check.
 - Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with
@@ -804,8 +815,8 @@ host and the setting. Its `offline-host-refused-reason` says why:
 - `:proxy`: the host is listed but is not loopback, and `HTTPS_PROXY` or `HTTP_PROXY` is set and
   would carry the request. The request would reach the proxy, which is not on the list. Unset the
   proxy for this process.
-- `:unparseable`: the URL has no host that can be checked, or a provider that sends over HTTP was
-  made with no URL at all.
+- `:unparseable`: the URL has no host that can be checked, the HTTP client would read another host in
+  it, or a provider that sends over HTTP was made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
 environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
@@ -826,15 +837,43 @@ Praxeon's other code that sends requests makes the same check, with the same all
 - In `praxeon/mcp`, `make-connection` checks a `:url`. The client checks it again before each
   request, before it asks for a token.
 
+**No vendor's command-line agent runs while offline mode is on.** The Claude Code and Codex CLIs send
+each turn to their vendor, and praxeon cannot see or limit where they connect. So
+`PRAXEON_OFFLINE_HOSTS` does not let one run. This holds for a subscription and for an API key, and for
+a backend the app opens itself as well as one `choose-backend` picks:
+
+- `praxeon/agent-backend:open-session` signals `backend-offline-refused` before any process starts. It
+  is a different condition from `backend-not-logged-in`.
+- A session opened before offline mode was turned on signals it at its next turn. Nothing is sent, and
+  the session is closed.
+- `backend-status` runs nothing and answers `:offline`. A status check starts the CLI too, and the CLI
+  may contact its vendor then.
+- `choose-backend`, `first-ready-backend` and `detection-summary` say that offline mode is why.
+- `praxeon/claude-code`'s hook does not start the `claude` CLI to summarise a tool's output, and
+  passes the output through unchanged.
+
+The local model backend (`PRAXEON_AGENT_BACKEND=local:llama-cpp`) runs while offline mode is on. It
+refuses an address that is not on this machine, also one `PRAXEON_OFFLINE_HOSTS` lists.
+
+A backend an app writes is refused too, unless it defines a method on `backend-works-offline-p` that
+returns true. Its session then answers `session-backend` with the backend, so that a turn can be
+checked. Do this only for a backend that sends nothing to a host that is not allowed.
+
+Praxeon does start the program an app names for an MCP server over stdio (a `:command` in
+`praxeon/mcp`). It cannot see where that program connects, so check each one yourself.
+
 A test sweeps `praxeon/src` for calls to `aion/http-client`'s `send-request`, `fetch-public` and
 `open-response-stream`, and fails on one that is not checked, so a new caller has to make the
 check too.
 
-Not covered: an MCP connection whose token source is `praxeon/mcp:oauth-token-source` asks its
-`aion/oauth` broker for tokens, and the broker's requests to the authorization server are made in
-`aion`, which does not read `PRAXEON_OFFLINE`. The broker sends only to public addresses. An
-offline deployment should not use an OAuth token source; egress rules block the broker's requests
-if one is used.
+`praxeon/mcp:oauth-token-source` gives its `aion/oauth` broker the same check, so every request the
+broker makes, including those of a sign-in the app starts, goes only to an allowed host. Make the
+token source before the app uses the broker, or pass
+`:url-checks '(praxeon/llm:check-offline-url)` to `aion/oauth:make-broker`. The broker's own rules
+still apply: it refuses an internal address, even an allowed one, unless the app gives it an
+`:address-policy` that permits that address. Two things are not checked: the authorization page that
+the user's browser opens, and what a token source of the app's own sends. An app whose token source
+is a function over an `aion/oauth` broker passes `:url-checks` to that broker itself.
 
 The setting covers what praxeon sends. An offline deployment pairs it with:
 
@@ -1015,6 +1054,10 @@ PRAXEON_OPENAI_EXTRA_BODY='{"store": false}'
   why. praxeon has no separate condition for that case.
 
 ### A provider on this machine: no redirects and no proxy
+
+Write an IPv6 address in a base URL in brackets, `http://[::1]:11434/v1`, and an international host
+by its `xn--` name. A provider made with a URL whose host cannot be told signals an error, whether or
+not `PRAXEON_OFFLINE` is on. `praxeon/llm:check-provider-url` makes that check for an app's own URL.
 
 A provider whose endpoint is loopback (`localhost`, `127.0.0.0/8`, `::1`, decided from the URL's
 text by `praxeon/llm:endpoint-loopback-p`, with no DNS lookup) sends every request so that it

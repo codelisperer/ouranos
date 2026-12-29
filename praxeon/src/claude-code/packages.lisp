@@ -56,7 +56,7 @@
            #:replacement-text #:*marker-prefix* #:*lines-per-file*
            #:hook-output #:prompt #:select-lines #:claude-cli #:praxeon-provider #:cli-arguments
            #:backend-from-env #:archive #:log-event #:cache-directory #:sha256-hex
-           #:summarizer-failure #:summarizer-timeout #:summarizer-exit #:summarizer-bad-reply
+           #:summarizer-failure #:summarizer-timeout #:summarizer-exit #:summarizer-bad-reply #:summarizer-offline
            #:validate-selection #:selection-ranges #:selection-spec
            #:*timeout-seconds* #:*archive-days*))
 

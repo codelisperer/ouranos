@@ -32,6 +32,11 @@ with MAKE-LOCAL-BACKEND."))
 
 (defmethod backend-billed-p ((backend local-backend)) nil)
 
+(defmethod backend-works-offline-p ((backend local-backend))
+  "True, because the model's address must be on this machine: %PROVIDER refuses any other, for a
+session and for a status check, whatever PRAXEON_OFFLINE_HOSTS allows (#1459)."
+  t)
+
 (defparameter *max-turns* 20
   "How many model calls one turn may make when OPEN-SESSION is given no MAX-TURNS.")
 
@@ -140,6 +145,9 @@ while it loads its model, when no model is named, or when its address is not on 
    (closed :initform nil :accessor %session-closed))
   (:documentation "A session on a local model: a praxeon agent, whose history is the conversation,
 and a client for each of the app's MCP servers."))
+
+(defmethod session-backend ((session local-session))
+  (%session-backend session))
 
 (defmethod session-id ((session local-session))
   (%session-id session))

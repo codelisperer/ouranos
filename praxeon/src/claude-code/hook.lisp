@@ -317,6 +317,9 @@ name and passes the original output through."))
 (define-condition summarizer-bad-reply (summarizer-failure) ()
   (:report "the summarizer's reply had no list of line ranges"))
 
+(define-condition summarizer-offline (summarizer-failure) ()
+  (:report "PRAXEON_OFFLINE is on, and the claude CLI sends its prompt to Anthropic, so it is not started"))
+
 (defgeneric select-lines (backend prompt timeout)
   (:documentation "Ask BACKEND which lines of the output in PROMPT to keep, within TIMEOUT
 seconds. Returns a list of (FROM . TO) 1-based line numbers, most important first, and the
@@ -413,6 +416,8 @@ Falls back to PROCESS alone where there is no process group."
       (ignore-errors (sb-ext:process-kill process 9))))
 
 (defmethod select-lines ((backend claude-cli) prompt timeout)
+  ;; The prompt holds the tool's output (#1459).
+  (when (llm:offline-p) (error 'summarizer-offline))
   (let* ((environment (cons "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"
                             (remove-if (lambda (e) (uiop:string-prefix-p "CLAUDE_CODE_PROMPT_CACHE_TTL=" e))
                                        (sb-ext:posix-environ))))

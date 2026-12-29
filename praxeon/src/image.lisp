@@ -104,7 +104,7 @@ supplies a method for GENERATE-IMAGES, IMAGE-PROVIDER-NAME and IMAGE-MODEL-OF.")
 (defmethod initialize-instance :around ((p image-provider) &key)
   (let ((p (call-next-method)))
     (multiple-value-bind (url http) (llm:provider-url p)
-      (when http (llm:check-offline-url url)))
+      (when http (llm:check-provider-url url)))
     p))
 
 (defgeneric image-provider-name (provider)
