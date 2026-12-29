@@ -437,6 +437,8 @@ allowed. The second value is true when it could not be sent, because the server 
 
 (defun %answered-p (socket)
   "Whether the server has answered or closed SOCKET. One that is still waiting for the body has done neither."
+  ;; Not SB-BSD-SOCKETS:SOCKET-RECEIVE with :DONTWAIT, which waits on Windows: it returned only when the
+  ;; server closed the connection, so every upload counted as refused.
   (and (usocket:wait-for-input socket :timeout 0 :ready-only t) t))
 
 (def-test unfinished-uploads-do-not-fill-the-memory (:suite with-database)
