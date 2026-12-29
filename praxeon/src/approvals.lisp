@@ -120,7 +120,11 @@ the user reads must not be able to differ from what will run."
             :title (shown (getf wording :title)) :text (shown (getf wording :text))
             :arguments arguments
             :arguments_text (visible-text (jzon:stringify arguments :pretty t))
-            :estimate (if (getf call :estimate) (%object (getf call :estimate)) 'null)
+            ;; The app computed the estimate, but from arguments the model wrote.
+            :estimate (if (getf call :estimate)
+                          (%object (loop for (k v) on (getf call :estimate) by #'cddr
+                                         collect k collect (if (stringp v) (visible-text v) v)))
+                          'null)
             :untrusted (and (getf call :untrusted) t)
             :choices (map 'vector
                           (lambda (c) (%object (list :id (getf c :id) :label (shown (getf c :label))

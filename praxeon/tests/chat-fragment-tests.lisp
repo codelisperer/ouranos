@@ -421,3 +421,178 @@ waiting for them."
                    (is (eql 7 (- (%polls host 0) polls))
                        "~D polls answered 404" (- (%polls host 0) polls)))))
           (ignore-errors (hyperion/server:stop handler)))))))
+
+;;; --- the card that asks before a tool runs (#1618) ------------------------------------------------
+
+(test the-fragment-s-words-for-the-card-are-the-host-s-too
+  (let ((html (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:approval-title "Do this?"
+                                                                 :approval-hidden "noch {n}"))))
+    (is (search "data-px-chat-approval-title=\"Do this?\"" html) "~A" html)
+    (is (search "noch {n}" html)))
+  (signals error (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:approval-hidden "more"))
+    "a label that cannot say how much is hidden"))
+
+(defparameter +card-item+
+  (format nil "<img src=x> ~C ~A the end" (code-char #x202e) (make-string 700 :initial-element #\a))
+  "An argument that is longer than the card shows at first, and has markup and a character that
+reverses the text after it.")
+
+(defun %card-host-app (default worded short refuse-one)
+  "A page with three fragments, each on an app of its own. The answer route of /worded fails once,
+while the car of REFUSE-ONE is true, and its questions are marked untrusted."
+  (lambda (env)
+    (let* ((path (getf env :path-info))
+           (cut (position #\/ path :start 1))
+           (app (cdr (assoc (subseq path 0 cut) (list (cons "/default" default) (cons "/worded" worded)
+                                                      (cons "/short" short))
+                            :test #'equal))))
+      (cond ((string= path "/page")
+             (list 200 '(:content-type "text/html; charset=utf-8")
+                   (list (format nil "<!doctype html>
+<html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"~A\"><style>~A
+.box{height:500px}</style></head><body>~{<div class=\"box\">~A</div>~}<script>~A</script></body></html>"
+                                 (hyperion/assets:url :bulma)
+                                 (praxeon/chat-ui:chat-fragment-css)
+                                 (loop for id in '("default" "worded" "short")
+                                       collect (praxeon/chat-ui:chat-fragment
+                                                :api (format nil "/~A" id) :id id))
+                                 (praxeon/chat-ui:chat-fragment-js)))))
+            ((null app)
+             (funcall (hyperion/router:to-app (hyperion/router:router (hyperion/assets:mount))) env))
+            ((and (eq app worded) (car refuse-one) (search "/approvals/" path))
+             (setf (car refuse-one) nil)
+             (list 503 '(:content-type "application/json") (list "{}")))
+            (t (let ((response (funcall app (list* :query-string
+                                                   (format nil "who=ann~@[&~A~]" (getf env :query-string))
+                                                   env))))
+                 (if (and (eq app worded) (search "/events" path))
+                     (list (first response) (second response)
+                           (list (cl-ppcre:regex-replace-all "\"untrusted\":false"
+                                                             (format nil "~{~A~}" (third response))
+                                                             "\"untrusted\":true")))
+                     response)))))))
+
+(defun %buttons (page fragment)
+  "The labels of the choices FRAGMENT's cards still offer."
+  (coerce (%js-in page (format nil "[...document.querySelectorAll('~A .px-chat-approval-choices button')].map(b => b.textContent)" fragment))
+          'list))
+
+(defun %card-text (page fragment part)
+  "The text of the PART of FRAGMENT's last card, or NIL when the card has none."
+  (let ((text (%js-in page (format nil "(() => { const c = [...document.querySelectorAll('~A .px-chat-approval')].pop(); const e = c && c.querySelector('.px-chat-approval-~A'); return e && !e.hidden ? e.textContent : null; })()"
+                                   fragment part))))
+    (and (stringp text) text)))
+
+(defun %decided-p (page fragment text)
+  (%within page (format nil "(() => { const e = [...document.querySelectorAll('~A .px-chat-approval-note')].pop(); return e && !e.hidden && e.textContent === ~A && !document.querySelector('~A .px-chat-approval-choices'); })()"
+                        fragment (com.inuoe.jzon:stringify text) fragment)))
+
+(test the-fragment-asks-before-a-tool-runs
+  (let ((browser-path (%browser-or-skip "the chat fragment's approval card")))
+    (when browser-path
+      (let* ((ran (list nil)) (ran-worded (list nil)) (ran-short (list nil)) (chosen '())
+             (port nil)
+             (arguments (com.inuoe.jzon:stringify
+                         (let ((h (make-hash-table :test 'equal)))
+                           (setf (gethash "item" h) +card-item+) h)))
+             (handler
+               (hyperion/test-ports:call-with-port
+                (lambda (p)
+                  (prog1 (hyperion/server:start
+                          (%card-host-app
+                           (%approval-app ran :prefix "/default" :arguments arguments)
+                           (%approval-app ran-worded :prefix "/worded"
+                                          :confirm (lambda (args) (declare (ignore args)) '(:credits 5))
+                                          :approvals (lambda (user call) (declare (ignore user call))
+                                                       '(:title "Buy it?" :text "From the <b>shop</b>."
+                                                         :choices ((:id "always" :label "Always buy" :allow t)
+                                                                   (:id "never" :label "Never" :allow nil))))
+                                          :on-approval (lambda (user call choice)
+                                                         (declare (ignore user call)) (push choice chosen)))
+                           (%approval-app ran-short :prefix "/short" :approval-seconds 1)
+                           (list t))
+                          :port p :host "127.0.0.1" :log nil :workers 8)
+                    (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/page" port))
+                 (is-true (%within page "getComputedStyle(document.body).getPropertyValue('--bulma-link') !== ''"))
+                 ;; The question, in the fragment's own words. Nothing has run.
+                 (%send-in page "#default" "go")
+                 (is-true (%within page "document.querySelector('#default .px-chat-approval')")
+                          "no card: ~S" (aion/cdp:text-of page "#default .px-chat-log"))
+                 (is (null (car ran)))
+                 (is (equal "Allow this action?" (%card-text page "#default" "title")))
+                 (is (equal "buy" (%card-text page "#default" "name")))
+                 (is (equal '("Allow" "Don't allow") (%buttons page "#default")))
+                 (is (null (%card-text page "#default" "warning")))
+                 (is (equal "group" (%js-in page "document.querySelector('#default .px-chat-approval').getAttribute('role')")))
+                 (is (null (%js-in page "document.querySelector('#default .px-chat-approval').contains(document.activeElement)"))
+                     "the card took the focus")
+                 ;; The arguments are cut, the card says by how much, and shows all of them when asked.
+                 (let* ((whole (praxeon/approvals:visible-text
+                                (com.inuoe.jzon:stringify (%json-of arguments) :pretty t)))
+                        (cut (%card-text page "#default" "args")))
+                   (is (equal (subseq whole 0 600) cut))
+                   (is (null (search "the end" cut)))
+                   (is (equal (format nil "~D more characters are not shown." (- (length whole) 600))
+                              (%card-text page "#default" "hidden")))
+                   (aion/cdp:click page "#default .px-chat-approval-show-all")
+                   (is (equal whole (%card-text page "#default" "args")))
+                   (is (search "\\u202e" (%card-text page "#default" "args")))
+                   (is (null (%card-text page "#default" "hidden"))))
+                 (is-true (%js-in page "(() => { const e = document.querySelector('#default .px-chat-approval-args'); return e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight; })()")
+                          "part of the arguments is outside the box that shows them")
+                 (is (eql 0 (%js-in page "document.querySelectorAll('#default img, #worded b').length"))
+                     "the arguments were put in the page as HTML")
+                 ;; The transcript stays where the user scrolled it while the turn waits.
+                 (%js-in page "document.querySelector('#default .px-chat-log').scrollTop = 0, true")
+                 (sleep 1.2)
+                 (is (eql 0 (%js-in page "document.querySelector('#default .px-chat-log').scrollTop")))
+                 ;; Yes.
+                 (aion/cdp:click page "#default .px-chat-approval-choices .px-chat-approval-allow")
+                 (is-true (%decided-p page "#default" "Allowed."))
+                 (is-true (%shows page "#default" "reply" "said: bought"))
+                 (is (equal (list arguments) (car ran)))
+                 ;; No.
+                 (%send-in page "#default" "go")
+                 (is-true (%within page "document.querySelectorAll('#default .px-chat-approval').length === 2"))
+                 (aion/cdp:click page "#default .px-chat-approval-choices .px-chat-approval-decline")
+                 (is-true (%decided-p page "#default" "Not allowed."))
+                 (is-true (%within page "document.querySelector('#default .px-chat-stop').hidden"))
+                 ;; Stop.
+                 (%send-in page "#default" "go")
+                 (is-true (%within page "document.querySelectorAll('#default .px-chat-approval').length === 3"))
+                 (aion/cdp:click page "#default .px-chat-stop")
+                 (is-true (%decided-p page "#default" "The turn ended before an answer, so it was not done."))
+                 (is (eql 1 (length (car ran))))
+                 ;; The app's words, the estimate and the warning, and an answer that fails once.
+                 (%send-in page "#worded" "go")
+                 (is-true (%within page "document.querySelector('#worded .px-chat-approval')"))
+                 (is (equal "Buy it?" (%card-text page "#worded" "title")))
+                 (is (equal "From the <b>shop</b>." (%card-text page "#worded" "text")))
+                 (is (equal "credits: 5" (%card-text page "#worded" "estimate")))
+                 (is (search "outside this conversation" (or (%card-text page "#worded" "warning") "")))
+                 (is (equal '("Always buy" "Never") (%buttons page "#worded")))
+                 (aion/cdp:click page "#worded .px-chat-approval-choices .px-chat-approval-allow")
+                 (is-true (%within page "[...document.querySelectorAll('#worded .px-chat-approval-note')].some(e => !e.hidden && e.textContent === 'The assistant could not be reached.')")
+                          "an answer that was not sent looked sent")
+                 (is-true (%within page "[...document.querySelectorAll('#worded .px-chat-approval-choices button')].every(b => !b.disabled)"))
+                 (is (null (car ran-worded)))
+                 (aion/cdp:click page "#worded .px-chat-approval-choices .px-chat-approval-allow")
+                 (is-true (%decided-p page "#worded" "Allowed. (Always buy)"))
+                 (is-true (%shows page "#worded" "reply" "said: bought"))
+                 (is (eql 1 (length (car ran-worded))))
+                 (is (equal '("always") chosen))
+                 ;; No answer in time.
+                 (%send-in page "#short" "go")
+                 (is-true (%decided-p page "#short" "There was no answer in time, so it was not done."))
+                 (is (null (car ran-short)))
+                 ;; Reloaded, each card is there with what was decided, and offers nothing.
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/page" port))
+                 (is-true (%decided-p page "#default" "The turn ended before an answer, so it was not done."))
+                 (is (equalp #("Allowed." "Not allowed." "The turn ended before an answer, so it was not done.")
+                             (%js-in page "[...document.querySelectorAll('#default .px-chat-approval-note')].map(e => e.textContent)")))
+                 (is (null (%buttons page "#default")))))
+          (ignore-errors (hyperion/server:stop handler)))))))

@@ -469,9 +469,16 @@ script answers its requests for a grant: see the hand-off in this file's header.
 (defparameter +fragment-labels+
   '(:send "Send" :stop "Stop" :placeholder "Write a message" :input "Message"
     :error "The reply could not be finished." :stopped "Stopped."
-    :unavailable "The assistant could not be reached.")
+    :unavailable "The assistant could not be reached."
+    ;; The question before a tool runs (#1618).
+    :approval-title "Allow this action?" :approval-allow "Allow" :approval-decline "Don't allow"
+    :approval-untrusted "The assistant has read content from outside this conversation, and that content may have asked for this. Check the details before you allow it."
+    :approval-hidden "{n} more characters are not shown." :approval-show-all "Show all"
+    :approval-allowed "Allowed." :approval-declined "Not allowed."
+    :approval-timeout "There was no answer in time, so it was not done."
+    :approval-stopped "The turn ended before an answer, so it was not done.")
   "The fragment's words, as a plist. A host passes :LABELS to CHAT-FRAGMENT with any of these keys
-to replace them, for its own wording or language.")
+to replace them, for its own wording or language. :APPROVAL-HIDDEN has {n} where the number goes.")
 
 (defun %fragment-api-p (api)
   "True when API is a path on the page's own site that the script can put its own paths after. It
@@ -509,6 +516,9 @@ element it is put in, so the host sizes that element."
                      always (and (getf +fragment-labels+ k) (stringp v))))
     (error "praxeon/chat-ui:chat-fragment: :LABELS must be a plist of strings with keys from ~S, not ~S."
            (loop for k in +fragment-labels+ by #'cddr collect k) labels))
+  ;; The user must be told how much of the call is not shown.
+  (unless (search "{n}" (getf labels :approval-hidden "{n}"))
+    (error "praxeon/chat-ui:chat-fragment: the label :APPROVAL-HIDDEN must have {n} where the number of hidden characters goes."))
   (flet ((label (k) (or (getf labels k) (getf +fragment-labels+ k))))
     (spinneret:with-html-string
       (:div :class "px-chat" :id id
@@ -517,6 +527,16 @@ element it is put in, so the host sizes that element."
             :data-px-chat-error (label :error)
             :data-px-chat-stopped (label :stopped)
             :data-px-chat-unavailable (label :unavailable)
+            :data-px-chat-approval-title (label :approval-title)
+            :data-px-chat-approval-allow (label :approval-allow)
+            :data-px-chat-approval-decline (label :approval-decline)
+            :data-px-chat-approval-untrusted (label :approval-untrusted)
+            :data-px-chat-approval-hidden (label :approval-hidden)
+            :data-px-chat-approval-show-all (label :approval-show-all)
+            :data-px-chat-approval-allowed (label :approval-allowed)
+            :data-px-chat-approval-declined (label :approval-declined)
+            :data-px-chat-approval-timeout (label :approval-timeout)
+            :data-px-chat-approval-stopped (label :approval-stopped)
         (:div :class "px-chat-log" :role "log" :aria-live "polite"
           (:div :class "px-chat-msg px-chat-reply px-chat-draft" :hidden t))
         (:p :class "px-chat-status" :role "status" :hidden t)
@@ -553,6 +573,25 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            "background:var(--px-chat-reply-bg,var(--bulma-background,#f5f5f5))}"
            ".px-chat .px-chat-draft{opacity:.8}"
            ".px-chat .px-chat-note{align-self:center;font-size:.875em;opacity:.75}"
+           ".px-chat .px-chat-approval{align-self:stretch;display:flex;flex-direction:column;gap:.4rem;"
+           "padding:.6rem .75rem;overflow-wrap:anywhere;border:1px solid " +fragment-border+ ";"
+           "border-radius:" +fragment-radius+ "}"
+           ".px-chat .px-chat-approval p{margin:0}"
+           ".px-chat .px-chat-approval-title{font-weight:600}"
+           ".px-chat .px-chat-approval-name,.px-chat .px-chat-approval-args{"
+           "font-family:ui-monospace,monospace;font-size:.875em}"
+           ;; Every property that Bulma's rule for pre sets, so that nothing of the text is cut off or
+           ;; scrolled out of sight.
+           ".px-chat .px-chat-approval-args{margin:0;padding:0;overflow:visible;white-space:pre-wrap;"
+           "overflow-wrap:anywhere;color:inherit;background:transparent;direction:ltr}"
+           ".px-chat .px-chat-approval-warning{font-weight:600}"
+           ".px-chat .px-chat-approval-choices{display:flex;flex-wrap:wrap;gap:.5rem}"
+           ".px-chat .px-chat-approval button{margin:0;padding:.4rem .9rem;font:inherit;line-height:1.5;"
+           "cursor:pointer;background:transparent;color:inherit;border:1px solid " +fragment-border+ ";"
+           "border-radius:" +fragment-radius+ "}"
+           ".px-chat .px-chat-approval button.px-chat-approval-allow{background:" +fragment-accent+ ";color:"
+           +fragment-accent-text+ "}"
+           ".px-chat .px-chat-approval button:disabled{opacity:.5;cursor:default}"
            ".px-chat .px-chat-status{margin:0;padding:.25rem .75rem;font-size:.875em}"
            ".px-chat .px-chat-form{display:flex;gap:.5rem;align-items:flex-end;margin:0;"
            "padding:.5rem .75rem .75rem;border-top:1px solid " +fragment-border+ "}"
@@ -589,7 +628,13 @@ with 404 means the app no longer has the conversation, and the fragment opens a 
 same waits, counted with the failures: a successful poll resets the count, and opening a
 conversation does not. Sending a message starts the polls again. Messages
 are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the
-error's text."
+error's text.
+
+When the app asks before a tool runs (:APPROVALS, #1618), the transcript gets a card with the
+question, the tool's name, its arguments and a button for each choice, which posts
+API/api/conversations/ID/approvals/AID. More than 600 characters of arguments are cut, with the
+number of characters not shown and a button that shows all of them. The buttons are replaced by what
+was decided. An answer that could not be sent says so in the card, and the user can answer again."
   (out:js-string
    '(funcall
      (lambda ()
@@ -624,7 +669,8 @@ error's text."
                             (busy nil)
                             (again nil)
                             (failures 0)
-                            (halted nil))
+                            (halted nil)
+                            (cards (create)))
                        (labels ((label (name) (chain root (get-attribute (+ "data-px-chat-" name))))
                                 (alive () (and (not halted) (@ root is-connected)))
                                 (say (text)
@@ -651,19 +697,123 @@ error's text."
                                           (@ el text-content) text)
                                     (chain log (insert-before el draft))
                                     (to-end)))
+                                (make (parent tag kind text)
+                                  (let ((el (chain document (create-element tag))))
+                                    (setf (@ el class-name) (+ "px-chat-approval-" kind))
+                                    (when text (setf (@ el text-content) text))
+                                    (chain parent (append-child el))
+                                    el))
+                                (show-arguments (card text)
+                                  ;; Counted in characters, not UTF-16 units, so none is cut in two.
+                                  (let* ((chars (chain *array (from text)))
+                                         (hidden (- (@ chars length) 600))
+                                         (pre (make card "pre" "args" text)))
+                                    (when (> hidden 0)
+                                      (setf (@ pre text-content) (chain chars (slice 0 600) (join "")))
+                                      (let ((note (make card "p" "hidden"
+                                                        (chain (label "approval-hidden")
+                                                               (split "{n}") (join (+ "" hidden)))))
+                                            (all (make card "button" "show-all" (label "approval-show-all"))))
+                                        (setf (@ all type) "button")
+                                        (chain all (add-event-listener
+                                                    "click"
+                                                    (lambda ()
+                                                      (setf (@ pre text-content) text)
+                                                      (chain note (remove))
+                                                      (chain all (remove)))))))))
+                                (answer (id card choice)
+                                  (let ((buttons (chain (@ card choices) (query-selector-all "button"))))
+                                    (flet ((enable (yes)
+                                             (chain buttons (for-each (lambda (b)
+                                                                        (setf (@ b disabled) (not yes)))))))
+                                      (enable false)
+                                      (setf (@ card note hidden) t halted nil failures 0)
+                                      (chain (request "POST" (+ "/api/conversations/" conv "/approvals/"
+                                                                (encode-u-r-i-component id))
+                                                      (create answer (@ choice id)))
+                                             (then (lambda (r)
+                                                     ;; 409 is an answer too: it was decided before,
+                                                     ;; and the next poll brings how.
+                                                     (if (or (@ r ok) (= (@ r status) 409))
+                                                         (poll)
+                                                         (chain *promise (reject r)))))
+                                             (catch (lambda ()
+                                                      (enable t)
+                                                      (setf (@ card note text-content) (label "unavailable")
+                                                            (@ card note hidden) false)))))))
+                                (ask (item)
+                                  (let* ((el (chain document (create-element "div")))
+                                         (title (or (@ item title) (label "approval-title")))
+                                         (card (create choice-list (@ item choices))))
+                                    (setf (@ el class-name) "px-chat-approval")
+                                    (chain el (set-attribute "role" "group"))
+                                    (chain el (set-attribute "aria-label" title))
+                                    (make el "p" "title" title)
+                                    (make el "p" "name" (@ item name))
+                                    (when (@ item text) (make el "p" "text" (@ item text)))
+                                    (when (@ item untrusted)
+                                      (make el "p" "warning" (label "approval-untrusted")))
+                                    (let ((estimate (or (@ item estimate) (create))))
+                                      (chain *object (keys estimate)
+                                             (for-each (lambda (k)
+                                                         (make el "p" "estimate"
+                                                               (+ k ": " (aref estimate k)))))))
+                                    (when (> (@ (chain *object (keys (or (@ item arguments) (create)))) length)
+                                             0)
+                                      (show-arguments el (@ item arguments_text)))
+                                    (setf (@ card choices) (make el "div" "choices" nil)
+                                          (@ card note) (make el "p" "note" nil)
+                                          (@ card note hidden) t
+                                          (aref cards (@ item id)) card)
+                                    (chain (@ item choices)
+                                           (for-each
+                                            (lambda (choice)
+                                              (let ((b (make (@ card choices) "button"
+                                                             (if (@ choice allow) "allow" "decline")
+                                                             (or (@ choice label)
+                                                                 (label (if (@ choice allow)
+                                                                            "approval-allow"
+                                                                            "approval-decline"))))))
+                                                (setf (@ b type) "button")
+                                                (chain b (add-event-listener
+                                                          "click"
+                                                          (lambda () (answer (@ item id) card choice))))))))
+                                    (chain log (insert-before el draft))
+                                    (to-end)))
+                                (decided (item)
+                                  (let ((card (aref cards (@ item id))))
+                                    (when card
+                                      (let ((choice (chain (@ card choice-list)
+                                                           (find (lambda (c) (= (@ c id) (@ item choice))))))
+                                            (reason (@ item reason)))
+                                        (chain (@ card choices) (remove))
+                                        (setf (@ card note text-content)
+                                              (+ (label (cond ((= reason "timeout") "approval-timeout")
+                                                              ((not (= reason "user")) "approval-stopped")
+                                                              ((@ item allowed) "approval-allowed")
+                                                              (t "approval-declined")))
+                                                 (if (and choice (@ choice label))
+                                                     (+ " (" (@ choice label) ")")
+                                                     ""))
+                                              (@ card note hidden) false)))))
                                 (render (item)
                                   (let ((kind (@ item kind)))
                                     (cond ((= kind "user") (add "user" (@ item text)))
                                           ((= kind "assistant") (add "reply" (@ item text)))
+                                          ((= kind "approval") (ask item))
+                                          ((= kind "approval-answered") (decided item))
                                           ((= kind "turn-ended")
                                            (cond ((= (@ item outcome) "error") (add "note" (label "error")))
                                                  ((= (@ item outcome) "cancelled")
                                                   (add "note" (label "stopped"))))))))
                                 (show (running text)
-                                  (setf (@ stop hidden) (not running)
-                                        (@ draft text-content) (or text "")
-                                        (@ draft hidden) (not text))
-                                  (when text (to-end)))
+                                  (let ((changed (not (= (@ draft text-content) (or text "")))))
+                                    (setf (@ stop hidden) (not running)
+                                          (@ draft text-content) (or text "")
+                                          (@ draft hidden) (not text))
+                                    ;; Only for new text, so the user can scroll up to read what a
+                                    ;; card asks while the turn waits for the answer.
+                                    (when (and text changed) (to-end))))
                                 (retry (next)
                                   (setf failures (+ failures 1))
                                   (if (> failures 6)
@@ -710,6 +860,7 @@ error's text."
                                                        cursor 0
                                                        awaiting -1
                                                        halted nil
+                                                       cards (create)
                                                        (@ log text-content) "")
                                                  (chain log (append-child draft))
                                                  (say nil)

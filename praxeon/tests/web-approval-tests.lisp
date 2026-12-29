@@ -306,10 +306,11 @@ their escapes; the text is still JSON for the same arguments, and none of it is 
 
 (test an-estimate-is-shown
   (let* ((ran (list nil))
-         (app (%approval-app ran :confirm (lambda (args) (declare (ignore args)) (list :credits 5))))
+         (app (%approval-app ran :confirm (lambda (args) (declare (ignore args)) (list :credits 5 :to (format nil "a~Cb" (code-char #x202e))))))
          (path (%begin app "ann"))
          (card (%card app "ann" path)))
     (is (eql 5 (gethash "credits" (gethash "estimate" card))))
+    (is (equal "a\\u202eb" (gethash "to" (gethash "estimate" card))))
     (%choose app "ann" path card "decline")
     (%ended app "ann" path)))
 
