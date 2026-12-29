@@ -599,7 +599,13 @@ WinHTTP, dexador's Windows backend, sends the octets and the header as given, so
 only off Windows. The test MULTIPART-OCTETS-ARRIVE-AS-SENT sends such a body through the real
 client to a local server and compares what arrives, so a dexador that checks the prefix another
 way fails CI, not a provider call; upstream.sexp's Quicklisp entry points here too."
-  (let ((headers (request-headers req)))
+  ;; A VALUE GIVEN AS OCTETS IS HANDED OVER AS TEXT, one character for each octet. The usocket backend
+  ;; writes octets as they are, but the WinHTTP one prints the value, so a server got "#(112 108 ...)".
+  (let ((headers (mapcar (lambda (h)
+                           (if (and (consp h) (typep (cdr h) '(vector (unsigned-byte 8))))
+                               (cons (car h) (map 'string #'code-char (cdr h)))
+                               h))
+                         (request-headers req))))
     #+os-windows headers
     #-os-windows
     (if (typep (request-content req) '(array (unsigned-byte 8) (*)))

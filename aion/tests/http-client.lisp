@@ -3749,6 +3749,13 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
           (is-true (search "x-name" (princ-to-string e))))
         (is (= 2 (car seen)) "only the two controls reached the server")))))
 
+(test dexador-is-given-a-header-value-as-text
+  "Its WinHTTP backend prints a value, so octets would arrive as #(97 98)."
+  (is (equal '(("x-a" . "ab") ("x-b" . "c"))
+             (http::%dex-headers (http:make-request :url "http://h.test/"
+                                                    :headers (list (cons "x-a" (sb-ext:string-to-octets "ab"))
+                                                                   (cons "x-b" "c")))))))
+
 (test a-url-is-percent-encoded-and-a-host-that-is-not-ascii-is-refused
   "The path is sent the same way whichever client writes it."
   (dolist (pinned '(nil t))
