@@ -1471,6 +1471,53 @@ and the call runs once that user has said yes."
         (is (eql 1 ran))
         (is (equal '(("ann" "buy")) asked))))))
 
+(defun %buying-assistant (run)
+  "An assistant whose agent calls buy, which calls RUN, in each turn."
+  (as:make-assistant
+   :personas +personas+ :conversation-key #'%key :approvals t :approval-seconds 30
+   :agent-for (lambda (id)
+                (let ((agent (actor:make-agent :name id :provider (make-instance '%buyer))))
+                  (actor:register-means agent "buy" "Buys"
+                                        (lambda (args) (declare (ignore args)) (funcall run) "bought")
+                                        :schema (make-hash-table :test 'equal) :confirm t)
+                  agent))))
+
+(test closing-a-user-s-sessions-declines-the-open-question
+  "On praxeon's own loop, which has no backend session: the question of the user whose sessions are
+closed is declined, a later yes changes nothing, and another user's stays open."
+  (flet ((items (app events user kind)
+           (remove kind (coerce (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                          :query "after=0" :user user)))
+                                'list)
+                   :key (lambda (i) (gethash "kind" i)) :test-not #'equal))
+         (say (app events user card)
+           (%json-call app :post (format nil "~Aapprovals/~A"
+                                         (subseq events 0 (- (length events) (length "events")))
+                                         (gethash "id" card))
+                       :user user :json "{\"answer\":\"allow\"}")))
+    (dolist (close (list (lambda (a) (as:close-user-sessions a "ann")) #'as:close-backend-sessions))
+      (let* ((ran 0)
+             (assistant (%buying-assistant (lambda () (incf ran))))
+             (app (as:assistant-app assistant))
+             (all (eq close #'as:close-backend-sessions))
+             (anns (%post-message app "lead" "ann" "Buy."))
+             (bobs (%post-message app "lead" "bob" "Buy."))
+             (ann (await (lambda () (first (items app anns "ann" "approval")))))
+             (bob (await (lambda () (first (items app bobs "bob" "approval"))))))
+        (is (eql 0 (funcall close assistant)) "no backend session was open")
+        (is (eql 409 (say app anns "ann" ann)))
+        (is (equal "closed" (gethash "reason" (first (items app anns "ann" "approval-answered")))))
+        (is (eql (if all 409 200) (say app bobs "bob" bob)))
+        (is-true (await (lambda () (items app anns "ann" "turn-ended"))))
+        (is-true (await (lambda () (items app bobs "bob" "turn-ended"))))
+        (is (eql (if all 0 1) ran))
+        ;; The next turn asks again, unless the assistant is closed for good.
+        (%post-message app "lead" "ann" "Buy.")
+        (is-true (await (lambda () (or (rest (items app anns "ann" "approval"))
+                                       (rest (items app anns "ann" "turn-ended"))))))
+        (is (eql (if all 1 2) (length (items app anns "ann" "approval"))))
+        (as:close-backend-sessions assistant)))))
+
 (test make-assistant-refuses-approval-options-it-cannot-use
   (flet ((make (&rest keys)
            (apply #'as:make-assistant :personas +personas+ :conversation-key #'%key

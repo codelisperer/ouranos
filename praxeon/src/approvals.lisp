@@ -18,13 +18,18 @@
   (:use #:cl)
   (:local-nicknames (#:jzon #:com.inuoe.jzon) (#:log #:aion/log))
   (:export #:make-desk #:desk #:policy #:begin-turn #:stop-turn #:end-turn #:answer
+           #:closer #:*close-turn*
            #:visible-text #:*default-approval-seconds*))
 
 (in-package #:praxeon/approvals)
 
 (defparameter *default-approval-seconds* 120
-  "How long a card waits for the user's answer when the app does not say. The time counts toward
-the turn's own limit, such as `praxeon/assistant:make-assistant's :TURN-SECONDS.")
+  "How long a card waits for the user's answer when the app does not say.")
+
+(defvar *close-turn* nil
+  "While a turn runs with a desk, a function of no arguments that declines what that turn is asking
+and whatever it asks later, or NIL. `praxeon/web' binds it on the turn's thread, and code that ends a
+user's sessions keeps it to call from another thread (`praxeon/assistant:close-user-sessions').")
 
 (defparameter +default-choices+ '((:id "allow" :allow t) (:id "decline" :allow nil))
   "The choices of a card for which the app gave none. They have no label, so the front end uses its
@@ -33,6 +38,7 @@ own words, in the user's language.")
 (defparameter +not-answered+ "Not run: the user did not answer in time.")
 (defparameter +stopped+ "Not run: the user stopped the turn.")
 (defparameter +ended+ "Not run: the turn ended before the user answered.")
+(defparameter +closed+ "Not run: the app ended the user's session.")
 (defparameter +failed+ "Not run: the confirmation failed.")
 
 (defstruct (approval (:constructor %make-approval (id turn choices)))
@@ -43,8 +49,9 @@ own words, in the user's language.")
 
 (defstruct (desk (:constructor %make-desk (publish key ask on-approval seconds)))
   "The questions of one conversation. PUBLISH adds an item to its transcript, and KEY is its
-user's key. TURN is the running turn, or NIL, and STOPPED whether the user stopped it. LOCK guards
-TURN, STOPPED, APPROVALS and every approval's RECORD."
+user's key. TURN is the running turn, or NIL. STOPPED is why that turn may ask nothing more, or NIL:
+:STOPPED when the user stopped it, :CLOSED when the app ended the user's session. LOCK guards TURN,
+STOPPED, APPROVALS and every approval's RECORD."
   publish key ask on-approval seconds
   (lock (sb-thread:make-mutex :name "praxeon-approvals") :read-only t)
   (turn nil)
@@ -171,12 +178,21 @@ was decided before, which changes nothing."
   (sb-thread:with-mutex ((desk-lock desk))
     (setf (desk-turn desk) turn (desk-stopped desk) nil)))
 
-(defun stop-turn (desk turn)
-  "The user stopped TURN: decline what is being asked, and every later call of that turn."
+(defun %refuse-turn (desk turn reason)
+  "Decline what TURN is asking, and every later call of it. Nothing, when it is not running."
   (sb-thread:with-mutex ((desk-lock desk))
     (when (eql turn (desk-turn desk))
-      (setf (desk-stopped desk) t)
-      (%decline-open desk :stopped))))
+      (setf (desk-stopped desk) reason)
+      (%decline-open desk reason))))
+
+(defun stop-turn (desk turn)
+  "The user stopped TURN: decline what is being asked, and every later call of that turn."
+  (%refuse-turn desk turn :stopped))
+
+(defun closer (desk turn)
+  "A value for *CLOSE-TURN*: a function that declines what TURN is asking, and every later call of
+that turn, because the app ended the user's session."
+  (lambda () (%refuse-turn desk turn :closed)))
 
 (defun end-turn (desk)
   "The turn is over. Whatever is still being asked, which only a turn that left its thread running
@@ -187,11 +203,18 @@ can leave behind, is declined."
 
 ;;; --- the policy -------------------------------------------------------------------------
 
-(defun %refused-because (desk)
-  "Why no call of the current turn may be asked about, as the text for the model, or NIL. Called
-with DESK's lock held."
-  (cond ((null (desk-turn desk)) +ended+)
-        ((desk-stopped desk) +stopped+)))
+(defun %refused-because (desk turn)
+  "Why no call of TURN may be asked about or run, as the text for the model, or NIL. A thread that
+TURN left running when it ended stays refused, whatever turn runs now."
+  (sb-thread:with-mutex ((desk-lock desk)) (%refused-because-locked desk turn)))
+
+(defun %refused-because-locked (desk turn)
+  "%REFUSED-BECAUSE, with DESK's lock held."
+  (cond ((not (eql turn (desk-turn desk))) +ended+)
+        (t (ecase (desk-stopped desk)
+             ((nil) nil)
+             (:stopped +stopped+)
+             (:closed +closed+)))))
 
 (defun %wait (desk approval)
   "Wait until APPROVAL is decided, or its time is up, and return its record. A thread that leaves
@@ -204,14 +227,14 @@ the wait another way, such as an interrupted one, declines it."
         (%record desk approval nil nil reason)))
     (approval-record approval)))
 
-(defun %open (desk call json wording)
-  "Publish the card for CALL. Returns the approval, or NIL and the text for the model when the
+(defun %open (desk turn call json wording)
+  "Publish the card for CALL, made in TURN. Returns the approval, or NIL and the text for the model when the
 turn was stopped or has ended."
   (sb-thread:with-mutex ((desk-lock desk))
-    (let ((refused (%refused-because desk)))
+    (let ((refused (%refused-because-locked desk turn)))
       (if refused
           (values nil refused)
-          (let ((approval (%make-approval (aion/random:random-hex 128) (desk-turn desk)
+          (let ((approval (%make-approval (aion/random:random-hex 128) turn
                                           (or (getf wording :choices) +default-choices+))))
             ;; Built first: if it cannot be written, there is no question to answer.
             (let ((card (%card approval call json wording (desk-seconds desk))))
@@ -219,30 +242,33 @@ turn was stopped or has ended."
               (funcall (desk-publish desk) card))
             approval)))))
 
-(defun %decide (desk call)
-  "POLICY's answer for CALL, which may signal."
+(defun %decide (desk turn call)
+  "POLICY's answer for CALL, made in TURN, which may signal."
   (let* ((arguments (getf call :arguments))
          (json (jzon:stringify arguments))
-         (refused (sb-thread:with-mutex ((desk-lock desk)) (%refused-because desk))))
+         (refused (%refused-because desk turn)))
     (when refused (return-from %decide (list :decline refused)))
     (labels ((copy ()
                ;; Each of the app's functions gets arguments of its own, so one that changes them
                ;; changes neither the card nor the call.
                (let ((c (copy-list call))) (setf (getf c :arguments) (jzon:parse json)) c))
-             (unchanged (decision)
-               (if (string= json (jzon:stringify arguments))
-                   decision
-                   (error "praxeon/approvals: the call's arguments changed while it waited."))))
+             (approved ()
+               ;; Every yes ends here. The app's functions take time, so the turn may have been
+               ;; stopped, or may have ended, since the last look.
+               (unless (string= json (jzon:stringify arguments))
+                 (error "praxeon/approvals: the call's arguments changed while it waited."))
+               (let ((refused (%refused-because desk turn)))
+                 (if refused (list :decline refused) :approve))))
       (let ((wording (and (not (eq (desk-ask desk) t))
                           (funcall (desk-ask desk) (desk-key desk) (copy)))))
         (cond
-          ((eq wording :approve) (unchanged :approve))
+          ((eq wording :approve) (approved))
           ((or (eq wording :decline)
                (and (consp wording) (eq (first wording) :decline)))
            wording)
           (t
            (multiple-value-bind (approval refused)
-               (%open desk call json (%check-wording wording))
+               (%open desk turn call json (%check-wording wording))
              (if (null approval)
                  (list :decline refused)
                  (destructuring-bind (&key allowed choice reason) (%wait desk approval)
@@ -250,22 +276,24 @@ turn was stopped or has ended."
                              :reason reason)
                    (when (and (eq reason :user) (desk-on-approval desk))
                      (funcall (desk-on-approval desk) (desk-key desk) (copy) choice))
-                   (cond (allowed
-                          ;; A Stop that came just after the yes still stops the call.
-                          (let ((refused (sb-thread:with-mutex ((desk-lock desk))
-                                           (%refused-because desk))))
-                            (if refused (list :decline refused) (unchanged :approve))))
+                   (cond (allowed (approved))
                          (t (ecase reason
                               (:user :decline)
                               (:timeout (list :decline +not-answered+))
                               (:stopped (list :decline +stopped+))
-                              (:closed (list :decline +ended+))))))))))))))
+                              (:closed (list :decline (or (%refused-because desk turn)
+                                                          +ended+)))))))))))))))
 
-(defun policy (desk)
-  "A function for `praxeon/actor:run-turn's :ON-HOLD that asks DESK's user. An error, in the
-app's functions or here, declines the call."
+(defun policy (desk turn &key (untrusted (constantly nil)))
+  "A function for `praxeon/actor:run-turn's :ON-HOLD that asks DESK's user about the calls of TURN.
+A call is shown as untrusted when it says so itself, or when UNTRUSTED, a function of no arguments,
+returns true. An error, in the app's functions or here, declines the call."
   (lambda (call)
-    (handler-case (%decide desk call)
+    (handler-case
+        (let ((call (copy-list call)))
+          (setf (getf call :untrusted)
+                (and (or (getf call :untrusted) (funcall untrusted)) t))
+          (%decide desk turn call))
       (error (e)
         (log:error "approval: failed, so the call is not run" :means (getf call :name)
                    :condition (type-of e))

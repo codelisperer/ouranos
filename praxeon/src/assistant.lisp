@@ -97,6 +97,7 @@
   (:local-nicknames (#:web #:praxeon/web)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
+                    (#:approvals #:praxeon/approvals)
                     (#:choice #:praxeon/agent-backend/choice)
                     (#:jzon #:com.inuoe.jzon))
   (:documentation
@@ -203,6 +204,7 @@ only dots."
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> (user key . persona id)
   (states (make-hash-table :test 'equal))                ; user key -> ((state recorded-at persona-id) ...)
   (checks (make-hash-table :test 'eq))                   ; backend -> its %CHECK
+  (asking (make-hash-table :test 'eq))                   ; agent -> its turn's APPROVALS:*CLOSE-TURN*
   (lock (sb-thread:make-mutex :name "praxeon-assistant")))
 
 (defmethod print-object ((a assistant) stream)
@@ -594,12 +596,24 @@ that persona's turn recorded before it."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (let ((recorded (%recorded a agent)))
-        (multiple-value-prog1
-            (handler-bind ((error (lambda (c) (%record a agent c))))
-              (cond (inner (funcall inner agent message locale))
-                    ((eq (%a-turns a) :backend) (%backend-turn a agent message))
-                    (t (actor:run-turn agent message))))
-          (%forget-consent-state a agent recorded))))))
+        (%note-asking a agent approvals:*close-turn*)
+        (unwind-protect
+             (multiple-value-prog1
+                 (handler-bind ((error (lambda (c) (%record a agent c))))
+                   (cond (inner (funcall inner agent message locale))
+                         ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+                         (t (actor:run-turn agent message))))
+               (%forget-consent-state a agent recorded))
+          (%note-asking a agent nil))))))
+
+(defun %note-asking (a agent close-turn)
+  "Keep CLOSE-TURN, what declines the questions of the turn AGENT is running (:APPROVALS), or forget
+it when NIL. A turn that starts after CLOSE-BACKEND-SESSIONS may ask nothing."
+  (when (sb-thread:with-mutex ((%a-lock a))
+          (cond ((null close-turn) (remhash agent (%a-asking a)) nil)
+                ((%a-closed a) t)
+                (t (setf (gethash agent (%a-asking a)) close-turn) nil)))
+    (funcall close-turn)))
 
 ;;; --- turns on an agent backend (#1546) ---------------------------------------------------
 
@@ -817,12 +831,14 @@ the reaper."
 (defun close-backend-sessions (assistant)
   "End every agent-backend session ASSISTANT holds open, for an app that is stopping, on the
 calling thread, and stop the reaper and wait for it to end. From then on a turn that needs a new
-session fails, rather than opening one. Returns how many were open."
-  (let ((open '()) (reaper nil))
+session fails, rather than opening one. A question that waits for a user's answer (:APPROVALS) is
+declined, and no more are asked. Returns how many sessions were open."
+  (let ((open '()) (reaper nil) (asking '()))
     (sb-thread:with-mutex ((%a-lock assistant))
       (setf (%a-closed assistant) t
             reaper (%a-reaper assistant)
             (%a-reaper assistant) nil)
+      (setf asking (loop for close being the hash-values of (%a-asking assistant) collect close))
       (setf open (%a-to-close assistant)
             (%a-to-close assistant) '())
       (maphash (lambda (agent s)
@@ -831,6 +847,7 @@ session fails, rather than opening one. Returns how many were open."
                    (push (%session-session s) open)
                    (setf (%session-session s) nil)))
                (%a-sessions assistant)))
+    (mapc #'funcall asking)
     (dolist (session open) (ignore-errors (ab:close-session session)))
     ;; The reaper sees the flag at its next look, within *REAP-SECONDS*.
     (when (and reaper (not (eq reaper sb-thread:*current-thread*)))
@@ -842,9 +859,16 @@ session fails, rather than opening one. Returns how many were open."
 :CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. For an app
 whose user withdraws a consent: call it after recording the answer, because the next turn opens a
 new session and asks for the consents again. A turn that is running is stopped and fails, and so
-does one that is still opening its session. The new session starts without the conversation's earlier turns."
-  (let ((open '()) (running '()))
+does one that is still opening its session. A question that waits for the user's answer
+(:APPROVALS) is declined, and so is every later one of that turn, on praxeon's own agent loop too.
+The new session starts without the conversation's earlier turns."
+  (let ((open '()) (running '()) (asking '()))
     (sb-thread:with-mutex ((%a-lock assistant))
+      (maphash (lambda (agent close)
+                 (multiple-value-bind (owner persona found) (%owner assistant agent)
+                   (declare (ignore persona))
+                   (when (and found (equal owner key)) (push close asking))))
+               (%a-asking assistant))
       (maphash (lambda (agent s)
                  (multiple-value-bind (owner persona found) (%owner assistant agent)
                    (declare (ignore persona))
@@ -855,6 +879,8 @@ does one that is still opening its session. The new session starts without the c
                        (push (%session-session s) open)
                        (setf (%session-session s) nil)))))
                (%a-sessions assistant)))
+    ;; The questions first, so no answer that arrives during the rest runs a call.
+    (mapc #'funcall asking)
     ;; Stopped first, because a backend may let a running turn finish before it closes.
     (dolist (session running) (ignore-errors (ab:cancel-session-turn session)))
     (dolist (session open) (ignore-errors (ab:close-session session)))

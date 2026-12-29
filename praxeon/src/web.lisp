@@ -263,6 +263,9 @@ translator agent, or a locale-aware guardrail. Overridable via :responder."
   ;; With MAKE-APP's :APPROVALS, the desk that asks this conversation's user before a means
   ;; registered with :CONFIRM runs (#1618); otherwise NIL.
   (desk nil)
+  ;; Whether the history the agent started with had, or may have had, content from outside the
+  ;; conversation. Kept only with a desk, whose cards say so.
+  (started-untrusted nil)
   ;; How many /api/events streams are reading this conversation. One that is being read is not
   ;; idle, though no request reaches it while the stream stays open.
   (streams 0)
@@ -352,10 +355,10 @@ draft with the Stop button hidden."
 ;;;   (:kind :turn-ended :turn N :outcome :error :message TEXT) the turn signalled an error
 ;;;   (:kind :turn-ended :turn N :outcome :cancelled)           the viewer stopped the turn
 ;;;                                                             (POST /api/cancel), and no reply
+;;;                                                             item was published for it
 ;;;   (:kind :approval :turn N :id ID ...)                      a tool call waits for the viewer's
 ;;;                                                             answer (praxeon/approvals, #1618)
 ;;;   (:kind :approval-answered :turn N :id ID :allowed BOOLEAN :choice C :reason R)
-;;;                                                             item was published for it
 ;;;
 ;;; N is the turn the item belongs to, numbered from 1 in each conversation. Every turn
 ;;; ends with exactly one :TURN-ENDED item, so a reader can tell that a turn is over
@@ -844,7 +847,15 @@ is not running yet, so a cancel does not reach it."
                                                     (conversation-agent conv) message locale)))
                                     (if desk
                                         (let ((actor:*principal* (conversation-key conv))
-                                              (actor:*on-hold* (approvals:policy desk)))
+                                              (approvals:*close-turn* (approvals:closer desk turn))
+                                              (actor:*on-hold*
+                                                (approvals:policy
+                                                 desk turn
+                                                 :untrusted
+                                                 (lambda ()
+                                                   (or (conversation-started-untrusted conv)
+                                                       (actor:conversation-untrusted-p
+                                                        (conversation-agent conv)))))))
                                           (respond))
                                         (respond)))))))
                    (if (and (null reply) (actor:turn-cancelled-p cancel))
@@ -1143,6 +1154,10 @@ that counts."
     (cond
       ((or (null message) (string= message ""))
        (list 400 '(:content-type "text/plain") (list "missing 'message'")))
+      ;; A question would hold this request, and its server thread, until it is answered. A few of
+      ;; them would hold every thread, and then nobody's answer or Stop could be received.
+      ((and (http:wants-json env) (conversation-desk conv))
+       (%json-response 400 "error" "this service asks the user before some tools run, so a message cannot wait for its reply here: send it to POST /api/conversations/ID/messages and read the reply from /api/conversations/ID/events"))
       ;; REST client: synchronous JSON (blocks this request for the turn). The turn is
       ;; published like any other, so a page open on the same conversation shows it.
       ((http:wants-json env)
@@ -1189,7 +1204,9 @@ returns its desk."
         (history (%history-items agent)))
     (dolist (item history) (%publish conv item))
     (when make-desk
-      (setf (conversation-desk conv) (funcall make-desk (lambda (item) (%publish conv item)))))
+      (setf (conversation-desk conv) (funcall make-desk (lambda (item) (%publish conv item)))
+            (conversation-started-untrusted conv)
+            (actor:conversation-untrusted-p agent :restored t)))
     (setf (conversation-turns conv)
           (count :user history :key (lambda (item) (getf item :kind))))
     conv))
@@ -1446,6 +1463,9 @@ so the app can store an answer such as \"always\".
 While a turn runs, `praxeon/actor:*principal*' is bound to the conversation's key and
 `praxeon/actor:*on-hold*' to the function that asks. A RESPONDER that calls RUN-TURN with its own
 :ON-HOLD decides for itself, and nobody is asked here.
+
+The JSON form of POST /api/message, which waits for the reply, is refused with 400 while APPROVALS is
+given, because a question would hold its server thread. Use POST /api/conversations/ID/messages.
 
 SERVED UNDER A PREFIX (#1544). PREFIX, \"\" by default, is a path such as \"/assistant/helper\" that
 the app answers under: every route above, and the vendored assets, are then at PREFIX followed by

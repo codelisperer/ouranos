@@ -535,6 +535,21 @@ the user's, so the default takes it as trusted."
                    (and at (some (lambda (p) (%untrusted-call-p agent p))
                                  (%tool-uses (ldiff (agent-history agent) at))))))))))
 
+(defun conversation-untrusted-p (agent &key restored)
+  "True when content from outside the conversation has entered it, in any turn of AGENT's history,
+whatever AGENT's taint scope: for telling a user so. It changes nothing about which calls are
+refused, which the taint scope decides. With RESTORED, AGENT's history is one the app gave it, and
+true is returned as well when that cannot be told: the history has turns but no tool calls, as one
+rebuilt from text has, and CONVERSATION-TAINT was not recorded as :CLEAN (#948)."
+  (let ((history (agent-history agent))
+        (recorded (agent-conversation-taint agent)))
+    (and (or (member recorded '(:untrusted :delegated))
+             (funcall (untrusted-window-predicate agent) history)
+             (and restored (not (eq recorded :clean))
+                  (some #'%user-message-p history)
+                  (null (%tool-uses history))))
+         t)))
+
 (defun %turn-guard (agent)
   "AGENT's guard for its current turn, rebuilt from the history when the stored one belongs
 to another turn."
