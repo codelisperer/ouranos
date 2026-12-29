@@ -125,11 +125,22 @@ when it is neither."
                      (>= (chain (attr el "data-postures") (split " ") (index-of posture)) 0))
                    (narrow (el)
                      (< (@ window inner-width) (or (num el "data-breakpoint") 0)))
-                   ;; Below the breakpoint a floating pane shows as docked; data-posture, which
-                   ;; is what the app saves, does not change.
+                   ;; Below the breakpoint a floating pane shows as docked, and one that would cover
+                   ;; the page shows as minimized until the user opens it, which hyPaneOver notes.
+                   ;; data-posture, which is what the app saves, does not change.
                    (shown (el)
                      (let ((posture (attr el "data-posture")))
-                       (if (and (= posture "floating") (narrow el)) "docked" posture)))
+                       (cond ((opened el) "docked")
+                             ((covers el) "minimized")
+                             ((and (= posture "floating") (narrow el)) "docked")
+                             (t posture))))
+                   ;; Whether the user has the pane open on a narrow window. It goes out of sight with
+                   ;; the panel it is in, and does not then open over the page by itself. Nor does it
+                   ;; after the window has been wide, because LAY then clears hyPaneOver.
+                   (opened (el)
+                     (and (@ el hy-pane-over)
+                          (narrow el)
+                          (not (and (= (attr el "data-place") "dock") (covers el)))))
                    (marker (el)
                      (chain document (query-selector
                                       (+ "template[data-hy-pane-home=\"" (@ el id) "\"]"))))
@@ -169,13 +180,42 @@ when it is neither."
                                               (>= (+ (@ e scroll-top) (@ e client-height) 2)
                                                   (@ e scroll-height)))))))
                    (inside (el) (chain *array (from (chain el (query-selector-all "*")))))
+                   ;; True when the user can see E, or scroll to it. An app hides a side panel with
+                   ;; display or visibility, or in a closed <details>, or puts it beside the window
+                   ;; with a transform or a position. A panel with a fixed position can also be above
+                   ;; or below the window, where scrolling the page does not reach.
+                   (in-reach (e)
+                     (let ((r (chain e (get-bounding-client-rect)))
+                           (box (fixed-box e)))
+                       (and (> (@ (chain e (get-client-rects)) length) 0)
+                            (= (@ (chain window (get-computed-style e)) visibility) "visible")
+                            ;; What a closed <details> holds has a box, and only this says no.
+                            (or (not (@ e check-visibility)) (chain e (check-visibility)))
+                            (> (@ r width) 0) (> (@ r right) 0) (< (@ r left) (@ html client-width))
+                            (or (not box)
+                                (let ((b (chain box (get-bounding-client-rect))))
+                                  (and (>= (@ b bottom) 0) (< (@ b top) (@ window inner-height))))))))
+                   ;; What has to be in the window for E, which is in a fixed panel, to be reached: E, or
+                   ;; the outermost element in the panel that the user scrolls to get to it. NIL when no
+                   ;; ancestor of E has a fixed position.
+                   (fixed-box (e)
+                     (let ((box e) (found nil))
+                       (do ((at e (@ at parent-element))) ((or found (not at)))
+                         (let ((style (chain window (get-computed-style at))))
+                           (when (and (not (= at e))
+                                      (or (= (@ style overflow-y) "auto") (= (@ style overflow-y) "scroll"))
+                                      (> (@ at scroll-height) (@ at client-height)))
+                             (setf box at))
+                           (when (= (@ style position) "fixed") (setf found box))))
+                       found))
                    ;; The docking element to use. On a narrow window, a side panel is often out of
                    ;; sight, and a pane in it could not be reached; then the window's edge is used.
                    (usable-dock (el)
                      (let ((dock (dock-of el)))
-                       (if (and dock (narrow el) (= (@ (chain dock (get-client-rects)) length) 0))
-                           nil
-                           dock)))
+                       (if (and dock (narrow el) (not (in-reach dock))) nil dock)))
+                   ;; True when the pane, if it were open, would be over the whole of a narrow window.
+                   (covers (el)
+                     (and (narrow el) (offers el "minimized") (not (usable-dock el))))
                    (place-of (el)
                      (cond ((not (= (shown el) "docked")) nil)
                            ((usable-dock el) "dock")
@@ -205,7 +245,7 @@ when it is neither."
                    (launcher (el) (chain document (get-element-by-id (+ (@ el id) "-launcher"))))
                    ;; The launcher, and what it says about something waiting in the pane.
                    (mark (el)
-                     (let* ((minimized (= (attr el "data-posture") "minimized"))
+                     (let* ((minimized (= (shown el) "minimized"))
                             (button (launcher el))
                             (status (chain document (get-element-by-id (+ (@ el id) "-waiting"))))
                             (selector (attr el "data-attention"))
@@ -225,6 +265,7 @@ when it is neither."
                            (unless (= (@ status text-content) says)
                              (setf (@ status text-content) says))))))
                    (lay (el)
+                     (setf (@ el hy-pane-over) (opened el))
                      (let* ((posture (shown el))
                             (floating (= posture "floating"))
                             (header (chain el (query-selector "[data-hy-pane-header]")))
@@ -255,7 +296,7 @@ when it is neither."
                        (put el "data-ready" "true")
                        (mark el))))
             (setf (@ window hy-pane)
-                  (create lay lay place place geometry geometry mark mark shown shown
+                  (create lay lay place place geometry geometry mark mark shown shown covers covers
                           marker marker dock-of dock-of place-of place-of offers offers put put
                           note note restore restore
                           launcher launcher))))))))
@@ -288,7 +329,8 @@ and h, the floating card's place and size in pixels."
           (let ((p (@ window hy-pane))
                 (panes (array))
                 (drag nil)
-                (keyed nil))
+                (keyed nil)
+                (docks nil))
             (labels ((attr (el name) (chain el (get-attribute name)))
                      (on (target event handler)
                        (chain target (add-event-listener event handler)))
@@ -320,13 +362,22 @@ and h, the floating card's place and size in pixels."
                          (chain p (put el "data-posture" posture))
                          (chain p (lay el))
                          (tell el)))
+                     ;; Over the whole of a narrow window, opening and minimizing are for this
+                     ;; page only: the app is not told, so a wide window keeps its own posture.
+                     (cover (el over)
+                       (setf (@ el hy-pane-over) over)
+                       (chain p (lay el)))
                      (minimize (el)
-                       (change el "minimized")
+                       (setf (@ el hy-pane-over) false)
+                       (if (or (chain p (covers el)) (= (attr el "data-posture") "minimized"))
+                           (cover el false)
+                           (change el "minimized"))
                        (let ((button (chain p (launcher el))))
                          (when button (chain button (focus)))))
                      (open-pane (el)
-                       (when (= (attr el "data-posture") "minimized")
-                         (change el (attr el "data-reopen")))
+                       (cond ((chain p (covers el)) (cover el t))
+                             ((= (attr el "data-posture") "minimized")
+                              (change el (attr el "data-reopen"))))
                        (let ((selector (attr el "data-focus")))
                          (let ((target (if selector (chain el (query-selector selector)) nil)))
                            (when target (chain target (focus)))
@@ -397,6 +448,12 @@ and h, the floating card's place and size in pixels."
                      (lay-all ()
                        (chain panes (for-each (lambda (el) (chain p (lay el)))))
                        (fit-view))
+                     ;; Whether TARGET, an event's or a change's, is or holds a docking element.
+                     (has-dock (target)
+                       (chain panes
+                              (some (lambda (el)
+                                      (let ((dock (chain p (dock-of el))))
+                                        (and dock (@ target contains) (chain target (contains dock))))))))
                      ;; After the page changed. A pane that was taken out with its docking
                      ;; element goes back, while its marker is still in the page. A second element
                      ;; with its id inside the docking element is a copy, such as htmx restores
@@ -409,6 +466,11 @@ and h, the floating card's place and size in pixels."
                                      (lambda (el)
                                        (let ((dock (chain p (dock-of el)))
                                              (was-in (@ el is-connected)))
+                                         (unless (= dock (@ el hy-pane-watched))
+                                           (when (@ el hy-pane-watched)
+                                             (chain docks (unobserve (@ el hy-pane-watched))))
+                                           (when dock (chain docks (observe dock)))
+                                           (setf (@ el hy-pane-watched) dock))
                                          (when dock
                                            (chain dock (query-selector-all "[data-hy-pane]")
                                                   (for-each (lambda (other)
@@ -551,10 +613,28 @@ and h, the floating card's place and size in pixels."
               (when (@ window visual-viewport)
                 (on (@ window visual-viewport) "resize" fit-view)
                 (on (@ window visual-viewport) "scroll" fit-view))
+              ;; The docking element has another size when it starts or stops being displayed, whatever
+              ;; does that: another attribute, a checkbox, a media query. The look is after the
+              ;; browser has told every observer, because it can change the size again.
+              (setf docks (new (*resize-observer (lambda () (set-timeout check 0)))))
+              ;; A <details> hides what it holds without changing its size. The event does not bubble.
+              (chain document (add-event-listener "toggle" (lambda (e) (when (has-dock (@ e target)) (check))) t))
               (chain (new (*mutation-observer check))
                      (observe (@ document document-element)
                               (create child-list t subtree t attributes t
                                       attribute-filter (array "hidden" "class" "disabled" "aria-hidden"))))
+              ;; A panel can also be shown through its style, or slide in: what matters is where it is
+              ;; when it stops. The page's other styles are not looked at, because a script can write
+              ;; them at every frame.
+              (chain (new (*mutation-observer
+                           (lambda (records)
+                             (when (chain records (some (lambda (r) (has-dock (@ r target))))) (check)))))
+                     (observe (@ document document-element)
+                              (create subtree t attributes t attribute-filter (array "style"))))
+              (chain (array "transitionend" "transitioncancel" "animationend")
+                     (for-each (lambda (name)
+                                 (on document name
+                                     (lambda (e) (when (has-dock (@ e target)) (check)))))))
               (check)))))))))
 
 ;;; --- the markup -----------------------------------------------------------------------------
@@ -614,10 +694,20 @@ the contents. Only BODY scrolls.
 POSTURES is what the app offers, some of +POSTURES+; one of :DOCKED and :FLOATING has to be
 there. POSTURE is the one the pane starts in when nothing was saved. DOCK-ID is the id of the
 page's element that a docked pane goes into, and fills. Without it, or on a page that has no such
-element, a docked pane is against the right edge of the window, below --hy-pane-top. It is there too
-in a window narrower than BREAKPOINT while the docking element is not shown. In a wider window, a
-docked pane is hidden with the docking element, so an app that puts it in a tab shows that tab when
-pane:change says the pane was docked.
+element, a docked pane is against the right edge of the window, below --hy-pane-top. In a wide
+window, a docked pane is hidden with the docking element, so an app that puts it in a tab shows that
+tab when pane:change says the pane was docked.
+
+In a window narrower than BREAKPOINT the pane is in the docking element while that is in reach: it
+is displayed, it is not visibility:hidden, and no transform or position puts it outside the window.
+The pane notices when the docking element starts or stops being displayed, however the page does that.
+For a panel that keeps its size while it is hidden, with visibility, a transform or a position, change
+a class, a style or `hidden' to show it, or give it a transition; another attribute is not noticed.
+Otherwise the pane would cover the page, so it starts minimized, whatever its posture is, and the
+launcher opens it over the page, until the window is wide again. Opening and minimizing it there are
+for that page only: there is no
+pane:change, and the posture the app saved for a wide window stays. An app that does not offer
+:MINIMIZED has no launcher, so there the pane covers the page.
 
 SAVED is what the app kept from the last pane:change event, a plist with any of :POSTURE, :REOPEN,
 :X, :Y, :W and :H. It may come from a file a person can edit, so what is not usable is ignored and a

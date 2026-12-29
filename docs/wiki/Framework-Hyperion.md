@@ -334,9 +334,11 @@ swaps the side panel with the pane docked in it, the same pane goes back into th
 that, `pane` has to be called outside the docking element and outside anything the page swaps.
 Without a docking element, a docked pane is against the window's right edge, below
 `--hy-pane-top`, and `<html>` has the attribute `data-hy-pane-docked` so the page can make room.
-It is there too on a window narrower than `:breakpoint` while the side panel is not shown. On a
-wider window a docked pane is hidden with its side panel, so an app that puts it in a tab shows
-that tab when `pane:change` says the pane was docked. A page has one pane.
+On a window wider than `:breakpoint` a docked pane is hidden with its side panel, so an app that
+puts it in a tab shows that tab when `pane:change` says the pane was docked. On a narrower one, a
+pane whose side panel is not displayed, is `visibility:hidden` or is outside the window starts
+minimized, and its launcher opens it over the page. That is for the one page: `pane:change` is not
+dispatched, so the saved posture stays. A page has one pane.
 
 The app keeps the state. The pane dispatches one event, `pane:change`, when the user lets go of it
 or changes its posture. Its `detail` has `posture`, `reopen`, `x`, `y`, `w` and `h`. The app saves

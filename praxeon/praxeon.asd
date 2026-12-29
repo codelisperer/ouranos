@@ -778,7 +778,9 @@
                "aion/uv"                     ; %BROWSER-OR-SKIP asks whether libuv loads (#1544)
                "hyperion/server-uv" "fiveam" "aion/test-threads" "aion/log"
                "aion/signature" "com.inuoe.jzon"  ; the #67 tests mint grants and read JSON
-               "aion/test-http" "aion/http-client")  ; the #1339 tests: a stub provider, a request
+               "aion/test-http" "aion/http-client"   ; the #1339 tests: a stub provider, a request
+               "praxeon/assistant-pane" "praxeon/assistant"     ; the #1544 pane, and its example
+               "praxeon/examples/assistant-pane" "spinneret")
   :serial t
   :components ((:module "tests"
                 :serial t
@@ -787,7 +789,9 @@
                              (:file "web-service-tests")
                              (:file "web-approval-tests")
                              (:file "web-prefix-tests")
-                             (:file "chat-fragment-tests"))))
+                             (:file "chat-fragment-tests")
+                             ;; #1544: after chat-fragment-tests, whose browser helpers it uses
+                             (:file "assistant-pane-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run!
                                (uiop:find-symbol* :praxeon-web :praxeon/web/tests))))
@@ -816,6 +820,30 @@
                "com.inuoe.jzon")             ; the personas and status routes' JSON
   :components ((:file "src/assistant"))
   :in-order-to ((test-op (test-op "praxeon/assistant/tests"))))
+
+;;; The assistant's chat in hyperion/kit's pane, with a persona picker (#1544). Opt-in.
+(defsystem "praxeon/assistant-pane"
+  :description "An assistant's personas in a pane that docks, floats and minimizes, for an app's own pages."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/assistant"           ; the check of the personas, and the routes the script calls
+               "praxeon/chat-ui"             ; each persona's chat
+               "hyperion" "hyperion/kit"     ; the CSRF token, output style, and the pane
+               "spinneret" "parenscript")
+  :components ((:file "src/assistant-pane"))
+  :in-order-to ((test-op (test-op "praxeon/web/tests"))))
+
+;;; Its example: a page with the pane, two personas and answers from a script, so it needs no model.
+(defsystem "praxeon/examples/assistant-pane"
+  :description "Example: an assistant with two personas in a pane that docks, floats and minimizes (#1544)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/assistant-pane" "praxeon/assistant" "praxeon" "hyperion"
+               "hyperion/assets"             ; the stylesheets of the page and the pane
+               "hyperion/server-uv"          ; the app chooses its HTTP server
+               "spinneret" "com.inuoe.jzon")
+  :components ((:module "examples/assistant-pane"
+                :components ((:file "assistant-pane")))))
 
 (defsystem "praxeon/assistant/tests"
   :description "Test suite for praxeon/assistant, driving its HTTP API directly."
