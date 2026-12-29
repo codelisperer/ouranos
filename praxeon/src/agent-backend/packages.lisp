@@ -116,7 +116,7 @@
    "A model on this machine, served by llama.cpp's llama-server, as a PRAXEON/AGENT-BACKEND
     backend (#1546). Praxeon runs the agent's loop itself. See local.lisp's header for where the
     model's settings come from and what is refused.")
-  (:export #:local-backend #:make-local-backend #:local-backend-provider #:local-session
+  (:export #:*history-budget* #:local-backend #:make-local-backend #:local-backend-provider #:local-session
            #:*max-turns*))
 
 (cl:defpackage #:praxeon/agent-backend/choice

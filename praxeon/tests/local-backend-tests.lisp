@@ -156,6 +156,15 @@ such a template does, it answers 500 when the user's and the assistant's message
     (let ((status (ab:backend-status (lb:make-local-backend))))
       (is (eq :unknown (ab:status-state status)))
       (is (search "PRAXEON_LLAMA_CPP_MODEL" (ab:status-note status)))))
+  ;; An address that is no URL is a state, for whoever asks, and not an error of another kind.
+  (with-parent-variable ("PRAXEON_LLAMA_CPP_MODEL" "env-model")
+    (with-parent-variable ("PRAXEON_LLAMA_CPP_BASE_URL" "localhost:8080/v1")
+      (let ((status (ab:backend-status (lb:make-local-backend))))
+        (is (eq :unknown (ab:status-state status)))
+        (is (search "settings are not valid" (ab:status-note status))))
+      (is (equal '(:unknown) (mapcar #'ch:detection-state (ch:detect-backends :vendors '(:llama-cpp)))))
+      (signals ch:backend-setup-required (ch:choose-backend :setting "local:llama-cpp"))
+      (signals ab:backend-error (ab:open-session (lb:make-local-backend)))))
   (th:with-server (server (%llama :replies (list (%says "Hello."))))
     (with-parent-variable ("PRAXEON_LLAMA_CPP_MODEL" "env-model")
       (with-parent-variable ("PRAXEON_LLAMA_CPP_BASE_URL" (th:server-url server "/v1"))
@@ -336,6 +345,61 @@ failed one left the conversation in order."
                  (remove "system" (map 'list (lambda (m) (gethash "role" m))
                                        (gethash "messages" (third (%chat-bodies server))))
                          :test #'equal))))))
+
+(defun %refused-for-size (&optional (error "\"code\":400,\"type\":\"exceed_context_size_error\""))
+  "A reply that refuses a request longer than the context, as llama-server's does."
+  (lambda (stream)
+    (th:write-response stream 400 '(("Content-Type" . "application/json"))
+                       (format nil "{\"error\":{~A,\"message\":\"a secret part of the prompt\"}}" error))))
+
+(defun %shown (body)
+  "The text of BODY's messages, without the system prompt."
+  (loop for m across (gethash "messages" body)
+        unless (equal "system" (gethash "role" m)) collect (gethash "content" m)))
+
+(test a-message-too-long-for-a-local-model-does-not-stay-in-the-conversation
+  (dolist (error '("\"code\":400,\"type\":\"exceed_context_size_error\""
+                   "\"code\":\"context_length_exceeded\",\"type\":\"invalid_request_error\""))
+    (with-llama (backend server :replies (list (%says "First.") (%refused-for-size error) (%says "After.")))
+      (with-local-session (session backend)
+        (ab:send-turn session "One.")
+        (let ((c (handler-case (progn (ab:send-turn session "Too much.") nil)
+                   (ab:backend-turn-failed (c) c))))
+          (is (eq :too-long (and c (ab:backend-turn-failed-reason c))))
+          (is (not (search "secret" (princ-to-string c)))))
+        (is (equal "After." (ab:turn-result-text (ab:send-turn session "Three.")))))
+      (is (equal '("One." "First." "Three.") (%shown (third (%chat-bodies server))))))))
+
+(test a-tool-result-too-long-for-a-local-model-does-not-stay-in-the-conversation
+  "The call was made, so the conversation still says so, without the result."
+  (with-record (record)
+    (with-llama (backend server :replies (list (%calls "mcp__app__echo") (%refused-for-size) (%says "After.")))
+      (with-local-session (session backend :mcp-servers (list (%mcp-server record))
+                                           :allowed-tools '("mcp__app__echo"))
+        (is (eq :too-long (handler-case (progn (ab:send-turn session "One.") nil)
+                            (ab:backend-turn-failed (c) (ab:backend-turn-failed-reason c)))))
+        (is (equal "After." (ab:turn-result-text (ab:send-turn session "Two.")))))
+      (destructuring-bind (first refused after) (%chat-bodies server)
+        (declare (ignore first))
+        ;; What was refused did have the result.
+        (is (search "hello" (third (%shown refused))))
+        (is (equal (list "One." lb::+dropped-result+ lb::+unfinished+ "Two.")
+                   (remove-if-not #'stringp (remove "" (%shown after) :test #'equal))))
+        (is (equal '("user" "assistant" "tool" "assistant" "user")
+                   (remove "system" (map 'list (lambda (m) (gethash "role" m)) (gethash "messages" after))
+                           :test #'equal)))))))
+
+(test an-app-sets-how-much-of-the-conversation-a-local-model-gets
+  (flet ((sent (budget)
+           (with-llama (backend server :replies (list (%says "Answer.")))
+             (let ((lb:*history-budget* budget))
+               (with-local-session (session backend)
+                 (ab:send-turn session (format nil "First ~A" (make-string 4000 :initial-element #\a)))
+                 (ab:send-turn session "Second.")))
+             (length (%shown (second (%chat-bodies server)))))))
+    (is (= 1 (sent 100)))
+    (is (= 3 (sent 120000)))
+    (is (= 3 (sent nil)))))
 
 (test closing-a-local-session-refuses-a-turn-that-is-waiting
   "One turn is running and a second waits for it. Closing the session cancels the first, and the

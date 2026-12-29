@@ -54,12 +54,19 @@ its tag.
   - `choose-backend` uses it only when the setting names it, never under `auto` and never as a
     fallback. Its vendor is `:llama-cpp` and it is not billed, so moving between it and another
     backend asks for the user's consent to a change of vendor
-    (`vendor-change-consent-required`), and moving to it asks for none to billing.
+    (`vendor-change-consent-required`), and moving to it asks for none to billing. The first backend
+    in an app's list needs no consent, so going back to it from the local model asks nothing.
   - `detect-backends` reports it when `:vendors` includes `:llama-cpp`. The default is still the
     two CLIs.
   - `open-session` refuses `:json-schema`, `:resume` and an unknown name in `:allowed-tools` with
     `backend-option-unsupported`. A turn makes at most 20 model calls
     (`praxeon/agent-backend/local:*max-turns*`, or `:max-turns`).
+  - A turn that does not fit the model's context signals `backend-turn-failed` with the new reason
+    `:too-long`, and what did not fit is dropped, so the next turn can run.
+    `praxeon/agent-backend/local:*history-budget*` (120000 estimated tokens) limits how much of the
+    conversation is sent; set it to less than llama-server's `--ctx-size`.
+  - `close-session` waits for a running tool call, for up to 120 seconds, and so do
+    `praxeon/assistant:close-user-sessions` and `close-backend-sessions`.
   - A turn runs in the app's process and emits the events of praxeon's own agent loop, beside
     `:backend-session`.
   - It runs while `PRAXEON_OFFLINE` is on, unlike the two CLIs.

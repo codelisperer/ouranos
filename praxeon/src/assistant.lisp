@@ -767,7 +767,8 @@ the reaper."
 
 (defun close-backend-sessions (assistant)
   "End every agent-backend session ASSISTANT holds open, for an app that is stopping, on the
-calling thread, and stop the reaper and wait for it to end. From then on a turn that needs a new
+calling thread, and stop the reaper and wait for it to end. A session on a local model waits for a tool
+call in progress first (see PRAXEON/AGENT-BACKEND:CLOSE-SESSION). From then on a turn that needs a new
 session fails, rather than opening one. Returns how many were open."
   (let ((open '()) (reaper nil))
     (sb-thread:with-mutex ((%a-lock assistant))
@@ -790,7 +791,9 @@ session fails, rather than opening one. Returns how many were open."
 
 (defun close-user-sessions (assistant key)
   "End the agent-backend sessions ASSISTANT holds for the user with KEY, which is what
-:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. For an app
+:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. A session on a
+local model waits for a tool call in progress first, for as long as the call may take, so a request
+handler calls this on a thread of its own. For an app
 whose user withdraws a consent: call it after recording the answer, because the next turn opens a
 new session and asks for the consents again. A turn that is running fails, and so does one that is
 still opening its session. The new session starts without the conversation's earlier turns."

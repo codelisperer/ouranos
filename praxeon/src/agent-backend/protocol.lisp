@@ -157,7 +157,7 @@ turn without ending its process, the session ends, and a new one can RESUME its 
 
 (defgeneric close-session (session)
   (:documentation "End SESSION and release what it holds. Closing a closed session does
-nothing."))
+nothing. A backend may wait for a tool call in progress to end, as PRAXEON/AGENT-BACKEND/LOCAL does."))
 
 ;;; --- conditions -------------------------------------------------------------------------
 
@@ -198,7 +198,8 @@ EXPECTED is what the app chose, ACTUAL what the backend reported, as it reported
 (define-condition backend-turn-failed (backend-error)
   ((reason :initarg :reason :reader backend-turn-failed-reason))
   (:documentation "The turn ended without an answer. REASON is :MAX-TURNS, :API-ERROR,
-:CANCELLED, :EXITED (the backend's process ended) or :ERROR."))
+:CANCELLED, :EXITED (the backend's process ended), :TOO-LONG (the conversation does not fit the model's
+context, which PRAXEON/AGENT-BACKEND/LOCAL reports) or :ERROR."))
 
 (define-condition no-backend-ready (backend-error)
   ((statuses :initarg :statuses :reader no-backend-ready-statuses))

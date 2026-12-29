@@ -444,14 +444,27 @@ key is billed and before another vendor is used:
 - Its address must be on this machine. Any other address is refused. Praxeon cannot tell when a
   program that listens on this machine passes the requests on to another one, as a tunnel does.
 - `auto` never chooses it, and `choose-backend` never falls back to it. In a list of backends given
-  to `praxeon/assistant`, moving to it or from it needs the user's consent to a change of vendor. It
-  is not billed, so moving to it needs no consent to billing.
+  to `praxeon/assistant`, moving to it or from it needs the user's consent to a change of vendor, with
+  one exception: the list's first backend needs none, because the app chose it. So when the first one
+  is a vendor's and is ready again, the user's next session runs on it, and nothing is asked. The
+  local model is not billed, so moving to it needs no consent to billing.
 - Praxeon runs the agent's loop itself, for at most `praxeon/agent-backend/local:*max-turns*` model
   calls a turn (20) unless `open-session` is given `:max-turns`.
 - `open-session` refuses `:json-schema`, `:resume` and a name in `:allowed-tools` that is no tool of
   the session's MCP servers, with `backend-option-unsupported`.
 - After a turn that failed or was cancelled, the conversation keeps the user's message and any tool
   results, with a note that the turn had no answer.
+- A turn that does not fit the model's context fails with `backend-turn-failed` and the reason
+  `:too-long`. The message that did not fit is dropped from the conversation. When it was a tool's
+  results that did not fit, they are dropped and the calls stay. The session can take another turn;
+  when every turn ends this way, open a new session.
+- Set `praxeon/agent-backend/local:*history-budget*` to less than the context llama-server was
+  started with (`--ctx-size`), leaving room for the system prompt, the tools and the answer. The
+  oldest exchanges beyond it are not sent. It is counted in estimated tokens, its default is 120000,
+  which is more than many local models have, and it is read when a session opens.
+- `close-session` waits for a tool call that is running, for up to 120 seconds, so that a tool is not
+  stopped halfway. `praxeon/assistant:close-user-sessions` and `close-backend-sessions` wait too, on
+  the thread that calls them.
 - The app's MCP servers get a short list of ordinary environment variables and the ones the app
   names in `:environment`, not the whole environment of the app's process.
 

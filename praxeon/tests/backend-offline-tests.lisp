@@ -172,7 +172,9 @@ started. Control: an address off this machine is refused, also when PRAXEON_OFFL
         (is (equal "Two." (ab:turn-result-text (ab:send-turn earlier "Hello?"))))
         (ab:close-session earlier)
         (with-parent-variable ("PRAXEON_OFFLINE_HOSTS" "llama-chat")
-          (let ((away (lb:make-local-backend
+          ;; Without the proxy of whoever runs this: with one, making the provider is refused.
+          (let* ((dexador.util:*default-proxy* nil)
+                 (away (lb:make-local-backend
                        :provider (make-instance 'llm:openai-compatible
                                                 :impl "llama-cpp" :model "test-model"
                                                 :base-url "http://llama-chat:8080/v1" :api-key nil))))

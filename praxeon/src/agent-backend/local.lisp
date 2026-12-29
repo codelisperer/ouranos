@@ -40,6 +40,12 @@ session and for a status check, whatever PRAXEON_OFFLINE_HOSTS allows (#1459)."
 (defparameter *max-turns* 20
   "How many model calls one turn may make when OPEN-SESSION is given no MAX-TURNS.")
 
+(defparameter *history-budget* 120000
+  "How much of the conversation a session sends to the model, in estimated tokens; the oldest
+exchanges beyond it are left out. NIL sends all of it. Read when a session opens. llama-server
+refuses a request that is longer than the context it was started with (--ctx-size), so set this
+lower than that, with room for the system prompt, the tools and the answer.")
+
 (defun make-local-backend (&key provider (name "llama-cpp"))
   "A backend that runs the agent on a model served by llama.cpp's llama-server on this machine
 (#1546). PROVIDER is a PRAXEON/LLM:OPENAI-COMPATIBLE to use instead of the one the environment
@@ -115,7 +121,8 @@ while it loads its model, when no model is named, or when its address is not on 
                     (cnd:missing-provider-setting ()
                       (return-from backend-status
                         (make-status :unknown :note "No local model is named. Set PRAXEON_LLAMA_CPP_MODEL.")))
-                    (cnd:praxeon-error ()
+                    ;; A URL that does not parse is a plain ERROR, whose text need not be shown.
+                    (error ()
                       (return-from backend-status
                         (make-status :unknown :note "The local model's settings are not valid."))))))
     (if (not (llm:endpoint-loopback-p (ignore-errors (llm:provider-endpoint provider))))
@@ -216,6 +223,7 @@ servers is refused: the model would never be offered it."
              :backend (backend-name backend) :detail (status-note status))))
   (let* ((provider (%provider backend model))
          (agent (actor:make-agent :name (backend-name backend) :provider provider
+                                  :history-budget *history-budget*
                                   :system-prompt (or system-prompt append-system-prompt "")))
          (clients '())
          (matched '())
@@ -259,6 +267,37 @@ servers is refused: the model would never be offered it."
 
 (defparameter +unfinished+ "(This turn ended before it had an answer.)"
   "What a turn that failed or was cancelled leaves as its answer in the conversation.")
+
+(defparameter +dropped-result+ "(This result was too long for the model and was left out.)"
+  "What takes the place of a tool result the server refused for its size.")
+
+(defun %too-long-p (condition)
+  "Whether CONDITION, a PROVIDER-REQUEST-FAILED, says the request was longer than the model's context.
+llama-server says so with the type (build 12359), OpenAI's API and servers like it with the code."
+  (or (equal "exceed_context_size_error" (cnd:provider-request-failed-error-type condition))
+      (equal "context_length_exceeded" (cnd:provider-request-failed-error-code condition))))
+
+(defun %drop-refused (agent before)
+  "Take what the server refused for its size out of AGENT's history, which had BEFORE messages when the
+turn started, so that the next turn does not send it again. That is the last step's tool results, each
+of which +DROPPED-RESULT+ replaces, because the calls were made. In a turn with none it is the user's
+message."
+  (let* ((history (actor:agent-history agent))
+         (end (first (last (nthcdr before history))))
+         (content (and end (getf end :content))))
+    (flet ((result-p (part) (eq :tool-result (getf part :type))))
+      (setf (actor:agent-history agent)
+            (if (and (listp content) (some #'result-p content))
+                (append (butlast history)
+                        (list (llm:msg (getf end :role)
+                                       (mapcar (lambda (part)
+                                                 (if (result-p part)
+                                                     (llm:tool-result-part (getf part :tool-use-id)
+                                                                           +dropped-result+
+                                                                           (getf part :is-error))
+                                                     part))
+                                               content))))
+                (subseq history 0 (min before (length history))))))))
 
 (defun %settle-history (agent before)
   "Leave AGENT's history with an answer after a turn that did not finish. BEFORE is how many
@@ -324,11 +363,15 @@ hold of the state lock, so CLOSE-SESSION either sees the handle or is seen here.
                    (cnd:provider-request-failed (c)
                      (note t)
                      (let ((status (cnd:provider-request-failed-status c)))
-                       (if (eql status 401)
-                           (error 'backend-not-logged-in :backend name
-                                                         :detail "llama-server refused the API key")
-                           (%fail session :api-error
-                                  (format nil "llama-server ~:[did not answer~;answered ~:*~A~]" status)))))
+                       (cond ((eql status 401)
+                              (error 'backend-not-logged-in :backend name
+                                                            :detail "llama-server refused the API key"))
+                             ((%too-long-p c)
+                              (%drop-refused (%session-agent session) before)
+                              (%fail session :too-long "the conversation is longer than the model's context; the message or tool results that did not fit were dropped"))
+                             (t
+                              (%fail session :api-error
+                                     (format nil "llama-server ~:[did not answer~;answered ~:*~A~]" status))))))
                    (cnd:output-truncated ()
                      (note t)
                      (%fail session :error "the answer was cut off at the output limit"))
@@ -365,7 +408,9 @@ call in progress finishes first. The session stays open and can take another tur
 
 (defmethod close-session ((session local-session))
   "Stop the turn in progress, if there is one, and the session's MCP servers. A turn waiting for that
-one is refused rather than run."
+one is refused rather than run. This waits for a tool call in progress to end, which can take up to
+PRAXEON/MCP's limit for a call, so that no server is stopped in the middle of what a tool does. Call it
+on another thread when that wait matters."
   (let ((open (sb-thread:with-mutex ((%session-state-lock session))
                 (and (not (%session-closed session)) (setf (%session-closed session) t)))))
     (cancel-session-turn session)
