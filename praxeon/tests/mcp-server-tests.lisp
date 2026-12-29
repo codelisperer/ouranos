@@ -82,9 +82,15 @@
   (apply #'srv:make-server (%agent) :only +offered+ :principal "user-1" keys))
 
 (defun %exchange (server &rest messages)
+  "%SEND-ALL, with every reply checked against the published schema of the revision its request was
+sent in, and every request checked to have one reply (#1616)."
+  (multiple-value-bind (replies lines) (apply #'%send-all server messages)
+    (is (null (schema:exchange-problems messages replies)))
+    (values replies lines)))
+
+(defun %send-all (server &rest messages)
   "Send MESSAGES, each a hash table or a string written as it is, to SERVER through SERVE, and
-return the parsed replies in order, and the raw lines. Every reply is checked against the
-published schema of the revision its request was sent in (#1616)."
+return the parsed replies in order, and the raw lines."
   (let* ((input (format nil "~{~A~%~}"
                         (mapcar (lambda (m) (if (stringp m) m (jzon:stringify m))) messages)))
          (output (with-output-to-string (out)
@@ -92,7 +98,6 @@ published schema of the revision its request was sent in (#1616)."
                      (srv:serve server :input in :output out))))
          (lines (remove "" (uiop:split-string output :separator '(#\Newline)) :test #'string=))
          (replies (mapcar #'jzon:parse lines)))
-    (is (null (schema:exchange-problems messages replies)))
     (values replies lines)))
 
 (defvar *next-id* 0)
@@ -234,10 +239,50 @@ fields, so that a check that stopped running would not go unseen."
                              (%request "tools/call" (%object "name" "echo" "_meta" (%object version "2026-07-28")))
                              (%request "tools/call" (%object "name" "echo"
                                                              "_meta" (%object version 7 capabilities (%object))))
-                             (%current-request "ping"))))
-    (is (equal '(-32602 -32602 -32602 -32601)
+                             (%current-request "ping")
+                             ;; No version, but a key only this revision has: not a legacy request.
+                             (%request "tools/call"
+                                       (%object "name" "echo"
+                                                "_meta" (%object capabilities (%object)
+                                                                 "io.modelcontextprotocol/clientInfo"
+                                                                 (%object "name" "t" "version" "1"))))
+                             (%request "tools/list" (%object "_meta" (%object "io.modelcontextprotocol/logLevel"
+                                                                              "info"))))))
+    (is (equal '(-32602 -32602 -32602 -32601 -32602 -32602)
                (mapcar (lambda (reply) (%get reply "error" "code")) replies)))
     (is (null *ran*))))
+
+(test a-legacy-request-may-carry-a-meta-key-of-its-own-revision
+  "2025-11-25 has a _meta key under the same prefix as the current revision's request keys."
+  (let ((reply (first (%exchange (%server)
+                                 (%request "tools/list"
+                                           (%object "_meta" (%object "io.modelcontextprotocol/related-task"
+                                                                     (%object "taskId" "t1")
+                                                                     "progressToken" 1)))))))
+    (is (equal '("tools") (%members (%get reply "result"))))))
+
+(test a-tools-call-without-a-tool-name-is-refused
+  (let ((*ran* '()))
+    (is (equal '(-32602 -32602 -32602)
+               (mapcar (lambda (reply) (%get reply "error" "code"))
+                       (%exchange (%server)
+                                  (%current-request "tools/call" "arguments" (%object))
+                                  (%request "tools/call" (%object "arguments" (%object)))
+                                  (%request "tools/call" (%object "name" 7))))))
+    (is (null *ran*))))
+
+(test an-unreadable-message-has-no-valid-reply-after-two-of-the-legacy-revisions
+  "2025-06-18 and 2025-03-26 require an id on an error and allow no null, so no reply to a message
+whose id could not be read satisfies them. The server answers as it does in every revision, and
+the missing id is the one thing the schema finds wrong."
+  (dolist (revision '("2025-11-25" "2025-06-18" "2025-03-26"))
+    (let* ((messages (list (%request "initialize" (%object "protocolVersion" revision)) "not JSON"))
+           (replies (apply #'%send-all (%server) messages)))
+      (is (eql -32700 (%get (second replies) "error" "code")))
+      (is (equal (if (equal revision "2025-11-25")
+                     '()
+                     (list (format nil "~A, unreadable: $ lacks \"id\"" revision)))
+                 (schema:exchange-problems messages replies))))))
 
 (test an-error-reply-to-a-message-that-could-not-be-read-has-no-id
   (let ((replies (%exchange (%server) "not JSON" "[1, 2]"
@@ -270,6 +315,15 @@ fields, so that a check that stopped running would not go unseen."
     (dolist (field '("resultType" "ttlMs" "cacheScope"))
       (is (find-if (lambda (problem) (search (format nil "lacks ~S" field) problem)) problems)
           "the check did not miss ~A" field))))
+
+(test the-schema-check-finds-an-unanswered-request-and-a-reply-to-nothing
+  (let* ((request (%request "ping"))
+         (other (%request "ping"))
+         (reply (%object "jsonrpc" "2.0" "id" (gethash "id" request) "result" (%object))))
+    (is (null (schema:exchange-problems (list request) (list reply))))
+    (is (= 1 (length (schema:exchange-problems (list request other) (list reply)))))
+    (is (= 1 (length (schema:exchange-problems (list request) (list reply reply)))))
+    (is (= 1 (length (schema:exchange-problems '() (list reply)))))))
 
 ;;; --- which tools are offered ----------------------------------------------------------------
 

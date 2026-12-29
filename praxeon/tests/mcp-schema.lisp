@@ -208,35 +208,49 @@ NIL for a reply to something that could not be read."
 
 (defparameter +version-key+ "io.modelcontextprotocol/protocolVersion")
 
+(defun %answerable-p (message)
+  "Whether MESSAGE is a request a server must answer under its id."
+  (and (stringp (%get message "method"))
+       (or (stringp (gethash "id" message)) (integerp (gethash "id" message)))))
+
 (defun exchange-problems (requests replies)
   "What is wrong with REPLIES, a server's parsed answers to REQUESTS, the messages one client
-sent it in order, each under the revision its request was sent in: the current one for a request
-that carries a version in its _meta, and for server/discover, and otherwise the revision that the
-last `initialize' answered, or the newest legacy one before any. A reply that carries no id answers a
-message that could not be read. REQUESTS may hold strings, which are messages written as they
-are."
-  (let ((sent (make-hash-table :test #'equal))
+sent it in order. Each is checked under the revision its request was sent in: the current one for
+a request that carries a version in its _meta, and for server/discover, and otherwise the revision
+that the last `initialize' answered, or the newest legacy one before any. A request that got no
+reply, and a reply whose id no message had or that is one too many for its id, are problems too. A
+reply that carries no id answers a message that could not be read. REQUESTS may hold strings,
+which are messages written as they are."
+  (let ((sent (make-hash-table :test #'equal)) ; id -> the messages with it not yet answered
         (legacy (second +revisions+))
         (problems '()))
     (dolist (request requests)
       (let ((message (if (stringp request) (ignore-errors (jzon:parse request)) request)))
-        (when (hash-table-p message)
-          (setf (gethash (gethash "id" message) sent) message))))
-    (dolist (reply replies (nreverse problems))
-      (let* ((request (and (hash-table-p reply)
-                           (nth-value 1 (gethash "id" reply))
-                           (gethash (gethash "id" reply) sent)))
-             (method (%get request "method"))
-             (answered (%get reply "result" "protocolVersion")))
-        (when (and (equal method "initialize") (member answered +revisions+ :test #'equal))
-          (setf legacy answered))
-        (let ((revision (cond ((null request) legacy)
-                              ((or (equal method "server/discover")
-                                   (%get request "params" "_meta" +version-key+))
-                               +current+)
-                              (t legacy))))
-          (dolist (problem (reply-problems reply (and (stringp method) method) revision))
-            (push (format nil "~A, ~A: ~A" revision (or method "unreadable") problem) problems)))))))
+        (when (and (hash-table-p message) (nth-value 1 (gethash "id" message)))
+          (setf (gethash (gethash "id" message) sent)
+                (append (gethash (gethash "id" message) sent) (list message))))))
+    (dolist (reply replies)
+      (multiple-value-bind (id has-id) (if (hash-table-p reply) (gethash "id" reply) (values nil nil))
+        (let* ((request (and has-id (pop (gethash id sent))))
+               (method (%get request "method"))
+               (answered (%get reply "result" "protocolVersion")))
+          (when (and has-id (null request))
+            (push (format nil "a reply has the id ~S, which no unanswered message has" id) problems))
+          (when (and (equal method "initialize") (member answered +revisions+ :test #'equal))
+            (setf legacy answered))
+          (let ((revision (cond ((null request) legacy)
+                                ((or (equal method "server/discover")
+                                     (%get request "params" "_meta" +version-key+))
+                                 +current+)
+                                (t legacy))))
+            (dolist (problem (reply-problems reply (and (stringp method) method) revision))
+              (push (format nil "~A, ~A: ~A" revision (or method "unreadable") problem) problems))))))
+    (maphash (lambda (id messages)
+               (dolist (message messages)
+                 (when (%answerable-p message)
+                   (push (format nil "~A, id ~S, got no reply" (gethash "method" message) id) problems))))
+             sent)
+    (nreverse problems)))
 
 (defun client-problems (messages &key (legacy (second +revisions+)))
   "What is wrong with MESSAGES, the parsed messages a client sent one server, in order. A message

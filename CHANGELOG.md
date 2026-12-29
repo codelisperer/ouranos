@@ -72,10 +72,11 @@ its tag.
     into `_meta`.
   - A client on 2025-11-25, 2025-06-18 or 2025-03-26 gets the same results as before.
   - A request in the 2026-07-28 revision whose `_meta` lacks the protocol version or the client's
-    capabilities is refused with -32602, as the revision requires. So is a `server/discover` without
-    `_meta`. `ping`, which the revision removed, gets -32601 there.
+    capabilities is refused with -32602, as the revision requires. A request is in that revision when
+    its `_meta` has any of the revision's own request keys, or its method is `server/discover`. `ping`, which the revision removed, gets -32601 there.
   - An error reply to a message whose id could not be read now has no `id`, instead of
-    `"id": null`, which MCP's schemas do not allow.
+    `"id": null`, which MCP's schemas do not allow. The schemas of 2025-06-18 and 2025-03-26 require
+    an id there, so for a client on one of those no valid reply to such a message exists.
   - A means whose `:schema` does not say `"type": "object"` is listed with it, because a client may
     refuse the whole listing otherwise.
 - **`praxeon/mcp`, the client, refuses a result whose `resultType` it does not know**, from a server

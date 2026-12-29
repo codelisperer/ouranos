@@ -353,6 +353,17 @@ unsupported, and the server gets no initialize."
       (is (eq :not-run (and e (cnd:tool-error-result-outcome e)))))
     (is (null (%received-method record "initialize")))))
 
+(test a-discover-result-of-a-kind-the-client-does-not-know-is-refused
+  "2026-07-28: a resultType the client does not recognize is invalid, for server/discover too. The
+server gets no other request (#1616)."
+  (with-stdio-client (client record "odd-result")
+    (let ((e (%failure-of (lambda () (mcp:list-tools client)))))
+      (is (eq :not-run (and e (cnd:tool-error-result-outcome e))))
+      (is-true (and e (search "a kind of result this client does not know"
+                              (cnd:tool-error-result-text e)))))
+    (is (null (%received-method record "initialize")))
+    (is (null (%received-method record "tools/list")))))
+
 (test a-legacy-local-server-gets-an-answer-to-its-ping
   "A legacy server may ping the client, which answers with an empty result."
   (with-stdio-client (client record "ping")

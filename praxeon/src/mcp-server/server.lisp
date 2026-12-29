@@ -24,6 +24,13 @@ PRAXEON/MCP:+LEGACY-PROTOCOL-VERSIONS+, which the tests check.")
 (defparameter +capabilities-key+ "io.modelcontextprotocol/clientCapabilities"
   "The _meta key a current-revision request carries the client's capabilities under.")
 
+(defparameter +request-keys+
+  (list +version-key+ +capabilities-key+ "io.modelcontextprotocol/clientInfo"
+        "io.modelcontextprotocol/logLevel")
+  "The _meta keys the current revision defines for a request. No earlier revision has them, so any
+one of them marks a request as the current revision's. The prefix alone does not: 2025-11-25 has
+io.modelcontextprotocol/related-task.")
+
 (defparameter +server-info-key+ "io.modelcontextprotocol/serverInfo"
   "The _meta key a current-revision result names the server under.")
 
@@ -102,7 +109,11 @@ app that knows where the host's turns begin calls it there."
 (defun %error-reply (id code message &optional data)
   "An error reply to the request ID. An ID that is neither a string nor an integer could not be
 read, and the reply then has no id member: MCP's schemas give an id no null (2026-07-28,
-\"JSONRPCErrorResponse\")."
+\"JSONRPCErrorResponse\").
+
+After a client has negotiated 2025-06-18 or 2025-03-26 no valid reply to such a message exists:
+their schemas require an id and allow no null, while JSON-RPC 2.0 asks for null. The reply is the
+same there, because an answer without an id tells the client more than silence does."
   (let ((reply (%object "jsonrpc" "2.0"
                         "error" (if data
                                     (%object "code" code "message" message "data" data)
@@ -216,16 +227,18 @@ an object. CURRENT is as in %RESULT-REPLY."
 (defun %answer (server id method params)
   "The reply to the request METHOD with ID and PARAMS.
 
-A request whose _meta carries a protocol version is in the current revision, and so is
+A request whose _meta carries one of +REQUEST-KEYS+ is in the current revision, and so is
 server/discover, which no other revision has. Such a request must carry the version and the
 client's capabilities, or it is refused with -32602, as \"Per-request protocol fields\" says.
-`initialize' and any other request without a version are a legacy client's, and get what a
-legacy revision defines. The current revision removed `ping'."
+`initialize' and any request without those keys are a legacy client's, and get what a legacy
+revision defines. The current revision removed `ping'."
   (let* ((meta (%get params "_meta"))
          (version (%get meta +version-key+))
          (current (and (not (equal method "initialize"))
                        (or (equal method "server/discover")
-                           (and (hash-table-p meta) (nth-value 1 (gethash +version-key+ meta)))))))
+                           (and (hash-table-p meta)
+                                (some (lambda (key) (nth-value 1 (gethash key meta)))
+                                      +request-keys+))))))
     (cond
       ((and current (not (stringp version)))
        (%error-reply id -32602 (format nil "_meta needs ~A, a string" +version-key+)))
