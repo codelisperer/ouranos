@@ -465,12 +465,13 @@ The routes, all under the prefix:
 - When the order comes from `PRAXEON_AGENT_BACKEND`, pass
   `(praxeon/agent-backend/choice:backend-candidates ...)` as `:backend`. If the setting names an API
   key, it is the first candidate and is marked `:consent-needed`, so no turn runs on it until
-  `:consent` returns true. A backend passed by itself in first place is not asked about.
+  `:consent` returns true. With a `:responder` or `:turns :agent`, `:backend` feeds the status route
+  only, and the mark is not read. A backend passed by itself in first place is not asked about.
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
-  for that user. It closes that user's sessions, also one in the middle of a turn, and the next turn
-  asks again. The new session starts without the earlier turns.
+  for that user. It closes that user's sessions and the next turn asks again. A turn that is running
+  is stopped and fails. The new session starts without the earlier turns.
 - A request for which `:conversation-key` gives no user gets 403 from `personas` and `status`,
   and starts no check.
 - Under `/assistant/p/ID/` is persona `ID`'s conversation: a `praxeon/web` app with

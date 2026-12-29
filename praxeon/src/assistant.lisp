@@ -59,7 +59,8 @@
 ;;;;     session already open is not closed when an answer changes. An app whose user withdraws a
 ;;;;     consent calls CLOSE-USER-SESSIONS.
 ;;;;   - A turn that needs a session waits for a status check that is already running, so it does
-;;;;     not pass over the first backend only because its check has not finished. A status request
+;;;;     not pass over the first backend only because its check has not finished. It waits at most
+;;;;     *CHECK-DEADLINE-SECONDS* for each backend it tries, one after the other. A status request
 ;;;;     answers from the last check instead of waiting.
 ;;;;   - A NEW SESSION STARTS WITHOUT THE EARLIER TURNS. The CLI keeps no transcript, so a session
 ;;;;     that was closed cannot be resumed: the next turn's session has the system prompt and
@@ -198,7 +199,7 @@ only dots."
   (closed nil)                                           ; set by CLOSE-BACKEND-SESSIONS
   (apps (make-hash-table :test 'equal))                  ; persona id -> praxeon/web app
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> its user key
-  (states (make-hash-table :test 'equal))                ; user key -> (state . recorded-at)
+  (states (make-hash-table :test 'equal))                ; user key -> (state recorded-at agent)
   (checks (make-hash-table :test 'eq))                   ; backend -> its %CHECK
   (lock (sb-thread:make-mutex :name "praxeon-assistant")))
 
@@ -234,8 +235,9 @@ BACKEND, if given, is a `praxeon/agent-backend:agent-backend', or a list of them
 order; the status route's ?check=1 asks it for its state. Each may also be a candidate, a plist
 from `praxeon/agent-backend/choice:backend-candidates'. Pass candidates when the order comes from
 PRAXEON_AGENT_BACKEND: a first candidate with :CONSENT-NEEDED, an API key the environment named,
-then runs no turn until CONSENT returns true. A first backend passed by itself needs no consent,
-because the app's code chose it. TURNS says who runs each turn:
+then runs no turn until CONSENT returns true. That is for turns that run on a backend: with a
+RESPONDER or TURNS :AGENT, BACKEND feeds the status route only, and :CONSENT-NEEDED is not read. A
+first backend passed by itself needs no consent, because the app's code chose it. TURNS says who runs each turn:
 :BACKEND, a session of the first ready backend, one session per user's conversation with a
 persona; :AGENT, praxeon's own agent loop on the agent AGENT-FOR returns; :AUTO, the default,
 :BACKEND when BACKEND is given and RESPONDER is not, and :AGENT otherwise. SESSION-OPTIONS is a
@@ -373,10 +375,11 @@ sign in again."
   (getf (%a-web-options a) :conversation-idle-seconds 1800))
 
 (defun %expired-p (a entry now)
-  "True when ENTRY, a recorded (STATE . RECORDED-AT), no longer holds at NOW: a usage limit whose
+  "True when ENTRY, a recorded (STATE RECORDED-AT AGENT), no longer holds at NOW: a usage limit whose
 reset time has passed, or a signed-out or not-installed state recorded more than the
 conversations' idle time ago."
-  (destructuring-bind (state . at) entry
+  (destructuring-bind (state at agent) entry
+    (declare (ignore agent))
     (if (consp state)
         (<= (second state) now)
         (> (- now at) (%idle-seconds a)))))
@@ -394,7 +397,7 @@ turns failed recently."
               (let ((states (%a-states a)) (old '()))
                 (maphash (lambda (k entry) (when (%expired-p a entry now) (push k old))) states)
                 (dolist (k old) (remhash k states))
-                (setf (gethash key states) (cons state now))))))))))
+                (setf (gethash key states) (list state now agent))))))))))
 
 ;;; A backend's last check: when it started, what it found, and the thread of a check still
 ;;; running, or NIL.
@@ -516,7 +519,7 @@ comparison and the removal are made under one hold of the lock."
                          nil)
                         ((and (eq checked :ready) ready-at
                               (member (car entry) '(:logged-out :not-installed :offline :unknown))
-                              (> ready-at (cdr entry)))
+                              (> ready-at (second entry)))
                          (remhash key (%a-states a))
                          nil)
                         ;; CONSENT answers for these now.
@@ -541,8 +544,10 @@ comparison and the removal are made under one hold of the lock."
 
 (defun %forget-consent-state (a agent entry)
   "Remove ENTRY, what %RECORDED returned before a turn that has now succeeded, when it is a consent
-state: the user has agreed since. One that another turn recorded in the meantime stays."
-  (when (member (car entry) +consent-states+)
+state that AGENT's own turn recorded: the user has agreed since. One that a turn with another
+persona recorded stays, because that persona may need another consent, and so does one recorded in
+the meantime."
+  (when (and (member (first entry) +consent-states+) (eq agent (third entry)))
     (sb-thread:with-mutex ((%a-lock a))
       (multiple-value-bind (key found) (gethash agent (%a-agents a))
         (when (and found (eq entry (gethash key (%a-states a))))
@@ -551,7 +556,7 @@ state: the user has agreed since. One that another turn recorded in the meantime
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
 condition that ends a turn offered to %RECORD first. A turn that succeeds ends a consent state
-recorded before it."
+that persona's turn recorded before it."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (let ((recorded (%recorded a agent)))
@@ -660,6 +665,11 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
           (sb-thread:with-mutex ((%a-lock a)) (setf (%session-opening s) nil))
           (when session (ignore-errors (ab:close-session session))))))))
 
+(defun %check-not-ended (a s)
+  "Signal an error when CLOSE-USER-SESSIONS ran during S's turn."
+  (when (sb-thread:with-mutex ((%a-lock a)) (%session-ended s))
+    (error "praxeon/assistant: the user's backend sessions have been closed.")))
+
 (defun %backend-turn (a agent message)
   "Run one turn of AGENT's conversation on its backend session, opening one first if it has
 none, and return the reply. When the turn does not finish, for any reason, the session is closed,
@@ -678,10 +688,14 @@ and the next turn opens a new one."
                                    (error 'backend-turn-timed-out
                                           :detail (format nil "the turn ran longer than ~D seconds"
                                                           (%a-turn-seconds a)))))))
-           (let* ((session (or (%session-session s) (%open-session a agent s)))
-                  (result (ab:send-turn session message)))
-             (setf completed t)
-             (ab:turn-result-text result)))
+           (let ((session (or (%session-session s) (%open-session a agent s))))
+             ;; Before the turn, because an app's own backend may take a turn on a closed session;
+             ;; and after it, because the reply may have been finished just before the close.
+             (%check-not-ended a s)
+             (let ((result (ab:send-turn session message)))
+               (%check-not-ended a s)
+               (setf completed t)
+               (ab:turn-result-text result))))
       (let ((stale nil))
         (sb-thread:with-mutex ((%a-lock a))
           (unless completed
@@ -792,18 +806,21 @@ session fails, rather than opening one. Returns how many were open."
   "End the agent-backend sessions ASSISTANT holds for the user with KEY, which is what
 :CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. For an app
 whose user withdraws a consent: call it after recording the answer, because the next turn opens a
-new session and asks for the consents again. A turn that is running fails, and so does one that is
-still opening its session. The new session starts without the conversation's earlier turns."
-  (let ((open '()))
+new session and asks for the consents again. A turn that is running is stopped and fails, and so
+does one that is still opening its session. The new session starts without the conversation's earlier turns."
+  (let ((open '()) (running '()))
     (sb-thread:with-mutex ((%a-lock assistant))
       (maphash (lambda (agent s)
                  (multiple-value-bind (owner found) (gethash agent (%a-agents assistant))
                    (when (and found (equal owner key))
                      (when (%session-turn-started s) (setf (%session-ended s) t))
                      (when (%session-session s)
+                       (when (%session-turn-started s) (push (%session-session s) running))
                        (push (%session-session s) open)
                        (setf (%session-session s) nil)))))
                (%a-sessions assistant)))
+    ;; Stopped first, because a backend may let a running turn finish before it closes.
+    (dolist (session running) (ignore-errors (ab:cancel-session-turn session)))
     (dolist (session open) (ignore-errors (ab:close-session session)))
     (length open)))
 
