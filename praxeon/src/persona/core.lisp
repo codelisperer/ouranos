@@ -261,4 +261,71 @@ that is not #rrggbb, and a visibility or owner that is not one of its values. Em
       (%when (not (or (== visibility "user") (== visibility "operator")))
              (%blocking "bad-visibility" "visibility" "The visibility must be user or operator."))
       (%when (not (or (== owner "system") (== owner "user")))
-             (%blocking "bad-owner" "owner" "The owner must be system or user."))))))
+             (%blocking "bad-owner" "owner" "The owner must be system or user.")))))
+
+  ;; --- the quality checks -----------------------------------------------------------------
+  ;;
+  ;; What an editor shows before a definition is saved. The app's own facts, such as the means it
+  ;; offers, come in as arguments.
+
+  (declare %advisory (String * String * String -> Finding))
+  (define (%advisory code field message)
+    (Finding Advisory code field message))
+
+  (declare %absent ((List String) * (List String) -> (List String)))
+  (define (%absent wanted present)
+    "The members of WANTED that PRESENT does not hold, in order."
+    (list:filter (fn (w) (not (list:member w present))) wanted))
+
+  (declare check-text (String * String * (List String) * (List String) -> (List Finding)))
+  (define (check-text must-not samples locales role-locales)
+    "Advice on a definition's text: no MUST-NOT, no SAMPLES, both given in the default locale, and
+each of LOCALES, the locales the definition has any text in, that is not in ROLE-LOCALES."
+    (list:concat
+     (make-list
+      (%when (== (item-lines must-not) "")
+             (%advisory "empty-must-not" "must-not" "The persona does not say what it must not do."))
+      (%when (== (item-lines samples) "")
+             (%advisory "no-samples" "samples" "The persona has no sample prompts, so there is nothing to try it with."))
+      (map (fn (l)
+             (%advisory "locale-gap" "role"
+                        (<> "The persona has some text in " (<> l " and no role in it, so an agent answering in that locale gets the role in the default one."))))
+           (%absent locales role-locales)))))
+
+  (declare check-offered (String * String * String * (List String) * (List String) -> (List Finding)))
+  (define (check-offered code field what wanted offered)
+    "A blocking finding with CODE for each name in WANTED, the allowlist in FIELD, that OFFERED does not
+hold. WHAT is what a name stands for."
+    (map (fn (name)
+           (%blocking code field (<> "This app has no " (<> what (<> " named " (<> name "."))))))
+         (%absent wanted offered)))
+
+  (declare check-excluded ((List String) * (List String) -> (List Finding)))
+  (define (check-excluded means excluded)
+    "A blocking finding for each of MEANS that the app's rules exclude for every persona."
+    (map (fn (name)
+           (%blocking "means-excluded-by-rules" "means"
+                      (<> "The app's rules let no persona use " (<> name "."))))
+         (list:filter (fn (m) (list:member m excluded)) means)))
+
+  (declare check-name (String * (List String) -> (List Finding)))
+  (define (check-name name others)
+    "Advice when NAME is one of OTHERS, the other personas' names, whatever the case."
+    (let ((same (fn (other)
+                  (lisp (-> Boolean) (name other)
+                    (cl:string-equal (cl:string-trim " " name) (cl:string-trim " " other))))))
+      (%when (and (not (== (trim-value name) "")) (list:any same others))
+             (%advisory "duplicate-name" "name" "Another persona has this name."))))
+
+  (declare check-length (Integer * Integer * Boolean * String -> (List Finding)))
+  (define (check-length tokens budget estimated locale)
+    "A finding when TOKENS, the length of the instructions an agent gets in LOCALE, is over BUDGET, or
+advice when it is over four fifths of it. ESTIMATED says that no tokenizer counted them."
+    (let ((over (> tokens budget))
+          (message (lisp (-> String) (tokens budget estimated locale)
+                     (cl:format cl:nil "The instructions in ~A are ~:[~;about ~]~D tokens long, with the app's rules, and the budget is ~D."
+                                locale estimated tokens budget))))
+      (%when (or over (> (* 5 tokens) (* 4 budget)))
+             (if over
+                 (%blocking "too-long" "brief" message)
+                 (%advisory "too-long" "brief" message))))))

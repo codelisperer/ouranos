@@ -12,6 +12,14 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`praxeon/persona:check-persona` finds what to fix in a persona before it is saved** (part of #1547): no
+  role, an empty "must not", a locale without a role, tools or corpora the app does not offer, tools its rules
+  exclude, a name another persona has, and instructions too long for the app's budget. The user guide's
+  "What a good definition holds" says what to write in each part. `persona-instructions` returns the text an
+  agent gets from a persona.
+
 ## v0.1.10 — 2026-12-30
 
 ### An app may have to act

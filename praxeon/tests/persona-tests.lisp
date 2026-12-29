@@ -237,6 +237,77 @@ You edit drafts for clarity.
   (is (every (lambda (f) (eq :blocking (p:finding-severity f)))
              (p:validate-persona (editor 'p:persona-id "" 'p:persona-name "")))))
 
+;;; --- the quality checks -------------------------------------------------------------------
+
+(defun quality (persona &rest arguments)
+  "The code, the field and the severity of each of PERSONA's findings."
+  (mapcar (lambda (f) (list (p:finding-code f) (p:finding-field f) (p:finding-severity f)))
+          (apply #'p:check-persona persona arguments)))
+
+(test a-good-definition-has-no-finding
+  (is (null (quality (editor) :means '("search" "read-document" "write") :corpora '()
+                              :excluded-means '("write") :others (list (editor)) :rules "Be honest."
+                              :budget 1000))
+      "the control for the tests below; it is not its own duplicate"))
+
+(test each-quality-check-has-a-finding
+  (is (equal '((:empty-must-not "must-not" :advisory)) (quality (editor 'p:persona-must-not '()))))
+  (is (equal '((:empty-must-not "must-not" :advisory)) (quality (editor 'p:persona-must-not '(("en" "" " "))))))
+  (is (equal '((:no-samples "samples" :advisory)) (quality (editor 'p:persona-samples '()))))
+  (is (equal '((:locale-gap "role" :advisory))
+             (quality (editor 'p:persona-tone '(("en" . "Dry.") ("de" . "Trocken."))))))
+  (is (null (quality (editor 'p:persona-tone '(("en" . "Dry.") ("de" . " "))))) "a blank part is no text")
+  (is (null (quality (editor))) "control: a locale with a role is not a gap")
+  (is (equal '((:missing-role "role" :blocking)) (quality (editor 'p:persona-role '(("ru" . "x")))))
+      "a default locale without a role is one finding and not two")
+  (is (equal '((:means-not-offered "means" :blocking)) (quality (editor) :means '("search"))))
+  (is (equal '((:means-not-offered "means" :blocking) (:means-not-offered "means" :blocking))
+             (quality (editor) :means '()))
+      "an app that offers none, which is not the same as one that does not say")
+  (is (equal '((:corpus-not-offered "corpora" :blocking))
+             (quality (editor 'p:persona-corpora '("laws")) :corpora '("cases"))))
+  (is (equal '((:means-excluded-by-rules "means" :blocking))
+             (quality (editor) :means '("search" "read-document") :excluded-means '("search"))))
+  (is (equal '((:duplicate-name "name" :advisory))
+             (quality (editor) :others (list (editor 'p:persona-id "other" 'p:persona-name "vera lind")))))
+  (is (null (quality (editor) :others (list (editor 'p:persona-id "other" 'p:persona-name "Ada"))))))
+
+(test the-length-check-counts-the-rules-and-the-longest-locale
+  (flet ((codes-at (budget &rest more)
+           (apply #'quality (editor) :budget budget :count-tokens #'length more)))
+    (let* ((en (length (p:persona-instructions (editor))))
+           (ru (length (p:persona-instructions (editor) :locale "ru")))
+           (n (max en ru)))
+      (is (/= en ru))
+      (is (equal '((:too-long "brief" :blocking)) (codes-at (1- n))))
+      (is (equal '((:too-long "brief" :advisory)) (codes-at n)))
+      (is (null (codes-at (* 2 n))) "control")
+      (is (equal '((:too-long "brief" :blocking)) (codes-at (* 2 n) :rules (make-string (* 2 n) :initial-element #\x)))
+          "the app's rules count too")
+      (is (search "about" (p:finding-message (first (p:check-persona (editor) :budget 1))))
+          "an estimate is called one")
+      (is (null (search "about" (p:finding-message (first (p:check-persona (editor) :budget 1
+                                                                                     :count-tokens #'length)))))))))
+
+(test the-instructions-hold-each-part-under-a-heading
+  (is (equal "## Role
+Вы редактируете черновики.
+
+## What you must not do
+- Rewrite the user's sentences.
+- Invent quotations."
+             (p:persona-instructions (editor) :locale "ru"))
+      "a part missing in the locale is taken from the default one, and one it does not have is left out"))
+
+(test a-blank-part-counts-as-missing
+  (let ((e (editor 'p:persona-role '(("en" . "You edit.") ("ru" . "  ")) 'p:persona-must-not '(("en" "" "Invent.")))))
+    (is (equal "## Role
+You edit.
+
+## What you must not do
+- Invent."
+               (p:persona-instructions e :locale "ru")))))
+
 ;;; --- files on disk ------------------------------------------------------------------------
 
 (defmacro with-fresh-directory ((dir) &body body)
