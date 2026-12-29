@@ -65,8 +65,8 @@ its tag.
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
 - **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
   tool's name, its arguments, the estimate, a warning when the conversation has content from outside
-  it, and a button for each choice. The buttons work once they have been in view, in the same place, for
-  a second, so a double click does not answer the next question too. More than 600 characters or 10
+  it, and a button for each choice. The buttons work once they have been in view, in the same place and
+  with nothing over them, for a second, so a double click does not answer the next question too. More than 600 characters or 10
   lines of arguments are cut, and the card says how many characters are not shown and has a button that
   shows them all. The card has the class `px-chat-approval-open` while it waits, and stays below the
   reply being written. Ten new `:labels` keys, all starting with `:approval-`,
