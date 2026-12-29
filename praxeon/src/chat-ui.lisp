@@ -576,15 +576,17 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            ".px-chat .px-chat-draft{opacity:.8}"
            ".px-chat .px-chat-note{align-self:center;font-size:.875em;opacity:.75}"
            ".px-chat .px-chat-approval{align-self:stretch;display:flex;flex-direction:column;gap:.4rem;"
-           "padding:.6rem .75rem;overflow-wrap:anywhere;border:1px solid " +fragment-border+ ";"
+           "flex:none;padding:.6rem .75rem;overflow-wrap:anywhere;border:1px solid " +fragment-border+ ";"
            "border-radius:" +fragment-radius+ "}"
-           ".px-chat .px-chat-approval p{margin:0}"
+           ;; Combining marks can be stacked to draw over what is above and below the text, so each
+           ;; part clips what leaves its own box. The box is as tall as its lines, so no line is cut.
+           ".px-chat .px-chat-approval p,.px-chat .px-chat-approval pre{flex:none;margin:0;overflow:hidden}"
            ".px-chat .px-chat-approval-title{font-weight:600}"
            ".px-chat .px-chat-approval-name,.px-chat .px-chat-approval-args{"
            "font-family:ui-monospace,monospace;font-size:.875em}"
            ;; Every property that Bulma's rule for pre sets, so that nothing of the text is cut off or
            ;; scrolled out of sight.
-           ".px-chat .px-chat-approval-args{margin:0;padding:0;overflow:visible;white-space:pre-wrap;"
+           ".px-chat .px-chat-approval .px-chat-approval-args{margin:0;padding:0;overflow:hidden;white-space:pre-wrap;"
            "overflow-wrap:anywhere;color:inherit;background:transparent;direction:ltr}"
            ".px-chat .px-chat-approval-warning{font-weight:600}"
            ".px-chat .px-chat-approval-choices{display:flex;flex-wrap:wrap;gap:.5rem}"
@@ -593,7 +595,7 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            "border-radius:" +fragment-radius+ "}"
            ".px-chat .px-chat-approval button.px-chat-approval-allow{background:" +fragment-accent+ ";color:"
            +fragment-accent-text+ "}"
-           ".px-chat .px-chat-approval button:disabled{opacity:.5;cursor:default}"
+           ".px-chat .px-chat-approval button[aria-disabled=true]{opacity:.5;cursor:default}"
            ".px-chat .px-chat-status{margin:0;padding:.25rem .75rem;font-size:.875em}"
            ".px-chat .px-chat-form{display:flex;gap:.5rem;align-items:flex-end;margin:0;"
            "padding:.5rem .75rem .75rem;border-top:1px solid " +fragment-border+ "}"
@@ -634,8 +636,11 @@ error's text.
 
 When the app asks before a tool runs (:APPROVALS, #1618), the transcript gets a card with the
 question, the tool's name, its arguments and a button for each choice, which posts
-API/api/conversations/ID/approvals/AID. More than 600 characters of arguments are cut, with the
-number of characters not shown and a button that shows all of them. The buttons are replaced by what
+API/api/conversations/ID/approvals/AID. More than 600 characters or 10 lines of arguments are cut,
+with the number of characters not shown and a button that shows all of them. The buttons for the
+choices are aria-disabled, and do nothing, until they have been in view in the same place for a
+second, so a click meant for something else is not an answer. An open card stays below the reply that
+is being written. The buttons are replaced by what
 was decided. The card has the class px-chat-approval-open while it waits, so a host page can look
 for one. An answer that could not be sent says so in the card, and the user can answer again."
   (out:js-string
@@ -673,13 +678,30 @@ for one. An answer that could not be sent says so in the card, and the user can 
                             (again nil)
                             (failures 0)
                             (halted nil)
+                            (watching nil)
                             (cards (create)))
                        (labels ((label (name) (chain root (get-attribute (+ "data-px-chat-" name))))
                                 (alive () (and (not halted) (@ root is-connected)))
                                 (say (text)
                                   (setf (@ status text-content) (or text "")
                                         (@ status hidden) (not text)))
-                                (to-end () (setf (@ log scroll-top) (@ log scroll-height)))
+                                (open-cards ()
+                                  (chain *array (from (chain log (query-selector-all ".px-chat-approval-open")))))
+                                (to-end ()
+                                  ;; A question taller than the pane is shown from its start, so its
+                                  ;; buttons are not seen before what they are about.
+                                  (let ((card (aref (open-cards) 0)))
+                                    (setf (@ log scroll-top)
+                                          (if (and card (> (@ card offset-height) (@ log client-height)))
+                                              (+ (@ log scroll-top)
+                                                 (- (@ (chain card (get-bounding-client-rect)) top)
+                                                    (@ (chain log (get-bounding-client-rect)) top)))
+                                              (@ log scroll-height)))))
+                                (settle ()
+                                  ;; The draft goes after what has been decided, and before a question
+                                  ;; that is open, so that text cannot push the question out of sight.
+                                  ;; The draft moves, not the card, because a moved element loses the focus.
+                                  (chain log (insert-before draft (or (aref (open-cards) 0) null))))
                                 (request (method path body)
                                   (let ((url (+ api path))
                                         (headers (create "Accept" "application/json"
@@ -698,6 +720,7 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                   (let ((el (chain document (create-element "div"))))
                                     (setf (@ el class-name) (+ "px-chat-msg px-chat-" kind)
                                           (@ el text-content) text)
+                                    (settle)
                                     (chain log (insert-before el draft))
                                     (to-end)))
                                 (make (parent tag kind text)
@@ -707,12 +730,15 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                     (chain parent (append-child el))
                                     el))
                                 (show-arguments (card text)
-                                  ;; Counted in characters, not UTF-16 units, so none is cut in two.
+                                  ;; Cut by characters and by lines. Characters, not UTF-16 units, so
+                                  ;; none is cut in two.
                                   (let* ((chars (chain *array (from text)))
-                                         (hidden (- (@ chars length) 600))
-                                         (pre (make card "pre" "args" text)))
+                                         (first (chain chars (slice 0 600) (join "") (split #\Newline)
+                                                       (slice 0 10) (join #\Newline)))
+                                         (hidden (- (@ chars length)
+                                                    (@ (chain *array (from first)) length)))
+                                         (pre (make card "pre" "args" first)))
                                     (when (> hidden 0)
-                                      (setf (@ pre text-content) (chain chars (slice 0 600) (join "")))
                                       (let ((note (make card "p" "hidden"
                                                         (chain (label "approval-hidden")
                                                                (split "{n}") (join (+ "" hidden)))))
@@ -721,29 +747,95 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                         (chain all (add-event-listener
                                                     "click"
                                                     (lambda ()
-                                                      (setf (@ pre text-content) text)
-                                                      (chain note (remove))
-                                                      (chain all (remove)))))))))
+                                                      (let ((focused (= (@ document active-element) all)))
+                                                        (setf (@ pre text-content) text)
+                                                        (chain note (remove))
+                                                        (chain all (remove))
+                                                        (when focused (focus-on pre))))))))))
+                                (focus-on (el)
+                                  ;; Where the focus goes when the button that had it is removed.
+                                  (setf (@ el tab-index) -1)
+                                  (chain el (focus (create prevent-scroll t))))
+                                (check-ready (card)
+                                  ;; Whether CARD's buttons can be used: the user has had them in view,
+                                  ;; in one place, for a second. A click meant for what was there
+                                  ;; before, such as the button of the last question, is not an answer.
+                                  (let* ((r (chain (@ card choices) (get-bounding-client-rect)))
+                                         (l (chain log (get-bounding-client-rect)))
+                                         (seen (and (= (@ document visibility-state) "visible")
+                                                    (> (@ r height) 0)
+                                                    (>= (- (min (@ r bottom) (@ l bottom) (@ window inner-height))
+                                                           (max (@ r top) (@ l top) 0))
+                                                        (min (@ r height) 32))))
+                                         (where (if seen
+                                                    (+ (chain *math (round (@ r left))) " "
+                                                       (chain *math (round (@ r top))) " "
+                                                       (chain *math (round (@ r width))))
+                                                    nil))
+                                         (now (chain performance (now))))
+                                    (when (or (not where) (not (= where (@ card where))))
+                                      (setf (@ card where) where (@ card since) now))
+                                    (let ((ready (and seen (>= (- now (@ card since)) 1000)
+                                                      (not (@ card sending)))))
+                                      (chain (@ card choices) (query-selector-all "button")
+                                             (for-each (lambda (b)
+                                                         (chain b (set-attribute "aria-disabled"
+                                                                                 (if ready "false" "true"))))))
+                                      ready)))
+                                (watch ()
+                                  (let ((asked (chain *object (values cards) (filter (lambda (c) (@ c choices))))))
+                                    (setf watching (and (@ root is-connected) (> (@ asked length) 0)))
+                                    (when watching
+                                      (chain asked (for-each check-ready))
+                                      (set-timeout watch 100))))
                                 (answer (id card choice)
-                                  (let ((buttons (chain (@ card choices) (query-selector-all "button"))))
-                                    (flet ((enable (yes)
-                                             (chain buttons (for-each (lambda (b)
-                                                                        (setf (@ b disabled) (not yes)))))))
-                                      (enable false)
-                                      (setf (@ card note hidden) t halted nil failures 0)
-                                      (chain (request "POST" (+ "/api/conversations/" conv "/approvals/"
-                                                                (encode-u-r-i-component id))
-                                                      (create answer (@ choice id)))
-                                             (then (lambda (r)
-                                                     ;; 409 is an answer too: it was decided before,
-                                                     ;; and the next poll brings how.
-                                                     (if (or (@ r ok) (= (@ r status) 409))
-                                                         (poll)
-                                                         (chain *promise (reject r)))))
-                                             (catch (lambda ()
-                                                      (enable t)
-                                                      (setf (@ card note text-content) (label "unavailable")
-                                                            (@ card note hidden) false)))))))
+                                  (setf (@ card sending) t)
+                                  (check-ready card)
+                                  (setf (@ card note hidden) t halted nil failures 0)
+                                  (chain (request "POST" (+ "/api/conversations/" conv "/approvals/"
+                                                            (encode-u-r-i-component id))
+                                                  (create answer (@ choice id)))
+                                         (then (lambda (r)
+                                                 ;; 409 is an answer too: it was decided before,
+                                                 ;; and the next poll brings how.
+                                                 (if (or (@ r ok) (= (@ r status) 409))
+                                                     (poll)
+                                                     (chain *promise (reject r)))))
+                                         (catch (lambda ()
+                                                  (setf (@ card sending) nil
+                                                        (@ card note text-content) (label "unavailable")
+                                                        (@ card note hidden) false)))))
+                                (choice-button (id card choice)
+                                  (let ((b (make (@ card choices) "button"
+                                                 (if (@ choice allow) "allow" "decline")
+                                                 (or (@ choice label)
+                                                     (label (if (@ choice allow)
+                                                                "approval-allow"
+                                                                "approval-decline")))))
+                                        ;; Whether the press that a click ends began when the button
+                                        ;; could be used. UNDEFINED for a click with no press, such as
+                                        ;; a screen reader's.
+                                        (pressed undefined))
+                                    (setf (@ b type) "button")
+                                    ;; Not the disabled attribute, which would take the focus away.
+                                    (chain b (set-attribute "aria-disabled" "true"))
+                                    (chain b (add-event-listener
+                                              "pointerdown" (lambda () (setf pressed (check-ready card)))))
+                                    (chain b (add-event-listener
+                                              "keydown"
+                                              (lambda (e)
+                                                (if (@ e repeat)
+                                                    ;; A key held since another button had the focus.
+                                                    (chain e (prevent-default))
+                                                    (setf pressed (check-ready card))))))
+                                    (chain b (add-event-listener
+                                              "click"
+                                              (lambda ()
+                                                (let ((began pressed))
+                                                  (setf pressed undefined)
+                                                  (if (and (check-ready card) (not (eql began false)))
+                                                      (answer id card choice)
+                                                      (unless watching (watch)))))))))
                                 (ask (item)
                                   (let* ((el (chain document (create-element "div")))
                                          (title (or (@ item title) (label "approval-title")))
@@ -764,35 +856,29 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                              (for-each (lambda (k)
                                                          (make el "p" "estimate"
                                                                (+ k ": " (aref estimate k)))))))
-                                    (when (> (@ (chain *object (keys (or (@ item arguments) (create)))) length)
-                                             0)
+                                    ;; {} is a call with no arguments. Any other value is shown.
+                                    (unless (= (or (@ item arguments_text) "{}") "{}")
                                       (show-arguments el (@ item arguments_text)))
                                     (setf (@ card choices) (make el "div" "choices" nil)
                                           (@ card note) (make el "p" "note" nil)
                                           (@ card note hidden) t
                                           (aref cards (@ item id)) card)
                                     (chain (@ item choices)
-                                           (for-each
-                                            (lambda (choice)
-                                              (let ((b (make (@ card choices) "button"
-                                                             (if (@ choice allow) "allow" "decline")
-                                                             (or (@ choice label)
-                                                                 (label (if (@ choice allow)
-                                                                            "approval-allow"
-                                                                            "approval-decline"))))))
-                                                (setf (@ b type) "button")
-                                                (chain b (add-event-listener
-                                                          "click"
-                                                          (lambda () (answer (@ item id) card choice))))))))
-                                    (chain log (insert-before el draft))
-                                    (to-end)))
+                                           (for-each (lambda (choice)
+                                                       (choice-button (@ item id) card choice))))
+                                    (settle)
+                                    (chain log (append-child el))
+                                    (to-end)
+                                    (unless watching (watch))))
                                 (decided (item)
                                   (let ((card (aref cards (@ item id))))
                                     (when card
                                       (let ((choice (chain (@ card choice-list)
                                                            (find (lambda (c) (= (@ c id) (@ item choice))))))
-                                            (reason (@ item reason)))
+                                            (reason (@ item reason))
+                                            (focused (chain (@ card el) (contains (@ document active-element)))))
                                         (chain (@ card choices) (remove))
+                                        (setf (@ card choices) nil)
                                         (chain (@ card el) class-list (remove "px-chat-approval-open"))
                                         (setf (@ card note text-content)
                                               (+ (label (cond ((= reason "timeout") "approval-timeout")
@@ -802,7 +888,8 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                                  (if (and choice (@ choice label))
                                                      (+ " (" (@ choice label) ")")
                                                      ""))
-                                              (@ card note hidden) false)))))
+                                              (@ card note hidden) false)
+                                        (when focused (focus-on (@ card note)))))))
                                 (render (item)
                                   (let ((kind (@ item kind)))
                                     (cond ((= kind "user") (add "user" (@ item text)))
@@ -815,6 +902,7 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                                   (add "note" (label "stopped"))))))))
                                 (show (running text)
                                   (let ((changed (not (= (@ draft text-content) (or text "")))))
+                                    (when changed (settle))
                                     (setf (@ stop hidden) (not running)
                                           (@ draft text-content) (or text "")
                                           (@ draft hidden) (not text))

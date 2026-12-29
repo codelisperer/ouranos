@@ -59,11 +59,15 @@ its tag.
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
 - **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
   tool's name, its arguments, the estimate, a warning when the conversation has content from outside
-  it, and a button for each choice. More than 600 characters of arguments are cut, and the card says
-  how many are not shown and has a button that shows them all. The card has the class
-  `px-chat-approval-open` while it waits. Ten new `:labels` keys, all starting with `:approval-`,
+  it, and a button for each choice. The buttons work once they have been in view, in the same place, for
+  a second, so a double click does not answer the next question too. More than 600 characters or 10
+  lines of arguments are cut, and the card says how many characters are not shown and has a button that
+  shows them all. The card has the class `px-chat-approval-open` while it waits, and stays below the
+  reply being written. Ten new `:labels` keys, all starting with `:approval-`,
   replace its words. While a turn runs, the fragment scrolls to the end only when the reply's text
   has changed, where before it did so at every poll, so a user can scroll up and read.
+- **`praxeon/actor:agent-delegates`** returns the agents an agent can delegate to, at any depth: those
+  given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`

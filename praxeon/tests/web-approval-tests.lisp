@@ -510,6 +510,44 @@ was marked untrusted."
         "a call in a restored history may have marked its own result as untrusted")
     (is (equal '(nil) (%untrusted-in-turns (%reader-app :history call :taint :clean) "Buy")))))
 
+(test a-history-of-any-kind-may-have-outside-content
+  "A summary that the app wrote of an earlier conversation, with no message of the user's."
+  (let ((summary (list (list :role "assistant" :content "Earlier: the user asked about a page."))))
+    (is (equal '(t) (%untrusted-in-turns (%reader-app :history summary) "Buy")))
+    (is (equal '(nil) (%untrusted-in-turns (%reader-app :history summary :taint :clean) "Buy"))
+        "a greeting, which the app says is clean")))
+
+(defun %delegating-app (&rest sub-options)
+  "An app whose agent can delegate to go-between, which can delegate to buyer, made with SUB-OPTIONS.
+Every one of them calls buy when it is told to."
+  (web:make-app
+   :surface :service :approvals t
+   :conversation-key (lambda (env) (hyperion/http:query-param env "who"))
+   :make-agent (lambda (key)
+                 (flet ((agent (name &rest options)
+                          (let ((agent (apply #'actor:make-agent :name name
+                                              :provider (make-instance '%reader :arguments "{}")
+                                              options)))
+                            (actor:register-means agent "buy" "Buys" (constantly "bought")
+                                                  :schema (%json-of "{\"type\":\"object\"}")
+                                                  :confirm t :requires-user-intent nil)
+                            agent)))
+                   (let ((lead (agent key)) (between (agent "go-between"))
+                         (buyer (apply #'agent "buyer" sub-options)))
+                     (actor:register-agent-as-means lead between)
+                     (actor:register-agent-as-means between buyer)
+                     ;; A cycle, which praxeon advises against and does not refuse.
+                     (actor:register-agent-as-means buyer lead)
+                     lead)))))
+
+(test a-card-counts-the-agents-the-conversation-can-delegate-to
+  (is (equal '(nil) (%untrusted-in-turns (%delegating-app) "Buy")) "the control")
+  (is (equal '(t) (%untrusted-in-turns (%delegating-app :conversation-taint :untrusted) "Buy")))
+  (let ((history (list (list :role "assistant" :content "Earlier: a page."))))
+    (is (equal '(t) (%untrusted-in-turns (%delegating-app :history history) "Buy")))
+    (is (equal '(nil) (%untrusted-in-turns
+                       (%delegating-app :history history :conversation-taint :clean) "Buy")))))
+
 (test a-card-does-not-count-its-own-call-or-one-that-was-not-run
   "Buy's own result is untrusted, as an MCP tool's is by default. %UNTRUSTED-IN-TURNS declines each
 call, so buy never runs and nothing untrusted enters the conversation."
