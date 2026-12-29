@@ -466,6 +466,15 @@ The routes, all under the prefix:
   `(praxeon/agent-backend/choice:backend-candidates ...)` as `:backend`. If the setting names an API
   key, it is the first candidate and is marked `:consent-needed`, so no turn runs on it until
   `:consent` returns true. A backend passed by itself in first place is not asked about.
+- An agent on a CLI backend calls the app's own tools through an MCP server the app gives
+  `open-session` in `:mcp-servers`, and only the tools `:allowed-tools` names. On Codex:
+  - naming a tool there is the app's consent, so Codex runs it without asking again;
+  - `open-session` signals `backend-mcp-servers-not-started`, with the servers' names, when one did
+    not start in time;
+  - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
+    access to files is off. That check cannot see a Codex version that reports it off and still reads
+    files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex
+    version changes. The version measured is codex-cli 0.179.0.
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned

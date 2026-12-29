@@ -45,7 +45,9 @@
 ;;;;     environments, and then apply_patch reads no file.
 ;;;;   - `thread/start' must report that the thread has no environments. Otherwise the session ends
 ;;;;     with CODEX-ENVIRONMENT-NOT-OFF before any turn, so a Codex version that ignores the
-;;;;     setting, or does not report it, is refused.
+;;;;     setting, or does not report it, is refused. The check cannot see a version that reports no
+;;;;     environments and still lets apply_patch read a file. So WHEN THE SUPPORTED CODEX VERSION
+;;;;     CHANGES, repeat by hand the file checks recorded on #1617.
 ;;;;   - during a turn, a startup notification from such a server, or an item from a tool the
 ;;;;     backend turns off, such as one that runs a command or changes a file, ends the session,
 ;;;;     whichever thread the item is on.
