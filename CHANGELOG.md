@@ -40,6 +40,16 @@ its tag.
 
 ### Added
 
+- **`praxeon/service` takes documents in beside the questions, and not in their place** (#1609).
+  `PRAXEON_SERVICE_CONCURRENCY` now counts questions only, and the new
+  `PRAXEON_SERVICE_INGEST_CONCURRENCY`, 2 by default, counts uploads, so slow uploads cannot keep a question
+  from being answered. The service uses that many more database connections. An upload that waits 30 seconds
+  for a lock another upload holds gets a 503 with the error `busy`.
+- **`praxeon/retrieval:embed-pending` with `:document` waits only for another run for the same document**
+  (#1609), and `with-corpus-run-lock` takes `:document` for that. Without it, one run per corpus as before.
+- **`mnemosyne/conn:db-lock-timeout`**, a `db-error`, is what `exec`, `query` and `map-query` signal when
+  Postgres gave up waiting for a lock, after the connection's `lock_timeout` or for `NOWAIT` (#1609). It was a
+  plain `db-error`.
 - **`praxeon/service`, an offline question-answering service, and the image that runs it**
   (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
   from the passages it finds with the id of every chunk the model was given, and answers `/healthz`

@@ -918,7 +918,8 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
 | `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |
 | `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
-| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Requests worked on at once. Each has its own database connection. |
+| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions worked on at once. Each has its own database connection. One more gets a 503. |
+| `PRAXEON_SERVICE_INGEST_CONCURRENCY` | 2 | Documents taken in at once, beside the questions. Each has its own database connection. One more gets a 503, and so does one that waits 30 seconds for another to be stored. |
 | `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
 | `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
 | `PRAXEON_SERVICE_ANSWER_TOKENS` | 4096 | The most tokens the model may write for one answer, its reasoning included. |

@@ -120,6 +120,8 @@ misspelt value must not turn the check off."
    (table :initarg :table :reader service-table)
    (concurrency :initarg :concurrency :reader service-concurrency)
    (slots :initarg :slots :reader service-slots)
+   (ingest-concurrency :initarg :ingest-concurrency :reader service-ingest-concurrency)
+   (ingest-slots :initarg :ingest-slots :reader service-ingest-slots)
    (passages :initarg :passages :reader service-passages)
    (rerank-candidates :initarg :rerank-candidates :reader service-rerank-candidates)
    (answer-tokens :initarg :answer-tokens :reader service-answer-tokens)
@@ -254,6 +256,7 @@ comma-separated list without ports, the loopback ones, and HOST, the address it 
          (parser (%make-parser))
          (chunker (%make-chunker embedder))
          (concurrency (%positive-integer-setting "PRAXEON_SERVICE_CONCURRENCY" 4))
+         (ingest-concurrency (%positive-integer-setting "PRAXEON_SERVICE_INGEST_CONCURRENCY" 2))
          (host (or (uiop:getenvp "PRAXEON_SERVICE_HOST") "127.0.0.1"))
          (port (%positive-integer-setting "PRAXEON_SERVICE_PORT" 8080))
          (service (make-instance
@@ -262,6 +265,9 @@ comma-separated list without ports, the loopback ones, and HOST, the address it 
                    :chunker chunker :table table
                    :concurrency concurrency
                    :slots (sb-thread:make-semaphore :name "praxeon-service" :count concurrency)
+                   :ingest-concurrency ingest-concurrency
+                   :ingest-slots (sb-thread:make-semaphore :name "praxeon-service ingest"
+                                                           :count ingest-concurrency)
                    :passages (%positive-integer-setting "PRAXEON_SERVICE_PASSAGES" 8)
                    :rerank-candidates (%positive-integer-setting "PRAXEON_SERVICE_RERANK_CANDIDATES"
                                                                  rt:*rerank-candidates*)
@@ -273,7 +279,7 @@ comma-separated list without ports, the loopback ones, and HOST, the address it 
                    :drain-timeout (%positive-integer-setting
                                    "PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS" 20)
                    ;; One connection for each request being worked on, and one for /readyz.
-                   :pool (conn:make-pool (%database-backend) :size (1+ concurrency)
+                   :pool (conn:make-pool (%database-backend) :size (+ 1 concurrency ingest-concurrency)
                                                              :checkout-timeout 5)))
          (ok nil))
     (unwind-protect
@@ -331,20 +337,21 @@ caller gave the document that failed."))
                 (when (request-refused-document c) (list "document" (request-refused-document c))))
          (when (= 503 (request-refused-status c)) '(:retry-after "5"))))
 
-(defun %call-with-slot (service thunk)
-  "Call THUNK while holding one of SERVICE's work slots, with its read timeout. When every slot is
-taken the request is refused at once, so that the server always has threads left for /healthz and
-/readyz however long a model takes."
-  (unless (sb-thread:try-semaphore (service-slots service))
+(defun %call-with-slot (service slots thunk)
+  "Call THUNK while holding one of SLOTS, with SERVICE's read timeout. When every slot is taken the
+request is refused at once, so that the server always has threads left for /healthz and /readyz
+however long a model takes. Uploads have slots of their own, so slow ones cannot keep a question from
+being answered (#1609)."
+  (unless (sb-thread:try-semaphore slots)
     (%refuse-request 503 "busy" "The service is working on as many requests as it is set to. Try again shortly."))
   (unwind-protect (let ((llm:*read-timeout* (service-timeout service))) (funcall thunk))
-    (sb-thread:signal-semaphore (service-slots service))))
+    (sb-thread:signal-semaphore slots)))
 
-(defun %handler (service what function)
-  "A route handler that calls FUNCTION with the env inside a work slot, and answers a failure with
+(defun %handler (service what slots function)
+  "A route handler that calls FUNCTION with the env while holding one of SLOTS, and answers a failure with
 the status that says whose it is. WHAT names the operation in the log."
   (lambda (env)
-    (handler-case (%call-with-slot service (lambda () (funcall function service env)))
+    (handler-case (%call-with-slot service slots (lambda () (funcall function service env)))
       (request-refused (c)
         (log:info "praxeon-service: request refused" :operation what :reason (request-refused-code c))
         (%error-reply c))
@@ -353,6 +360,9 @@ the status that says whose it is. WHAT names the operation in the log."
         (log:warn "praxeon-service: request failed" :operation what :condition (log:condition-type c))
         (%error-reply
          (typecase c
+           (conn:db-lock-timeout
+            (make-condition 'request-refused :status 503 :code "busy"
+                                             :message "Another document is being stored and is taking long. Try again shortly."))
            (conn:db-error
             (make-condition 'request-refused :status 503 :code "database_unavailable"
                                              :message "The database did not answer."))
@@ -440,6 +450,10 @@ stops only its own document. A failure is reported with the document's id."
              :status 502 :code "embedding_failed" :document document
              :message "The document is stored, and the embedding model failed on it, so it is found by its words and not by its meaning. Send it again to finish it."))))
 
+(defparameter *lock-wait-seconds* 30
+  "How long an upload waits for a lock another upload holds in the database, before it gets a 503. An
+upload holds the corpus's lock while its text is cut into chunks, which asks the tokenizer's server.")
+
 (defun %ingest (service env)
   "Store the document in the request's body under the id in the query parameter `document',
 replacing what that id held before. The reply's `embedded' is how many chunks were embedded: 0 for a
@@ -456,6 +470,8 @@ document that has not changed."
            (text (%parse service octets (%header env "content-type") name))
            (section (rt:make-section :id "document" :document-id document :locale locale :text text)))
       (conn:with-connection (c (service-pool service))
+        ;; The pool resets it when it takes the connection back.
+        (conn:exec c (format nil "SET lock_timeout = '~Ds'" *lock-wait-seconds*))
         (let* ((corpus (%corpus service c))
                (report (rt:sync-document corpus document (list section)))
                (embedded (progn (rt:index-pending corpus)
@@ -627,8 +643,8 @@ which is not one of the service's names."
 are open because a platform's prober sends the container's address as the Host."
   (list (list "/healthz" :get #'%healthz :open)
         (list "/readyz" :get (%readyz service) :open)
-        (list "/ingest" :post (%handler service :ingest #'%ingest) :guarded)
-        (list "/ask" :post (%handler service :ask #'%ask) :guarded)))
+        (list "/ingest" :post (%handler service :ingest (service-ingest-slots service) #'%ingest) :guarded)
+        (list "/ask" :post (%handler service :ask (service-slots service) #'%ask) :guarded)))
 
 (defun service-app (service)
   "SERVICE's HTTP interface as a Ring handler."
@@ -658,7 +674,8 @@ whatever routes requests to it has time to stop.")
   (handler-case (uv:start (service-app service)
                           :host (service-host service) :port port
                           ;; Two threads beyond the work slots, for the health paths.
-                          :workers (+ 2 (service-concurrency service)))
+                          :workers (+ 2 (service-concurrency service)
+                                       (service-ingest-concurrency service)))
     (error (c)
       (%refuse 8 "the server could not listen on PRAXEON_SERVICE_HOST ~A, PRAXEON_SERVICE_PORT ~D: ~A"
                (service-host service) port c))))

@@ -574,12 +574,13 @@ every result is complete; an index would let the database drop rows after the co
 
 (defun %advisory-key (store corpus &optional purpose)
   "A signed 64-bit lock key for (table, corpus), or for (table, corpus, PURPOSE) when PURPOSE is
-given: the background-run lock uses \"run\", so it never shares a key with the ingest lock."
+given: the background-run lock uses \"run\", so it never shares a key with the ingest lock. PURPOSE
+is a string, or a list of them."
   (let* ((digest (ironclad:digest-sequence
                   :sha256 (sb-ext:string-to-octets
                            (der:frame-inputs (append (list "praxeon/retrieval" (store-table store)
                                                            (corpus-name corpus))
-                                                     (when purpose (list purpose))))
+                                                     (if (listp purpose) purpose (list purpose))))
                            :external-format :utf-8)))
          (n (loop for i below 8 for b = (aref digest i) sum (ash b (* 8 i)))))
     (if (>= n (expt 2 63)) (- n (expt 2 64)) n)))
@@ -616,13 +617,17 @@ process does that."
 (defmacro with-corpus-lock ((corpus) &body body)
   `(call-with-corpus-lock ,corpus (lambda () ,@body)))
 
-(defun %run-lock (store corpus)
-  (bt:with-lock-held ((%corpus-locks-guard store))
-    (or (gethash (corpus-name corpus) (%run-locks store))
-        (setf (gethash (corpus-name corpus) (%run-locks store))
-              (bt:make-recursive-lock (format nil "corpus run ~A" (corpus-name corpus)))))))
+(defun %run-lock (store corpus document)
+  ;; The documents share 64 locks, so that a store that lives long does not keep one for each.
+  (let ((key (if document
+                 (list (corpus-name corpus) (mod (sxhash document) 64))
+                 (corpus-name corpus))))
+    (bt:with-lock-held ((%corpus-locks-guard store))
+      (or (gethash key (%run-locks store))
+          (setf (gethash key (%run-locks store))
+                (bt:make-recursive-lock (format nil "corpus run ~A" (corpus-name corpus))))))))
 
-(defun call-with-corpus-run-lock (corpus thunk)
+(defun call-with-corpus-run-lock (corpus thunk &key document)
   "Call THUNK holding CORPUS's background-run lock (#1194), in this process and, on Postgres,
 across every process that uses the same database: the same two locks as CALL-WITH-CORPUS-LOCK,
 under a different key.
@@ -632,6 +637,11 @@ around each read and each write, so the provider is called with no corpus lock h
 does not wait for a rebuild. This lock keeps one run per corpus at a time: a second run waits for
 the first, and then finds the first's chunks done, so nothing is paid for twice. Syncs never take
 it. When both are taken, this one is taken first.
+
+DOCUMENT, a document's id, takes a lock for that document's run instead (#1609). It excludes another
+run for the same document, and in this process now and then one for another, so one document's slow provider call does not hold up the
+next document. A run for the whole corpus beside it can embed the same chunk twice, which costs a call
+and is otherwise harmless, because a write is refused when its chunk has changed.
 
 THAT ORDER IS ENFORCED (#1200). A thread that already holds CORPUS's ingest lock, such as app code
 calling EMBED-PENDING inside its own WITH-CORPUS-LOCK, would take the two locks the other way
@@ -646,8 +656,8 @@ detection."
       (error "praxeon/retrieval: a background run of corpus ~S (EMBED-PENDING or CONTEXTUALIZE-PENDING) was started while this thread holds the corpus's ingest lock (WITH-CORPUS-LOCK). A run takes its run lock first and the ingest lock second, so starting it inside the ingest lock takes them the other way round and can deadlock with a concurrent run. Call it outside WITH-CORPUS-LOCK."
              (corpus-name corpus))))
   (let* ((store (corpus-store corpus))
-         (key (%advisory-key store corpus "run")))
-    (bt:with-recursive-lock-held ((%run-lock store corpus))
+         (key (%advisory-key store corpus (if document (list "run" document) "run"))))
+    (bt:with-recursive-lock-held ((%run-lock store corpus document))
       (if (%sqlite-p store)
           (funcall thunk)
           (progn
@@ -656,8 +666,8 @@ detection."
               (with-db (store)
                 (conn:query (store-connection store) "SELECT pg_advisory_unlock(?)" key))))))))
 
-(defmacro with-corpus-run-lock ((corpus) &body body)
-  `(call-with-corpus-run-lock ,corpus (lambda () ,@body)))
+(defmacro with-corpus-run-lock ((corpus &key document) &body body)
+  `(call-with-corpus-run-lock ,corpus (lambda () ,@body) :document ,document))
 
 ;;; --- sync --------------------------------------------------------------------------
 
