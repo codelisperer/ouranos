@@ -568,7 +568,8 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            "display:flex;flex-direction:column;gap:.5rem}"
            ".px-chat .px-chat-msg{max-width:85%;margin:0 .75rem;padding:.5rem .75rem;line-height:1.45;"
            "white-space:pre-wrap;overflow-wrap:anywhere;border-radius:" +fragment-radius+ "}"
-           ".px-chat .px-chat-log .px-chat-msg{margin:0}"
+           ;; Clipped, because combining marks can be stacked to draw over the card below or above.
+           ".px-chat .px-chat-log .px-chat-msg{flex:none;margin:0;overflow:hidden}"
            ".px-chat .px-chat-user{align-self:flex-end;background:" +fragment-accent+ ";color:"
            +fragment-accent-text+ "}"
            ".px-chat .px-chat-reply{align-self:flex-start;color:inherit;"
@@ -586,7 +587,7 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            "font-family:ui-monospace,monospace;font-size:.875em}"
            ;; Every property that Bulma's rule for pre sets, so that nothing of the text is cut off or
            ;; scrolled out of sight.
-           ".px-chat .px-chat-approval .px-chat-approval-args{margin:0;padding:0;overflow:hidden;white-space:pre-wrap;"
+           ".px-chat .px-chat-approval .px-chat-approval-args{margin:0;padding:0;white-space:pre-wrap;"
            "overflow-wrap:anywhere;color:inherit;background:transparent;direction:ltr}"
            ".px-chat .px-chat-approval-warning{font-weight:600}"
            ".px-chat .px-chat-approval-choices{display:flex;flex-wrap:wrap;gap:.5rem}"
@@ -639,7 +640,7 @@ question, the tool's name, its arguments and a button for each choice, which pos
 API/api/conversations/ID/approvals/AID. More than 600 characters or 10 lines of arguments are cut,
 with the number of characters not shown and a button that shows all of them. The buttons for the
 choices are aria-disabled, and do nothing, until they have been in view in the same place for a
-second, so a click meant for something else is not an answer. An open card stays below the reply that
+second, with nothing over them, so a click meant for something else is not an answer. An open card stays below the reply that
 is being written. The buttons are replaced by what
 was decided. The card has the class px-chat-approval-open while it waits, so a host page can look
 for one. An answer that could not be sent says so in the card, and the user can answer again."
@@ -756,41 +757,79 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                   ;; Where the focus goes when the button that had it is removed.
                                   (setf (@ el tab-index) -1)
                                   (chain el (focus (create prevent-scroll t))))
-                                (check-ready (card)
-                                  ;; Whether CARD's buttons can be used: the user has had them in view,
-                                  ;; in one place, for a second. A click meant for what was there
-                                  ;; before, such as the button of the last question, is not an answer.
-                                  (let* ((r (chain (@ card choices) (get-bounding-client-rect)))
+                                (shown-p (card button part)
+                                  ;; Whether the user can see PART, a list of the edges of what of
+                                  ;; BUTTON is inside the transcript and the window. 20 pixels of its
+                                  ;; height are enough, or all that a very low transcript can show.
+                                  (let* ((left (aref part 0)) (top (aref part 1))
+                                         (width (- (aref part 2) left)) (height (- (aref part 3) top))
+                                         (whole (chain button (get-bounding-client-rect)))
+                                         (opacity 1))
+                                    (and (= (@ document visibility-state) "visible")
+                                         (> height 0)
+                                         (>= height (- (min (@ whole height) (@ log client-height) 20) 1))
+                                         (>= width (/ (@ whole width) 2))
+                                         ;; From the card up, because a button that waits is faded itself.
+                                         (progn
+                                           (do ((el (@ card el) (or (@ el parent-element)
+                                                                    (@ (chain el (get-root-node)) host))))
+                                               ((not el))
+                                             (setf opacity (* opacity (@ (get-computed-style el) opacity))))
+                                           (>= opacity 0.5))
+                                         ;; Nothing is over it, and it is not hidden: its middle, four points near its edges, and
+                                         ;; four between. None is in a corner, which can be round.
+                                         (chain (array (array .5 .5) (array .02 .5) (array .98 .5)
+                                                       (array .5 .06) (array .5 .94) (array .25 .25)
+                                                       (array .75 .25) (array .25 .75) (array .75 .75))
+                                                (every (lambda (at)
+                                                         (chain button (contains
+                                                                        (top-at (+ left (* width (aref at 0)))
+                                                                                (+ top (* height (aref at 1))))))))))))
+                                (top-at (x y)
+                                  ;; The element a click at X and Y would hit, inside shadow roots too.
+                                  (let ((el (chain document (element-from-point x y))) (inner nil))
+                                    (loop while (and el (@ el shadow-root)
+                                                     (setf inner (chain el shadow-root (element-from-point x y)))
+                                                     (not (eql inner el)))
+                                          do (setf el inner))
+                                    el))
+                                (ready-p (card button)
+                                  ;; Whether BUTTON, one of CARD's choices, can be used: the user has had
+                                  ;; it in view, in one place, for a second. A click meant for what was
+                                  ;; there before, such as the button of the last question or of a dialog
+                                  ;; over the chat, is not an answer.
+                                  (let* ((r (chain button (get-bounding-client-rect)))
                                          (l (chain log (get-bounding-client-rect)))
-                                         (seen (and (= (@ document visibility-state) "visible")
-                                                    (> (@ r height) 0)
-                                                    (>= (- (min (@ r bottom) (@ l bottom) (@ window inner-height))
-                                                           (max (@ r top) (@ l top) 0))
-                                                        (min (@ r height) 32))))
-                                         (where (if seen
-                                                    (+ (chain *math (round (@ r left))) " "
-                                                       (chain *math (round (@ r top))) " "
-                                                       (chain *math (round (@ r width))))
+                                         (part (array (max (@ r left) (@ l left) 0) (max (@ r top) (@ l top) 0)
+                                                      (min (@ r right) (@ l right) (@ window inner-width))
+                                                      (min (@ r bottom) (@ l bottom) (@ window inner-height))))
+                                         (where (if (shown-p card button part)
+                                                    (chain (array (@ r left) (@ r top) (@ r width))
+                                                           (map (lambda (n) (chain *math (round n)))) (join " "))
                                                     nil))
                                          (now (chain performance (now))))
-                                    (when (or (not where) (not (= where (@ card where))))
-                                      (setf (@ card where) where (@ card since) now))
-                                    (let ((ready (and seen (>= (- now (@ card since)) 1000)
+                                    ;; WATCH looks every 100 ms. After a longer gap, such as in a tab that
+                                    ;; was in the background, nobody knows what was there meanwhile.
+                                    (when (or (not where) (not (= where (@ button where)))
+                                              (> (- now (@ button looked)) 500))
+                                      (setf (@ button since) now))
+                                    (setf (@ button where) where (@ button looked) now)
+                                    (let ((ready (and where (>= (- now (@ button since)) 1000)
                                                       (not (@ card sending)))))
-                                      (chain (@ card choices) (query-selector-all "button")
-                                             (for-each (lambda (b)
-                                                         (chain b (set-attribute "aria-disabled"
-                                                                                 (if ready "false" "true"))))))
+                                      (chain button (set-attribute "aria-disabled" (if ready "false" "true")))
                                       ready)))
+                                (check-card (card)
+                                  (chain (@ card choices) (query-selector-all "button")
+                                         (for-each (lambda (b) (ready-p card b)))))
                                 (watch ()
                                   (let ((asked (chain *object (values cards) (filter (lambda (c) (@ c choices))))))
                                     (setf watching (and (@ root is-connected) (> (@ asked length) 0)))
                                     (when watching
-                                      (chain asked (for-each check-ready))
+                                      (chain asked (for-each check-card))
                                       (set-timeout watch 100))))
                                 (answer (id card choice)
                                   (setf (@ card sending) t)
-                                  (check-ready card)
+                                  (check-card card)
                                   (setf (@ card note hidden) t halted nil failures 0)
                                   (chain (request "POST" (+ "/api/conversations/" conv "/approvals/"
                                                             (encode-u-r-i-component id))
@@ -820,20 +859,20 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                     ;; Not the disabled attribute, which would take the focus away.
                                     (chain b (set-attribute "aria-disabled" "true"))
                                     (chain b (add-event-listener
-                                              "pointerdown" (lambda () (setf pressed (check-ready card)))))
+                                              "pointerdown" (lambda () (setf pressed (ready-p card b)))))
                                     (chain b (add-event-listener
                                               "keydown"
                                               (lambda (e)
                                                 (if (@ e repeat)
                                                     ;; A key held since another button had the focus.
                                                     (chain e (prevent-default))
-                                                    (setf pressed (check-ready card))))))
+                                                    (setf pressed (ready-p card b))))))
                                     (chain b (add-event-listener
                                               "click"
                                               (lambda ()
                                                 (let ((began pressed))
                                                   (setf pressed undefined)
-                                                  (if (and (check-ready card) (not (eql began false)))
+                                                  (if (and (ready-p card b) (not (eql began false)))
                                                       (answer id card choice)
                                                       (unless watching (watch)))))))))
                                 (ask (item)

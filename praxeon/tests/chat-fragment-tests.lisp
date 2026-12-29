@@ -826,8 +826,74 @@ Allow comes up under them, and is not used until it has been there for a second.
         (%press page "#chat" "decline")
         (is-true (%within page "!document.querySelector('.px-chat-approval-open')"))
         (is-true (%js-in page "document.activeElement.matches('.px-chat-approval-note')")
-                 "the focus is on ~A" (%js-in page "document.activeElement.className || document.activeElement.tagName"))
-        (is (equal "hidden" (%style page ".px-chat-approval-args" "overflowY")))))))
+                 "the focus is on ~A" (%js-in page "document.activeElement.className || document.activeElement.tagName"))))))
+
+(test text-cannot-draw-outside-its-own-box
+  "Stacked combining marks draw above and below their line, whatever the line's height. This reads the
+rules that clip them; it does not look at what is drawn."
+  (with-scripted-chat (page ran)
+    (%send-in page "#chat" "fill")
+    (is-true (%within page "document.querySelectorAll('.px-chat-reply:not(.px-chat-draft)').length === 1"))
+    (%send-in page "#chat" "with [1]")
+    (is-true (%cards-shown page 1))
+    (dolist (part '(".px-chat-user" ".px-chat-reply:not(.px-chat-draft)" ".px-chat-draft"
+                    ".px-chat-approval-title" ".px-chat-approval-name" ".px-chat-approval-args"))
+      (is (equal "hidden" (%style page part "overflowY")) "~A is not clipped" part)
+      (is-true (%js-in page (format nil "(e => e.scrollHeight <= e.clientHeight + 1 || e.hidden)(document.querySelector('~A'))" part))
+               "a line of ~A is cut off" part))))
+
+(test a-card-that-is-covered-or-cannot-be-seen-waits
+  "Each time the card has been where it is for longer than a second. What hid it goes, and two clicks
+land where Allow is, as those of a double click on a dialog's Close button would."
+  (dolist (hide '("const d = document.createElement('div'); d.id = 'over'; d.style = 'position:fixed;inset:0;background:#fff'; document.body.append(d)"
+                  ;; Over the right edge of the button only.
+                  "const d = document.createElement('div'); d.id = 'over'; const r = document.querySelector('.px-chat-approval-allow').getBoundingClientRect(); d.style = `position:fixed;top:${r.top}px;left:${r.right - 5}px;width:40px;height:40px;background:#fff`; document.body.append(d)"
+                  "document.getElementById('box').style.visibility = 'hidden'"
+                  "document.getElementById('box').style.opacity = '0'"
+                  "document.getElementById('box').style.opacity = '0.1'"
+                  "Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true})"))
+    (with-scripted-chat (page ran)
+      (%send-in page "#chat" "buy 1")
+      (is-true (%cards-shown page 1))
+      (is-true (%within page (%ready-expression +open-allow+)))
+      (%js-in page (format nil "(() => { ~A; return true; })()" hide))
+      (sleep 1.6)
+      (is (null (%js-in page (%ready-expression +open-allow+))) "usable after: ~A" hide)
+      (multiple-value-bind (x y) (%at page +open-allow+)
+        (%js-in page "(() => { document.getElementById('over')?.remove(); document.getElementById('box').style = ''; delete document.visibilityState; return true; })()")
+        (flet ((click () (%mouse page "mousePressed" x y) (%mouse page "mouseReleased" x y)))
+          (click) (sleep 0.1) (click)
+          (sleep 0.5)
+          (is (eql 0 (funcall ran)) "answered after: ~A" hide)
+          ;; The control: the same click a second later.
+          (is-true (%within page (%ready-expression +open-allow+)))
+          (click)
+          (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+          (is (eql 1 (funcall ran))))))))
+
+(test time-in-which-nobody-looked-does-not-count
+  "As in a background tab, whose timers run rarely: the page's script stands still for 1.5 seconds."
+  (with-scripted-chat (page ran)
+    (%send-in page "#chat" "buy 1")
+    (is-true (%cards-shown page 1))
+    (is-true (%within page (%ready-expression +open-allow+)))
+    (%js-in page (format nil "(() => { const b = document.querySelector('~A'), end = performance.now() + 1500; while (performance.now() < end); b.click(); return true; })()" +open-allow+))
+    (sleep 0.5)
+    (is (eql 0 (funcall ran)))
+    (%press page "#chat" "allow")
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))))
+
+(test a-card-can-be-answered-in-the-lowest-transcript
+  "The text box is as high as the user can make it, in the lowest chat there is."
+  (with-scripted-chat (page ran :height 192)
+    (%js-in page "document.querySelector('.px-chat-input').style.height = '1000px', true")
+    (is (> 40 (%js-in page "document.querySelector('.px-chat-log').clientHeight")))
+    (%send-in page "#chat" "buy 1")
+    (is-true (%cards-shown page 1))
+    (%press page "#chat" "allow")
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))))
 
 (test a-card-taller-than-the-pane-is-shown-from-its-start
   (with-scripted-chat (page ran :height 260)
