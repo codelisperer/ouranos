@@ -94,6 +94,11 @@ jobs:
     # `Verify the tree` took and how far that was from the limit. Until it does, the figures
     # above are the record of what the margin was when this limit was set.
     #
+    # WINDOWS GETS 120 FROM 2026-12-29, because two legs were cancelled at 90 minutes that week. One had
+    # passed the gate and was saving its fasl cache (train 131). The other, run 52563074485, was still in
+    # `Verify the tree` after 82 minutes. The same step took 54 and 63 minutes in two other runs that day,
+    # so the speed of the runner decides which run is cancelled.
+    #
     # THE LIMIT IS A MATRIX FIELD, from 2026-11-03 (#1146), so each number is written once and
     # used twice: here, and by the job summary, which prints how close the job came to it. It was
     # an expression keyed on the Windows runner label, and printing the margin would have meant
@@ -150,7 +155,7 @@ jobs:
             platform: macos-arm64
             fasl: "~/.cache/common-lisp"
           - os: windows-2025
-            timeout: 90
+            timeout: 120
             platform: windows-x86-64
             fasl: "~/AppData/Local/cache/common-lisp"
 

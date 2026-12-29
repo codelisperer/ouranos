@@ -98,7 +98,45 @@
       ;; The shell is among them (#1546 comment 7950975563).
       (is (member "shell_tool" cx:+disabled-features+ :test #'equal))
       (is (member "unified_exec" cx:+disabled-features+ :test #'equal))
-      (is (member "multi_agent_v2" cx:+disabled-features+ :test #'equal)))))
+      (is (member "multi_agent_v2" cx:+disabled-features+ :test #'equal))
+      ;; MCP tools are called through this one, so turning it off left none that could be (#1617).
+      (is (search '("--enable" "code_mode_host") arguments :test #'equal))
+      (is (not (search '("--disable" "code_mode_host") arguments :test #'equal))))))
+
+;;; --- keeping apply_patch away from files (#1617) ----------------------------------------------
+
+(test codex-thread-is-always-started-with-no-environments
+  "With an environment, apply_patch tells the model whether a guessed line is in a file."
+  (dolist (options (list '()
+                         '(:system-prompt "You are terse." :model "chosen-model")
+                         '(:mcp-servers ((:name "app" :command ("app-server-program")))
+                           :allowed-tools ("mcp__app__lookup"))
+                         (list :directory (uiop:temporary-directory))))
+    (let ((record (%fresh-record)) (session nil))
+      (unwind-protect
+           (progn
+             (setf session (apply #'ab:open-session (%codex "ok" record) options))
+             (multiple-value-bind (environments present)
+                 (gethash "environments" (%thread-params record))
+               (is (and present (equalp #() environments)) "~S sent ~S" options environments)))
+        (when session (ab:close-session session))
+        (ignore-errors (delete-file record))))))
+
+(test codex-a-session-whose-environment-is-not-off-is-refused
+  "A Codex version that ignores the setting reports an environment, and one that does not report
+environments gives null, or leaves them out. None of these gets a turn, and neither does an answer
+of another type."
+  (dolist (mode '("environment-ignored" "environment-unreported" "environment-absent"
+                  "environment-string" "environment-object"))
+    (let ((record (%fresh-record)))
+      (unwind-protect
+           (progn
+             (signals cx:codex-environment-not-off (ab:open-session (%codex mode record)))
+             (is (equal "thread/start" (car (last (%recorded record "call ")))))
+             #-win32
+             (let ((pid (%recorded-pid record)))
+               (is (and pid (not (%process-running-p pid))))))
+        (ignore-errors (delete-file record))))))
 
 (test codex-thread-runs-read-only-with-the-user-s-servers-and-web-search-off
   (with-codex-session (session "ok" record)
@@ -153,6 +191,12 @@ isDefault model rather than leaving the model to the configuration (#1534)."
       (is (equalp #("--stdio") (%path servers "app" "args")))
       (is (equal "t" (%path servers "app" "env" "APP_TOKEN")))
       (is (equalp #("lookup" "save") (%path servers "app" "enabled_tools")))
+      ;; Without this Codex refuses each call of a tool that is not marked read-only (#1617).
+      (is (equal "approve" (%path servers "app" "default_tools_approval_mode")))
+      (is (eql cx:*tool-seconds* (%path servers "app" "tool_timeout_sec")))
+      (is (eql cx:*server-start-seconds* (%path servers "app" "startup_timeout_sec")))
+      ;; The user's servers are turned off and given nothing else.
+      (is (= 1 (hash-table-count (%path servers "user-one"))))
       ;; A server none of ALLOWED-TOOLS names gets no tools.
       (is (equalp #() (%path servers "other" "enabled_tools")))
       (is (not (nth-value 1 (gethash "enabled" (%path servers "app")))))
@@ -160,6 +204,35 @@ isDefault model rather than leaving the model to the configuration (#1534)."
       (is (member "listed app connected" (%record-lines record) :test #'equal))
       (is (member "listed other connected" (%record-lines record) :test #'equal))
       (is (member "listed user-one disabled" (%record-lines record) :test #'equal)))))
+
+(test codex-a-session-whose-own-server-did-not-start-is-refused-by-name
+  (dolist (mode '("own-failed" "own-missing" "own-stuck"))
+    (let ((record (%fresh-record)) (failure nil)
+          ;; "own-stuck" is waited for: two and a half seconds here.
+          (cx:*server-start-seconds* 1))
+      (unwind-protect
+           (progn
+             (handler-case (ab:open-session (%codex mode record)
+                                            :mcp-servers '((:name "app" :command ("app-server-program"))
+                                                           (:name "other" :command ("other-program")))
+                                            :allowed-tools '("mcp__app__lookup"))
+               (ab:backend-mcp-servers-not-started (e) (setf failure e)))
+             (is (equal '("app") (and failure (ab:backend-mcp-servers-not-started-servers failure))) "~A" mode)
+             (is (and failure (search "\"app\"" (princ-to-string failure))))
+             (is (not (member "turn/start" (%recorded record "call ") :test #'equal)))
+             ;; The refused session's app-server has been ended.
+             #-win32
+             (let ((pid (%recorded-pid record)))
+               (is (and pid (not (%process-running-p pid))))))
+        (ignore-errors (delete-file record))))))
+
+(test codex-a-server-that-is-still-starting-is-waited-for
+  "app-server can answer mcpServerStatus/list before the servers have started (#1617)."
+  (with-codex-session (session "own-starting" record
+                               :mcp-servers '((:name "app" :command ("app-server-program")))
+                               :allowed-tools '("mcp__app__lookup"))
+    (is (equal "thr-1" (ab:session-id session)))
+    (is (eql 4 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal)))))
 
 (test codex-refuses-options-it-cannot-honour
   (let ((record (%fresh-record)))
@@ -256,6 +329,16 @@ configuration was read, is caught by the check after thread/start, before any tu
            #-win32
            (let ((pid (%recorded-pid record)))
              (is (and pid (not (%process-running-p pid))))))
+      (ignore-errors (delete-file record)))))
+
+(test codex-a-server-the-session-did-not-ask-for-that-is-starting-is-refused-at-once
+  (let ((record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "hidden-starting" record))
+             (cx:codex-mcp-servers-not-off (e) (setf failure e)))
+           (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
+           (is (eql 1 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal))))
       (ignore-errors (delete-file record)))))
 
 (test codex-a-configured-server-left-on-is-refused

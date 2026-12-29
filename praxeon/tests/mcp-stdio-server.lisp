@@ -20,6 +20,7 @@
 ;;;;                    only 2099-01-01
 ;;;;   unsupported-list a current-era server whose DiscoverResult lists only 2099-01-01
 ;;;;   no-versions      a current-era server whose DiscoverResult has no supportedVersions
+;;;;   odd-result       a current-era server whose DiscoverResult has the resultType "made/up"
 ;;;;   crash            exits with status 1 as soon as it starts
 ;;;;   garbage          modern, and before each tool result it writes a line that is not JSON, a
 ;;;;                    line of 10000 characters, a JSON line of 1500 three-octet characters,
@@ -188,6 +189,9 @@
            ((equal *mode* "legacy-silent"))   ; no answer at all
            ((equal *mode* "no-versions")
             (reply id (obj "capabilities" (obj "tools" (obj)) "ttlMs" 0)))
+           ((equal *mode* "odd-result")
+            (reply id (obj "supportedVersions" (vector "2026-07-28") "resultType" "made/up"
+                           "capabilities" (obj "tools" (obj)) "ttlMs" 0)))
            ((equal *mode* "unsupported-list")
             (reply id (obj "supportedVersions" (vector "2099-01-01")
                            "capabilities" (obj "tools" (obj)) "ttlMs" 0)))
