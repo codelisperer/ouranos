@@ -791,11 +791,13 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                                      (not (eql inner el)))
                                           do (setf el inner))
                                     el))
-                                (ready-p (card button)
+                                (ready-p (card button &optional event)
                                   ;; Whether BUTTON, one of CARD's choices, can be used: the user has had
                                   ;; it in view, in one place, for a second. A click meant for what was
                                   ;; there before, such as the button of the last question or of a dialog
-                                  ;; over the chat, is not an answer.
+                                  ;; over the chat, is not an answer. EVENT, if given, is the press or
+                                  ;; click: it counts from when the user made it, which is earlier than
+                                  ;; now when the page was busy.
                                   (let* ((r (chain button (get-bounding-client-rect)))
                                          (l (chain log (get-bounding-client-rect)))
                                          (part (array (max (@ r left) (@ l left) 0) (max (@ r top) (@ l top) 0)
@@ -812,7 +814,10 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                               (> (- now (@ button looked)) 500))
                                       (setf (@ button since) now))
                                     (setf (@ button where) where (@ button looked) now)
-                                    (let ((ready (and where (>= (- now (@ button since)) 1000)
+                                    (let ((ready (and where
+                                                      (>= (- (if event (chain *math (min now (@ event time-stamp))) now)
+                                                             (@ button since))
+                                                          1000)
                                                       (not (@ card sending)))))
                                       (chain button (set-attribute "aria-disabled" (if ready "false" "true")))
                                       ready)))
@@ -857,20 +862,20 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                     ;; Not the disabled attribute, which would take the focus away.
                                     (chain b (set-attribute "aria-disabled" "true"))
                                     (chain b (add-event-listener
-                                              "pointerdown" (lambda () (setf pressed (ready-p card b)))))
+                                              "pointerdown" (lambda (e) (setf pressed (ready-p card b e)))))
                                     (chain b (add-event-listener
                                               "keydown"
                                               (lambda (e)
                                                 (if (@ e repeat)
                                                     ;; A key held since another button had the focus.
                                                     (chain e (prevent-default))
-                                                    (setf pressed (ready-p card b))))))
+                                                    (setf pressed (ready-p card b e))))))
                                     (chain b (add-event-listener
                                               "click"
-                                              (lambda ()
+                                              (lambda (e)
                                                 (let ((began pressed))
                                                   (setf pressed undefined)
-                                                  (if (and (ready-p card b) (not (eql began false)))
+                                                  (if (and (ready-p card b e) (not (eql began false)))
                                                       (answer id card choice)
                                                       (unless watching (watch)))))))))
                                 (ask (item)
