@@ -692,6 +692,17 @@ body{margin:0}#box{height:~Dpx;width:420px}</style></head><body><div id=\"box\">
   (%within page (format nil "document.querySelectorAll('.px-chat-approval').length === ~D && !!document.querySelector('~A')"
                         n +open-allow+)))
 
+(defun %hold-clock (page &optional more)
+  "Stop the clock the page's script reads, so that how long the test takes does not matter. With MORE,
+let the held clock go on by MORE milliseconds, and wait until the card's script has looked at it."
+  (cond (more
+         (%js-in page (format nil "window.held += ~D, true" more))
+         (is-true (%within page (format nil "performance.now() === held && document.querySelector('~A').looked === held" +open-allow+))))
+        (t (%js-in page "(() => { const real = window.realNow ||= performance.now.bind(performance); window.held = real(); performance.now = () => Math.min(real(), window.held); return true; })()"))))
+
+(defun %release-clock (page)
+  (%js-in page "window.held = Infinity, true"))
+
 (defun %fill (page)
   "Fill the transcript, so that a new card lands where the last one was."
   (dotimes (i 2)
@@ -708,20 +719,26 @@ body{margin:0}#box{height:~Dpx;width:420px}</style></head><body><div id=\"box\">
 Allow comes up under them, and is not used until it has been there for a second."
   (with-scripted-chat (page ran)
     (%fill page)
+    (%hold-clock page)
     (%send-in page "#chat" "buy 2")
     (is-true (%cards-shown page 1))
     (is (equal "true" (%js-in page (format nil "document.querySelector('~A').getAttribute('aria-disabled')" +open-allow+)))
         "a card that has just appeared can be answered")
+    (%release-clock page)
     (is-true (%within page (%ready-expression +open-allow+)))
     (multiple-value-bind (x y) (%at page +open-allow+)
       (flet ((click () (%mouse page "mousePressed" x y) (%mouse page "mouseReleased" x y))
              (under () (%js-in page (format nil "(e => !!e && e.matches('~A'))(document.elementFromPoint(~F, ~F))" +open-allow+ x y))))
+        ;; The second card appears at the time the clock is held at.
+        (%hold-clock page)
         (click)
         (is-true (%cards-shown page 2))
         (is-true (under) "the test needs the second Allow to be where the first was")
-        (loop repeat 8 do (click) (sleep 0.05))
-        ;; A press that began too soon, and ends when the button can be used.
+        (loop repeat 8 do (click) (%hold-clock page 60))
+        ;; A press that began too soon, after 0.9 seconds, and ends when the button can be used.
+        (%hold-clock page 420)
         (%mouse page "mousePressed" x y)
+        (%release-clock page)
         (is-true (%within page (%ready-expression +open-allow+)))
         (%mouse page "mouseReleased" x y)
         (sleep 0.7)
@@ -732,14 +749,41 @@ Allow comes up under them, and is not used until it has been there for a second.
         (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
         (is (eql 2 (funcall ran)))))))
 
+(test a-press-counts-from-when-it-was-made
+  "A page that is busy handles a press late. This one is made when the card has been where it is for 0.9
+seconds, and handled when it has been there for more than 1."
+  (loop for (event press) in `(("pointerdown" ,(lambda (page) (multiple-value-bind (x y) (%at page +open-allow+)
+                                                                (%mouse page "mousePressed" x y)
+                                                                (%mouse page "mouseReleased" x y))))
+                               ("keydown" ,(lambda (page) (%key page "keyDown" "Enter" 13) (%key page "keyUp" "Enter" 13))))
+        do (with-scripted-chat (page ran)
+             (%hold-clock page)
+             (%send-in page "#chat" "buy 1")
+             (is-true (%cards-shown page 1))
+             (%js-in page (format nil "document.querySelector('~A').focus(), true" +open-allow+))
+             ;; The draft moves the card when it comes, and the second starts again.
+             (is-true (%within page "document.querySelector('.px-chat-draft').textContent === 'One moment.'"))
+             (dolist (more '(100 400 400 300)) (%hold-clock page more))
+             (is-true (%js-in page (%ready-expression +open-allow+)))
+             (%js-in page (format nil "window.addEventListener('~A', e => Object.defineProperty(e, 'timeStamp', {value: document.querySelector('~A').since + 900}), {capture: true, once: true}), true" event +open-allow+))
+             (funcall press page)
+             (sleep 0.7)
+             (is (eql 0 (funcall ran)) "answered by ~A" event)
+             ;; The control: the same press, handled at once.
+             (funcall press page)
+             (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+             (is (eql 1 (funcall ran))))))
+
 (test a-key-that-is-held-or-pressed-too-soon-does-not-answer
   (with-scripted-chat (page ran)
+    (%hold-clock page)
     (%send-in page "#chat" "buy 1")
     (is-true (%cards-shown page 1))
     (%js-in page (format nil "document.querySelector('~A').focus(), true" +open-allow+))
     (is-true (%js-in page (format nil "document.activeElement.matches('~A')" +open-allow+))
              "a user who has only a keyboard can reach the button while it waits")
     (%key page "keyDown" "Enter" 13)
+    (%release-clock page)
     (is-true (%within page (%ready-expression +open-allow+)))
     (dotimes (i 5) (%key page "keyDown" "Enter" 13 t))
     (sleep 0.7)
@@ -854,11 +898,13 @@ land where Allow is, as those of a double click on a dialog's Close button would
       (sleep 1.6)
       (is (null (%js-in page (%ready-expression +open-allow+))) "usable after: ~A" hide)
       (multiple-value-bind (x y) (%at page +open-allow+)
+        (%hold-clock page)
         (%js-in page "(() => { document.getElementById('over')?.remove(); document.getElementById('box').style = ''; delete document.visibilityState; return true; })()")
         (flet ((click () (%mouse page "mousePressed" x y) (%mouse page "mouseReleased" x y)))
           (click) (sleep 0.1) (click)
           (sleep 0.5)
           (is (eql 0 (funcall ran)) "answered after: ~A" hide)
+          (%release-clock page)
           ;; The control: the same click a second later.
           (is-true (%within page (%ready-expression +open-allow+)))
           (click)
