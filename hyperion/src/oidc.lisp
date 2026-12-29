@@ -121,12 +121,17 @@ and true to allow the user. NIL as the second value refuses them, with the reaso
 app writes (values (list :user-id id) t), and a function that forgets the second value lets nobody in.
 Link the app's own user record to the issuer and AION/OIDC:IDENTITY-SUBJECT, not to an email address.
 
-The session gets a new id (HYPERION/SESSION:SIGN-IN!), so an id someone planted before the sign-in is
+The session gets a new id (HYPERION/SESSION:SIGN-IN-ANEW!), so an id someone planted before the sign-in is
 worth nothing after it. Everything it held is dropped, whoever was signed in before and however they
 signed in, so it holds what SESSION-DATA returned for this sign-in and nothing older. To carry something
 over, such as the basket of a visitor who was not signed in, SESSION-DATA reads it from ENV's session and
 returns it with the rest. The session also keeps the user's roles, groups and organizations for HAS-ROLE-P
 and the others, as they were at this sign-in; a change at the provider is seen at the next one.
+
+Sign-ins started in this session and not finished stay, for their SIGN-IN-LIFETIME, so that two tabs can
+sign in at once. That leaves one attack open. Someone who planted a session id in this browser before the
+sign-in can have started a sign-in of their own in that session, and a link they then send would sign this
+browser in as them. They see nothing of the user's; the user might enter data into their account.
 
 When SESSION-DATA refuses the user, the browser is signed out here: a session it had is removed, because
 the person at the browser is now someone the app does not allow. A return that fails any other check
@@ -152,14 +157,16 @@ is WRAP-SESSION's default. With Strict the cookie is not sent and every sign-in 
                 (%end-session store session)
                 (error 'oidc:sign-in-refused :reason :not-allowed
                                              :detail "the app does not allow this user"))
-              ;; Only the sign-ins started in other tabs stay. They are this browser's, not a user's.
-              (let ((waiting (session:session-get session +pending-key+)))
-                (session:reset-session session)
-                (when waiting (session:session-set session +pending-key+ waiting)))
-              (apply #'session:sign-in! store env
-                     (append (list +user-key+ (%user provider identity)
-                                   +id-token-key+ (secret:reveal (oidc:identity-id-token identity)))
-                             data))
+              ;; The sign-ins started in other tabs stay, so that two tabs can sign in at once. They
+              ;; were started in this session, which is not proof that this browser started them: see
+              ;; the docstring.
+              (let ((waiting (remove-if (lambda (p) (oidc:pending-expired-p provider p))
+                                        (session:session-get session +pending-key+))))
+                (apply #'session:sign-in-anew! store env
+                       (append (and waiting (list +pending-key+ waiting))
+                               (list +user-key+ (%user provider identity)
+                                     +id-token-key+ (secret:reveal (oidc:identity-id-token identity)))
+                               data)))
               (log:info "hyperion/oidc: signed in" :issuer (oidc:provider-issuer provider))
               (if on-success
                   (funcall on-success env identity)
@@ -171,7 +178,10 @@ is WRAP-SESSION's default. With Strict the cookie is not sent and every sign-in 
 browser to the provider to end the session there too, when PROVIDER has an address for that. Mount it
 for POST, inside WRAP-CSRF, so that another site cannot sign the user out.
 
-The app's session always ends, even when the provider cannot be reached. With AT-PROVIDER NIL only the
+The app's session always ends, even when the provider cannot be reached. With a memory store that
+includes the session a sign-in in another request has given this browser while this one runs, if it was
+stored by the time this removes the old one. A sign-in that stores its session later stays signed in, and so
+does any with a database store, where nothing connects the new session to the old one. With AT-PROVIDER NIL only the
 app's session ends, and the next sign-in may need no password. AFTER is the path the browser goes to
 when it is not sent to the provider. When it is, the provider decides where it goes next: to the
 provider's POST-SIGN-OUT-URI when that is set and registered."

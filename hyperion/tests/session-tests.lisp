@@ -15,6 +15,11 @@
   (format nil "~A=~A" session:*cookie-name* id))
 
 ;;; --- minting + cookie -----------------------------------------------------
+(defun %same-session-p (a b)
+  "Whether A and B are the same session: each request has an object of its own (#1505)."
+  (and a b (equal (session:session-id a) (session:session-id b))
+       (eq (session::session-content a) (session::session-content b))))
+
 (test new-session-mints-id-and-cookie
   (let ((store (session:make-memory-store)))
     (multiple-value-bind (s set-cookie) (session:ensure-session (%env) store)
@@ -30,7 +35,7 @@
     (let ((s1 (session:ensure-session (%env) store)))
       (multiple-value-bind (s2 sc2)
           (session:ensure-session (%env (%cookie-for (session:session-id s1))) store)
-        (is (eq s1 s2))            ; same session object
+        (is (%same-session-p s1 s2))            ; same session object
         (is (null sc2))            ; no new cookie issued
         (is (= 1 (session:store-count store)))))))
 
@@ -91,7 +96,7 @@
                 store (lambda (s) (not (session:session-get s :keep))))))
         (is (= 2 n))
         (is (= 1 (session:store-count store)))
-        (is (eq keep (session:store-ref store (session:session-id keep))))))))
+        (is (%same-session-p keep (session:store-ref store (session:session-id keep))))))))
 
 (test end-sessions-ends-one-user-s-sessions-except-the-one-named
   "#690: after a change of address the app ends the user's other sessions and keeps the current
@@ -107,7 +112,7 @@ one."
     (session:session-set someone-else :user-id "u2")
     (is (= 1 (session:end-sessions store :user-id "u1" :except current)))
     (is (null (session:store-ref store (session:session-id other))))
-    (is (eq current (session:store-ref store (session:session-id current))))
+    (is (%same-session-p current (session:store-ref store (session:session-id current))))
     (is (= 3 (session:store-count store)) "the other user's and the anonymous session stay")
     (is (= 1 (session:end-sessions store :user-id "u1" :except "not-a-session-id"))
         "EXCEPT names a session by id too, and an id that matches none keeps none")
@@ -159,6 +164,193 @@ one."
     (is (= 42 (session:session-get s :user-id))
         "rotation is a new credential, not a new session -- the bag survives")))
 
+(test a-request-that-came-in-with-the-old-id-gets-nothing-of-the-sign-in
+  "#1505: someone plants their own session id in a browser and keeps a slow request open on it. When the
+person at that browser signs in, the slow request must get neither the new id nor what the sign-in stored."
+  (let* ((store (session:make-memory-store))
+         (entered (sb-thread:make-semaphore)) (go-on (sb-thread:make-semaphore))
+         (slow-saw :nothing)
+         (app (session:wrap-session
+               (lambda (env)
+                 (let ((s (session:request-session env)))
+                   (cond ((equal "/slow" (getf env :path-info))
+                          (sb-thread:signal-semaphore entered)
+                          (sb-thread:wait-on-semaphore go-on :timeout 10)
+                          (setf slow-saw (session:session-get s :user-id))
+                          (session:session-set s :user-id 666))
+                         ((equal "/sign-in" (getf env :path-info))
+                          (session:session-set s :before "kept")
+                          (session:sign-in! store env :user-id 42)))
+                   (list 200 '() (list (princ-to-string (session:session-get s :user-id))))))
+               store)))
+    (flet ((request (path &optional id)
+             (funcall app (list* :path-info path (and id (%env (format nil "hyperion-session=~A" id))))))
+           (cookie-id (response)
+             (let ((set (getf (second response) :set-cookie)))
+               (and set (subseq set (1+ (position #\= set)) (position #\; set))))))
+      (let* ((planted (cookie-id (request "/")))
+             (slow (sb-thread:make-thread (lambda () (request "/slow" planted)))))
+        (is-true (sb-thread:wait-on-semaphore entered :timeout 10))
+        (let ((new (cookie-id (request "/sign-in" planted))))
+          (is-true (and new (string/= new planted)) "control: the sign-in's own response has the new id")
+          (sb-thread:signal-semaphore go-on)
+          (is (null (cookie-id (sb-thread:join-thread slow :timeout 10))) "the slow request is sent no cookie")
+          (is (null slow-saw) "it saw ~S" slow-saw)
+          (is (equal '("42") (third (request "/" new))) "and what it wrote did not reach the new session")
+          (is (equal "kept" (session:session-get (session:store-ref store new) :before)))
+          (is (null (session:store-ref store planted))))))))
+
+(defclass interrupted-store (session:memory-store)
+  ((after-add :initform nil :accessor after-add)
+   (after-list :initform nil :accessor after-list))
+  (:documentation "A memory store that calls a function once, at a chosen moment, as another request could."))
+
+(defmethod session:store-add :after ((store interrupted-store) session)
+  (declare (ignore session))
+  (let ((f (shiftf (after-add store) nil))) (when f (funcall f))))
+
+(defmethod session:store-list :around ((store interrupted-store))
+  (prog1 (call-next-method)
+    (let ((f (shiftf (after-list store) nil))) (when f (funcall f)))))
+
+(defun %two-requests (store &rest data)
+  "Two requests of one session holding DATA: (values ONE TWO)."
+  (let ((one (session:ensure-session (%env) store)))
+    (loop for (k v) on data by #'cddr do (session:session-set one k v))
+    (values one (session:ensure-session (%env (%cookie-for (session:session-id one))) store))))
+
+(defun %signed-in (session) (list session:+session-key+ session))
+
+(test a-key-another-request-stores-during-a-sign-in-does-not-reach-the-new-session
+  "#1505: the scoped keys were removed while the data was still shared, so another request could put one
+back before the copy was taken."
+  (let ((session:*privilege-scoped-keys* '(:token)) (store (session:make-memory-store))
+        (target nil) (stop nil))
+    (let ((writer (sb-thread:make-thread
+                   (lambda () (loop until stop do (let ((s target)) (when s (session:session-set s :token 666))))))))
+      (unwind-protect
+           (dolist (sign-in (list #'session:sign-in! #'session:sign-in-anew!))
+             (is (= 0 (loop repeat 3000
+                            count (multiple-value-bind (one two) (%two-requests store)
+                                    (setf target two)
+                                    (funcall sign-in store (%signed-in one) :user-id 42)
+                                    (session:session-get one :token))))))
+        (setf stop t)
+        (sb-thread:join-thread writer :timeout 10)))))
+
+(test sign-in-anew-keeps-nothing-the-session-held
+  (let ((store (session:make-memory-store)))
+    (multiple-value-bind (one two) (%two-requests store :basket 1)
+      (session:sign-in-anew! store (%signed-in one) :user-id 42)
+      (let ((stored (session:store-ref store (session:session-id one))))
+        (is (equal '((:user-id . 42)) (session:session-alist stored))))
+      (is (= 1 (session:session-get two :basket)) "the other request keeps what it had"))))
+
+(test a-sign-out-ends-what-its-session-became
+  "#1505: a sign-out that came in with the old id, while another request rotated it."
+  (dolist (rotate (list (lambda (store s) (session:rotate-session store s))
+                        (lambda (store s) (session:sign-in! store (%signed-in s) :user-id 42))
+                        (lambda (store s) (session:rotate-session store s) (session:rotate-session store s))))
+    (let ((store (session:make-memory-store)))
+      (multiple-value-bind (one two) (%two-requests store :user-id 42)
+        (funcall rotate store one)
+        (is (= 1 (session:store-count store)) "control")
+        (is-true (session:kill-session store two))
+        (is (= 0 (session:store-count store)))))))
+
+(test a-session-that-was-ended-is-not-put-back-by-a-rotation
+  "#1505: END-SESSIONS revokes a session while one of its requests is running, and that request rotates it."
+  (flet ((check (store session set-cookie before)
+           (is (null set-cookie))
+           (is (equal before (session:session-id session)) "so WRAP-SESSION sends no cookie")
+           (is (= 0 (session:store-count store)))))
+    (let* ((store (make-instance 'interrupted-store))
+           (s (%two-requests store :user-id 42)) (id (session:session-id s)))
+      (is (= 1 (session:end-sessions store :user-id 42)))
+      (check store s (nth-value 1 (session:rotate-session store s)) id)
+      ;; ... and a new sign-in in that request does work.
+      (is (stringp (nth-value 1 (session:sign-in! store (%signed-in s) :user-id 43))))
+      (is (= 43 (session:session-get (session:store-ref store (session:session-id s)) :user-id))))
+    ;; Ended while the rotation has stored the new id and not yet removed the old one.
+    (let* ((store (make-instance 'interrupted-store))
+           (s (%two-requests store :user-id 42)) (id (session:session-id s)))
+      (setf (after-add store) (lambda () (session:end-sessions store :user-id 42)))
+      (check store s (nth-value 1 (session:rotate-session store s)) id))
+    ;; Rotated after END-SESSIONS read the store and before it removed the old id.
+    (let* ((store (make-instance 'interrupted-store)) (s (%two-requests store :user-id 42)))
+      (setf (after-list store) (lambda () (session:rotate-session store s)))
+      (is (= 1 (session:end-sessions store :user-id 42)))
+      (is (= 0 (session:store-count store))))))
+
+(test ensure-session-inside-wrap-session-returns-the-request-s-session
+  (let* ((store (session:make-memory-store))
+         (app (session:wrap-session
+               (lambda (env)
+                 (let ((s (session:ensure-session env store)))
+                   (is (eq s (session:request-session env)))
+                   (session:sign-in! store env :user-id 42)
+                   (session:session-set s :later 1)
+                   (is (not (eq s (session:ensure-session env (session:make-memory-store)))) "another store")
+                   (list 200 '() (list (session:session-id s)))))
+               store))
+         (id (first (third (funcall app (%env))))))
+    (is (= 1 (session:store-count store)))
+    (is (= 1 (session:session-get (session:store-ref store id) :later)))))
+
+(test two-cookies-on-one-store-are-two-sessions
+  "The admin part of a site has a cookie of its own, with stricter options, on the same store."
+  (let* ((store (session:make-memory-store)) (inner-id nil)
+         (admin (session:wrap-session
+                 (lambda (env)
+                   (let ((s (session:request-session env)))
+                     (is (eq s (session:ensure-session env store)) "no name given")
+                     (is (eq s (session:ensure-session env store :cookie-name "admin")))
+                     (session:sign-in! store env :user-id 1)
+                     (setf inner-id (session:session-id s))
+                     (list 200 '() '("ok"))))
+                 store :cookie-name "admin" :same-site "Strict" :path "/admin"))
+         (site-id nil)
+         (site (session:wrap-session
+                (lambda (env)
+                  (setf site-id (session:session-id (session:request-session env)))
+                  (funcall admin env))
+                store :cookie-name "site"))
+         (cookies (loop for (k v) on (second (funcall site (%env))) by #'cddr when (eq k :set-cookie) collect v)))
+    (is (string/= site-id inner-id))
+    (is (= 2 (length cookies)))
+    (is (equal (list "admin") (loop for c in cookies when (search inner-id c)
+                                    collect (subseq c 0 (position #\= c))))
+        "the admin sign-in is sent only in the admin cookie")
+    (is (null (session:session-get (session:store-ref store site-id) :user-id)))))
+
+(test a-step-up-in-a-request-whose-session-was-revoked-keeps-no-user
+  (let ((store (session:make-memory-store)))
+    (multiple-value-bind (one two) (%two-requests store :user-id 42 :basket 1)
+      (session:sign-in! store (%signed-in two) :level 2)
+      (is (= 1 (session:session-get two :basket)) "control: a live session keeps what it held")
+      (session:end-sessions store :user-id 42)
+      (dolist (s (list one two))
+        (session:sign-in! store (%signed-in s) :level 3)
+        (is (equal '((:level . 3)) (session:session-alist (session:store-ref store (session:session-id s)))))))))
+
+(test a-sign-out-follows-any-number-of-rotations
+  (let ((store (session:make-memory-store)))
+    (multiple-value-bind (one two) (%two-requests store)
+      (loop repeat 300000 do (session:rotate-session store one))
+      (is-true (session:kill-session store two))
+      (is (= 0 (session:store-count store))))))
+
+(test requests-at-the-same-time-share-one-session
+  (let* ((store (session:make-memory-store))
+         (id (session:session-id (session:ensure-session (%env) store)))
+         (env (%env (format nil "hyperion-session=~A" id)))
+         (one (session:ensure-session env store)) (two (session:ensure-session env store)))
+    (is (not (eq one two)))
+    (session:session-set one :k 1)
+    (is (= 1 (session:session-get two :k)))
+    (session:reset-session two)
+    (is (null (session:session-get one :k)))))
+
 (test rotate-session-rekeys-the-store
   (let* ((store (session:make-memory-store))
          (s (session:ensure-session (%env) store))
@@ -166,7 +358,7 @@ one."
     (session:rotate-session store s)
     (is (null (session:store-ref store before))
         "the OLD id must stop resolving -- an id that still works was not rotated")
-    (is (eq s (session:store-ref store (session:session-id s))))
+    (is (%same-session-p s (session:store-ref store (session:session-id s))))
     (is (= 1 (session:store-count store)) "re-keyed, not duplicated")))
 
 (test rotate-session-returns-a-cookie-for-the-new-id
@@ -272,7 +464,7 @@ mint under WRAP-SESSION."
                                 (%ok env)))))
     (funcall app (%env))
     (is (session:session-p seen))
-    (is (eq seen (session:store-ref store (session:session-id seen))))))
+    (is (%same-session-p seen (session:store-ref store (session:session-id seen))))))
 
 (test wrap-session-emits-set-cookie-on-a-mint
   (let* ((store (session:make-memory-store))

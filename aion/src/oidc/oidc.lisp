@@ -128,7 +128,8 @@ vector too, so it is ruled out by name."
   (lock (sb-thread:make-mutex :name "aion/oidc provider"))
   (metadata nil)                        ; (document . read-at) or NIL
   (keys nil)                            ; (list-of-JWKs . read-at) or NIL
-  (failure nil))                        ; (SIGN-IN-REFUSED . when) of the last failed read, or NIL
+  (failure nil)                         ; (SIGN-IN-REFUSED . when) of the last failed read, or NIL
+  (reading (sb-thread:make-mutex :name "aion/oidc reading")))   ; held by the one thread that reads
 
 (defmethod print-object ((p provider) stream)
   (print-unreadable-object (p stream :type t)
@@ -268,53 +269,57 @@ for character (Discovery, section 4.3), or the document describes another provid
         (%refuse :metadata "the provider does not support PKCE with S256")))
     doc))
 
-(defun %reading (provider thunk)
-  "What THUNK, which reads a document from PROVIDER, returns. A failure is remembered, and signalled again
-without a request, for the provider's RETRY-AFTER seconds."
-  (let ((failure (sb-thread:with-mutex ((provider-lock provider)) (provider-failure provider))))
-    (when (%fresh-p provider failure (provider-retry-after provider))
-      (error (car failure)))
-    (flet ((note (failure)
-             (sb-thread:with-mutex ((provider-lock provider)) (setf (provider-failure provider) failure))))
-      (multiple-value-prog1
-          (handler-bind ((sign-in-refused
-                           (lambda (e) (note (cons e (funcall (provider-clock provider)))))))
-            (funcall thunk))
-        (note nil)))))
-
 (defun %fresh-p (provider entry seconds)
   (and entry (< -1 (- (funcall (provider-clock provider)) (cdr entry)) seconds)))
+
+(defun %cached (provider reader writer seconds read)
+  "The document PROVIDER keeps under READER, an entry (document . read-at), when it is less than SECONDS
+old; otherwise what READ, a function, returns, kept through WRITER.
+
+One thread reads at a time. The others wait for it, and take what it read or are refused as it was, so a
+provider that does not answer costs all of them one wait and not one each. A refusal is remembered, and
+signalled again without a request, for the provider's RETRY-AFTER seconds."
+  (flet ((state ()
+           (sb-thread:with-mutex ((provider-lock provider))
+             (values (funcall reader provider) (provider-failure provider))))
+         (keep (entry failure)
+           (sb-thread:with-mutex ((provider-lock provider))
+             (when entry (funcall writer entry provider))
+             (setf (provider-failure provider) failure))))
+    (multiple-value-bind (entry failure) (state)
+      (cond ((%fresh-p provider entry seconds) (car entry))
+            ((%fresh-p provider failure (provider-retry-after provider)) (error (car failure)))
+            (t
+             (sb-thread:with-mutex ((provider-reading provider))
+               (multiple-value-bind (entry-now failure-now) (state)
+                 (cond ((and entry-now (not (eq entry-now entry))) (car entry-now))
+                       ((and failure-now (not (eq failure-now failure))) (error (car failure-now)))
+                       (t
+                        (let ((document (handler-bind
+                                            ((sign-in-refused
+                                               (lambda (e) (keep nil (cons e (funcall (provider-clock provider)))))))
+                                          (funcall read))))
+                          (keep (cons document (funcall (provider-clock provider))) nil)
+                          document))))))))))
 
 (defun discover (provider)
   "The provider's discovery document, a hash table, read once per METADATA-LIFETIME. An app may call
 this when it starts, to find a wrong issuer before any user does."
-  (let ((entry (sb-thread:with-mutex ((provider-lock provider)) (provider-metadata provider))))
-    (if (%fresh-p provider entry (provider-metadata-lifetime provider))
-        (car entry)
-        ;; Read outside the lock, so a slow provider holds up no request that has an answer.
-        (let ((doc (%reading provider (lambda () (%read-metadata provider)))) (now (funcall (provider-clock provider))))
-          (sb-thread:with-mutex ((provider-lock provider))
-            (setf (provider-metadata provider) (cons doc now)))
-          doc))))
+  (%cached provider #'provider-metadata #'(setf provider-metadata) (provider-metadata-lifetime provider)
+           (lambda () (%read-metadata provider))))
 
 (defun %keys (provider &optional again)
   "The provider's signing keys, a list of hash tables. With AGAIN they are read again unless they were
 read less than KEY-REFETCH-INTERVAL seconds ago."
-  (let ((entry (sb-thread:with-mutex ((provider-lock provider)) (provider-keys provider))))
-    (if (%fresh-p provider entry (if again
-                                     (provider-key-refetch-interval provider)
-                                     (provider-metadata-lifetime provider)))
-        (car entry)
-        (let* ((now (funcall (provider-clock provider)))
-               (url (gethash "jwks_uri" (discover provider)))
-               (doc (%reading provider (lambda () (%get-json provider url "key set"))))
-               (value (gethash "keys" doc))
-               (keys (and (vectorp value) (not (stringp value))
-                          (remove-if-not #'hash-table-p (coerce value 'list)))))
-          (unless keys (%refuse :metadata "the provider's key set holds no keys"))
-          (sb-thread:with-mutex ((provider-lock provider))
-            (setf (provider-keys provider) (cons keys now)))
-          keys))))
+  ;; Found before the wait for the keys starts, because DISCOVER may have to read as well.
+  (let ((url (gethash "jwks_uri" (discover provider))))
+    (%cached provider #'provider-keys #'(setf provider-keys)
+             (if again (provider-key-refetch-interval provider) (provider-metadata-lifetime provider))
+             (lambda ()
+               (let ((value (gethash "keys" (%get-json provider url "key set"))))
+                 (or (and (vectorp value) (not (stringp value))
+                          (remove-if-not #'hash-table-p (coerce value 'list)))
+                     (%refuse :metadata "the provider's key set holds no keys")))))))
 
 ;;; --- starting --------------------------------------------------------------------------
 

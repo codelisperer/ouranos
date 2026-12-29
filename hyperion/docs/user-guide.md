@@ -631,12 +631,29 @@ authentication, call `rotate-session`:
 
 It gives the session a fresh id, keeps its data bag, re-keys it in the store (new key in
 before old key out, so a concurrent lookup never finds a hole) and mutates the session **in
-place**, so the env and anything else already holding it stay live.
+place**, so this request's env and anything else in this request that holds it stay live.
+
+**Other requests that are still running on the old id do not follow** (#1505), after a `sign-in!` as after a
+`rotate-session`. They are sent no new cookie, they keep what the session held before, and what they write to
+the session from then on is lost. The values in the session are not copied, so a hash table or an object kept
+there is still shared: keep plain values, and replace them instead of changing them in place. A WebSocket opened with
+`hyperion/htmx-ws` before the rotation is closed with 1008 at its next message when it was given `:store`;
+without `:store` it stays open with the old session's data.
+
+**A session that has been ended is not put back.** When the session is no longer in the store, because
+`end-sessions` or `kill-session` ended it or another request rotated it first, `rotate-session` does nothing and
+its second value is `nil`. `sign-in!` still makes a session, which then holds what you pass and nothing older.
+
+`kill-session` given a session object also ends what that session became in another request, if the new
+session was stored by then. A sign-in in another tab that stores its session after that stays signed in, as
+one made after the sign-out would. A database store cannot connect the two sessions: there, any sign-in that
+finishes while a sign-out runs stays signed in, until the next sign-out or until it expires.
 
 `rotate-session` followed by `session-set` is **not** the same as `sign-in!`: it keeps every
 key in the data bag, including the ones in `*privilege-scoped-keys*`. `hyperion/csrf` registers
 its token there, so after a sign-in done by hand the CSRF token minted before the visitor
-authenticated is still valid (ADR-0019, decision 6). Use `sign-in!` for sign-in.
+authenticated is still valid (ADR-0019, decision 6). Use `sign-in!` for sign-in. `sign-in-anew!` is the
+same, but the session keeps nothing it held before; use it where another user may have been signed in.
 
 > **`reset-session` is not rotation either.** It wipes the data bag and **keeps the id**,
 > which is a restart of app state for a browser that stays attached. At a sign-in it reads
@@ -649,6 +666,10 @@ one plus a `Set-Cookie` **as a second value that you must emit yourself**. Prefe
 `wrap-session`: drop that second value and every request mints a new session —
 nothing persists, sign-in does nothing, and each handler still reads correctly on
 its own. Pass `:create nil` to look up without minting.
+
+Inside `wrap-session` with the same store, it returns the request's own session. Without `wrap-session`, each
+call returns another object. After `sign-in!` there, use the session `sign-in!` returns: the one from an
+earlier `ensure-session` still has the old id, and writes to it are lost.
 
 **REPL / dev management** — inspect and manage live sessions:
 
@@ -776,8 +797,11 @@ column and tables in `docs/migrations.md` section 5, or `:ensure t`.
   (mail old "A change of address was requested for your account."))
 (multiple-value-bind (user old revert) (auth:confirm-email-change *auth* token)
   (mail old (link "/revert-change" revert))         ; "your address was changed; undo it here"
-  (session:end-sessions sessions :user-id (auth:user-id user) :except current-session)
-  (session:rotate-session sessions current-session))
+  ;; Rotate first. In the other order, someone who holds the same id can rotate it in between and stay.
+  (let ((cookie (nth-value 1 (session:rotate-session sessions current-session))))
+    (session:end-sessions sessions :user-id (auth:user-id user) :except current-session)
+    (unless cookie                                  ; this session was ended meanwhile
+      (redirect "/sign-in"))))
 (auth:revert-email-change *auth* revert sessions)   ; restores the old address, ends every session
 
 ;; Password reset. Show the same page whether or not ISSUE-PASSWORD-RESET found an account.
@@ -849,6 +873,15 @@ sign-out route. A link to `/sign-in?return_to=/reports` comes back to `/reports`
   what `:session-data` returned. To carry something over, such as a basket from before the sign-in, read it
   from `(hyperion/session:request-session env)` in that function and return it with the rest.
 - **A user `:session-data` refuses is also signed out here**, if this browser had a session.
+- **A page on another site can start a sign-in here**, by linking to `/sign-in`, because it is a GET and the
+  session cookie is sent with a link. When the provider answers without asking, the user's session is
+  replaced by a new one for whoever is signed in at the provider, and what the old one held is lost; when
+  `:session-data` refuses that user, they are signed out. No one else gains anything by it. Do not keep
+  work in the session that the user cannot afford to lose.
+- **An unfinished sign-in survives another one in the same browser**, for ten minutes (`:sign-in-lifetime`),
+  so that two tabs can sign in at once. Someone who managed to plant a session cookie in the browser
+  beforehand can use that to sign the browser in as themselves later, through a link. Show who is signed
+  in on pages where a person enters data.
 - **The session cookie must be `SameSite=Lax`**, which is the default. With `Strict` the browser does not
   send it on the way back from the provider, and every sign-in is refused.
 - **Send the cookie over https only**: give `wrap-session` `:secure t`, or `:secure :auto` when the same
