@@ -601,6 +601,31 @@ and the backend runs it to its end (#1562).
 
 The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language. The card's words are `:approval-title`, `:approval-allow`, `:approval-decline`, `:approval-untrusted`, `:approval-hidden` (which must have `{n}` where the number of characters goes), `:approval-show-all`, `:approval-allowed`, `:approval-declined`, `:approval-timeout` and `:approval-stopped`. A title, text or choice label that the app gives for one question comes before them.
 
+### The assistant in a pane, with a persona picker (`praxeon/assistant-pane`)
+
+The opt-in system `praxeon/assistant-pane` puts one chat per persona in `hyperion/kit/pane`, which the user docks, floats, drags, resizes and minimizes (#1544). It uses the routes of `praxeon/assistant` above:
+
+```lisp
+(:link :rel "stylesheet" :href (hyperion/assets:url :kit))
+(:style (:raw (praxeon/assistant-pane:assistant-pane-css)))
+...
+;; at the end of <body>
+(praxeon/assistant-pane:assistant-pane "assistant" "Assistant"
+  :prefix "/assistant" :personas *personas*   ; as make-assistant takes them
+  :persona saved-persona-id :saved saved-pane ; what the app kept from the two events below
+  :dock-id "side")                            ; the page's element for a docked pane
+(:script (:raw (praxeon/assistant-pane:assistant-pane-js)))
+```
+
+- **One script and one stylesheet.** `assistant-pane-js` has `pane-js` and `chat-fragment-js` in it, and `assistant-pane-css` has `chat-fragment-css`.
+- **Personas.** Each keeps its own conversation. The picker is in the pane's header, and there is none for one persona. A persona's chat makes no request until it is first shown, and then stays in the page, so a turn goes on and a half-written message is kept while the user looks at another persona. Its `:accent` colours its chat, with black or white text on it, whichever is easier to read. Its name is on each of its replies.
+- **What the app keeps.** `pane:change` says where the pane is, and `assistant:persona` which persona the user chose, in `event.detail.id`. Both bubble. Pass them back as `:saved` and `:persona`.
+- **A question that waits.** When a persona that is not shown asks before a tool runs, a line above the chat names it. When the pane is minimized, the launcher shows that something waits, whichever persona asked. A persona whose chat has not been shown since the page was loaded is not known to wait.
+- **The backend's state.** The pane shows a line such as "The assistant's program is not signed in." with a "Check again" button, from the status route. It asks when the pane is first open, after a turn that did not finish, and after a reply while the line shows. The assistant checks a backend at most once in 30 seconds. `:status nil` turns this off.
+- **Words and style.** `:labels` replaces the chat's words, `:texts` the pane's, and `:assistant-texts` those in `+assistant-pane-texts+`, such as `:logged-out`; an empty string shows nothing for that state. `:icon` is a function that draws a persona's `:icon`, and `:header` and `:footer` write the app's own parts. The `--px-chat-*` and `--hy-pane-*` properties are the theme.
+
+`praxeon/examples/assistant-pane` is a page with all three states and two personas. It needs no model: `(praxeon/examples/assistant-pane:start)`, then open `http://127.0.0.1:8080/`.
+
 ### Talk to Elise in your language
 
 Elise ships an i18n dictionary (`examples/elise/resources/i18n/{en,es,ru}.json`) —

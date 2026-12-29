@@ -1,0 +1,225 @@
+;;;; assistant-pane-tests.lisp --- the assistant's chat in a pane, with a persona picker (#1544)
+;;;;
+;;;; The first tests read the markup and what ASSISTANT-PANE refuses. The browser tests serve
+;;;; praxeon/examples/assistant-pane, and a page whose turns fail, and drive them in a headless
+;;;; Chrome or Edge, with the helpers of chat-fragment-tests. They SKIP when no browser is found,
+;;;; and FAIL instead when OURANOS_REQUIRE_BROWSER=1.
+
+(cl:in-package #:praxeon/web/tests)
+
+(in-suite praxeon-web)
+
+(defparameter +pane-personas+
+  '((:id "lead" :name "Lead \"one\"" :accent "#102030" :initials "L")
+    (:id "critic" :name "Critic" :title "Finds faults" :accent "#ffee99" :icon "eye")))
+
+(defun %assistant-html (&rest keys)
+  "The pane's markup, with no line breaks put in it."
+  (let ((*print-pretty* nil))
+    (spinneret:with-html-string
+      (apply #'praxeon/assistant-pane:assistant-pane "helper" "Helper"
+             (append keys (list :prefix "/assistant" :personas +pane-personas+ :csrf-token nil))))))
+
+(defun %times (part text)
+  (loop with start = 0
+        for at = (search part text :start2 start)
+        while at count t do (setf start (+ at (length part)))))
+
+(test the-assistant-pane-shows-one-persona-and-keeps-the-others-aside
+  (let ((html (%assistant-html)))
+    ;; Lead's chat is in the page, and Critic's in a template, where the script finds no chat.
+    (is (= 1 (%times "<template><div class=px-chat" html)))
+    (is (search "data-px-chat-api=\"/assistant/p/lead\"" html))
+    (is (search "data-px-chat-api=\"/assistant/p/critic\"" html))
+    (is (search "aria-label=Assistant" html) "the picker has no name")
+    (is (search "Lead &quot;one&quot;" html) "a persona's name is not escaped in its attribute"))
+  ;; The one the app saved is first, and one that is not in the list is ignored.
+  (flet ((first-shown (html)
+           (cond ((search "value=critic title=\"Finds faults\" selected" html) "critic")
+                 ((search "value=lead selected" html) "lead"))))
+    (is (equal "lead" (first-shown (%assistant-html))))
+    (is (equal "critic" (first-shown (%assistant-html :persona "critic"))))
+    (is (equal "lead" (first-shown (%assistant-html :persona "nobody"))))
+    (is (equal "lead" (first-shown (%assistant-html :persona 7))))))
+
+(test the-assistant-pane-takes-the-app-s-words-icons-and-pane-options
+  (let ((html (%assistant-html :persona "critic"
+                               :icon (lambda (name) (spinneret:with-html (:b :class "drawn" name)))
+                               :header (lambda () (spinneret:with-html (:i "extra")))
+                               :footer (lambda () (spinneret:with-html (:u "foot")))
+                               :labels '(:send "Ask")
+                               :assistant-texts '(:logged-out "Run the sign-in." :persona "Who answers")
+                               :posture :minimized :launcher-label "Open help"
+                               :texts '(:float "Undock"))))
+    (dolist (part '("<b class=drawn>eye</b>" "<i>extra</i>" "<u>foot</u>" ">Ask</button>"
+                    "data-words=\"Run the sign-in.\"" "aria-label=\"Who answers\"" "aria-label=\"Open help\"" "Undock"
+                    "data-posture=minimized"))
+      (is (search part html) "~S is not in the page" part)))
+  ;; Without :ICON, a persona with an icon has its name's first letter.
+  (is (search ">C</span>" (%assistant-html)))
+  ;; With one persona there is nothing to pick.
+  (let ((html (%assistant-html :personas (list (first +pane-personas+)))))
+    (is (null (search "<select" html)))
+    (is (search "class=px-assistant-name" html)))
+  (is (search "data-status=true" (%assistant-html)))
+  (is (null (search "data-status" (%assistant-html :status nil)))))
+
+(test the-assistant-pane-refuses-what-it-cannot-use
+  (dolist (keys (list '(:prefix "assistant") '(:prefix "//other") '(:prefix "/a/")
+                      '(:personas ()) '(:personas ((:id "x" :name "X")))
+                      (list :personas (list (first +pane-personas+) (first +pane-personas+)))
+                      '(:assistant-texts (:nope "x")) '(:assistant-texts (:check 1))
+                      '(:focus "#x") '(:attention ".x") (list :body #'identity)
+                      '(:labels (:nope "x")) '(:postures (:minimized)) '(:nope 1)))
+    (signals error (apply #'%assistant-html keys))))
+
+(test the-assistant-pane-s-stylesheet-styles-only-the-assistant
+  (dolist (s (%css-selectors (praxeon/assistant-pane:assistant-pane-css)))
+    (is (or (%inside-fragment-p s) (eql 0 (search ".px-assistant" s)))
+        "a selector that reaches outside the assistant: ~S" s)))
+
+;;; --- in a browser -------------------------------------------------------------------------
+
+(defun %call-with-served-page (what app function)
+  "Serve APP and call FUNCTION with a page that shows it, and a function that loads it again."
+  (let ((browser-path (%browser-or-skip what)))
+    (when browser-path
+      (let* ((port nil)
+             (handler (hyperion/test-ports:call-with-port
+                       (lambda (p)
+                         (prog1 (hyperion/server:start app :port p :host "127.0.0.1" :log nil
+                                                           :workers 8)
+                           (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 (aion/cdp:set-viewport page 1200 800)
+                 (flet ((again () (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/" port))))
+                   (again)
+                   (funcall function page #'again))))
+          (ignore-errors (hyperion/server:stop handler)))))))
+
+(defun %pick (page id)
+  "Choose the persona ID as a user does: the picker's value changes and it says so."
+  (%js-in page (format nil "(s => { s.value = '~A'; s.dispatchEvent(new Event('change', {bubbles: true})); return s.value; })(document.querySelector('.px-assistant-select'))" id)))
+
+(defun %in-persona (id)
+  (format nil "[data-px-persona=\"~A\"]" id))
+
+(defun %posture (page)
+  (%js-in page "document.querySelector('[data-hy-pane]').dataset.shown"))
+
+(defun %page-text (page selector)
+  (%js-in page (format nil "(document.querySelector('~A') || {}).textContent || ''" selector)))
+
+(test the-example-has-three-states-and-two-personas-that-keep-their-conversations
+  (%call-with-served-page
+   "the assistant pane's example" (praxeon/examples/assistant-pane:make-app)
+   (lambda (page again)
+     (is (equal "docked" (%posture page)))
+     (is (equal "side" (%js-in page "document.querySelector('[data-hy-pane]').parentNode.id")))
+     ;; A turn with the first persona. Its replies carry its name, and its accent takes the text
+     ;; colour that can be read on it.
+     (%send-in page (%in-persona "guide") "hello")
+     (is-true (%shows page (%in-persona "guide") "reply" "You said: hello"))
+     (is (equal "\"Guide\"" (%js-in page (format nil "getComputedStyle(document.querySelector('~A .px-chat-reply'), '::before').content" (%in-persona "guide")))))
+     (is (equal "rgb(31, 111, 92)" (%style page (format nil "~A .px-chat-send" (%in-persona "guide")) "backgroundColor")))
+     (is (equal "rgb(255, 255, 255)" (%style page (format nil "~A .px-chat-send" (%in-persona "guide")) "color")))
+     (is (equal "rgb(31, 111, 92)" (%style page ".px-assistant-mark:not([hidden])" "backgroundColor")))
+     ;; What is being written stays with the persona it is for.
+     (aion/cdp:type-text page (format nil "~A .px-chat-input" (%in-persona "guide")) "not sent yet")
+     (is (eql 1 (%js-in page "document.querySelectorAll('.px-chat').length"))
+         "the other persona's chat was started before it was chosen")
+     (%js-in page "window.picked = []; document.addEventListener('assistant:persona', e => window.picked.push(e.detail.id)); true")
+     (is (equal "editor" (%pick page "editor")))
+     (is (equal '("editor") (coerce (%js-in page "window.picked") 'list)))
+     (is (equal "none" (%style page (%in-persona "guide") "display")))
+     (is (equal "E" (%page-text page ".px-assistant-mark:not([hidden])")))
+     (is (equal "rgb(0, 0, 0)" (%style page (format nil "~A .px-chat-send" (%in-persona "editor")) "color")))
+     (is (null (search "hello" (%page-text page (format nil "~A .px-chat-log" (%in-persona "editor")))))
+         "the two personas share a conversation")
+     ;; Editor asks before it publishes. Shown, its card says so and there is no line above it.
+     (%send-in page (%in-persona "editor") "a notice")
+     (is-true (%within page "document.querySelector('.px-chat-approval-open')"))
+     (is (equal "none" (%style page ".px-assistant-waiting" "display")))
+     ;; Not shown, a line and the picker name it.
+     (%pick page "guide")
+     (is-true (%within page "document.querySelector('.px-assistant-waiting').textContent === 'Editor is waiting for an answer.'"))
+     (is (not (equal "none" (%style page ".px-assistant-waiting" "display"))))
+     (is (equal "Editor (waiting)" (%js-in page "document.querySelector('.px-assistant-select').options[1].text")))
+     (is (equal "not sent yet" (%js-in page (format nil "document.querySelector('~A .px-chat-input').value" (%in-persona "guide")))))
+     ;; Minimized, the launcher says something is waiting, though Guide is the one shown.
+     (aion/cdp:click page "[data-hy-pane-minimize]")
+     (is (equal "minimized" (%posture page)))
+     (is-true (%within page "document.getElementById('assistant-launcher').dataset.waiting === 'true'"))
+     ;; Opened, the message box of the persona that is shown has the focus.
+     (aion/cdp:click page "#assistant-launcher")
+     (is (equal "docked" (%posture page)))
+     (is-true (%js-in page (format nil "document.activeElement === document.querySelector('~A .px-chat-input')" (%in-persona "guide"))))
+     ;; Answered, nothing waits any more.
+     (%pick page "editor")
+     (aion/cdp:click page (format nil "~A .px-chat-approval-allow" (%in-persona "editor")))
+     (is-true (%shows page (%in-persona "editor") "reply" "It is published."))
+     (%pick page "guide")
+     (is (equal "Editor" (%js-in page "document.querySelector('.px-assistant-select').options[1].text")))
+     (is (equal "none" (%style page ".px-assistant-waiting" "display")))
+     ;; Moving the pane keeps the picker's choice and both chats.
+     (%pick page "editor")
+     (aion/cdp:click page "[data-hy-pane-toggle]")
+     (is (equal "floating" (%posture page)))
+     (is (equal "editor" (%js-in page "document.querySelector('.px-assistant-select').value")))
+     (is-true (%js-in page "(r => r.bottom <= document.querySelector('[data-hy-pane]').getBoundingClientRect().bottom + 1)(document.querySelector('[data-px-persona=editor] .px-chat-form').getBoundingClientRect())")
+              "the message box is outside the floating pane")
+     (is-true (%js-in page "(p => [...document.querySelectorAll('.hy-pane-control, .px-assistant-select')].every(e => { const r = e.getBoundingClientRect(); return r.width > 20 && r.left >= p.left && r.right <= p.right; }))(document.querySelector('[data-hy-pane]').getBoundingClientRect())")
+              "the picker or a button is outside the floating pane's header")
+     ;; The example saved the place and the persona, so a new load has both.
+     (is-true (%within page "fetch('/').then(r => r.text()).then(t => /data-posture=floating/.test(t) && /value=editor[^>]*selected/.test(t))"))
+     (funcall again)
+     (is (equal "floating" (%posture page)))
+     (is (equal "editor" (%js-in page "document.querySelector('.px-assistant-select').value")))
+     (is-true (%shows page (%in-persona "editor") "reply" "It is published."))
+     (is (eql 1 (%js-in page "document.querySelectorAll('.px-chat').length"))))))
+
+(defun %signed-out-app ()
+  "A page with the assistant, whose turns fail as when the backend is signed out, until a message
+says \"signed in\"."
+  (let ((assistant (praxeon/assistant:make-assistant
+                    :prefix "/assistant" :personas +pane-personas+
+                    :agent-for (lambda (id) (declare (ignore id)) (quiet-agent))
+                    :conversation-key (constantly "me")
+                    :classify-error (constantly :logged-out)
+                    :responder (lambda (agent message locale)
+                                 (declare (ignore agent locale))
+                                 (if (string= message "signed in") "welcome" (error "no sign-in")))))
+        (assets (hyperion/router:to-app (hyperion/router:router (hyperion/assets:mount)))))
+    (praxeon/assistant:wrap-assistant
+     assistant
+     (lambda (env)
+       (if (string= "/" (getf env :path-info))
+           (list 200 '(:content-type "text/html; charset=utf-8")
+                 (list (spinneret:with-html-string
+                         (:doctype)
+                         (:html
+                           (:head (:link :rel "stylesheet" :href (hyperion/assets:url :kit))
+                                  (:style (:raw (praxeon/assistant-pane:assistant-pane-css))))
+                           (:body
+                             (praxeon/assistant-pane:assistant-pane
+                              "helper" "Helper" :prefix "/assistant" :personas +pane-personas+
+                              :assistant-texts '(:logged-out "Run the sign-in."))
+                             (:script (:raw (praxeon/assistant-pane:assistant-pane-js))))))))
+           (funcall assets env))))))
+
+(test a-turn-that-fails-shows-the-backend-s-state-until-one-succeeds
+  (%call-with-served-page
+   "the assistant pane's state line" (%signed-out-app)
+   (lambda (page again)
+     (declare (ignore again))
+     (is (equal "none" (%style page ".px-assistant-state" "display")))
+     (is (equal "\"Lead \\\"one\\\"\"" (%js-in page "getComputedStyle(document.querySelector('[data-px-persona=lead]')).getPropertyValue('--px-assistant-name')")))
+     (%send-in page (%in-persona "lead") "hello")
+     (is-true (%within page "document.querySelector('.px-assistant-state [role=status]').textContent === 'Run the sign-in.'")
+              "the state was not shown: ~S" (%page-text page ".px-assistant-state [role=status]"))
+     (is (not (equal "none" (%style page ".px-assistant-state" "display"))))
+     (%send-in page (%in-persona "lead") "signed in")
+     (is-true (%within page "document.querySelector('.px-assistant-state').hidden")
+              "the state stayed after a turn that succeeded"))))

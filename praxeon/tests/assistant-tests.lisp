@@ -1393,7 +1393,8 @@ closed, as a backend an app wrote may."))
 
 (consent-test each-persona-s-consent-state-is-kept
   "Two personas are refused; the second one's success does not hide that the first still is. A state
-about the backend, which the personas share, is recorded once and replaces neither consent state."
+about the backend, which the personas share, is recorded once and replaces neither consent state. A
+turn that succeeds with any persona ends it, because the backend answered."
   (let* ((refused '("lead" "editor")) (out nil)
          (a (%backend-assistant
              (%listed "a" :claude)
@@ -1418,9 +1419,14 @@ about the backend, which the personas share, is recorded once and replaces neith
       (is (equal "error" (outcome "editor")))
       (is (equal "logged-out" (%state app "ann")))
       (is (equal '((:logged-out "editor") (:billing-consent-needed "lead")) (recorded)))
-      (setf out nil refused '())
+      ;; Editor succeeds, so the backend is signed in; Lead's consent is still needed.
+      (setf out nil)
+      (is (equal "ok" (outcome "editor")))
+      (is (equal '((:billing-consent-needed "lead")) (recorded)))
+      (setf refused '())
       (is (equal "ok" (outcome "lead")))
-      (is (equal '((:logged-out "editor")) (recorded))))))
+      (is (equal '() (recorded)))
+      (is (equal "ready" (%state app "ann"))))))
 
 ;;; --- asking before a tool runs (#1618) ----------------------------------------------------------
 

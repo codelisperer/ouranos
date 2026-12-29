@@ -573,26 +573,31 @@ comparison and the removal are made under one hold of the lock."
 ;;; --- the personas' apps ----------------------------------------------------------------
 
 (defun %recorded (a agent)
-  "What a turn of AGENT's user with AGENT's persona recorded, or NIL."
+  "What is recorded for AGENT's user that a turn with AGENT's persona ends when it succeeds: every
+state of the backend, which the personas share, and the consent state this persona's turn
+recorded. A consent state that another persona's turn recorded is not among them, because that
+persona may need another consent."
   (sb-thread:with-mutex ((%a-lock a))
     (multiple-value-bind (key persona found) (%owner a agent)
-      (and found (find persona (gethash key (%a-states a)) :key #'third :test #'equal)))))
+      (and found (remove-if (lambda (e) (and (member (first e) +consent-states+)
+                                             (not (equal persona (third e)))))
+                            (gethash key (%a-states a)))))))
 
-(defun %forget-consent-state (a agent entry)
-  "Remove ENTRY, what %RECORDED returned before a turn that has now succeeded, when it is a consent
-state: the user has agreed since. One that a turn with another persona recorded stays, because that
-persona may need another consent, and so does one recorded in the meantime."
-  (when (member (first entry) +consent-states+)
+(defun %forget-states (a agent entries)
+  "Remove ENTRIES, what %RECORDED returned before a turn that has now succeeded. One recorded in the
+meantime stays."
+  (when entries
     (sb-thread:with-mutex ((%a-lock a))
       (multiple-value-bind (key persona found) (%owner a agent)
         (declare (ignore persona))
         (when found
-          (%set-states a key (remove entry (gethash key (%a-states a)) :test #'eq)))))))
+          (%set-states a key (remove-if (lambda (e) (member e entries :test #'eq))
+                                        (gethash key (%a-states a)))))))))
 
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
-condition that ends a turn offered to %RECORD first. A turn that succeeds ends a consent state
-that persona's turn recorded before it."
+condition that ends a turn offered to %RECORD first. A turn that succeeds ends the states %RECORDED
+gives."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (let ((recorded (%recorded a agent)))
@@ -603,7 +608,7 @@ that persona's turn recorded before it."
                    (cond (inner (funcall inner agent message locale))
                          ((eq (%a-turns a) :backend) (%backend-turn a agent message))
                          (t (actor:run-turn agent message))))
-               (%forget-consent-state a agent recorded))
+               (%forget-states a agent recorded))
           (%note-asking a agent nil))))))
 
 (defun %note-asking (a agent close-turn)

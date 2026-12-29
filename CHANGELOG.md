@@ -44,6 +44,12 @@ its tag.
 
 ### Added
 
+- **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
+  minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
+  with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
+  persona asks before a tool runs. `assistant-pane-css` and `assistant-pane-js` are all it needs
+  besides `hyperion/assets`' `:kit` stylesheet. The page gets the event `assistant:persona` when the
+  user picks a persona. The example is `praxeon/examples/assistant-pane`.
 - **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
   `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
   `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
@@ -95,6 +101,9 @@ its tag.
 
 ### Fixed
 
+- **`praxeon/assistant`: a turn that succeeds ends a recorded signed-out, not-installed or
+  usage-limit state at once** (part of #1544). Before, the status route went on answering
+  `"logged-out"` until a backend check that started later found the backend ready.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal
