@@ -14,6 +14,24 @@ its tag.
 
 ### Added
 
+- **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
+  minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
+  with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
+  persona asks before a tool runs. `assistant-pane-css` and `assistant-pane-js` are all it needs
+  besides `hyperion/assets`' `:kit` stylesheet. The page gets the event `assistant:persona` when the
+  user picks a persona. The example is `praxeon/examples/assistant-pane`.
+- **`hyperion/kit/pane`, a panel the user docks, floats, drags, resizes and minimizes** (part of
+  #1544). `pane` writes the panel around whatever the app's `:body` writes, and its launcher;
+  `pane-js` is the script, once per page; the styles are in `kit.css`, themed with `--hy-pane-*`.
+  - Changing posture moves the one element and never writes its contents again. When the page swaps
+    the side panel (`:dock-id`) the pane is docked in, the same pane goes into the new one.
+  - The app keeps the state: it passes `:saved`, and the pane dispatches `pane:change`, with
+    `posture`, `reopen`, `x`, `y`, `w` and `h`, once per change. Nothing is kept in `localStorage`.
+  - `:attention` names what in the pane waits for the user; the launcher then shows it.
+  - On a window narrower than `:breakpoint`, a pane that would cover the page, because its side panel
+    is out of sight or there is none, starts minimized. Opening and minimizing it there does not
+    dispatch `pane:change`.
+  - `data-hy-pane-off` on `<html>` hides every pane.
 - **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
   `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
   `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
@@ -53,6 +71,18 @@ its tag.
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
 
+### Changed
+
+- **`praxeon/agent-backend/codex`: a session is refused when an MCP server it did not ask for was
+  starting, also when that server is off a moment later** (part of #1617). Before, `open-session`
+  could accept it while it waited for the app's own servers. It signals `codex-mcp-servers-not-off`
+  as before.
+- **`praxeon/agent-backend/codex`: `open-session` asks for the servers' statuses less often while the
+  app's servers start** (part of #1617). The pause doubles from 0.2 to 2 seconds, so opening can take
+  up to 2 seconds longer.
+- **The praxeon user guide says that Codex runs two copies of an app's MCP server at once** (part of
+  #1617). An app acts if its server takes a lock or changes a database when it starts.
+
 ### Fixed
 
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
@@ -64,8 +94,14 @@ its tag.
   v0.1.10, which ignored a misspelled one (part of #1459).
 - **`praxeon/assistant`'s status route answers `"offline"` without `?check=1` too**, when offline mode is
   on and none of the backends may be used in it (part of #1459).
+- **`praxeon/assistant`: a turn that succeeds ends a recorded signed-out, not-installed or
+  usage-limit state at once** (part of #1544). Before, the status route went on answering
+  `"logged-out"` until a backend check that started later found the backend ready. With several
+  backends, each state is recorded with the backend it is about, and only a turn on that backend ends
+  it, so a turn on the second backend does not hide the first one's usage limit. A turn the user
+  stops ends no state.
 
-## v0.1.10 — 2026-12-30
+## v0.1.10 — 2026-12-29
 
 ### An app may have to act
 
