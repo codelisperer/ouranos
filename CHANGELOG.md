@@ -80,6 +80,9 @@ its tag.
   - The app keeps the state: it passes `:saved`, and the pane dispatches `pane:change`, with
     `posture`, `reopen`, `x`, `y`, `w` and `h`, once per change. Nothing is kept in `localStorage`.
   - `:attention` names what in the pane waits for the user; the launcher then shows it.
+  - On a window narrower than `:breakpoint`, a pane that would cover the page, because its side panel
+    is out of sight or there is none, starts minimized. Opening and minimizing it there does not
+    dispatch `pane:change`.
   - `data-hy-pane-off` on `<html>` hides every pane.
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
   is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
@@ -103,7 +106,10 @@ its tag.
 
 - **`praxeon/assistant`: a turn that succeeds ends a recorded signed-out, not-installed or
   usage-limit state at once** (part of #1544). Before, the status route went on answering
-  `"logged-out"` until a backend check that started later found the backend ready.
+  `"logged-out"` until a backend check that started later found the backend ready. With several
+  backends, each state is recorded with the backend it is about, and only a turn on that backend ends
+  it, so a turn on the second backend does not hide the first one's usage limit. A turn the user
+  stops ends no state.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal

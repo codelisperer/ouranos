@@ -94,7 +94,8 @@
              (aion/cdp:with-browser (browser :executable browser-path)
                (let ((page (aion/cdp:new-page browser)))
                  (aion/cdp:set-viewport page 1200 800)
-                 (flet ((again () (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/" port))))
+                 (flet ((again (&optional (path "/"))
+                          (aion/cdp:navigate page (format nil "http://127.0.0.1:~D~A" port path))))
                    (again)
                    (funcall function page #'again))))
           (ignore-errors (hyperion/server:stop handler)))))))
@@ -108,6 +109,21 @@
 
 (defun %posture (page)
   (%js-in page "document.querySelector('[data-hy-pane]').dataset.shown"))
+
+(defun %becomes (page selector property value)
+  "True once SELECTOR's computed PROPERTY is VALUE. A colour can be on its way there: Bulma's buttons
+have a transition."
+  (%within page (format nil "getComputedStyle(document.querySelector('~A')).~A === '~A'" selector property value)))
+
+(defun %send-and-then (page id text js)
+  "Send TEXT in the chat of persona ID and run JS in the same task of the page, so that nothing the
+server answers is shown before JS has run."
+  (%js-in page (format nil "(c => { c.querySelector('.px-chat-input').value = '~A'; c.querySelector('.px-chat-form').requestSubmit(); ~A; return true; })(document.querySelector('~A'))"
+                       text js (%in-persona id))))
+
+(defun %card-in-sight-p (page)
+  "True once the top of the open question, or all of it, is inside its chat's transcript."
+  (%within page "(card => { if (!card) return false; const c = card.getBoundingClientRect(), l = card.closest('.px-chat-log').getBoundingClientRect(); return l.height > 0 && c.top >= l.top - 1 && c.top < l.bottom && (c.bottom <= l.bottom + 1 || c.height > l.height); })(document.querySelector('.px-chat-approval-open'))"))
 
 (defun %page-text (page selector)
   (%js-in page (format nil "(document.querySelector('~A') || {}).textContent || ''" selector)))
@@ -123,9 +139,9 @@
      (%send-in page (%in-persona "guide") "hello")
      (is-true (%shows page (%in-persona "guide") "reply" "You said: hello"))
      (is (equal "\"Guide\"" (%js-in page (format nil "getComputedStyle(document.querySelector('~A .px-chat-reply'), '::before').content" (%in-persona "guide")))))
-     (is (equal "rgb(31, 111, 92)" (%style page (format nil "~A .px-chat-send" (%in-persona "guide")) "backgroundColor")))
-     (is (equal "rgb(255, 255, 255)" (%style page (format nil "~A .px-chat-send" (%in-persona "guide")) "color")))
-     (is (equal "rgb(31, 111, 92)" (%style page ".px-assistant-mark:not([hidden])" "backgroundColor")))
+     (is-true (%becomes page "[data-px-persona=guide] .px-chat-send" "backgroundColor" "rgb(31, 111, 92)"))
+     (is-true (%becomes page "[data-px-persona=guide] .px-chat-send" "color" "rgb(255, 255, 255)"))
+     (is-true (%becomes page ".px-assistant-mark:not([hidden])" "backgroundColor" "rgb(31, 111, 92)"))
      ;; What is being written stays with the persona it is for.
      (aion/cdp:type-text page (format nil "~A .px-chat-input" (%in-persona "guide")) "not sent yet")
      (is (eql 1 (%js-in page "document.querySelectorAll('.px-chat').length"))
@@ -135,7 +151,7 @@
      (is (equal '("editor") (coerce (%js-in page "window.picked") 'list)))
      (is (equal "none" (%style page (%in-persona "guide") "display")))
      (is (equal "E" (%page-text page ".px-assistant-mark:not([hidden])")))
-     (is (equal "rgb(0, 0, 0)" (%style page (format nil "~A .px-chat-send" (%in-persona "editor")) "color")))
+     (is-true (%becomes page "[data-px-persona=editor] .px-chat-send" "color" "rgb(0, 0, 0)"))
      (is (null (search "hello" (%page-text page (format nil "~A .px-chat-log" (%in-persona "editor")))))
          "the two personas share a conversation")
      ;; Editor asks before it publishes. Shown, its card says so and there is no line above it.
@@ -180,6 +196,56 @@
      (is-true (%shows page (%in-persona "editor") "reply" "It is published."))
      (is (eql 1 (%js-in page "document.querySelectorAll('.px-chat').length"))))))
 
+(test a-chat-that-comes-into-sight-shows-its-question
+  "A chat that is not displayed cannot scroll. A question arrives in one whose transcript is longer
+than its box, while another persona is shown, and again while the side panel is hidden."
+  (%call-with-served-page
+   "the assistant pane's scrolling" (praxeon/examples/assistant-pane:make-app)
+   (lambda (page again)
+     (declare (ignore again))
+     (aion/cdp:set-viewport page 1200 380)
+     (let ((log "document.querySelector('[data-px-persona=editor] .px-chat-log')")
+           (pick "(s => { s.value = 'guide'; s.dispatchEvent(new Event('change', {bubbles: true})); })(document.querySelector('.px-assistant-select'))"))
+       (flet ((fill-log ()
+                (%js-in page (format nil "(l => { const d = document.createElement('div'); d.style.cssText = 'height: 900px; flex: none'; l.prepend(d); l.scrollTop = 1e6; return true; })(~A)" log))
+                (is-true (%within page (format nil "~A.scrollTop > 500 && ~A.pxLeftTop > 500" log log))))
+              (allow ()
+                (aion/cdp:click page "[data-px-persona=editor] .px-chat-approval-allow")
+                (is-true (%within page "!document.querySelector('.px-chat-approval-open')"))))
+         (%pick page "editor")
+         (fill-log)
+         ;; Behind another persona.
+         (%send-and-then page "editor" "one" pick)
+         (is-true (%within page "document.querySelector('.px-assistant-waiting').textContent === 'Editor is waiting for an answer.'"))
+         (%pick page "editor")
+         (is-true (%card-in-sight-p page) "the question is out of sight after its persona was chosen")
+         (allow)
+         ;; In a side panel that is hidden.
+         (is-true (%shows page (%in-persona "editor") "reply" "It is published."))
+         (%send-and-then page "editor" "two" "document.getElementById('side').style.display = 'none'")
+         (is-true (%within page "document.querySelector('.px-chat-approval-open')"))
+         (%js-in page "document.getElementById('side').style.display = '', true")
+         (is-true (%card-in-sight-p page) "the question is out of sight after the panel was shown")
+         (allow)
+         ;; A chat the user scrolled up in is where they left it.
+         (%js-in page (format nil "~A.scrollTop = 120, true" log))
+         (is-true (%within page (format nil "~A.pxLeftTop === 120" log)))
+         (%pick page "guide")
+         (%pick page "editor")
+         (is-true (%within page (format nil "~A.scrollTop === 120" log))))))))
+
+(test the-example-has-the-pane-or-its-launcher-at-every-width
+  "The page hides its side panel in the windows that the pane takes for narrow, and in no other."
+  (%call-with-served-page
+   "the assistant pane's example on a narrow window" (praxeon/examples/assistant-pane:make-app)
+   (lambda (page again)
+     (dolist (width '(899 900 901))
+       (aion/cdp:set-viewport page width 700)
+       (funcall again)
+       (is-true (%js-in page "(e => e.getBoundingClientRect().width > 20 && getComputedStyle(e).visibility === 'visible')(document.querySelector('[data-hy-pane]').dataset.shown === 'minimized' ? document.getElementById('assistant-launcher') : document.querySelector('[data-hy-pane]'))")
+                "at ~D pixels neither the pane nor its launcher shows" width)
+       (is (equal (if (< width 900) "minimized" "docked") (%posture page)))))))
+
 (defun %signed-out-app ()
   "A page with the assistant, whose turns fail as when the backend is signed out, until a message
 says \"signed in\"."
@@ -195,7 +261,7 @@ says \"signed in\"."
     (praxeon/assistant:wrap-assistant
      assistant
      (lambda (env)
-       (if (string= "/" (getf env :path-info))
+       (if (member (getf env :path-info) '("/" "/later") :test #'string=)
            (list 200 '(:content-type "text/html; charset=utf-8")
                  (list (spinneret:with-html-string
                          (:doctype)
@@ -203,9 +269,14 @@ says \"signed in\"."
                            (:head (:link :rel "stylesheet" :href (hyperion/assets:url :kit))
                                   (:style (:raw (praxeon/assistant-pane:assistant-pane-css))))
                            (:body
-                             (praxeon/assistant-pane:assistant-pane
-                              "helper" "Helper" :prefix "/assistant" :personas +pane-personas+
-                              :assistant-texts '(:logged-out "Run the sign-in."))
+                             (flet ((pane ()
+                                      (praxeon/assistant-pane:assistant-pane
+                                       "helper" "Helper" :prefix "/assistant" :personas +pane-personas+
+                                       :assistant-texts '(:logged-out "Run the sign-in."))))
+                               ;; At /later the page's script puts the pane in the page.
+                               (if (string= "/" (getf env :path-info))
+                                   (pane)
+                                   (:template :id "later" (pane))))
                              (:script (:raw (praxeon/assistant-pane:assistant-pane-js))))))))
            (funcall assets env))))))
 
@@ -220,6 +291,23 @@ says \"signed in\"."
      (is-true (%within page "document.querySelector('.px-assistant-state [role=status]').textContent === 'Run the sign-in.'")
               "the state was not shown: ~S" (%page-text page ".px-assistant-state [role=status]"))
      (is (not (equal "none" (%style page ".px-assistant-state" "display"))))
+     ;; The button shows that it did something, also when the answer is the same.
+     (is (equal "Checking…" (%js-in page "document.querySelector('.px-assistant-check').click(), document.querySelector('.px-assistant-state [role=status]').textContent")))
+     (is-true (%within page "document.querySelector('.px-assistant-state [role=status]').textContent === 'Run the sign-in.'")
+              "the state did not come back after the check")
      (%send-in page (%in-persona "lead") "signed in")
      (is-true (%within page "document.querySelector('.px-assistant-state').hidden")
               "the state stayed after a turn that succeeded"))))
+
+(test a-pane-put-in-the-page-later-is-started-by-pxassistantstart
+  "The chat that is shown is started too: before, its form was submitted and the page was loaded
+again, without the message."
+  (%call-with-served-page
+   "an assistant pane put in the page later" (%signed-out-app)
+   (lambda (page again)
+     (funcall again "/later")
+     (is (eql 0 (%js-in page "document.querySelectorAll('.px-chat').length")))
+     (%js-in page "window.samePage = true, document.body.append(document.getElementById('later').content.cloneNode(true)), window.pxAssistantStart(document.querySelector('[data-px-assistant]')), true")
+     (%send-in page (%in-persona "lead") "signed in")
+     (is-true (%shows page (%in-persona "lead") "reply" "welcome"))
+     (is-true (%js-in page "window.samePage === true") "sending loaded the page again"))))

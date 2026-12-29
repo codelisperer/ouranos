@@ -20,6 +20,11 @@
 ;;;; after a turn that did not finish, and when the user presses the button beside the message. It
 ;;;; shows the app's words for the state, such as "Sign in to use the assistant.", above the chat.
 ;;;;
+;;;; WHERE A CHAT IS SCROLLED TO. An element that is not displayed cannot scroll, so a question that
+;;;; arrives in a chat out of sight is not scrolled to. When a chat comes into sight, because its
+;;;; persona was chosen or the side panel was shown, the script scrolls to its open question, or to
+;;;; the end if it was at the end, or to where the user left it.
+;;;;
 ;;;; THE APP KEEPS THE CHOICE, as it keeps the pane's place. When the user picks a persona, the
 ;;;; pane dispatches assistant:persona, which bubbles, with the persona's id in event.detail.id.
 
@@ -40,7 +45,7 @@
 
 (defparameter +assistant-pane-texts+
   '(:persona "Assistant" :waiting "{name} is waiting for an answer." :option-waiting "{name} (waiting)"
-    :check "Check again"
+    :check "Check again" :checking "Checking…"
     :not-installed "The assistant's program is not installed on this computer."
     :logged-out "The assistant's program is not signed in."
     :offline "The assistant is off because the app is in offline mode."
@@ -49,7 +54,7 @@
     :billing-consent-needed "The assistant needs your consent to use a provider that charges for each use.")
   "The words this file adds to the pane's and the chat's, as a plist. :PERSONA names the picker for
 screen readers. :WAITING and :OPTION-WAITING have {name} where the persona's name goes, and
-:USAGE-LIMIT has {time}. The rest are what is shown for each of the status route's states; an empty
+:USAGE-LIMIT has {time}. :CHECKING is shown while the state is asked for again. The rest are what is shown for each of the status route's states; an empty
 string shows nothing for that state.")
 
 (defparameter +status-states+
@@ -95,6 +100,7 @@ string shows nothing for that state.")
           :data-waiting-text (funcall text :waiting)
           :data-option-waiting-text (funcall text :option-waiting)
       (:div :class "px-assistant-line px-assistant-state" :hidden t
+            :data-checking (funcall text :checking)
         (:span :role "status")
         (:button :type "button" :class "px-assistant-check" (funcall text :check))
         ;; Data for the script, not shown.
@@ -213,6 +219,8 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                         (waiting (chain root (query-selector ".px-assistant-waiting")))
                         (asked false)
                         (watcher nil)
+                        (sizes nil)
+                        (answer nil)
                         (number 0))
                    (labels ((attr (el name) (chain el (get-attribute name)))
                             (put-name (text name) (chain text (split "{name}") (join name)))
@@ -243,25 +251,74 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                                            (chain at (to-locale-time-string
                                                                       (array) (create hour "numeric" minute "2-digit")))
                                                            (chain at (to-locale-string))))))))
+                                ;; The button goes with the line, so focus goes to the message box.
+                                (when (and (not text) (chain state (contains (@ document active-element))))
+                                  (let ((input (chain root (query-selector
+                                                            "[data-px-persona]:not([hidden]) .px-chat-input"))))
+                                    (when input (chain input (focus)))))
                                 (setf (@ says text-content) text
                                       (@ state hidden) (not text))))
                             ;; ?check=1 asks the assistant to look at its backend, which it does at
-                            ;; most once in 30 seconds. Only the newest request's answer is shown.
-                            (ask-state ()
+                            ;; most once in 30 seconds. Only the newest request's answer is shown. One
+                            ;; that fails changes nothing; the chat says that the server cannot be
+                            ;; reached. PRESSED is true for the button: the line then says for half a
+                            ;; second or more that it is checking, so an answer that is the same as
+                            ;; before can be told from a button that did nothing.
+                            (ask-state (pressed)
                               (when (attr root "data-status")
                                 (setf number (+ number 1))
-                                (let ((mine number))
+                                (let* ((mine number)
+                                       (since (chain *date (now)))
+                                       (done (lambda (j)
+                                               (set-timeout
+                                                (lambda ()
+                                                  (when (= mine number)
+                                                    (when j (setf answer j))
+                                                    (show-state answer)))
+                                                (if pressed
+                                                    (chain *math (max 0 (- (+ since 500) (chain *date (now)))))
+                                                    0)))))
+                                  (when pressed (setf (@ says text-content) (attr state "data-checking")))
                                   (chain (fetch (+ prefix "/status?check=1")
                                                 (create credentials "same-origin"
                                                         headers (create "Accept" "application/json")))
                                          (then (lambda (r) (if (@ r ok) (chain r (json)) nil)))
-                                         (then (lambda (j) (when (= mine number) (show-state j))))
-                                         ;; The chat says that the server cannot be reached.
-                                         (catch (lambda () nil))))))
+                                         (then done (lambda () (funcall done nil)))))))
                             (first-check ()
-                              (unless (or asked (= (attr pane "data-posture") "minimized"))
+                              (unless (or asked (= (attr pane "data-shown") "minimized"))
                                 (setf asked t)
-                                (ask-state)))
+                                (ask-state false)))
+                            ;; Scroll LOG, which has just come into sight, to what matters in it.
+                            (bring (log)
+                              (let ((card (open-question log)))
+                                (setf (@ log scroll-top)
+                                      (cond (card
+                                             (let* ((a (chain log (get-bounding-client-rect)))
+                                                    (b (chain card (get-bounding-client-rect)))
+                                                    (above (+ (@ log scroll-top) (- (@ b top) (@ a top)))))
+                                               ;; All of the card, or as much as fits from its top.
+                                               (if (> (@ b height) (@ a height))
+                                                   above
+                                                   (- (+ above (@ b height)) (@ a height)))))
+                                            ((@ log px-left-end) (@ log scroll-height))
+                                            (t (@ log px-left-top))))))
+                            ;; Watch LOG for a question, a note or a reply, and for being shown.
+                            (follow (log)
+                              (setf (@ log px-left-end) t
+                                    (@ log px-left-top) 0
+                                    (@ log px-unseen) (= (@ log client-height) 0))
+                              (chain log
+                                     (add-event-listener
+                                      "scroll"
+                                      (lambda ()
+                                        (when (> (@ log client-height) 0)
+                                          (setf (@ log px-left-top) (@ log scroll-top)
+                                                (@ log px-left-end)
+                                                (>= (+ (@ log scroll-top) (@ log client-height) 2)
+                                                    (@ log scroll-height)))))))
+                              (chain sizes (observe log))
+                              (chain watcher (observe log (create child-list t subtree t attributes t
+                                                                  attribute-filter (array "class")))))
                             (open-question (chat)
                               (chain chat (query-selector ".px-chat-approval-open")))
                             (mark ()
@@ -303,9 +360,7 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                           (setf (@ chat hidden) (not shown))
                                           (when (and shown held)
                                             (chain window (px-chat-start (chain chat (query-selector ".px-chat"))))
-                                            (chain watcher (observe (chain chat (query-selector ".px-chat-log"))
-                                                                    (create child-list t subtree t attributes t
-                                                                            attribute-filter (array "class")))))))))
+                                            (follow (chain chat (query-selector ".px-chat-log"))))))))
                               (chain picker (query-selector-all "[data-px-persona-mark]")
                                      (for-each (lambda (el)
                                                  (setf (@ el hidden)
@@ -322,10 +377,19 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                                                            (and (not (@ state hidden))
                                                                                 (chain n class-list
                                                                                        (contains "px-chat-reply")))))))))))
-                                (ask-state))
+                                (ask-state false))
                               (mark)))
                      (progn
-                       (setf watcher (new (*mutation-observer changed)))
+                       (setf watcher (new (*mutation-observer changed))
+                             sizes (new (*resize-observer
+                                         (lambda (entries)
+                                           (chain entries
+                                                  (for-each
+                                                   (lambda (entry)
+                                                     (let* ((log (@ entry target))
+                                                            (unseen (= (@ log client-height) 0)))
+                                                       (when (and (@ log px-unseen) (not unseen)) (bring log))
+                                                       (setf (@ log px-unseen) unseen)))))))))
                        (chain chats
                               (for-each
                                (lambda (chat)
@@ -336,8 +400,9 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                                         (chain *json* (stringify (attr chat "data-name")))))
                                    (when log
                                      (colour picker (attr chat "data-accent"))
-                                     (chain watcher (observe log (create child-list t subtree t attributes t
-                                                                         attribute-filter (array "class")))))))))
+                                     ;; Already started, unless the pane was put in the page later.
+                                     (chain window (px-chat-start (chain chat (query-selector ".px-chat"))))
+                                     (follow log))))))
                        (when select
                          (chain select
                                 (add-event-listener
@@ -349,8 +414,10 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                                                     (create bubbles t
                                                                             detail (create id (@ select value)))))))))))
                        (chain state (query-selector "button")
-                              (add-event-listener "click" ask-state))
-                       (chain pane (add-event-listener "pane:change" first-check))
+                              (add-event-listener "click" (lambda () (ask-state t))))
+                       ;; Not every opening of the pane dispatches pane:change.
+                       (chain (new (*mutation-observer first-check))
+                              (observe pane (create attributes t attribute-filter (array "data-shown"))))
                        (mark)
                        (first-check))))))))
         (setf (@ window px-assistant-start) start)

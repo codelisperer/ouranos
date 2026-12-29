@@ -83,7 +83,7 @@
   ".layout{display:grid;grid-template-columns:1fr 24rem;min-height:100vh}
 .article{padding:2rem}
 #side{position:sticky;top:0;height:100vh;border-left:1px solid var(--bulma-border)}
-@media (max-width:900px){.layout{grid-template-columns:1fr}#side{display:none}}")
+@media (max-width:899px){.layout{grid-template-columns:1fr}#side{display:none}}")
 
 (defparameter +page-script+
   "(function () {

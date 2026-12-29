@@ -1428,6 +1428,86 @@ turn that succeeds with any persona ends it, because the backend answered."
       (is (equal '() (recorded)))
       (is (equal "ready" (%state app "ann"))))))
 
+(consent-test a-stopped-turn-ends-no-recorded-state
+  "A responder returns NIL when the user stops the turn, as RUN-TURN does. That says nothing about the
+backend, so a usage limit stays. Control: a turn that answers ends it."
+  (let* ((now (get-universal-time)) (mode :limit)
+         (app (%app (%backend-assistant
+                     (%listed "a" :claude)
+                     :clock (lambda () now)
+                     :responder (lambda (agent message locale)
+                                  (declare (ignore agent message locale))
+                                  (ecase mode
+                                    (:limit (error 'ab:backend-usage-limit
+                                                   :backend "a" :resets-at (+ now 3600)))
+                                    (:stopped (actor:cancel-turn actor:*turn-cancel*) nil)
+                                    (:answered "Done.")))))))
+    (is (equal "error" (%outcome app "ann" "One.")))
+    (setf mode :stopped)
+    (is (equal "cancelled" (%outcome app "ann" "Two.")))
+    (is (equal "usage-limit" (%state app "ann")))
+    (setf mode :answered)
+    (is (equal "ok" (%outcome app "ann" "Three.")))
+    (is (equal "ready" (%state app "ann")))))
+
+(defclass %limited-backend (%listed-backend) ((limited :initform nil :accessor %limited))
+  (:documentation "A %LISTED-BACKEND whose turns reach a usage limit while LIMITED is a time."))
+(defmethod ab:send-turn :before ((s %listed-session) text)
+  (declare (ignore text))
+  (let ((b (%listed-backend-of s)))
+    (when (and (typep b '%limited-backend) (%limited b))
+      (error 'ab:backend-usage-limit :backend (ab:backend-name b) :resets-at (%limited b)))))
+
+(consent-test a-turn-on-one-backend-does-not-end-another-backend-s-state
+  "The first backend reaches its limit, and turns go on with the second. The first one's limit is
+still true, so the status says so until a turn on the first backend succeeds. A failure of the second
+one is shown while it lasts, and does not remove what is known about the first."
+  (let* ((now (get-universal-time)) (resets (+ now 3600))
+         (first (make-instance '%limited-backend :name "a" :vendor :claude))
+         (second (make-instance '%limited-backend :name "b" :vendor :claude))
+         (a (%backend-assistant (list first second) :clock (lambda () now)))
+         (app (%app a)))
+    (flet ((later () (incf now (1+ as:*check-seconds*)))
+           (recorded () (mapcar (lambda (e) (list (caar e) (fourth e)))
+                                (gethash "ann" (as::%a-states a)))))
+      (setf (%limited first) resets)
+      (is (equal "error" (%outcome app "ann" "One.")))
+      (is (equal '((:usage-limit "a")) (recorded)))
+      (setf (%listed-state first) :unknown)
+      (later)
+      (is (equal "ok" (%outcome app "ann" "Two.")))
+      (is (equal '("Two.") (%listed-turns second)))
+      (is (equal '((:usage-limit "a")) (recorded)))
+      (is (equal "usage-limit" (%state app "ann")))
+      ;; The second fails too, and recovers.
+      (setf (%limited second) (+ resets 60))
+      (is (equal "error" (%outcome app "ann" "Three.")))
+      (is (equal '((:usage-limit "b") (:usage-limit "a")) (recorded)))
+      (setf (%limited second) nil)
+      (is (equal "ok" (%outcome app "ann" "Four.")))
+      (is (equal '((:usage-limit "a")) (recorded)))
+      ;; A turn on the first one ends its state. The open session is on the second.
+      (setf (%limited first) nil (%listed-state first) :ready)
+      (is (equal "error" (%outcome app "ann" "FAIL")))
+      (later)
+      (is (equal "ok" (%outcome app "ann" "Five.")))
+      (is (equal '("Five.") (%listed-turns first)))
+      (is (equal '() (recorded)))
+      (is (equal "ready" (%state app "ann"))))))
+
+(consent-test a-state-that-no-backend-was-ready-ends-with-a-turn-on-any-backend
+  "The state is about all of them, so the second one's success disproves it."
+  (let* ((now (get-universal-time))
+         (first (%listed "a" :claude :state :logged-out))
+         (second (%listed "a2" :claude :state :logged-out))
+         (app (%app (%backend-assistant (list first second) :clock (lambda () now)))))
+    (is (equal "error" (%outcome app "ann" "One.")))
+    (is (equal "logged-out" (%state app "ann")))
+    (setf (%listed-state second) :ready)
+    (incf now (1+ as:*check-seconds*))
+    (is (equal "ok" (%outcome app "ann" "Two.")))
+    (is (equal "ready" (%state app "ann")))))
+
 ;;; --- asking before a tool runs (#1618) ----------------------------------------------------------
 
 (defclass %buyer (llm:provider) ()

@@ -46,7 +46,7 @@ requestAnimationFrame(function look() { const p = document.getElementById('help'
 
 (defun %pane-page (query)
   "A host page with the pane #help. QUERY's parameters are its :SAVED. dock=no leaves the docking
-element out, and long=yes gives the pane a long title and no :HEADER."
+element out, hide=yes hides the side panel, and long=yes gives the pane a long title and no :HEADER."
   (flet ((q (name) (cdr (assoc name query :test #'string=)))
          (n (value) (and value (parse-integer value :junk-allowed t))))
     (spinneret:with-html-string
@@ -60,6 +60,7 @@ element out, and long=yes gives the pane a long title and no :HEADER."
                (:style (:raw +pane-page-style+))
                (:script (:raw +pane-page-script+)))
         (:body
+          (when (q "hide") (:style "#side { display: none }"))
           (unless (equal (q "dock") "no") (%pane-side))
           (:button :type "button" :id "swap" :hx-get "/pane/side" :hx-target "#side"
                    :hx-swap "outerHTML" "Swap")
@@ -317,7 +318,7 @@ element out, and long=yes gives the pane a long title and no :HEADER."
      (aion/cdp:set-viewport page 1200 800)
      (is-true (%sse-within page "document.getElementById('help').getBoundingClientRect().left === 700")
               "the pane did not go back when the window grew")
-     ;; Below the breakpoint it shows as docked, and is still saved as floating.
+     ;; Below the breakpoint it shows as docked in the side panel, and is still saved as floating.
      (aion/cdp:set-viewport page 500 800)
      (is-true (%sse-within page "document.getElementById('help').dataset.shown === 'docked'"))
      (is (equal "floating" (%js page "document.getElementById('help').dataset.posture")))
@@ -331,7 +332,11 @@ element out, and long=yes gives the pane a long title and no :HEADER."
      (funcall load "dock=no&posture=docked")
      (is (equal '(860 60 340 740) (%pane-box page)))
      (is (equal "help" (%js page "document.documentElement.getAttribute('data-hy-pane-docked')")))
+     ;; On a narrow window it would cover the page, so it waits behind its launcher.
      (aion/cdp:set-viewport page 500 800)
+     (is-true (%sse-within page "document.getElementById('help').dataset.shown === 'minimized'"))
+     (is-true (%visible-p page "help-launcher"))
+     (aion/cdp:click page "#help-launcher")
      (is-true (%sse-within page "document.getElementById('help').getBoundingClientRect().width === 500"))
      (is-true (%js page "!document.documentElement.hasAttribute('data-hy-pane-docked')"))
      ;; With a scrollbar, the pane is as wide as the page beside it, not as the window.
@@ -339,7 +344,22 @@ element out, and long=yes gives the pane a long title and no :HEADER."
      (is-true (%js page "(r => r.left === 0 && r.right === document.documentElement.clientWidth)(document.getElementById('help').getBoundingClientRect())")
               "the pane is not the page's width: ~S" (%pane-box page))
      (aion/cdp:click page "[data-hy-pane-minimize]")
-     (is (equal "minimized" (%pane-shown page))))))
+     (is (equal "minimized" (%pane-shown page)))
+     (is (equal "help-launcher" (%focused page)))
+     ;; None of that is for the wide window, and the app was not told.
+     (is (eql 0 (%changes page)) "opening or minimizing over a narrow page dispatched pane:change")
+     (aion/cdp:set-viewport page 1200 800)
+     (is-true (%sse-within page "document.getElementById('help').dataset.shown === 'docked'"))
+     ;; A phone with a hidden side panel starts with the launcher, whatever was saved.
+     (aion/cdp:set-viewport page 500 800)
+     (funcall load "hide=yes&posture=docked")
+     (is (equal "minimized" (%pane-shown page)))
+     (is-true (%visible-p page "help-launcher"))
+     (is-false (%visible-p page "help"))
+     (funcall load "hide=yes&posture=minimized&reopen=floating")
+     (aion/cdp:click page "#help-launcher")
+     (is (equal '(0 60 500 740) (%pane-box page)))
+     (is (eql 0 (%changes page))))))
 
 (test the-pane-survives-a-swap-of-the-panel-it-is-docked-in
   (%call-with-pane-page
@@ -436,9 +456,41 @@ element out, and long=yes gives the pane a long title and no :HEADER."
      (is (equal '(0 60 500 740) (%pane-box page)))
      (%js page "document.getElementById('side').hidden = false, document.getElementById('side').style.display = '', true")
      (is-true (%sse-within page "document.getElementById('dock').contains(window.node)"))
+     (is-false (%visible-p page "help-launcher"))
+     ;; Minimized there, although minimized is what the wide window has.
+     (aion/cdp:click page "[data-hy-pane-minimize]")
+     (is (equal "minimized" (%pane-shown page)))
      (%js page "document.getElementById('side').style.display = 'none', document.getElementById('side').hidden = true")
-     (is-true (%sse-within page "window.node.dataset.place === 'edge'"))
-     (is (equal '(0 60 500 740) (%pane-box page))))))
+     (aion/cdp:click page "#help-launcher")
+     (is (equal '(0 60 500 740) (%pane-box page)))
+     (%js page "document.getElementById('side').hidden = false, document.getElementById('side').style.display = '', true")
+     (is-true (%sse-within page "document.getElementById('dock').contains(window.node)"))
+     ;; Hidden again, the pane does not open over the page by itself.
+     (%js page "document.getElementById('side').style.display = 'none', document.getElementById('side').hidden = true")
+     (is-true (%sse-within page "window.node.dataset.shown === 'minimized'"))
+     (is-true (%visible-p page "help-launcher")))))
+
+(test a-side-panel-on-a-narrow-window-can-be-hidden-in-several-ways
+  "Each way to hide it leaves the launcher, and showing it, through its style alone, puts the pane in
+it. A panel that slides counts once it has stopped."
+  (%call-with-pane-page
+   (lambda (page load)
+     (aion/cdp:set-viewport page 500 800)
+     (dolist (way '(("display" "none" "") ("visibility" "hidden" "")
+                    ("transform" "translateX(100%)" "none") ("left" "-500px" "0px")
+                    ("transform" "translateY(100%)" "none")))
+       (destructuring-bind (property hidden shown) way
+         (dolist (slide '("" "transition: transform .15s, left .15s;"))
+           (funcall load "posture=docked")
+           (%js page "document.getElementById('side').style.cssText = 'position: fixed; left: 0; top: 60px; width: 100vw; height: 740px; ~A ~A: ~A', true"
+                slide property hidden)
+           (is-true (%sse-within page "window.node.dataset.shown === 'minimized'")
+                    "~A: ~A (~A) left the pane out of sight" property hidden slide)
+           (is-true (%visible-p page "help-launcher"))
+           (%js page "document.getElementById('side').style.setProperty('~A', '~A'), true" property shown)
+           (is-true (%sse-within page "window.node.dataset.place === 'dock'")
+                    "~A: ~A (~A) did not put the pane in the panel" property shown slide)
+           (is-false (%visible-p page "help-launcher"))))))))
 
 (test the-pane-keeps-focus-and-gives-escape-to-what-is-open-in-it
   (%call-with-pane-page
