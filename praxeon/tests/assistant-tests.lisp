@@ -1316,3 +1316,107 @@ first one's state, while that check is held open. Every consent is given."
            (is (equal "error" (sb-thread:join-thread turn :default :late :timeout 30)))
            (is (= 1 (%closed b))))
       (as:close-backend-sessions a))))
+
+;;; --- what the review of #1615 asked for ----------------------------------------------------------
+
+(test closing-a-user-s-sessions-stops-a-running-turn
+  "The CLI's turn is stopped rather than left to finish, so the turn fails."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "slow-text" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "hello")
+           (is (await (lambda ()
+                        (loop for s being the hash-values of (as::%a-sessions a)
+                                thereis (and (as::%session-session s) (as::%session-turn-started s))))
+                      :timeout 20))
+           (is (await (lambda () (member "turn 1" (%lines record) :test #'equal)) :timeout 20))
+           (is (= 1 (as:close-user-sessions a "ann")))
+           (let ((ended (%turn-end app events "ann" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended))))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(defclass %deaf-backend (%listed-backend)
+  ((entered :initform (sb-thread:make-semaphore) :reader %entered)
+   (gate :initform (sb-thread:make-semaphore) :reader %gate)
+   (calls :initform '() :accessor %calls))
+  (:documentation "A backend whose sessions finish a turn although it was cancelled or they were
+closed, as a backend an app wrote may."))
+(defclass %deaf-session (%listed-session) ())
+(defmethod ab:open-session ((b %deaf-backend) &key &allow-other-keys)
+  (make-instance '%deaf-session :backend b))
+(defmethod ab:cancel-session-turn ((s %deaf-session))
+  (push :cancel (%calls (%listed-backend-of s))))
+(defmethod ab:close-session :before ((s %deaf-session))
+  (push :close (%calls (%listed-backend-of s))))
+(defmethod ab:send-turn ((s %deaf-session) text)
+  (sb-thread:signal-semaphore (%entered (%listed-backend-of s)))
+  (sb-thread:wait-on-semaphore (%gate (%listed-backend-of s)) :timeout 20)
+  (ab:make-turn-result :text text))
+
+(test a-reply-that-arrives-after-the-user-s-sessions-were-closed-is-not-shown
+  "The backend ignores the cancel and returns a reply; the turn fails all the same."
+  (let* ((b (make-instance '%deaf-backend :name "deaf" :vendor :claude))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "hello")
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (is (= 1 (as:close-user-sessions a "ann")))
+           ;; The running turn is cancelled, and before its session is closed.
+           (is (equal '(:cancel :close) (reverse (%calls b))))
+           (sb-thread:signal-semaphore (%gate b))
+           (let ((ended (%turn-end app events "ann" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended))))))
+      (as:close-backend-sessions a))))
+
+(consent-test one-persona-s-success-keeps-another-persona-s-consent-state
+  "Turns run by a responder that refuses one persona and not the other."
+  (let* ((refuse t)
+         (app (%app (%backend-assistant
+                     (%listed "a" :claude)
+                     :responder (lambda (agent message locale)
+                                  (declare (ignore message locale))
+                                  (when (and refuse (equal "lead" (actor:agent-name agent)))
+                                    (error 'choice:billing-consent-required
+                                           :backend "a" :vendor :claude :detail "not agreed"))
+                                  "Done.")))))
+    (flet ((outcome (persona) (gethash "outcome" (%one-turn app persona "ann" "Hello."))))
+      (is (equal "error" (outcome "lead")))
+      (is (equal "ok" (outcome "editor")))
+      (is (equal "billing-consent-needed" (%state app "ann")))
+      (setf refuse nil)
+      (is (equal "ok" (outcome "lead")))
+      (is (equal "ready" (%state app "ann"))))))
+
+(consent-test each-persona-s-consent-state-is-kept
+  "Two personas are refused; the second one's success does not hide that the first still is. A state
+about the backend, which the personas share, is recorded once and replaces neither consent state."
+  (let* ((refused '("lead" "editor")) (out nil)
+         (a (%backend-assistant
+             (%listed "a" :claude)
+             :responder (lambda (agent message locale)
+                          (declare (ignore message locale))
+                          (when out (error 'ab:backend-not-logged-in :backend "a"))
+                          (when (member (actor:agent-name agent) refused :test #'equal)
+                            (error 'choice:billing-consent-required
+                                   :backend "a" :vendor :claude :detail "not agreed"))
+                          "Done.")))
+         (app (%app a)))
+    (flet ((outcome (persona) (gethash "outcome" (%one-turn app persona "ann" "Hello.")))
+           (recorded () (mapcar (lambda (e) (list (first e) (third e)))
+                                (gethash "ann" (as::%a-states a)))))
+      (is (equal "error" (outcome "lead")))
+      (is (equal "error" (outcome "editor")))
+      (is (equal '((:billing-consent-needed "editor") (:billing-consent-needed "lead")) (recorded)))
+      (setf refused '("lead"))
+      (is (equal "ok" (outcome "editor")))
+      (is (equal "billing-consent-needed" (%state app "ann")))
+      (setf out t)
+      (is (equal "error" (outcome "editor")))
+      (is (equal "logged-out" (%state app "ann")))
+      (is (equal '((:logged-out "editor") (:billing-consent-needed "lead")) (recorded)))
+      (setf out nil refused '())
+      (is (equal "ok" (outcome "lead")))
+      (is (equal '((:logged-out "editor")) (recorded))))))

@@ -88,11 +88,13 @@ its tag.
   as an RSA key shorter than 2048 bits. They are the first step of OpenID Connect sign-in.
 - **`praxeon/assistant:close-user-sessions` ends one user's agent-backend sessions** (part of #1608).
   Call it with the assistant and the user's key after the user withdraws a consent. An open session
-  otherwise keeps running turns, because consents are asked for when a session opens.
+  otherwise keeps running turns, because consents are asked for when a session opens. A turn that is
+  running is stopped and fails.
 - **`praxeon/assistant:make-assistant` takes candidates from
   `praxeon/agent-backend/choice:backend-candidates` in `:backend`**, alone or in a list (part of
   #1608). An API key named by `PRAXEON_AGENT_BACKEND` then runs no turn until `:consent` returns true,
-  also when it is first in the list. `require-move-consent` takes `:first-needs-consent` for this.
+  also when it is first in the list. With a `:responder` or `:turns :agent`, `:backend` feeds the
+  status route only, and the candidate's mark is not read. `require-move-consent` takes `:first-needs-consent` for this.
 
 ### Fixed
 
@@ -161,11 +163,12 @@ its tag.
   token sources offline for this reason can use them. An authorization server at an internal address
   also needs an `:address-policy` on the broker that permits that address.
 - **`praxeon/assistant`: a turn waits for a backend status check that is already running** (part of
-  #1608), for at most `*check-deadline-seconds*`. Before, a turn that started during the first check
+  #1608), for at most `*check-deadline-seconds*` for each backend it tries. Before, a turn that started during the first check
   took the first backend for not ready and went on to the second one.
 - **`praxeon/assistant`: the status no longer stays at `"vendor-consent-needed"` or
   `"billing-consent-needed"` after the user has agreed**, when a `:responder` or `:turns :agent` runs
-  the turns (part of #1608). A turn that succeeds clears it for that user.
+  the turns (part of #1608). A turn that succeeds clears it for that user and that persona. While
+  another persona's turns are still refused, the status stays at that persona's state.
 
 ## v0.1.9 — 2026-12-27
 
