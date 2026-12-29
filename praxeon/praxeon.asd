@@ -295,13 +295,21 @@
                              (:file "tasks"))))
   :in-order-to ((test-op (test-op "praxeon/mcp/tests"))))
 
+;;; Checks MCP messages against the protocol's published JSON Schemas, for the two suites below
+;;; (#1616). The schemas are pinned in tests/fixtures/mcp-schema/ASSETS.pin.
+(defsystem "praxeon/mcp/test-schema"
+  :description "The MCP specification's JSON Schemas, and a check of MCP messages against them, for tests (#1616)."
+  :depends-on ("com.inuoe.jzon")
+  :components ((:file "tests/mcp-schema")
+               (:static-file "tests/fixtures/mcp-schema/ASSETS.pin")))
+
 (defsystem "praxeon/mcp/tests"
   :description "Tests for praxeon/mcp, against MCP servers of both eras run in the test image."
   ;; aion/oauth/tests for its test authorization server, which the OAuth path here runs against.
   ;; aion/log and log4cl, which aion/log is built on, for the stdio tests, which check what is
   ;; logged and put the log's setup back afterwards. tests/mcp-stdio-server.lisp is the local
   ;; server those tests start as a child process; it is never loaded here.
-  :depends-on ("praxeon/mcp" "praxeon" "fiveam" "aion/test-http" "aion/test-threads" "aion/dynamic"
+  :depends-on ("praxeon/mcp" "praxeon/mcp/test-schema" "praxeon" "fiveam" "aion/test-http" "aion/test-threads" "aion/dynamic"
                "aion/http-client" "aion/oauth" "aion/oauth/tests" "aion/secret" "aion/log"
                "log4cl" "com.inuoe.jzon" "cl-base64"
                ;; On Windows, for WIN32-ERROR, which the job-object tests signal (#599).
@@ -333,7 +341,7 @@
   ;; praxeon/mcp is the second, independent reader of what the server writes. log4cl, which
   ;; aion/log is built on, to put the log's setup back after the test that captures it.
   ;; tests/mcp-server-child.lisp is the program the pipe tests start; it is never loaded here.
-  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon" "aion/log" "log4cl"
+  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon/mcp/test-schema" "praxeon" "aion/log" "log4cl"
                "com.inuoe.jzon" "fiveam")
   :components ((:file "tests/mcp-server-tests")
                (:static-file "tests/mcp-server-child.lisp"))

@@ -21,6 +21,19 @@ PRAXEON/MCP:+LEGACY-PROTOCOL-VERSIONS+, which the tests check.")
 (defparameter +version-key+ "io.modelcontextprotocol/protocolVersion"
   "The _meta key a current-revision request carries its protocol version under.")
 
+(defparameter +capabilities-key+ "io.modelcontextprotocol/clientCapabilities"
+  "The _meta key a current-revision request carries the client's capabilities under.")
+
+(defparameter +request-keys+
+  (list +version-key+ +capabilities-key+ "io.modelcontextprotocol/clientInfo"
+        "io.modelcontextprotocol/logLevel")
+  "The _meta keys the current revision defines for a request. No earlier revision has them, so any
+one of them marks a request as the current revision's. The prefix alone does not: 2025-11-25 has
+io.modelcontextprotocol/related-task.")
+
+(defparameter +server-info-key+ "io.modelcontextprotocol/serverInfo"
+  "The _meta key a current-revision result names the server under.")
+
 (defstruct (server (:constructor %make-server))
   "An MCP server for AGENT's means named in TOOL-NAMES. See MAKE-SERVER."
   (agent nil :read-only t)
@@ -94,10 +107,38 @@ app that knows where the host's turns begin calls it there."
   (%object "jsonrpc" "2.0" "id" id "result" result))
 
 (defun %error-reply (id code message &optional data)
-  (%object "jsonrpc" "2.0" "id" id
-           "error" (if data
-                       (%object "code" code "message" message "data" data)
-                       (%object "code" code "message" message))))
+  "An error reply to the request ID. An ID that is neither a string nor an integer could not be
+read, and the reply then has no id member: MCP's schemas give an id no null (2026-07-28,
+\"JSONRPCErrorResponse\").
+
+After a client has negotiated 2025-06-18 or 2025-03-26 no valid reply to such a message exists:
+their schemas require an id and allow no null, while JSON-RPC 2.0 asks for null. The reply is the
+same there, because an answer without an id tells the client more than silence does."
+  (let ((reply (%object "jsonrpc" "2.0"
+                        "error" (if data
+                                    (%object "code" code "message" message "data" data)
+                                    (%object "code" code "message" message)))))
+    (when (or (stringp id) (integerp id))
+      (setf (gethash "id" reply) id))
+    reply))
+
+(defun %result-reply (server id result &key current cacheable)
+  "The reply to the request ID with RESULT, an object made for it. CURRENT is true for a request
+in the current revision, whose results carry more than a legacy revision's:
+- resultType, which every result must have. This server never answers with anything unfinished,
+  so it is always \"complete\".
+- the server's name and version, in _meta.
+- for a CACHEABLE result, ttlMs and cacheScope. The tools listed follow what the app registers
+  and what SERVER's permit allows at that moment, and the permit is one user's, so the hints say
+  that the result is stale at once and that nobody else may be given it.
+A legacy result is sent without them, as those revisions define it."
+  (when current
+    (setf (gethash "resultType" result) "complete"
+          (gethash "_meta" result) (%object +server-info-key+ (%server-info server)))
+    (when cacheable
+      (setf (gethash "ttlMs" result) 0
+            (gethash "cacheScope" result) "private")))
+  (%reply id result))
 
 (defun %text-result (text error-p)
   (%object "content" (vector (%object "type" "text" "text" text))
@@ -111,13 +152,21 @@ app that knows where the host's turns begin calls it there."
 (defun %server-info (server)
   (%object "name" (server-name server) "version" (server-version server)))
 
+(defun %input-schema (schema)
+  "SCHEMA, a means's, as a tool's inputSchema, whose type every revision requires to be
+\"object\". One client refuses a whole listing for one tool without it, so a schema that names
+another type, or none, is sent as a copy that says object."
+  (cond ((not (hash-table-p schema)) (%object "type" "object" "properties" (%object)))
+        ((equal "object" (gethash "type" schema)) schema)
+        (t (let ((copy (%object)))
+             (maphash (lambda (key value) (setf (gethash key copy) value)) schema)
+             (setf (gethash "type" copy) "object")
+             copy))))
+
 (defun %tool-object (entry)
-  (let ((schema (actor:means-entry-schema entry)))
-    (%object "name" (actor:means-entry-name entry)
-             "description" (actor:means-entry-description entry)
-             "inputSchema" (if (hash-table-p schema)
-                               schema
-                               (%object "type" "object" "properties" (%object))))))
+  (%object "name" (actor:means-entry-name entry)
+           "description" (actor:means-entry-description entry)
+           "inputSchema" (%input-schema (actor:means-entry-schema entry))))
 
 (defun %tools (server)
   "The tool objects for SERVER's means that are still registered and that SERVER's permit still
@@ -145,10 +194,10 @@ is, and %CALL refuses it, so a malformed request never runs a means with default
   (multiple-value-bind (given present) (gethash "arguments" params)
     (if (or (not present) (eq given 'null)) (%object) given)))
 
-(defun %call (server id params)
+(defun %call (server id params current)
   "Answer tools/call: run the named means through ACTOR:RUN-GUARDED-CALL, and return the
 tools/call result, or an error reply for a request that names no tool or whose arguments are not
-an object."
+an object. CURRENT is as in %RESULT-REPLY."
   (let ((name (%get params "name"))
         (arguments (%call-arguments params))
         (agent (server-agent server))
@@ -173,19 +222,35 @@ an object."
       (log:info "praxeon/mcp-server: tool call" :tool name :outcome outcome
                                                 :ms (round (* 1000 (- (get-internal-real-time) started))
                                                            internal-time-units-per-second))
-      (%reply id (%text-result text error-p)))))
+      (%result-reply server id (%text-result text error-p) :current current))))
 
 (defun %answer (server id method params)
-  "The reply to the request METHOD with ID and PARAMS."
-  (let ((version (%get params "_meta" +version-key+)))
+  "The reply to the request METHOD with ID and PARAMS.
+
+A request whose _meta carries one of +REQUEST-KEYS+ is in the current revision, and so is
+server/discover, which no other revision has. Such a request must carry the version and the
+client's capabilities, or it is refused with -32602, as \"Per-request protocol fields\" says.
+`initialize' and any request without those keys are a legacy client's, and get what a legacy
+revision defines. The current revision removed `ping'."
+  (let* ((meta (%get params "_meta"))
+         (version (%get meta +version-key+))
+         (current (and (not (equal method "initialize"))
+                       (or (equal method "server/discover")
+                           (and (hash-table-p meta)
+                                (some (lambda (key) (nth-value 1 (gethash key meta)))
+                                      +request-keys+))))))
     (cond
-      ((and version (not (equal version +protocol-version+)))
+      ((and current (not (stringp version)))
+       (%error-reply id -32602 (format nil "_meta needs ~A, a string" +version-key+)))
+      ((and current (not (equal version +protocol-version+)))
        (%error-reply id -32022 "Unsupported protocol version"
                      (%object "supported" (vector +protocol-version+) "requested" version)))
+      ((and current (not (hash-table-p (%get meta +capabilities-key+))))
+       (%error-reply id -32602 (format nil "_meta needs ~A, an object" +capabilities-key+)))
       ((equal method "server/discover")
-       (%reply id (%object "supportedVersions" (vector +protocol-version+)
-                           "capabilities" (%capabilities)
-                           "serverInfo" (%server-info server))))
+       (%result-reply server id (%object "supportedVersions" (vector +protocol-version+)
+                                         "capabilities" (%capabilities))
+                      :current t :cacheable t))
       ((equal method "initialize")
        (let ((asked (%get params "protocolVersion")))
          (%reply id (%object "protocolVersion" (if (member asked +legacy-protocol-versions+
@@ -194,9 +259,10 @@ an object."
                                                    (first +legacy-protocol-versions+))
                              "capabilities" (%capabilities)
                              "serverInfo" (%server-info server)))))
-      ((equal method "ping") (%reply id (%object)))
-      ((equal method "tools/list") (%reply id (%object "tools" (%tools server))))
-      ((equal method "tools/call") (%call server id params))
+      ((and (equal method "ping") (not current)) (%reply id (%object)))
+      ((equal method "tools/list")
+       (%result-reply server id (%object "tools" (%tools server)) :current current :cacheable t))
+      ((equal method "tools/call") (%call server id params current))
       (t (%error-reply id -32601 "Method not found")))))
 
 (defun %handle-line (server line)
@@ -204,17 +270,16 @@ an object."
 a response to a request the server never sends."
   (let ((message (handler-case (jzon:parse line)
                    (error () (return-from %handle-line
-                               (%error-reply 'null -32700 "Parse error"))))))
+                               (%error-reply nil -32700 "Parse error"))))))
     (unless (hash-table-p message)
-      (return-from %handle-line (%error-reply 'null -32600 "Invalid Request")))
+      (return-from %handle-line (%error-reply nil -32600 "Invalid Request")))
     ;; JSON-RPC 2.0 requires the member; a message without it, or with another version, is not a
     ;; request this server runs. A request gets Invalid Request; anything else gets nothing.
     (unless (equal "2.0" (gethash "jsonrpc" message))
       (return-from %handle-line
         (multiple-value-bind (id has-id) (gethash "id" message)
           (and has-id (stringp (gethash "method" message))
-               (%error-reply (if (or (stringp id) (integerp id)) id 'null)
-                             -32600 "Invalid Request")))))
+               (%error-reply id -32600 "Invalid Request")))))
     (multiple-value-bind (id has-id) (gethash "id" message)
       (let ((method (gethash "method" message))
             (params (gethash "params" message)))
@@ -225,7 +290,7 @@ a response to a request the server never sends."
                     (%error-reply id -32600 "Invalid Request")))
               ((not has-id) nil)
               ((not (or (stringp id) (integerp id)))
-               (%error-reply 'null -32600 "Invalid Request"))
+               (%error-reply id -32600 "Invalid Request"))
               (t (%answer server id method (if (hash-table-p params) params (%object)))))))))
 
 (defun serve (server &key (input *standard-input*) (output *standard-output*))
