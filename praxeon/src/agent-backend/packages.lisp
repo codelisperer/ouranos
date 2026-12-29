@@ -92,7 +92,7 @@
     runs on the user's own Codex sign-in. See codex.lisp's header for what app-server is given and
     what is checked.")
   (:export #:codex-backend #:make-codex-backend #:codex-session
-           #:+disabled-features+ #:*open-seconds* #:*turn-silence-seconds* #:*tool-seconds*
+           #:+disabled-features+ #:+enabled-features+ #:*open-seconds* #:*server-start-seconds* #:*turn-silence-seconds* #:*tool-seconds*
            #:codex-environment-not-off
            #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))
 

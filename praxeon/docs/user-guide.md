@@ -469,8 +469,12 @@ The routes, all under the prefix:
 - An agent on a CLI backend calls the app's own tools through an MCP server the app gives
   `open-session` in `:mcp-servers`, and only the tools `:allowed-tools` names. On Codex:
   - naming a tool there is the app's consent, so Codex runs it without asking again;
-  - `open-session` signals `backend-mcp-servers-not-started`, with the servers' names, when one did
-    not start in time;
+  - `:allowed-tools` limits tools only: the agent can list and read every MCP resource of the app's
+    servers, so give a server only the resources the agent may see;
+  - `open-session` waits for the app's servers to start, and signals
+    `backend-mcp-servers-not-started`, with their names, when one did not. Codex tries each twice, for
+    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so a server that hangs is
+    reported after about 50 seconds;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
     access to files is off. That check cannot see a Codex version that reports it off and still reads
     files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex

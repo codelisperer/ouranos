@@ -36,7 +36,13 @@
 ;;;;   provider       thread/start reports the model provider "custom" whatever it was asked
 ;;;;   environment-ignored     thread/start reports a local environment although it was given none
 ;;;;   environment-unreported  thread/start reports null for the thread's environments
+;;;;   environment-absent, environment-string, environment-object
+;;;;                  thread/start's thread has no environments, or gives "" or {} for them
 ;;;;   own-failed     mcpServerStatus/list reports the server "app", from the thread's config, as failed
+;;;;   own-starting   mcpServerStatus/list reports "app" as "notStarted", then with a null status,
+;;;;                  then as "starting", and from the fourth answer on as "connected"
+;;;;   own-stuck      mcpServerStatus/list reports "app" as "starting" every time
+;;;;   hidden-starting  as hidden-server, but "user-hidden" is "starting"
 ;;;;   own-missing    mcpServerStatus/list does not report the server "app"
 ;;;;   cursor-loop    mcpServerStatus/list always gives the same next cursor
 ;;;;   auth           the turn fails with codexErrorInfo {httpConnectionFailed: {httpStatusCode: 401}}
@@ -119,6 +125,7 @@
 (defvar *added* '() "The server names the thread's config added and left on.")
 (defvar *experimental* nil "Whether `initialize' declared experimentalApi.")
 (defvar *turns* 0)
+(defvar *status-answers* 0 "How many times mcpServerStatus/list was asked.")
 (defvar *thread* "thr-1")
 
 (defun turn-items (n text)
@@ -255,6 +262,10 @@ interrupt is answered with an error whose id is null."
 (defun runtime-status (name)
   (cond ((member name *disabled* :test #'equal) "disabled")
         ((and (equal *mode* "own-failed") (equal name "app")) "failed")
+        ((and (equal *mode* "own-stuck") (equal name "app")) "starting")
+        ((and (equal *mode* "own-starting") (equal name "app"))
+         (case *status-answers* (1 "notStarted") (2 'null) (3 "starting") (t "connected")))
+        ((and (equal *mode* "hidden-starting") (equal name "user-hidden")) "starting")
         (t "connected")))
 
 (defun thread-environments (params)
@@ -262,6 +273,8 @@ interrupt is answered with an error whose id is null."
 it gives no list, as 0.179.0 does (#1617), unless the mode says otherwise."
   (let ((given (get* params "environments")))
     (cond ((equal *mode* "environment-unreported") 'null)
+          ((equal *mode* "environment-string") "")
+          ((equal *mode* "environment-object") (obj))
           ((and (vectorp given) (zerop (length given)) (not (equal *mode* "environment-ignored")))
            (vector))
           (t (vector (obj "environmentId" "local" "cwd" "/nowhere" "runtimeWorkspaceRoots" (vector)))))))
@@ -310,15 +323,19 @@ it gives no list, as 0.179.0 does (#1617), unless the mode says otherwise."
                                    (push k *disabled*)
                                    (unless (gethash k (configured-servers)) (push k *added*))))
                              servers)))
-                (answer id (obj "thread" (obj "id" *thread*
-                                              "environments" (thread-environments params))
+                (answer id (obj "thread" (if (equal *mode* "environment-absent")
+                                             (obj "id" *thread*)
+                                             (obj "id" *thread*
+                                                  "environments" (thread-environments params)))
                                 "model" (or (get* params "model") "a-model-the-plan-refuses")
                                 "modelProvider" (if (equal *mode* "provider")
                                                     "custom"
                                                     (or (get* params "modelProvider") "custom")))))
                ((equal method "mcpServerStatus/list")
+                (incf *status-answers*)
                 (let ((names (append '("user-one" "user-two") (reverse *added*)
-                                     (and (equal *mode* "hidden-server") '("user-hidden")))))
+                                     (and (member *mode* '("hidden-server" "hidden-starting") :test #'equal)
+                                          '("user-hidden")))))
                   (when (equal *mode* "own-missing")
                     (setf names (remove "app" names :test #'equal)))
                   (dolist (name names)

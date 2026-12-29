@@ -36,7 +36,7 @@
 ;;;;     ask for as "disabled". Otherwise the session ends with CODEX-MCP-SERVERS-NOT-OFF before
 ;;;;     any turn, so a server from a source this code does not know about is refused rather than
 ;;;;     let through. The condition gives a count, never the names.
-;;;;   - code_mode_host stays on, because every model the CLI listed when this was measured reaches
+;;;;   - code_mode_host is turned on with --enable, because every model the CLI listed when this was measured reaches
 ;;;;     MCP tools only through the JavaScript it runs, and with it off no tool can be called (#1617).
 ;;;;     That JavaScript has no `require', `process' or `fetch', and an `import' is refused, but it
 ;;;;     can call apply_patch, which compares a patch with the file it names before the sandbox
@@ -56,7 +56,9 @@
 ;;;;
 ;;;; THE APP'S OWN MCP SERVERS. ALLOWED-TOOLS is the app's consent, so each of its servers is
 ;;;; configured to approve its tools: with approvals never asked for, Codex otherwise refuses a
-;;;; tool that is not marked read-only. `enabled_tools' limits a server to the tools named. A
+;;;; tool that is not marked read-only. `enabled_tools' limits a server to the tools named. It does
+;;;; not cover the server's RESOURCES: the model can list and read every one, whatever ALLOWED-TOOLS
+;;;; says (measured on 0.179.0), so an app gives a server only the resources the agent may see. A
 ;;;; server that did not start ends the session with BACKEND-MCP-SERVERS-NOT-STARTED (#1617).
 ;;;;
 ;;;; THE MODEL. The user's configuration can name a model their plan refuses (measured, #1534), so
@@ -85,18 +87,29 @@ kind of sign-in for local use, development and open-source apps only; see this f
 (defparameter +disabled-features+
   '("apps" "plugins" "computer_use" "hooks" "shell_tool" "unified_exec"
     "image_generation" "browser_use" "browser_use_external" "view_image" "goals" "multi_agent"
-    "multi_agent_v2" "tool_suggest" "sleep_tool" "skill_mcp_dependency_install")
+    "multi_agent_v2" "tool_suggest" "sleep_tool" "skill_mcp_dependency_install"
+    "host_skills_read" "config_tools" "request_permissions_tool" "multi_env_copy_file"
+    "deferred_executor")
   "The Codex features each session turns off with --disable: the ones that start MCP servers the
 app did not ask for (apps, plugins, computer_use), run the user's hooks, or give the model a tool
 of Codex's own, such as its shell (shell_tool, unified_exec) or sub-agents (multi_agent,
-multi_agent_v2). Measured on codex-cli 0.179.0 (#1546 comment 7950975563). code_mode_host is not
-among them, because MCP tools are called through it; see this file's header (#1617).")
+multi_agent_v2). Measured on codex-cli 0.179.0 (#1546 comment 7950975563). The last five are off
+unless the user turned them on; then the model could reach them through code_mode_host, and
+host_skills_read gave it a file from the user's skills folder (#1617).")
+
+(defparameter +enabled-features+ '("code_mode_host")
+  "The Codex features each session turns on with --enable. MCP tools are called through
+code_mode_host, so with it off in the user's configuration no tool could be called (#1617).")
 
 (defparameter *open-seconds* 30
   "How long OPEN-SESSION waits for each answer from app-server before it ends the process and
-signals BACKEND-TURN-FAILED with reason :ERROR. Each of the app's MCP servers is given 5 seconds
-less than this to start, and at least 1, so that a slow one is reported by name with
-BACKEND-MCP-SERVERS-NOT-STARTED rather than as an app-server that did not answer.")
+signals BACKEND-TURN-FAILED with reason :ERROR. The wait for the app's MCP servers to start is
+longer; see *SERVER-START-SECONDS*.")
+
+(defparameter *server-start-seconds* 25
+  "How long Codex waits for one of the app's MCP servers to start, in whole seconds, each time it
+tries. It tries twice, so OPEN-SESSION waits two and a half times this for them all, and then
+signals BACKEND-MCP-SERVERS-NOT-STARTED with the names of those that did not start.")
 
 (defparameter *tool-seconds* 600
   "How long Codex waits for one call of a tool of the app's MCP servers, in whole seconds. It is
@@ -328,7 +341,7 @@ is reason :ERROR. Either way the session is ended first."
                     (%fail session :cancelled "the turn was cancelled")
                     (%fail session :exited "codex app-server exited"))))
         (:timeout (%end-session session)
-                  (%fail session :error (format nil "codex app-server did not answer within ~A seconds" seconds)))
+                  (%fail session :error (format nil "codex app-server did not answer within ~D second~:P" (ceiling seconds))))
         (t (if (and (%get message "method") (nth-value 1 (gethash "id" message)))
                (%decline session message)
                (let ((value (funcall handler message)))
@@ -384,10 +397,10 @@ messages are dropped. An error answer is returned as the second value, with NIL.
             (values nil error)
             (values (%get answer "result") nil))))))
 
-(defun %open-request (session method params)
-  "%REQUEST during OPEN-SESSION: bounded by *OPEN-SECONDS*, and an error answer ends the session."
+(defun %open-request (session method params &key (seconds *open-seconds*))
+  "%REQUEST during OPEN-SESSION: bounded by SECONDS, and an error answer ends the session."
   (multiple-value-bind (result error)
-      (%request session method params :seconds *open-seconds*)
+      (%request session method params :seconds seconds)
     (when error
       (%end-session session)
       (%fail session :error (format nil "codex app-server refused ~A" method)))
@@ -420,7 +433,7 @@ that is named needs no further approval, because ALLOWED-TOOLS is the app's."
               (apply #'%object "command" (first command) "args" (coerce (rest command) 'vector)
                      "default_tools_approval_mode" "approve"
                      "tool_timeout_sec" *tool-seconds*
-                     "startup_timeout_sec" (max 1 (floor (- *open-seconds* 5)))
+                     "startup_timeout_sec" *server-start-seconds*
                      "enabled_tools"
                      (coerce (loop for tool in allowed-tools
                                    for (server-name tool-name) = (multiple-value-list (%mcp-name-parts tool))
@@ -458,32 +471,73 @@ Nothing else from the configuration is kept."
       (loop for model across models
             when (eq t (%get model "isDefault")) return (%get model "model")))))
 
-(defun %server-problems (session)
-  "What `mcpServerStatus/list' reports for the thread, as two values: how many MCP servers the
-session did not ask for are not \"disabled\", and the names of the session's own that are not
-\"connected\" or are not listed. app-server answers once each server has started or failed to
-(measured on 0.179.0, #1617)."
-  (let ((count 0) (cursor nil) (seen '()) (missing (%session-own-servers session)))
+(defparameter +pending-statuses+ '("notStarted" "starting")
+  "The runtimeStatus values of a server that has not finished starting. A null status is one too:
+Codex gives it when it does not know yet.")
+
+(defun %server-statuses (session seconds)
+  "What `mcpServerStatus/list' reports for the thread now, as a list of (NAME . STATUS), within
+SECONDS. STATUS is a string, or NIL for null."
+  (let ((cursor nil) (seen '()) (statuses '()) (deadline (%deadline seconds)))
     (loop
-      (let ((answer (%open-request session "mcpServerStatus/list"
-                                   (apply #'%object "threadId" (%session-thread-id session)
-                                          "detail" "toolsAndAuthOnly"
-                                          (and cursor (list "cursor" cursor))))))
-        (let ((data (%get answer "data")))
-          (when (vectorp data)
-            (loop for server across data
-                  for name = (%get server "name")
-                  for status = (%get server "runtimeStatus")
-                  do (cond ((not (member name (%session-own-servers session) :test #'equal))
-                            (unless (equal status "disabled") (incf count)))
-                           ((equal status "connected")
-                            (setf missing (remove name missing :test #'equal)))))))
+      (let* ((answer (%open-request session "mcpServerStatus/list"
+                                    (apply #'%object "threadId" (%session-thread-id session)
+                                           "detail" "toolsAndAuthOnly"
+                                           (and cursor (list "cursor" cursor)))
+                                    :seconds (%seconds-left deadline)))
+             (data (%get answer "data")))
+        (when (vectorp data)
+          (loop for server across data
+                for status = (%get server "runtimeStatus")
+                do (push (cons (%get server "name") (and (stringp status) status)) statuses)))
         (setf cursor (%get answer "nextCursor"))
-        (unless (stringp cursor) (return (values count missing)))
+        (unless (stringp cursor) (return (nreverse statuses)))
         (when (member cursor seen :test #'equal)
           (%end-session session)
           (%fail session :error "codex app-server repeated a page of mcpServerStatus/list"))
         (push cursor seen)))))
+
+(defun %deadline (seconds)
+  (+ (get-internal-real-time) (* seconds internal-time-units-per-second)))
+
+(defun %seconds-left (deadline)
+  "The seconds until DEADLINE, and at least one, so that a request can still be answered."
+  (max 1 (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+
+(defun %server-wait-seconds ()
+  "How long the session's own servers have, all together, to start or fail. Codex starts one that
+does not answer twice, each time for *SERVER-START-SECONDS*, before it says it failed (measured on
+0.179.0, #1617), so this is longer than two of those."
+  (* 5/2 *server-start-seconds*))
+
+(defun %server-problems (session)
+  "Wait until every MCP server of the thread has started, failed or is off, and return two values:
+how many the session did not ask for are not \"disabled\", and the names of the session's own that
+are not \"connected\".
+
+app-server can answer `mcpServerStatus/list' while a server is still starting, so a status that is
+not final is asked for again, until %SERVER-WAIT-SECONDS have passed; one that is still not final
+then is a problem. A server the session did not ask for that is starting is already one, because
+it is not off."
+  (let* ((own (%session-own-servers session))
+         (limit (if own (%server-wait-seconds) *open-seconds*))
+         (deadline (%deadline limit)))
+    (loop
+      (let ((count 0) (pending nil) (missing (copy-list own)))
+        (loop for (name . status) in (%server-statuses session (%seconds-left deadline))
+              for own-p = (member name own :test #'equal)
+              do (cond ((and own-p (equal status "connected"))
+                        (setf missing (remove name missing :test #'equal)))
+                       ((and (not own-p) (equal status "disabled")))
+                       (t
+                        (unless own-p (incf count))
+                        (when (or (null status)
+                                  (and (member status +pending-statuses+ :test #'equal)
+                                       (or own-p (equal status "notStarted"))))
+                          (setf pending t)))))
+        (when (or (not pending) (>= (get-internal-real-time) deadline))
+          (return (values count missing)))
+        (sleep 0.2)))))
 
 (defun %start (session &key system-prompt append-system-prompt mcp-servers allowed-tools model)
   "Initialize app-server, check the sign-in, turn off the user's MCP servers, start the thread,
@@ -575,6 +629,8 @@ started. Signals, with the session ended, on any failure."
     (error "open-session: :allowed-tools must be a list of tool names"))
   (let* ((command (codex-command backend))
          (arguments (append (rest command) (list "app-server")
+                            (loop for feature in +enabled-features+
+                                  append (list "--enable" feature))
                             (loop for feature in +disabled-features+
                                   append (list "--disable" feature))))
          (made (null directory))

@@ -64,7 +64,10 @@ its tag.
 
 - **An agent on `praxeon/agent-backend/codex` can call the tools an app gives it in
   `:mcp-servers`** (part of #1617). Before, it could chat, but every tool call failed.
-  - `+disabled-features+` no longer has `code_mode_host`. Codex's models call MCP tools through it.
+  - `code_mode_host` moved from `+disabled-features+` to the new `+enabled-features+`, which a session
+    turns on whatever the user's configuration says. Codex's models call MCP tools through it.
+  - `+disabled-features+` also has `host_skills_read`, `config_tools`, `request_permissions_tool`,
+    `multi_env_copy_file` and `deferred_executor`, which a user can have turned on.
   - A tool named in `:allowed-tools` runs without a further approval. Codex refused each one that was
     not marked read-only.
   - The thread is started with no environments, so Codex's `apply_patch` tool reads no file.
@@ -72,8 +75,11 @@ its tag.
     later Codex version might not.
   - `open-session` signals the new `praxeon/agent-backend:backend-mcp-servers-not-started`, with the
     servers' names, when one of the app's own MCP servers did not start. Before, the session opened
-    without that server's tools. A server has 25 seconds to start: 5 less than
-    `praxeon/agent-backend/codex:*open-seconds*`.
+    without that server's tools. Codex tries a server twice, for the new
+    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so `open-session` takes
+    about 50 seconds to report one that hangs.
+  - `:allowed-tools` limits tools only. The agent can list and read every MCP resource of the app's
+    servers.
   - The new `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default, is how long Codex waits for
     one tool call.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
