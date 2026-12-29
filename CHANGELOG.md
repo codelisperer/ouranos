@@ -54,8 +54,9 @@ its tag.
 
 ### Changed
 
-- **`praxeon/assistant:close-user-sessions` stops a turn that is running**, and that turn fails (part of
-  #1608). In v0.1.10 it ended the session only.
+- **`praxeon/assistant:close-user-sessions` stops a running turn before it closes the session** (part of
+  #1608). In v0.1.10 it only closed the session, and a backend may let a running turn finish first. The
+  turn fails, as before, and its reply is not returned even if it was finished just before the close.
 - **`praxeon/assistant`: `"vendor-consent-needed"` and `"billing-consent-needed"` are cleared for each
   persona by itself** (part of #1608). While another persona's turns are still refused, the status
   stays at that persona's state.
