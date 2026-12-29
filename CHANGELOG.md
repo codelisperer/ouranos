@@ -44,6 +44,19 @@ its tag.
 
 ### Added
 
+- **`hyperion/oidc` signs an app's own users in through an OpenID Connect provider**, such as Keycloak
+  or Microsoft Entra ID (part of #1505). `sign-in-handler`, `sign-in-return-handler` and
+  `sign-out-handler` are the routes; the app gives a function that decides who may sign in and what
+  the session keeps. `has-role-p`, `in-group-p`, `in-organization-p` and `wrap-require` check the
+  signed-in user in route handlers. `aion/oidc` does the protocol work without a web server:
+  `make-provider`, `provider-from-environment`, `entra-issuer`, `discover`, `verify-id-token`. Every
+  refusal is `aion/oidc:sign-in-refused`, with a reason and the provider's error code. An app that
+  wrote its own relying party can replace it. See the hyperion user guide. `private_key_jwt` is not
+  supported, and tokens are not refreshed.
+- **`hyperion/forwarding:forwarding-response`** is the function `hyperion/oauth` exports, which it still
+  does, in a system with no dependencies (part of #1505).
+- **`aion/http-client:proxied-p`** says whether a request to a URL goes through the process's HTTP proxy,
+  for which `send-request` refuses a `:deadline` (part of #1505).
 - **`aion/oauth` brokers take checks on where they send** (part of #1459). `make-broker :url-checks`
   is a list of functions, and `add-url-check` adds one to a broker already made. Each is called with
   the URL of every request before its host is looked up. A check refuses by signalling an error; its
