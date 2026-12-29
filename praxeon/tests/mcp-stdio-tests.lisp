@@ -77,6 +77,8 @@ in the log."
                                                (list* :stderr stderr keys))))))
        (unwind-protect (multiple-value-prog1 (progn ,@body) (setf ,finished t))
          (mcp:close-client ,client)
+         ;; Every message the server read is one the published schema allows (#1616).
+         (is (null (schema:client-problems (%received ,record))))
          (when (and (or (not ,finished) (zerop (%recorded-count ,record "start")))
                     (probe-file ,stderr))
            (%print-server-stderr ,mode ,stderr))

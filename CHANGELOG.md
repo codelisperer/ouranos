@@ -62,6 +62,26 @@ its tag.
 
 ### Fixed
 
+- **`praxeon/mcp-server` answers the MCP 2026-07-28 revision with every field it requires, so
+  codex-cli accepts the server** (#1616). codex-cli 0.179.0 refused v0.1.9's `server/discover`
+  result with "missing field `resultType`" and offered none of the app's tools.
+  - A result in that revision now carries `resultType: "complete"` and the server's name and version
+    in `_meta`. `server/discover` and `tools/list` also carry `ttlMs: 0` and
+    `cacheScope: "private"`, because the tools offered follow the app's registrations and its
+    `:permit`. `server/discover` no longer has a top-level `serverInfo`, which the revision moved
+    into `_meta`.
+  - A client on 2025-11-25, 2025-06-18 or 2025-03-26 gets the same results as before.
+  - A request in the 2026-07-28 revision whose `_meta` lacks the protocol version or the client's
+    capabilities is refused with -32602, as the revision requires. So is a `server/discover` without
+    `_meta`. `ping`, which the revision removed, gets -32601 there.
+  - An error reply to a message whose id could not be read now has no `id`, instead of
+    `"id": null`, which MCP's schemas do not allow.
+  - A means whose `:schema` does not say `"type": "object"` is listed with it, because a client may
+    refuse the whole listing otherwise.
+- **`praxeon/mcp`, the client, refuses a result whose `resultType` it does not know**, from a server
+  on the 2026-07-28 revision, as that revision requires (#1616). It signals `request-failed`; for a
+  tool call the model is told that the outcome is unknown. A result without `resultType` is still
+  read as complete.
 - **While `PRAXEON_OFFLINE` is on, an MCP connection's OAuth broker sends only to allowed hosts**
   (part of #1459). `praxeon/mcp:oauth-token-source` adds `praxeon/llm:check-offline-url` to its
   broker's checks, so discovery, sign-in, refresh and revocation signal
