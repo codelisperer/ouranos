@@ -434,11 +434,12 @@ The routes, all under the prefix:
   `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
   `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
-  ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`
-  and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
+  ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`,
+  `backend-offline-refused` and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
   is forgotten at its reset time, a sign-out after the conversations' idle time
   (`:conversation-idle-seconds`, 1800 by default), and `clear-backend-state` forgets a user's
-  state at once. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
+  state at once. While offline mode is on and none of the backends may be used in it, the state is
+  `"offline"` at every request. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
   check can start a process, so it runs at most once in 30 seconds per backend
   (`*check-seconds*`) and never while a check of that backend is still running; a request in
   between gets the state the last check found. A request waits for a check at most 10 seconds

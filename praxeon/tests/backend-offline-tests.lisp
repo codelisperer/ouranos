@@ -102,6 +102,13 @@ them with SB-EXT:RUN-PROGRAM too."
   (:documentation "A backend that says it works offline."))
 (defmethod ab:backend-works-offline-p ((b %local-backend)) t)
 
+(test open-session-refuses-an-option-that-does-not-exist
+  "The method that refuses a backend offline must not turn the keyword check off for every backend."
+  (dolist (backend (list (praxeon/agent-backend/claude:make-claude-backend :command '("no-such-program-praxeon"))
+                         (praxeon/agent-backend/codex:make-codex-backend :command '("no-such-program-praxeon"))))
+    (is (typep (%signalled (lambda () (ab:open-session backend :max-turn 3))) 'program-error)
+        "~A" (ab:backend-name backend))))
+
 #-win32
 (test offline-a-backend-is-refused-unless-it-says-it-works-offline
   (let ((app (make-instance '%app-backend :name "app"))

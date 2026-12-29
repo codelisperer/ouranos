@@ -637,6 +637,7 @@ session was open before the setting was turned on, and the stand-in records no s
              (%say app "lead" "u1" "hello")
              (is (eql 1 (turns)) "control: the CLI ran a turn")
              (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
+             (is (equal "offline" (state)) "before any turn was refused, and with no check")
              (%say app "lead" "u1" "again")
              (is (eql 1 (turns)) "no turn reached the CLI")
              (is (equal "offline" (state)))
