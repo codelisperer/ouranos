@@ -226,6 +226,9 @@
    #:anthropic #:anthropic-model #:anthropic-api-key
    #:openai-compatible #:openai-responses #:openai-connection #:model-of
    #:ollama-model-location
+   ;; which models a provider or an agent backend offers (#1546)
+   #:list-models #:model-choice #:make-model-choice #:model-choice-p
+   #:model-choice-id #:model-choice-label #:model-choice-default-p
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection

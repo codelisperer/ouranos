@@ -8,6 +8,9 @@
                     (#:cnd #:praxeon/conditions)
                     (#:llm #:praxeon/llm)
                     (#:evt #:praxeon/event))
+  (:import-from #:praxeon/llm
+                #:list-models #:model-choice #:make-model-choice
+                #:model-choice-id #:model-choice-label #:model-choice-default-p)
   (:documentation
    "A protocol for agents whose loop runs in another process, such as a vendor's command-line
     agent, beside PRAXEON/LLM's PROVIDER protocol (#1534).
@@ -18,7 +21,8 @@
     reach the backend as MCP servers, such as one PRAXEON/MCP-SERVER serves.
 
     The generic functions are BACKEND-STATUS, OPEN-SESSION, SEND-TURN, CANCEL-SESSION-TURN,
-    SESSION-ID and CLOSE-SESSION. While PRAXEON_OFFLINE is on, only a backend that says it works
+    SESSION-ID and CLOSE-SESSION. PRAXEON/LLM:LIST-MODELS, exported here too, gives the models a
+    backend offers. While PRAXEON_OFFLINE is on, only a backend that says it works
     offline is used (BACKEND-WORKS-OFFLINE-P, #1459). A turn's progress is emitted as PRAXEON/EVENT events, and its
     failures are conditions under BACKEND-ERROR.
 
@@ -33,6 +37,9 @@
    #:*status-seconds* #:*kill-seconds*
    #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
    #:first-ready-backend
+   ;; the models a backend offers (#1546); PRAXEON/LLM's, for a backend or a provider
+   #:list-models #:model-choice #:model-choice-id #:model-choice-label #:model-choice-default-p
+   #:*model-list-seconds*
    #:backend-works-offline-p #:session-backend   ; offline mode (#1459)
    #:turn-result #:make-turn-result #:turn-result-text #:turn-result-structured #:turn-result-session-id
    #:turn-result-input #:turn-result-output #:turn-result-cache-read #:turn-result-cache-write
@@ -49,7 +56,8 @@
   ;; Internal helpers the vendor backends share (support.lisp). Interned here so that each
   ;; backend's package can import them.
   (:intern #:%none-ready-detail #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
-           #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process))
+           #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process
+           #:%kept-models))
 
 (cl:defpackage #:praxeon/agent-backend/claude
   (:use #:cl)
@@ -59,9 +67,10 @@
                 #:open-session #:send-turn #:cancel-session-turn #:session-id #:close-session
                 #:session-backend #:make-turn-result #:backend-not-installed #:backend-not-logged-in
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
-                #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
+                #:backend-error #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
-                #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process)
+                #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process #:%kept-models)
+  (:import-from #:praxeon/llm #:list-models #:make-model-choice)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
                     (#:secret #:aion/secret)
@@ -71,7 +80,7 @@
     the user's own Claude login (:AUTH :SUBSCRIPTION) or on an Anthropic API key the app supplies
     (:AUTH :API-KEY). See claude.lisp's header for what the CLI is given and what is checked.")
   (:export #:claude-backend #:make-claude-backend #:claude-backend-auth #:claude-session
-           #:*kill-seconds*))
+           #:*kill-seconds* #:*list-seconds*))
 
 (cl:defpackage #:praxeon/agent-backend/codex
   (:use #:cl)
@@ -84,7 +93,8 @@
                 #:backend-mcp-servers-not-started
                 #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%run-briefly #:%object #:%get #:%signal-group
-                #:%ended-within-p #:%stop-process)
+                #:%ended-within-p #:%stop-process #:%kept-models)
+  (:import-from #:praxeon/llm #:list-models #:make-model-choice)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
                     (#:evt #:praxeon/event))
@@ -107,6 +117,7 @@
                 #:backend-not-logged-in #:backend-option-unsupported #:backend-turn-failed
                 #:backend-works-offline-p #:session-backend
                 #:*status-seconds* #:%get)
+  (:import-from #:praxeon/llm #:list-models)
   (:local-nicknames (#:actor #:praxeon/actor)
                     (#:llm #:praxeon/llm)
                     (#:mcp #:praxeon/mcp)
