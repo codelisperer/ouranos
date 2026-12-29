@@ -47,7 +47,7 @@ The calls of the step being decided are not sources: the model asked for them al
 
 | `:on-hold` | What happens |
 |---|---|
-| NIL (default) | No confirmation is available. The call is not run, and the model is told so. `workflow`, praxeon/web's chat, `studio` and `converse-repl` pass no `:on-hold`, so a held means is never run through them. |
+| NIL (default) | No confirmation is available. The call is not run, and the model is told so. `workflow`, `studio` and `converse-repl` pass no `:on-hold`, so a held means is never run through them. praxeon/web's chat passes none unless the app gives it `:approvals`; then the user is asked in the chat (#1618, the user guide's "Asking the user before a tool runs"). |
 | a function | It is called on the turn's thread with a plist describing the call (`:principal :agent :name :source :arguments :estimate :untrusted`) and returns `:approve`, `:decline`, `(:decline "text")` or `:hold`. A REPL or a desktop app can ask the user here and wait. |
 | `:hold` | The turn ends: `run-turn` returns `(values nil :held held-turn)`. A server-rendered app uses this, stores the held turn, and asks the user. |
 

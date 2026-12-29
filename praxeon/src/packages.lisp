@@ -392,7 +392,7 @@
    #:thread-memory-replace-at #:*read-observed-messages-means* #:thread-observations-text
    #:agent-taint-scope
    ;; the recorded taint of a conversation, for an app that stores text transcripts (#948)
-   #:agent-conversation-taint #:conversation-taint-unrecorded
+   #:agent-conversation-taint #:agent-delegates #:conversation-taint-unrecorded
    #:conversation-taint-unrecorded-agent
    ;; The accessors of what AGENT-MEANS-FOR returns. NAME and DESCRIPTION were missing, so an
    ;; app could enumerate the means it may use and not read them -- which is the
@@ -400,7 +400,7 @@
    #:means-entry-name #:means-entry-description #:means-entry-capability #:means-entry-schema
    #:agent-tool-specs #:register-agent-as-means
    #:deliberate #:act #:run-turn #:converse-repl
-   #:run-turn-through #:*principal*
+   #:run-turn-through #:*principal* #:*on-hold*
    ;; cancelling a turn (#984)
    #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
    ;; work that finishes after the call that started it (#532)
