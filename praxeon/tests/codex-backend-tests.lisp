@@ -369,7 +369,9 @@ by then. Control: one that Codex had not looked at yet, and that is off, is no p
         (ignore-errors (delete-file record))))))
 
 (test codex-a-server-that-stays-starting-is-asked-about-less-and-less-often
-  "The wait here is five seconds, which at a fixed 0.2 seconds was about 25 requests (#1617)."
+  "The wait here is five seconds, which at a fixed 0.2 seconds was about 25 requests (#1617). With
+the pauses doubled it is six, and fewer when the machine stalls during the wait, so only too many is
+a failure. That a server is asked about again at all is what the own-starting tests show."
   (let ((record (%fresh-record)) (cx:*server-start-seconds* 2))
     (unwind-protect
          (progn
@@ -377,7 +379,8 @@ by then. Control: one that Codex had not looked at yet, and that is off, is no p
              (ab:open-session (%codex "own-stuck" record)
                               :mcp-servers '((:name "app" :command ("app-server-program")))
                               :allowed-tools '("mcp__app__lookup")))
-           (is (<= 3 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal) 7)))
+           (let ((requests (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal)))
+             (is (<= 1 requests 7) "~D requests" requests)))
       (ignore-errors (delete-file record)))))
 
 (test codex-a-configured-server-left-on-is-refused
