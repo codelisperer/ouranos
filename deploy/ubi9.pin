@@ -11,11 +11,11 @@
 #
 #   docker buildx imagetools inspect registry.access.redhat.com/ubi9/ubi-minimal:9.9
 #
-# For a new tag, change `version' and the Dockerfiles' and the manifests' tags too.
+# For a new tag, change `version', the tag on both lines, and the Dockerfiles' and the manifests' tags too.
 #
 # `reviewed' is the date both images, at the digests here, were last scanned for known
-# vulnerabilities. On 2026-12-29 Grype found none critical in either and no fix available for a high
-# one, so no newer image had one to give (#1462).
+# vulnerabilities. On 2026-12-29 Grype found none critical in either, and Red Hat had published no
+# fix for any of the high ones (#1462).
 version    9.9
 registry   registry.access.redhat.com
 advisories https://access.redhat.com/security/security-updates/
