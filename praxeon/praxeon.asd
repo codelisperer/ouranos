@@ -419,6 +419,7 @@
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
                "aion/dynamic"   ; unblock-interrupts in the threads the tests start
                "aion/test-http" ; the stand-in for llama-server
+               "praxeon/mcp"    ; what a session's servers are started with
                "praxeon/examples/any-backend"
                (:feature (:not :win32) "sb-posix"))
   :serial t
