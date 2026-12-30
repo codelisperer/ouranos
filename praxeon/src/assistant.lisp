@@ -35,16 +35,17 @@
 ;;;; persona when the caller is a user, is not in the list, so its conversation cannot be reached.
 ;;;; praxeon/web refuses a write from a page of another site (#1544, PR a).
 ;;;;
-;;;; THE BACKEND'S STATE. The status route answers in fixed words only, but for the names of the
-;;;; backend and the model: never a command's other output, a version, an account name or an
-;;;; address. It reports what was recorded for this user, from the conditions that ended their turns (:CLASSIFY-ERROR, by default BACKEND-ERROR-STATE), and
-;;;; with ?check=1 the state `praxeon/agent-backend:backend-status' gives for :BACKEND. A check
-;;;; can start a process, so each backend is checked at most once in *CHECK-SECONDS* and never
-;;;; while a check of it is still running; a request inside that time gets the state the last
-;;;; check found. A request waits for a check at most *CHECK-DEADLINE-SECONDS* and then answers
-;;;; "unknown". A request with no user (:CONVERSATION-KEY returns NIL) gets 403 from the personas
-;;;; and status routes, and starts no check. A signed-out or not-installed state is forgotten
-;;;; after the conversations' idle time, and a usage limit at its reset time.
+;;;; THE BACKEND'S STATE. The status route answers in fixed words only, but for the names of
+;;;; the backend and the model: never a command's other output, a version, an account name or
+;;;; an address. It reports what was recorded for this user, from the conditions that ended
+;;;; their turns (:CLASSIFY-ERROR, by default BACKEND-ERROR-STATE), and with ?check=1 the
+;;;; state `praxeon/agent-backend:backend-status' gives for :BACKEND. A check can start a
+;;;; process, so each backend is checked at most once in *CHECK-SECONDS* and never while a
+;;;; check of it is still running; a request inside that time gets the state the last check
+;;;; found. A request waits for a check at most *CHECK-DEADLINE-SECONDS* and then answers
+;;;; "unknown". A request with no user (:CONVERSATION-KEY returns NIL) gets 403 from the
+;;;; personas and status routes, and starts no check. A signed-out or not-installed state is
+;;;; forgotten after the conversations' idle time, and a usage limit at its reset time.
 ;;;;
 ;;;; WHO RUNS A TURN (#1546). With :BACKEND and no :RESPONDER, each user's conversation with a
 ;;;; persona runs its turns on its own `praxeon/agent-backend' session, such as the Claude Code CLI
