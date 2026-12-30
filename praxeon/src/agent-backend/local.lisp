@@ -186,18 +186,6 @@ and a client for each of the app's MCP servers."))
 (defun %refuse-option (backend option detail)
   (error 'backend-option-unsupported :backend (backend-name backend) :option option :detail detail))
 
-(defun %check-server (server)
-  (destructuring-bind (&key name command environment) server
-    (declare (ignore environment))
-    (unless (and (stringp name) (consp command) (every #'stringp command))
-      (error "open-session: an MCP server needs :name, a string, and :command, a list of strings"))))
-
-(defun %server-client (server directory)
-  "A client for SERVER, one of OPEN-SESSION's MCP-SERVERS. It is started when first used."
-  (destructuring-bind (&key name command environment) server
-    (mcp:make-client (mcp:make-connection :name (format nil "mcp__~A" name) :command command
-                                          :directory directory :environment environment))))
-
 (defun %grant-allowed (agent client allowed)
   "Give AGENT the tools of CLIENT's server that ALLOWED names. Returns the names it matched."
   (let ((connection (mcp:client-connection client))

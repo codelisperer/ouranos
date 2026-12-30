@@ -463,8 +463,8 @@ The arguments stay in the transcript, so an app that stores transcripts stores t
 
 #### On a CLI backend (Claude Code, Codex)
 
-A `praxeon/agent-backend` CLI starts the tool servers in `:session-options`'s `:mcp-servers` itself. A
-server made with `praxeon/mcp-server` asks in the chat when its `:on-hold` is
+Claude Code starts the tool servers in `:session-options`'s `:mcp-servers` itself; for Codex, praxeon
+starts them. A server made with `praxeon/mcp-server` asks in the chat when its `:on-hold` is
 `(praxeon/mcp-server:ask-the-app)`:
 
 ```lisp
@@ -488,8 +488,8 @@ the same rules decide. What is particular to these turns:
   `praxeon/agent-backend:backend-vendor` of the session's backend. In a turn of praxeon's own loop there
   is no `:vendor`, so `(getf call :vendor)` is `NIL`.
 - **Time limits.** `expires_at` is the earlier of `:approval-seconds` and what is left of the turn's
-  `:turn-seconds`, and the card closes when the turn ends. Codex also stops waiting for a tool after
-  `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
+  `:turn-seconds`, and the card closes when the turn ends. On Codex, praxeon also stops waiting for a
+  tool after `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
   stops waiting for a stdio server after 30 minutes without an answer, unless
   `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MCP_TOOL_TIMEOUT` or the server's `timeout` says otherwise; we
   have not measured it. Keep `:approval-seconds` below these. The server does not see that the CLI has
@@ -710,22 +710,25 @@ The routes, all under the prefix:
   only, and the mark is not read. A backend passed by itself in first place is not asked about.
 - An agent on a CLI backend calls the app's own tools through an MCP server the app gives
   `open-session` in `:mcp-servers`, and only the tools `:allowed-tools` names. On Codex:
-  - naming a tool there is the app's consent, so Codex runs it without asking again;
-  - `:allowed-tools` limits tools only: the agent can list and read every MCP resource of the app's
-    servers, so give a server only the resources the agent may see;
-  - `open-session` waits for the app's servers to start, and signals
-    `backend-mcp-servers-not-started`, with their names, when one did not. Codex tries each twice, for
-    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so a server that hangs is
-    reported after about 50 seconds;
-  - Codex starts a server with only a few of the app's own environment variables: `HOME`, `PATH` and
-    `LC_CTYPE` on Linux, and on Windows `PATH`, `TEMP`, `USERPROFILE`, `APPDATA` and the other standard
-    system ones (measured with codex-cli 0.179.0; macOS was not measured). Pass anything else the server
-    needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`. A server
-    that stops without it is reported as not started;
+  - the model gets the session's prompt and the app's tools and nothing else. The user's personal
+    `AGENTS.md`, their MCP servers and Codex's own tools are left out. When Codex does not report that,
+    as a version without the setting would not, `open-session` signals `codex-not-isolated`. The version
+    measured is codex-cli 0.179.0;
+  - Codex's own prompt, which is written for a coding agent, is not sent either. Give a `:system-prompt`;
+    without one the session has a two-sentence general one;
+  - praxeon starts the app's MCP servers and runs the calls, so naming a tool in `:allowed-tools` is the
+    app's consent and nothing asks again. A name no server has is refused with
+    `backend-option-unsupported`. The model gets a tool's result as text, and does not see a server's
+    resources or prompts;
+  - `open-session` waits for the servers to start, and signals `backend-mcp-servers-not-started`, with
+    their names, when one did not. It waits `praxeon/agent-backend/codex:*server-start-seconds*` (25)
+    for each answer and asks a silent server twice, so one that hangs is reported after about 50 seconds;
+  - a server gets a few of the app's own environment variables: `HOME`, `LOGNAME`, `PATH`, `SHELL`,
+    `TERM`, `USER`, `LANG` and `TMPDIR` on Unix, and the standard system ones on Windows. Pass anything
+    else it needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`;
+  - a tool that is running when the user stops the turn runs to its end, and its result is not used;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
-    access to files is off. That check cannot see a Codex version that reports it off and still reads
-    files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex
-    version changes. The version measured is codex-cli 0.179.0.
+    access to files is off.
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned

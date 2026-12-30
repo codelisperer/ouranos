@@ -107,6 +107,23 @@ its tag.
 
 ### Changed
 
+- **On Codex, the model no longer gets the user's personal `AGENTS.md`** (part of #1626). A
+  `praxeon/agent-backend/codex` session is now an isolated thread, in which the model sees the
+  session's prompt and the app's tools and nothing else. Before, Codex added the instructions in the
+  user's Codex home directory to every conversation. Claude Code sessions are not changed.
+  - `open-session` signals the new `praxeon/agent-backend/codex:codex-not-isolated` when Codex does not
+    report that it did this. codex-cli 0.179.0 does; a version without the setting is refused.
+  - **Codex's own prompt is no longer sent.** It describes a coding agent. A session without a
+    `:system-prompt` gets a two-sentence general prompt, so give one if the app relied on Codex's.
+  - praxeon now starts the app's `:mcp-servers` and runs the calls; before, Codex did. The agent can no
+    longer list or read a server's resources (#1617). A server may have the same name as one in the
+    user's Codex configuration. The model gets a tool's result as text, so an image is not shown to it.
+    A server gets the environment variables `praxeon/mcp` gives a local server, and its `:environment`.
+  - A name in `:allowed-tools` that no server has is refused with `backend-option-unsupported`, as on
+    the local backend. Before, it was ignored.
+  - `+enabled-features+` is gone from `praxeon/agent-backend/codex`, and `code_mode_host` is back in
+    `+disabled-features+`: the app's tools no longer need it.
+  - Events still name a tool `mcp__SERVER__TOOL`.
 - `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
   says when that vendor's CLI must be installed first (part of #1546).
 - **A turn on a model the vendor refuses fails with its own reason** (part of #1546).

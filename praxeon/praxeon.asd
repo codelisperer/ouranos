@@ -387,7 +387,7 @@
                "aion/log"          ; a turn's duration and step count, never its text
                "aion/secret"       ; an API key given as a secret
                "aion/http-client"  ; the local model server's health check
-               "praxeon/mcp"       ; the app's MCP servers, for a local model
+               "praxeon/mcp"       ; the app's MCP servers, for Codex and a local model
                "com.inuoe.jzon"    ; stream-json messages
                (:feature :unix (:require "sb-posix")))  ; a status check's 0700 directory, killpg
   :serial t

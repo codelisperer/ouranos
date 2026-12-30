@@ -40,6 +40,30 @@
        (ab:close-session ,session)
        (ignore-errors (delete-file ,record)))))
 
+(defun %mcp-server (record)
+  "The MCP server for a session: the one praxeon/mcp's tests use, with the variables its SBCL needs."
+  (list :name "app"
+        :command (list (namestring sb-ext:*runtime-pathname*)
+                       "--core" (namestring sb-ext:*core-pathname*)
+                       "--script" (namestring (asdf:system-relative-pathname
+                                               :praxeon "tests/mcp-stdio-server.lisp"))
+                       "modern" (%quicklisp-setup) (namestring record))
+        :environment (loop for name in '("SBCL_HOME" "XDG_CACHE_HOME" "ASDF_OUTPUT_TRANSLATIONS"
+                                         "ALLUSERSAPPDATA" "ALLUSERSPROFILE")
+                           for value = (uiop:getenv name)
+                           when value collect (cons name value))))
+
+(defparameter *app-tools* '("mcp__app__echo" "mcp__app__fail" "mcp__app__slow"))
+
+(defmacro with-codex-tools ((session mode record server-record &key (allowed '*app-tools*)) &body body)
+  "Run BODY with a session that has the server `app', which appends what it reads to SERVER-RECORD."
+  `(let ((,server-record (%fresh-record)))
+     (unwind-protect
+          (with-codex-session (,session ,mode ,record :mcp-servers (list (%mcp-server ,server-record))
+                                                      :allowed-tools ,allowed)
+            ,@body)
+       (ignore-errors (delete-file ,server-record)))))
+
 (defun %events-of (thunk)
   "Call THUNK, and return its value and the events it emitted, in order."
   (let ((events '()))
@@ -99,9 +123,39 @@
       (is (member "shell_tool" cx:+disabled-features+ :test #'equal))
       (is (member "unified_exec" cx:+disabled-features+ :test #'equal))
       (is (member "multi_agent_v2" cx:+disabled-features+ :test #'equal))
-      ;; MCP tools are called through this one, so turning it off left none that could be (#1617).
-      (is (search '("--enable" "code_mode_host") arguments :test #'equal))
-      (is (not (search '("--disable" "code_mode_host") arguments :test #'equal))))))
+      (is (member "code_mode_host" cx:+disabled-features+ :test #'equal))
+      (is (not (member "--enable" arguments :test #'equal))))))
+
+;;; --- keeping the user's own instructions and tools out (#1626) ---------------------------------
+
+(test codex-thread-is-always-isolated
+  "Codex puts the user's personal AGENTS.md in every thread that is not."
+  (dolist (options '(() (:system-prompt "You are terse.") (:append-system-prompt "Also be kind.")))
+    (let ((record (%fresh-record)) (session nil))
+      (unwind-protect
+           (progn
+             (setf session (apply #'ab:open-session (%codex "ok" record) options))
+             (is (eq t (%path (%thread-params record) "isolatedDynamicTools")))
+             (is (equalp #() (%path (%thread-params record) "dynamicTools"))))
+        (when session (ab:close-session session))
+        (ignore-errors (delete-file record))))))
+
+(test codex-a-session-that-is-not-isolated-is-refused
+  "A Codex version that does not know the setting ignores it, and one that reports an instruction
+source would send the user's instructions."
+  (dolist (mode '("not-isolated" "isolated-unreported" "instructions" "instructions-unreported"))
+    (let ((record (%fresh-record)) (failure nil))
+      (unwind-protect
+           (progn
+             (handler-case (ab:open-session (%codex mode record))
+               (cx:codex-not-isolated (e) (setf failure e)))
+             (is (not (null failure)) "~A was accepted" mode)
+             (is (and failure (not (search "AGENTS.md" (princ-to-string failure)))))
+             (is (equal "thread/start" (car (last (%recorded record "call ")))))
+             #-win32
+             (let ((pid (%recorded-pid record)))
+               (is (and pid (not (%process-running-p pid))))))
+        (ignore-errors (delete-file record))))))
 
 ;;; --- keeping apply_patch away from files (#1617) ----------------------------------------------
 
@@ -109,8 +163,6 @@
   "With an environment, apply_patch tells the model whether a guessed line is in a file."
   (dolist (options (list '()
                          '(:system-prompt "You are terse." :model "chosen-model")
-                         '(:mcp-servers ((:name "app" :command ("app-server-program")))
-                           :allowed-tools ("mcp__app__lookup"))
                          (list :directory (uiop:temporary-directory))))
     (let ((record (%fresh-record)) (session nil))
       (unwind-protect
@@ -138,7 +190,7 @@ of another type."
                (is (and pid (not (%process-running-p pid))))))
         (ignore-errors (delete-file record))))))
 
-(test codex-thread-runs-read-only-with-the-user-s-servers-and-web-search-off
+(test codex-thread-runs-read-only-with-web-search-off
   (with-codex-session (session "ok" record)
     (let ((params (%thread-params record)))
       (is (equal "read-only" (%path params "sandbox")))
@@ -149,16 +201,8 @@ of another type."
       (is (equal "openai" (%path params "modelProvider")))
       (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "agents"))
         (is (and present (null enabled)) "sub-agents are not turned off"))
-      (dolist (name '("user-one" "user-two"))
-        (multiple-value-bind (enabled present) (gethash "enabled" (%path params "config" "mcp_servers" name))
-          (is (and present (null enabled)) "~A is not turned off" name)))
-      ;; Only the names are taken from the user's configuration: a server's own settings, which
-      ;; can hold a credential, are not copied into the thread.
-      (is (not (search "do-not-read" (first (%recorded record "thread ")))))
-      (is (not (search "user-one-command" (first (%recorded record "thread ")))))
-      ;; The configuration is read for the session's directory, so a project's own servers are
-      ;; among the names turned off.
-      (is (equal (list (namestring (cx::%session-directory session))) (%recorded record "config-cwd ")))
+      ;; Nothing is read from the user's configuration.
+      (is (not (member "config/read" (%recorded record "call ") :test #'equal)))
       (is (equal "thr-1" (ab:session-id session))))))
 
 (test codex-thread-gets-the-default-model-unless-the-app-names-one
@@ -173,66 +217,68 @@ isDefault model rather than leaving the model to the configuration (#1534)."
 (test codex-system-prompts-become-base-or-developer-instructions
   (with-codex-session (session "ok" record :system-prompt "You are terse.")
     (is (equal "You are terse." (%path (%thread-params record) "baseInstructions")))
-    (is (null (%path (%thread-params record) "developerInstructions"))))
+    (is (equal "" (%path (%thread-params record) "developerInstructions"))))
   (with-codex-session (session "ok" record :append-system-prompt "Also be kind.")
     (is (equal "Also be kind." (%path (%thread-params record) "developerInstructions")))
-    (is (null (%path (%thread-params record) "baseInstructions")))))
+    (is (equal cx::+default-system-prompt+ (%path (%thread-params record) "baseInstructions")))))
 
-(test codex-session-servers-get-only-the-tools-allowed-tools-names
-  ;; The stand-in reports the session's own servers as connected, so the session opening at all
-  ;; shows the check after thread/start lets the servers the app asked for through.
-  (with-codex-session (session "ok" record
-                               :mcp-servers '((:name "app" :command ("app-server-program" "--stdio")
-                                               :environment (("APP_TOKEN" . "t")))
-                                              (:name "other" :command ("other-program")))
-                               :allowed-tools '("mcp__app__lookup" "mcp__app__save"))
-    (let ((servers (%path (%thread-params record) "config" "mcp_servers")))
-      (is (equal "app-server-program" (%path servers "app" "command")))
-      (is (equalp #("--stdio") (%path servers "app" "args")))
-      (is (equal "t" (%path servers "app" "env" "APP_TOKEN")))
-      (is (equalp #("lookup" "save") (%path servers "app" "enabled_tools")))
-      ;; Without this Codex refuses each call of a tool that is not marked read-only (#1617).
-      (is (equal "approve" (%path servers "app" "default_tools_approval_mode")))
-      (is (eql cx:*tool-seconds* (%path servers "app" "tool_timeout_sec")))
-      (is (eql cx:*server-start-seconds* (%path servers "app" "startup_timeout_sec")))
-      ;; The user's servers are turned off and given nothing else.
-      (is (= 1 (hash-table-count (%path servers "user-one"))))
-      ;; A server none of ALLOWED-TOOLS names gets no tools.
-      (is (equalp #() (%path servers "other" "enabled_tools")))
-      (is (not (nth-value 1 (gethash "enabled" (%path servers "app")))))
-      ;; The check after thread/start saw the session's own servers running, and let them through.
-      (is (member "listed app connected" (%record-lines record) :test #'equal))
-      (is (member "listed other connected" (%record-lines record) :test #'equal))
-      (is (member "listed user-one disabled" (%record-lines record) :test #'equal)))))
+(test codex-is-given-only-the-tools-allowed-tools-names
+  (with-codex-tools (session "ok" record server-record :allowed '("mcp__app__echo" "mcp__app__exit"))
+    (let ((tools (%path (%thread-params record) "dynamicTools")))
+      (is (equal '("app__echo" "app__exit") (map 'list (lambda (tool) (%path tool "name")) tools)))
+      (is (equal "The echo tool." (%path (elt tools 0) "description")))
+      (is (equal "object" (%path (elt tools 0) "inputSchema" "type")))
+      (is (equal "function" (%path (elt tools 0) "type"))))
+    ;; Codex is told of no server, so it starts none.
+    (is (not (nth-value 1 (gethash "mcp_servers" (%path (%thread-params record) "config")))))))
+
+(test codex-tool-names-are-ones-codex-accepts
+  (flet ((name (event-name &rest taken)
+           (let ((table (make-hash-table :test #'equal)))
+             (dolist (key taken) (setf (gethash key table) t))
+             (cx::%codex-tool-name event-name table))))
+    (is (equal "app__save" (name "mcp__app__save")))
+    (is (equal "app__save_all_" (name (format nil "mcp__app__save.all~C" (code-char 233)))))
+    ;; Codex reserves names that start with mcp__.
+    (is (equal "app_mcp__save" (name "mcp__mcp__save")))
+    (is (equal "app__a_b_3" (name "mcp__app__a.b" "app__a_b" "app__a_b_2")))
+    (let ((long (format nil "mcp__app__~A" (make-string 200 :initial-element #\x))))
+      (is (>= 128 (length (name long))))
+      (is (>= 128 (length (name long (name long))))))))
 
 (test codex-a-session-whose-own-server-did-not-start-is-refused-by-name
-  (dolist (mode '("own-failed" "own-missing" "own-stuck"))
-    (let ((record (%fresh-record)) (failure nil)
-          ;; "own-stuck" is waited for: two and a half seconds here.
-          (cx:*server-start-seconds* 1))
-      (unwind-protect
-           (progn
-             (handler-case (ab:open-session (%codex mode record)
-                                            :mcp-servers '((:name "app" :command ("app-server-program"))
-                                                           (:name "other" :command ("other-program")))
-                                            :allowed-tools '("mcp__app__lookup"))
-               (ab:backend-mcp-servers-not-started (e) (setf failure e)))
-             (is (equal '("app") (and failure (ab:backend-mcp-servers-not-started-servers failure))) "~A" mode)
-             (is (and failure (search "\"app\"" (princ-to-string failure))))
-             (is (not (member "turn/start" (%recorded record "call ") :test #'equal)))
-             ;; The refused session's app-server has been ended.
-             #-win32
-             (let ((pid (%recorded-pid record)))
-               (is (and pid (not (%process-running-p pid))))))
-        (ignore-errors (delete-file record))))))
+  (let ((record (%fresh-record)) (server-record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "ok" record)
+                                          :mcp-servers (list (%mcp-server server-record)
+                                                             (list :name "other" :command *missing*))
+                                          :allowed-tools '("mcp__app__echo"))
+             (ab:backend-mcp-servers-not-started (e) (setf failure e)))
+           (is (equal '("other") (and failure (ab:backend-mcp-servers-not-started-servers failure))))
+           (is (and failure (search "\"other\"" (princ-to-string failure))))
+           (is (not (member "thread/start" (%recorded record "call ") :test #'equal)))
+           ;; The refused session's app-server and the server that did start have been ended.
+           (is (member "eof" (%record-lines server-record) :test #'equal))
+           #-win32
+           (let ((pid (%recorded-pid record)))
+             (is (and pid (not (%process-running-p pid))))))
+      (ignore-errors (delete-file record))
+      (ignore-errors (delete-file server-record)))))
 
-(test codex-a-server-that-is-still-starting-is-waited-for
-  "app-server can answer mcpServerStatus/list before the servers have started (#1617)."
-  (with-codex-session (session "own-starting" record
-                               :mcp-servers '((:name "app" :command ("app-server-program")))
-                               :allowed-tools '("mcp__app__lookup"))
-    (is (equal "thr-1" (ab:session-id session)))
-    (is (eql 4 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal)))))
+(test codex-refuses-an-allowed-tool-no-server-has
+  (let ((record (%fresh-record)) (server-record (%fresh-record)) (failure nil))
+    (unwind-protect
+         (progn
+           (handler-case (ab:open-session (%codex "ok" record)
+                                          :mcp-servers (list (%mcp-server server-record))
+                                          :allowed-tools '("mcp__app__echo" "mcp__app__ehco"))
+             (ab:backend-option-unsupported (e) (setf failure e)))
+           (is (eq :allowed-tools (and failure (ab:backend-option-unsupported-option failure))))
+           (is (and failure (search "mcp__app__ehco" (princ-to-string failure))))
+           (is (member "eof" (%record-lines server-record) :test #'equal)))
+      (ignore-errors (delete-file record))
+      (ignore-errors (delete-file server-record)))))
 
 (test codex-refuses-options-it-cannot-honour
   (let ((record (%fresh-record)))
@@ -242,15 +288,12 @@ isDefault model rather than leaving the model to the configuration (#1534)."
            (signals ab:backend-option-unsupported (ab:open-session (%codex "ok" record) :max-turns 3))
            (signals ab:backend-option-unsupported
              (ab:open-session (%codex "ok" record) :system-prompt "a" :append-system-prompt "b"))
-           ;; None of those started app-server.
-           (is (null (%recorded record "args")))
            ;; A tool for a server the session does not have.
            (signals ab:backend-option-unsupported
              (ab:open-session (%codex "ok" record) :allowed-tools '("mcp__nowhere__tool")))
-           ;; A server named like one of the user's: Codex would merge the user's settings into it.
-           (signals ab:backend-option-unsupported
-             (ab:open-session (%codex "ok" record)
-                              :mcp-servers '((:name "user-one" :command ("x"))))))
+           (signals error (ab:open-session (%codex "ok" record) :mcp-servers '((:name "app"))))
+           ;; None of those started app-server.
+           (is (null (%recorded record "args"))))
       (ignore-errors (delete-file record)))))
 
 (test codex-session-is-refused-when-codex-is-not-signed-in
@@ -313,9 +356,9 @@ filter compares without case on every system; this runs where a test can set the
 
 ;;; --- keeping the user's MCP servers out (#1546 comments 7858819493 and 7858824084) -------------
 
-(test codex-a-server-from-a-source-config-read-does-not-name-is-refused
-  "A server app-server runs that `config/read' did not name, as from a source added after the
-configuration was read, is caught by the check after thread/start, before any turn."
+(test codex-a-server-of-the-user-s-that-is-on-is-refused
+  "An isolated thread has none. A Codex version that starts one is caught by the check after
+thread/start, before any turn."
   (let ((record (%fresh-record)) (failure nil))
     (unwind-protect
          (progn
@@ -331,32 +374,13 @@ configuration was read, is caught by the check after thread/start, before any tu
              (is (and pid (not (%process-running-p pid))))))
       (ignore-errors (delete-file record)))))
 
-(test codex-a-server-the-session-did-not-ask-for-that-is-starting-is-refused-at-once
+(test codex-a-server-of-the-user-s-that-is-starting-is-refused
   (let ((record (%fresh-record)) (failure nil))
     (unwind-protect
          (progn
            (handler-case (ab:open-session (%codex "hidden-starting" record))
              (cx:codex-mcp-servers-not-off (e) (setf failure e)))
-           (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
-           (is (eql 1 (count "mcpServerStatus/list" (%recorded record "call ") :test #'equal))))
-      (ignore-errors (delete-file record)))))
-
-(test codex-a-configured-server-left-on-is-refused
-  "Control for the check after thread/start: when the list of servers turned off misses one that
-the configuration names, that server stays on, and the session is refused. This shows the check,
-not only the list, is what keeps the server out."
-  (let* ((record (%fresh-record))
-         (original (fdefinition 'cx::%configured-server-names))
-         (failure nil))
-    (unwind-protect
-         (progn
-           (setf (fdefinition 'cx::%configured-server-names)
-                 (lambda (session) (remove "user-two" (funcall original session) :test #'equal)))
-           (handler-case (ab:open-session (%codex "ok" record))
-             (cx:codex-mcp-servers-not-off (e) (setf failure e)))
-           (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure))))
-           (is (not (member "turn/start" (%recorded record "call ") :test #'equal))))
-      (setf (fdefinition 'cx::%configured-server-names) original)
+           (is (eql 1 (and failure (cx:codex-mcp-servers-not-off-count failure)))))
       (ignore-errors (delete-file record)))))
 
 (test codex-a-server-that-starts-during-a-turn-ends-the-session
@@ -373,6 +397,12 @@ session ends rather than letting the command's result reach the turn."
                      (ab:backend-turn-failed (e) e))))
       (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
       (is (search "commandExecution" (princ-to-string failure))))))
+
+(test codex-a-tool-of-a-server-codex-runs-ends-the-session
+  (with-codex-session (session "mcp-tool" record)
+    (let ((failure (handler-case (progn (ab:send-turn session "hello") nil)
+                     (ab:backend-turn-failed (e) e))))
+      (is (search "mcpToolCall" (princ-to-string failure))))))
 
 (test codex-a-command-on-another-thread-also-ends-the-session
   "A sub-agent's command is on its own thread, which is not the session's, and still ends it."
@@ -404,8 +434,7 @@ session ends rather than letting the command's result reach the turn."
              (field (key) (lambda (e) (evt:event-get e key))))
         ;; A delta from another thread, such as a sub-agent's, is not this session's text.
         (is (equal '("ans") (mapcar (field :text) (of :text-delta))))
-        (is (equal '("mcp__app__lookup") (mapcar (field :name) (of :tool-call))))
-        (is (equal '("found") (mapcar (field :content) (of :tool-result))))
+        (is (null (of :tool-call)))
         (is (equal '(120) (mapcar (field :input) (of :usage))))
         (let ((limit (first (of :rate-limit))))
           (is (equal "allowed" (and limit (evt:event-get limit :status))))
@@ -414,6 +443,70 @@ session ends rather than letting the command's result reach the turn."
     ;; A second turn goes to the same process.
     (is (equal "answer 2: again" (ab:turn-result-text (ab:send-turn session "again"))))
     (is (= 1 (count "args" (%record-lines record) :test #'equal)))))
+
+;;; --- the app's tools, which this backend runs (#1626) -------------------------------------------
+
+(test codex-tool-calls-are-run-and-answered
+  (with-codex-tools (session "ok" record server-record)
+    (multiple-value-bind (result events)
+        (%events-of (lambda () (ab:send-turn session "call app__echo app__fail app__echo")))
+      (is (search "answer 1" (ab:turn-result-text result)))
+      (flet ((of (kind key) (loop for e in events
+                                  when (eq kind (evt:event-type e)) collect (evt:event-get e key))))
+        ;; The events have the name every backend uses, not the one Codex was given.
+        (is (equal '("mcp__app__echo" "mcp__app__fail" "mcp__app__echo") (of :tool-call :name)))
+        (is (equal (sort (of :tool-call :id) #'string<) (sort (of :tool-result :id) #'string<)))
+        (is (= 1 (count t (of :tool-result :is-error))))
+        (is (= 3 (length (of :tool-result :content))))))
+    (let ((replies (%recorded record "tool-reply ")))
+      (is (= 2 (count-if (lambda (reply) (uiop:string-prefix-p "app__echo true " reply)) replies)))
+      (is (= 1 (count-if (lambda (reply) (uiop:string-prefix-p "app__fail false " reply)) replies))))
+    (is (= 3 (count-if (lambda (line) (search "tools/call" line)) (%recorded server-record "in "))))))
+
+(test codex-a-tool-that-was-not-allowed-is-not-run
+  (with-codex-tools (session "ok" record server-record :allowed '("mcp__app__echo"))
+    (ab:send-turn session "call app__fail mcp__app__echo")
+    (is (equal '("app__fail false There is no such tool." "mcp__app__echo false There is no such tool.")
+               (sort (%recorded record "tool-reply ") #'string<)))
+    (is (notany (lambda (line) (search "tools/call" line)) (%recorded server-record "in ")))))
+
+(test codex-a-tool-call-that-arrives-after-a-cancel-is-not-run
+  (with-codex-tools (session "ok" record server-record)
+    (let ((request (jzon:parse "{\"params\": {\"threadId\": \"thr-1\", \"tool\": \"app__echo\", \"arguments\": {}}}")))
+      (flet ((calls () (count-if (lambda (line) (search "tools/call" line)) (%recorded server-record "in "))))
+        (setf (cx::%session-in-turn session) t (cx::%session-turn-number session) 7)
+        ;; Control: the turn is in progress.
+        (is (eq t (nth-value 1 (cx::%tool-answer session request))))
+        (is (= 1 (calls)))
+        (setf (cx::%session-cancelled session) 7)
+        (is (null (nth-value 1 (cx::%tool-answer session request))))
+        (setf (cx::%session-cancelled session) nil (cx::%session-in-turn session) nil)
+        (is (null (nth-value 1 (cx::%tool-answer session request))))
+        (is (= 1 (calls)))))))
+
+(test codex-a-turn-is-cancelled-while-a-tool-runs
+  "The slow tool takes 30 seconds."
+  (with-codex-tools (session "ok" record server-record)
+    (let ((started (get-internal-real-time)))
+      (with-turn-cancel (cancel (progn (%await (lambda ()
+                                                 (some (lambda (line) (search "tools/call" line))
+                                                       (%recorded server-record "in "))))
+                                       (actor:cancel-turn cancel)))
+        (is (eq :cancelled (%turn-outcome session "call app__slow"))))
+      (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 20)))
+    ;; The session goes on.
+    (is (ab:session-open-p session))
+    (is (equal "answer 2: again" (ab:turn-result-text (ab:send-turn session "again"))))))
+
+(test codex-closing-a-session-ends-the-app-s-servers
+  (let ((server-record (%fresh-record)))
+    (unwind-protect
+         (progn
+           (with-codex-session (session "ok" record :mcp-servers (list (%mcp-server server-record))
+                                                    :allowed-tools '("mcp__app__echo"))
+             (is (not (member "eof" (%record-lines server-record) :test #'equal))))
+           (is (member "eof" (%record-lines server-record) :test #'equal)))
+      (ignore-errors (delete-file server-record)))))
 
 (test codex-turn-with-a-json-schema-returns-the-record
   (let ((schema (jzon:parse "{\"type\": \"object\", \"properties\": {\"answer\": {\"type\": \"integer\"}}}")))

@@ -118,3 +118,18 @@ that its id cannot belong to another process."
       (progn (%signal-group process t)
              (%ended-within-p process *kill-seconds*))))
 
+;;; --- the app's MCP servers, for a backend that runs their tools itself ---------------------------
+
+(defun %check-server (server)
+  (destructuring-bind (&key name command environment) server
+    (declare (ignore environment))
+    (unless (and (stringp name) (consp command) (every #'stringp command))
+      (error "open-session: an MCP server needs :name, a string, and :command, a list of strings"))))
+
+(defun %server-client (server directory &rest limits)
+  "A PRAXEON/MCP client for SERVER, one of OPEN-SESSION's MCP-SERVERS. It is started when first used.
+LIMITS are MAKE-CONNECTION's options for how long it waits."
+  (destructuring-bind (&key name command environment) server
+    (mcp:make-client (apply #'mcp:make-connection :name (format nil "mcp__~A" name)
+                                                  :command command :directory directory
+                                                  :environment environment limits))))
