@@ -33,7 +33,7 @@
                     (#:out #:hyperion/output))
   ;; Parenscript matches its own macros by symbol identity, so these are the real ones.
   (:import-from #:parenscript #:chain #:@ #:create #:new)
-  (:export #:*chat-css* #:chat-js #:events-js #:gate-modal #:user-bubble #:assistant-bubble
+  (:export #:*chat-css* #:chat-js #:events-js #:gate-modal #:user-bubble #:assistant-bubble #:reply-html
            #:composer #:stop-button #:embed-panel-js #:embed-loader-js
            #:chat-fragment #:chat-fragment-css #:chat-fragment-js))
 
@@ -92,6 +92,11 @@ bubble passes :IMAGES NIL :LINKS :TEXT."
       ;; faithfully. Safe by default -- md:render escapes raw HTML in user input.
       (:div :class "message-body content" (:raw (md:render msg :images images :links links))))))
 
+(defun reply-html (text &key (images nil) (links :text))
+  "TEXT, a model's reply, as HTML from its Markdown, with no bubble around it. IMAGES and LINKS are
+ASSISTANT-BUBBLE's, and so are their defaults: no image and no link to follow. Raw HTML is escaped."
+  (md:render text :images images :links links))
+
 (defun assistant-bubble (name msg &key (images nil) (links :text))
   "A model's reply from NAME, rendered as Markdown in `hyperion/markdown:render''s mode for
 untrusted text by default (#1119): an image renders as its alt text, with no IMG element, and a
@@ -109,7 +114,7 @@ started with :TRUSTED-REPLIES T. Raw HTML is escaped either way."
     (:article :class "message px-assistant"
       (:div :class "message-header" (:p name))
       ;; LLM replies are Markdown (lists, code fences, emphasis); render them.
-      (:div :class "message-body content" (:raw (md:render msg :images images :links links))))))
+      (:div :class "message-body content" (:raw (reply-html msg :images images :links links))))))
 
 (defun events-js ()
   "The page's stream client, for a page with a #px-events element. It opens an EventSource on the
@@ -491,7 +496,7 @@ newline, so `/<tab>/x' is read as `//x'."
        (char/= (char api (1- (length api))) #\/)
        (notany (lambda (c) (or (< (char-code c) 32) (= (char-code c) 127))) api)))
 
-(defun chat-fragment (&key api (id nil) labels (csrf-token (hyperion/csrf:current-token)))
+(defun chat-fragment (&key api (id nil) labels markdown (csrf-token (hyperion/csrf:current-token)))
   "A chat for a host app's own page: HTML for a transcript, a status line and a composer, which
 CHAT-FRAGMENT-JS connects to API, the path of a praxeon/web app served with :SURFACE :SERVICE,
 such as \"/assistant/p/lead\", with no `/' at the end. API must be a path on the page's own site,
@@ -499,6 +504,11 @@ so it starts with `/' and not with `//', it is not `/' alone, and it has no cont
 character. The script sends the requests from the host's page, so
 they carry its cookies, and the app's :CONVERSATION-KEY picks the user's conversation. ID, if given,
 is the root element's id. LABELS replaces any of +FRAGMENT-LABELS+.
+
+MARKDOWN, when true, shows each finished reply formatted, as ASSISTANT-BUBBLE does: the app at API
+renders its Markdown as HTML (REPLY-HTML), with an image as its alt text and a link as its text,
+unless that app was made with :TRUSTED-REPLIES. The reply still being written, and the user's own
+messages, are shown as text. The default, NIL, shows every message as text.
 
 CSRF-TOKEN is sent as the X-CSRF-Token header of every POST the script makes, for a host whose
 routes are wrapped in hyperion/csrf:wrap-csrf. It defaults to hyperion/csrf:current-token, which is
@@ -524,6 +534,7 @@ element it is put in, so the host sizes that element."
       (:div :class "px-chat" :id id
             :data-px-chat-api api
             :data-px-chat-csrf csrf-token
+            :data-px-chat-markdown (when markdown "true")
             :data-px-chat-error (label :error)
             :data-px-chat-stopped (label :stopped)
             :data-px-chat-unavailable (label :unavailable)
@@ -573,6 +584,36 @@ starts with .px-chat; see the custom properties above CHAT-FRAGMENT."
            ".px-chat .px-chat-reply{align-self:flex-start;color:inherit;"
            "background:var(--px-chat-reply-bg,var(--bulma-background,#f5f5f5))}"
            ".px-chat .px-chat-draft{opacity:.8}"
+           ;; A reply shown from its Markdown. Each rule sets what Bulma's reset of the same element
+           ;; takes away, or what its rule for it adds.
+           ".px-chat .px-chat-log .px-chat-md{white-space:normal}"
+           ".px-chat .px-chat-md p,.px-chat .px-chat-md ul,.px-chat .px-chat-md ol,"
+           ".px-chat .px-chat-md pre,.px-chat .px-chat-md table,.px-chat .px-chat-md blockquote,"
+           ".px-chat .px-chat-md hr{margin:0 0 .6em;padding:0}"
+           ".px-chat .px-chat-md h1,.px-chat .px-chat-md h2,.px-chat .px-chat-md h3,"
+           ".px-chat .px-chat-md h4,.px-chat .px-chat-md h5,.px-chat .px-chat-md h6{"
+           "margin:0 0 .4em;padding:0;font-size:1em;font-weight:600;line-height:1.3;color:inherit}"
+           ".px-chat .px-chat-md h1{font-size:1.25em}.px-chat .px-chat-md h2{font-size:1.15em}"
+           ".px-chat .px-chat-md strong{font-weight:600;color:inherit}"
+           ".px-chat .px-chat-md ul{list-style:disc outside;padding-left:1.5em}"
+           ".px-chat .px-chat-md ol{list-style:decimal outside;padding-left:1.8em}"
+           ".px-chat .px-chat-md li ul,.px-chat .px-chat-md li ol{margin:0}"
+           ".px-chat .px-chat-md code{padding:.1em .3em;font-family:ui-monospace,monospace;font-size:.9em;"
+           "color:inherit;background:rgba(127,127,127,.18);border-radius:.2em}"
+           ;; Long lines and wide tables scroll in their own box.
+           ".px-chat .px-chat-md pre{padding:.5em .7em;overflow-x:auto;white-space:pre;color:inherit;"
+           "background:rgba(127,127,127,.18);border-radius:" +fragment-radius+ "}"
+           ".px-chat .px-chat-md pre code{padding:0;white-space:inherit;background:transparent}"
+           ".px-chat .px-chat-md table{display:block;max-width:100%;overflow-x:auto;"
+           "border-collapse:collapse;color:inherit;background:transparent}"
+           ".px-chat .px-chat-md th,.px-chat .px-chat-md td{padding:.25em .6em;color:inherit;"
+           "overflow-wrap:normal;border:1px solid " +fragment-border+ "}"
+           ".px-chat .px-chat-md th{font-weight:600}"
+           ".px-chat .px-chat-md blockquote{padding-left:.8em;border-left:3px solid " +fragment-border+ "}"
+           ".px-chat .px-chat-md hr{height:0;border:0;border-top:1px solid " +fragment-border+ "}"
+           ".px-chat .px-chat-md a{color:inherit;text-decoration:underline}"
+           ".px-chat .px-chat-md img{max-width:100%;height:auto}"
+           ".px-chat .px-chat-md > :last-child{margin-bottom:0}"
            ".px-chat .px-chat-note{align-self:center;font-size:.875em;opacity:.75}"
            ".px-chat .px-chat-approval{align-self:stretch;display:flex;flex-direction:column;gap:.4rem;"
            "flex:none;padding:.6rem .75rem;overflow-wrap:anywhere;border:1px solid " +fragment-border+ ";"
@@ -630,7 +671,9 @@ after a 4xx answer other than 404, or once the fragment is no longer in the page
 with 404 means the app no longer has the conversation, and the fragment opens a new one after the
 same waits, counted with the failures: a successful poll resets the count, and opening a
 conversation does not. Sending a message starts the polls again. Messages
-are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the
+are shown as text, never as HTML, except a finished reply in an element with data-px-chat-markdown
+(CHAT-FRAGMENT's :MARKDOWN): the script then asks for each reply's HTML with html=1, and puts in the
+page what the app at API rendered. A turn that failed shows the fragment's error label, not the
 error's text.
 
 When the app asks before a tool runs (:APPROVALS, #1618), the transcript gets a card with the
@@ -664,6 +707,7 @@ for one. An answer that could not be sent says so in the card, and the user can 
                      (setf (@ root px-chat-started) t)
                      (let* ((api (chain root (get-attribute "data-px-chat-api")))
                             (token (chain root (get-attribute "data-px-chat-csrf")))
+                            (markdown (chain root (has-attribute "data-px-chat-markdown")))
                             (log (chain root (query-selector ".px-chat-log")))
                             (draft (chain root (query-selector ".px-chat-draft")))
                             (status (chain root (query-selector ".px-chat-status")))
@@ -715,10 +759,14 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                                        body (if body (chain *json* (stringify body)) undefined)))
                                         (progn (setf halted t)
                                                (chain *promise (reject nil))))))
-                                (add (kind text)
+                                (add (kind text html)
+                                  ;; HTML is what the service rendered from a reply, or not given.
                                   (let ((el (chain document (create-element "div"))))
-                                    (setf (@ el class-name) (+ "px-chat-msg px-chat-" kind)
-                                          (@ el text-content) text)
+                                    (setf (@ el class-name) (+ "px-chat-msg px-chat-" kind))
+                                    (if (and markdown (= (typeof html) "string"))
+                                        (progn (chain el class-list (add "px-chat-md"))
+                                               (setf (@ el inner-h-t-m-l) html))
+                                        (setf (@ el text-content) text))
                                     (settle)
                                     (chain log (insert-before el draft))
                                     (to-end)))
@@ -932,7 +980,7 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                 (render (item)
                                   (let ((kind (@ item kind)))
                                     (cond ((= kind "user") (add "user" (@ item text)))
-                                          ((= kind "assistant") (add "reply" (@ item text)))
+                                          ((= kind "assistant") (add "reply" (@ item text) (@ item html)))
                                           ((= kind "approval") (ask item))
                                           ((= kind "approval-answered") (decided item))
                                           ((= kind "turn-ended")
@@ -960,7 +1008,8 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                         ((and conv (alive))
                                          (setf busy t)
                                          (chain (request "GET" (+ "/api/conversations/" conv
-                                                                  "/events?after=" cursor)
+                                                                  "/events?after=" cursor
+                                                                  (if markdown "&html=1" ""))
                                                          nil)
                                                 (then (lambda (r)
                                                         (if (= (@ r status) 404)

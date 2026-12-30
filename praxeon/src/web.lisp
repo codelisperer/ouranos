@@ -657,9 +657,12 @@ leaves exactly one, after the new items."
 (defun %assistant-html (conv text)
   "TEXT in CONV's agent's bubble: as untrusted text unless the app was made with
 :TRUSTED-REPLIES T (#1119)."
-  (if (conversation-trusted-replies conv)
-      (ui:assistant-bubble (conversation-agent-name conv) text :images t :links t)
-      (ui:assistant-bubble (conversation-agent-name conv) text)))
+  (apply #'ui:assistant-bubble (conversation-agent-name conv) text (%reply-options conv)))
+
+(defun %reply-options (conv)
+  "The :IMAGES and :LINKS a reply of CONV is rendered with: none, for the defaults, which are for
+untrusted text, unless the app was made with :TRUSTED-REPLIES T (#1119)."
+  (and (conversation-trusted-replies conv) '(:images t :links t)))
 
 (defun %items-html (conv items)
   (with-output-to-string (s)
@@ -1101,37 +1104,42 @@ CONV counts it, so it is not dropped as idle."
 (defun %no-such-conversation ()
   (%json-response 404 "error" "no such conversation: create one with POST /api/conversations"))
 
-(defun %item-object (item)
-  "ITEM, a transcript plist, as a hash table for jzon: its keys as lowercase strings, and a
-keyword value, such as :KIND's or :OUTCOME's, as a lowercase string."
+(defun %item-object (conv item html)
+  "ITEM, a transcript plist of CONV, as a hash table for jzon: its keys as lowercase strings, and a
+keyword value, such as :KIND's or :OUTCOME's, as a lowercase string. With HTML, a reply also has
+\"html\", its Markdown as HTML (`praxeon/chat-ui:reply-html')."
   (let ((h (make-hash-table :test #'equal)))
     (loop for (k v) on item by #'cddr
           do (setf (gethash (string-downcase (symbol-name k)) h)
                    (if (keywordp v) (string-downcase (symbol-name v)) v)))
+    (when (and html (eq :assistant (getf item :kind)))
+      (setf (gethash "html" h) (apply #'ui:reply-html (getf item :text) (%reply-options conv))))
     h))
 
-(defun %service-update (conv after)
+(defun %service-update (conv after html)
   "What the service's poll answers for CONV from index AFTER, and what each event of its stream
 carries, as JSON: the items from AFTER on (\"items\"), the index just past them (\"cursor\"),
-whether a turn is running (\"running\"), and the reply being written, or null (\"draft\").
+whether a turn is running (\"running\"), and the reply being written, or null (\"draft\"). With HTML,
+each reply has its HTML too (%ITEM-OBJECT).
 Returns the JSON, and as a second value the cursor."
   (multiple-value-bind (items next) (%items-since conv after)
     ;; Read after the items, as %PROGRESS-FRAGMENT does, so an update never has both a draft
     ;; and the reply that replaced it.
     (multiple-value-bind (draft running) (%draft-and-running conv)
       (let ((h (make-hash-table :test #'equal)))
-        (setf (gethash "items" h) (map 'vector #'%item-object items)
+        (setf (gethash "items" h) (map 'vector (lambda (item) (%item-object conv item html)) items)
               (gethash "cursor" h) next
               (gethash "running" h) (and running t)
               (gethash "draft" h) (or draft 'null))
         (values (jzon:stringify h) next)))))
 
-(defun %service-stream-body (conv after style live-p &optional on-close)
+(defun %service-stream-body (conv after html style live-p &optional on-close)
   "The body of a GET /api/conversations/:id/events stream: CONV's updates from AFTER as
-Server-Sent Events whose data is %SERVICE-UPDATE's JSON and whose id is its cursor."
+Server-Sent Events whose data is %SERVICE-UPDATE's JSON, with HTML as it takes it, and whose id is
+its cursor."
   (%stream-updates conv style live-p on-close
                    (lambda ()
-                     (multiple-value-bind (json next) (%service-update conv after)
+                     (multiple-value-bind (json next) (%service-update conv after html)
                        (prog1 (sse:encode-event json :id (princ-to-string next))
                          (setf after next))))))
 
@@ -1423,7 +1431,10 @@ POST /api/conversations/ID/messages, which takes {\"message\": TEXT}, starts the
 202 with {\"cursor\": N}, the index just past the message; and GET /api/conversations/ID/events.
 With ?after=N, that answers the items from index N on as JSON at once:
 {\"items\": [...], \"cursor\": N, \"running\": BOOLEAN, \"draft\": TEXT-OR-NULL}, each item an object
-with the keys of a transcript item (\"kind\", \"turn\", \"text\", \"outcome\", \"message\"). Without
+with the keys of a transcript item (\"kind\", \"turn\", \"text\", \"outcome\", \"message\"). With html=1
+as well, in either form, each reply, an item whose \"kind\" is \"assistant\", also has \"html\": its
+Markdown as HTML, rendered as the page renders replies, so as untrusted text unless
+TRUSTED-REPLIES is true. Without
 ?after, and with :TRANSPORT :SSE, it is a Server-Sent Events stream of those objects from index 0,
 or from the Last-Event-ID a reconnecting client sends, each event's id its cursor. With
 :TRANSPORT :POLL the stream form answers 400. An ID that is not the request's conversation, for
@@ -1843,7 +1854,8 @@ could otherwise be started or stopped in the user's conversation from another si
               (when service-p
                 (router:route :get "/api/conversations/:id/events"
                               (lambda (env)
-                                (let ((raw-after (http:query-param env "after")))
+                                (let ((raw-after (http:query-param env "after"))
+                                      (html (equal "1" (http:query-param env "html"))))
                                   (cond
                                     (raw-after
                                      (let ((conv (funcall service-conversation env
@@ -1854,7 +1866,7 @@ could otherwise be started or stopped in the user's conversation from another si
                                               (%json-response 400 "error" "'after' must be a whole number, at least 0"))
                                              (t (list 200 '(:content-type "application/json"
                                                             :cache-control "no-store")
-                                                      (list (%service-update conv after)))))))
+                                                      (list (%service-update conv after html)))))))
                                     ((not (eq transport :sse))
                                      (%json-response 400 "error" "this server does not stream; poll with ?after=N"))
                                     (t
@@ -1877,7 +1889,7 @@ could otherwise be started or stopped in the user's conversation from another si
                                            conv
                                            (list 200 (copy-list sse:*headers*)
                                                  (%service-stream-body
-                                                  conv (or start 0) style
+                                                  conv (or start 0) html style
                                                   (if grant-verifier
                                                       (lambda () (ws:session-open-p sessions session-id))
                                                       (constantly t))

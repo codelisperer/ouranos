@@ -424,6 +424,91 @@ waiting for them."
 
 ;;; --- the card that asks before a tool runs (#1618) ------------------------------------------------
 
+(defun %markdown-host-app ()
+  "A host page with Bulma and two fragments, #md with :MARKDOWN and #text without, on two services
+whose turn answers with the message it was sent."
+  (flet ((service (prefix)
+           (web:make-app :prefix prefix :surface :service :stream-text t
+                         :conversation-key (constantly "viewer")
+                         :make-agent (lambda (key) (declare (ignore key)) (quiet-agent))
+                         :responder (lambda (agent message locale)
+                                      (declare (ignore agent locale))
+                                      (praxeon/event:emit :text-delta :text message)
+                                      ;; Long enough for the page to show the draft.
+                                      (sleep 1.5)
+                                      message))))
+    (let ((md (service "/a")) (text (service "/b"))
+          (assets (hyperion/router:to-app (hyperion/router:router (hyperion/assets:mount)))))
+      (lambda (env)
+        (let ((path (getf env :path-info)))
+          (cond ((eql 0 (search "/a/" path)) (funcall md env))
+                ((eql 0 (search "/b/" path)) (funcall text env))
+                ((string= path "/page")
+                 (list 200 '(:content-type "text/html; charset=utf-8")
+                       (list (format nil "<!doctype html><html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"~A\"><style>~A
+.box{width:360px;height:420px}</style></head><body><div class=box>~A</div><div class=box>~A</div><script>~A</script></body></html>"
+                                     (hyperion/assets:url :bulma)
+                                     (praxeon/chat-ui:chat-fragment-css)
+                                     (praxeon/chat-ui:chat-fragment :api "/a" :id "md" :markdown t)
+                                     (praxeon/chat-ui:chat-fragment :api "/b" :id "text")
+                                     (praxeon/chat-ui:chat-fragment-js)))))
+                (t (funcall assets env))))))))
+
+(defparameter +markdown-reply+
+  (format nil "Two **bold** things <img src=x onerror=\"window.pxRan=1\">:~%- one~%- two~%~%1. first~%~%| Name | Count |~%|---|---|~%| a | ~A |~%~%```~%~A~%```"
+          (make-string 80 :initial-element #\7) (make-string 200 :initial-element #\x))
+  "A reply with raw HTML, two lists, a table and a code block, the last two wider than the fragment.")
+
+(test the-fragment-shows-a-finished-reply-formatted-when-asked
+  "#1612: with :MARKDOWN the reply is text while it is written, and formatted once it is finished.
+Its raw HTML is text. Without :MARKDOWN the same reply stays as it was typed."
+  (is (search "data-px-chat-markdown" (praxeon/chat-ui:chat-fragment :api "/a" :markdown t)))
+  (is (null (search "data-px-chat-markdown" (praxeon/chat-ui:chat-fragment :api "/a"))))
+  (let ((browser-path (%browser-or-skip "the formatted reply")))
+    (when browser-path
+      (let* ((port nil)
+             (handler (hyperion/test-ports:call-with-port
+                       (lambda (p)
+                         (prog1 (hyperion/server:start (%markdown-host-app) :port p :host "127.0.0.1"
+                                                                            :log nil :workers 8)
+                           (setf port p))))))
+        (unwind-protect
+             (aion/cdp:with-browser (browser :executable browser-path)
+               (let ((page (aion/cdp:new-page browser)))
+                 (aion/cdp:navigate page (format nil "http://127.0.0.1:~D/page" port))
+                 (dolist (f '("#md" "#text"))
+                   (is-true (%within page (format nil "document.querySelector('~A').pxChatStarted" f)))
+                   (%js-in page (format nil "(() => { const i = document.querySelector('~A .px-chat-input'); i.value = ~A; document.querySelector('~A .px-chat-send').click(); })()"
+                                        f (com.inuoe.jzon:stringify +markdown-reply+) f)))
+                 (is-true (%within page "(d => !d.hidden && d.textContent.includes('**bold**') && d.children.length === 0)(document.querySelector('#md .px-chat-draft'))")
+                          "the reply being written is not shown as text")
+                 (is-true (%within page "document.querySelector('#md .px-chat-md strong')")
+                          "the finished reply was not formatted: ~S" (aion/cdp:text-of page "#md .px-chat-log"))
+                 (is (equalp #("P" "UL" "OL" "TABLE" "PRE")
+                             (%js-in page "[...document.querySelector('#md .px-chat-md').children].map(e => e.tagName)")))
+                 (is (eql 0 (%js-in page "document.querySelectorAll('#md img').length")))
+                 (is-true (%js-in page "document.querySelector('#md .px-chat-md p').textContent.includes('<img src=x')"))
+                 (is-true (%js-in page "window.pxRan === undefined") "HTML in a reply ran")
+                 (is-true (%js-in page "document.querySelector('#md .px-chat-draft').hidden"))
+                 ;; The user's own message is not formatted.
+                 (is (eql 0 (%js-in page "document.querySelector('#md .px-chat-user').children.length")))
+                 ;; Bulma's reset takes these away, and the fragment's stylesheet puts them back.
+                 (is (equal "disc" (%style page "#md .px-chat-md ul" "listStyleType")))
+                 (is (equal "decimal" (%style page "#md .px-chat-md ol" "listStyleType")))
+                 (is (equal "1px" (%style page "#md .px-chat-md td" "borderTopWidth")))
+                 (is (equal "normal" (%style page "#md .px-chat-md" "whiteSpace")))
+                 ;; What is wider than the reply scrolls in its own box, and the reply is not wider
+                 ;; than its place in the transcript.
+                 (dolist (part '("pre" "table"))
+                   (is-true (%js-in page (format nil "(e => e.scrollWidth > e.clientWidth && ['auto', 'scroll'].includes(getComputedStyle(e).overflowX))(document.querySelector('#md .px-chat-md ~A'))" part))
+                            "the wide ~A does not scroll" part))
+                 (is-true (%js-in page "(e => e.scrollWidth <= e.clientWidth)(document.querySelector('#md .px-chat-log'))")
+                          "the transcript scrolls sideways")
+                 (is-true (%shows page "#text" "reply" +markdown-reply+)
+                          "without :MARKDOWN the reply is not as it was typed")
+                 (is (eql 0 (%js-in page "document.querySelectorAll('#text .px-chat-md').length")))))
+          (hyperion/server:stop handler))))))
+
 (test the-fragment-s-words-for-the-card-are-the-host-s-too
   (let ((html (praxeon/chat-ui:chat-fragment :api "/a" :labels '(:approval-title "Do this?"
                                                                  :approval-hidden "noch {n}"))))

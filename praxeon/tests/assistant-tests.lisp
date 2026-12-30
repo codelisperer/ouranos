@@ -111,8 +111,8 @@ time an agent is made, and the persona's id pushed on its cdr."
                         (when made (incf (car made)) (push id (cdr made)))
                         (actor:make-agent :name id))
            :conversation-key #'%key
-           :responder #'%echo
-           keys)))
+           ;; Last, so that a :RESPONDER in KEYS is the one used.
+           (append keys (list :responder #'%echo)))))
 
 (defun %say (app persona user text)
   "Create USER's conversation with PERSONA, send TEXT, and return the update once the turn ended,
@@ -368,10 +368,95 @@ You write drafts.
       (is (eql 200 status))
       (let ((o (jzon:parse body)))
         (is (equal "logged-out" (gethash "state" o)))
-        (is (equal '("resets_at" "state")
+        (is (eql 0 (hash-table-count (gethash "models" o))) "no turn has run")
+        (is (equal '("models" "resets_at" "state")
                    (sort (loop for k being the hash-keys of o collect k) #'string<))))
       (is (null (search "example.com" body)) "the status's note reached the body: ~A" body)
       (is (null (search "9.9.9" body)) "the backend's version reached the body: ~A" body))))
+
+(defun %models (app user)
+  "The status route's \"models\" for USER, as a list of (persona backend model)."
+  (sort (loop for id being the hash-keys of (gethash "models" (%status app user)) using (hash-value o)
+              collect (list id (gethash "backend" o) (gethash "model" o)))
+        #'string< :key #'first))
+
+(defun %reporting (agent message locale)
+  "A responder that reports a session as an agent backend does. MESSAGE is the model, \"none\" for a
+backend that names none, or \"quiet\" for a turn that starts no session."
+  (declare (ignore agent locale))
+  (praxeon/event:emit :text-delta :text "so far")
+  (unless (string= message "quiet")
+    (praxeon/event:emit :backend-session :backend "some-cli" :session-id "sess-9"
+                                         :model (if (string= message "none") nil message)))
+  message)
+
+(test the-status-says-what-model-each-persona-s-conversation-ran-on
+  (let ((app (as:assistant-app (%assistant :responder #'%reporting :personas #'%personas-for)))
+        (seen '()))
+    (%say app "lead" "u1" "model-a")
+    (is (equal '(("lead" "some-cli" "model-a")) (%models app "u1")))
+    (%say app "editor" "u1" "vendor/model-b")
+    (%say app "lead" "u1" "quiet")
+    (is (equal '(("editor" "some-cli" "vendor/model-b") ("lead" "some-cli" "model-a"))
+               (%models app "u1"))
+        "a turn that starts no session changes nothing")
+    (%say app "lead" "u1" "none")
+    (is (equal '("lead" "some-cli" null) (second (%models app "u1"))))
+    (is (equal '() (%models app "u2")) "another user's models are shown")
+    (is (null (search "sess-9" (nth-value 2 (%call app :get "/assistant/status" :user "u1")))))
+    ;; A model named by its file's path is named by the file.
+    (dolist (case '(("/home/someone/models/m.gguf" "m.gguf") ("C:\\models\\m.gguf" "m.gguf")
+                    ("~/m.gguf" "m.gguf") ("./m" "m") ("/" null)))
+      (%say app "lead" "u3" (first case))
+      (is (equal (second case) (third (first (%models app "u3")))) "~S gave ~S" case (%models app "u3")))
+    ;; praxeon/web's own observer still gets every event.
+    (let ((a (%assistant :responder #'%reporting)))
+      (praxeon/event:with-observer ((lambda (e) (push (praxeon/event:event-type e) seen)))
+        (funcall (as::%responder a) (actor:make-agent) "model-a" nil))
+      (is (equal '(:backend-session :text-delta) seen)))))
+
+(test a-persona-that-is-not-offered-has-no-model-in-the-status
+  (let* ((offer-ops t)
+         (app (as:assistant-app
+               (%assistant :responder #'%reporting
+                           :personas (lambda (env) (declare (ignore env))
+                                       (if offer-ops (list* +operator-persona+ +personas+) +personas+))))))
+    (%say app "ops" "u1" "model-a")
+    (is (equal '(("ops" "some-cli" "model-a")) (%models app "u1")))
+    (setf offer-ops nil)
+    (is (equal '() (%models app "u1")))))
+
+(test a-new-conversation-does-not-show-the-last-one-s-model
+  (let* ((now 1000)
+         (agents '())                   ; kept, so that no collection removes the old one's model
+         (app (as:assistant-app
+               (as:make-assistant :personas +personas+ :conversation-key #'%key
+                                  :agent-for (lambda (id) (first (push (actor:make-agent :name id) agents)))
+                                  :responder #'%reporting :clock (lambda () now)
+                                  :web-options '(:conversation-idle-seconds 60)))))
+    (%say app "lead" "u1" "model-a")
+    (%say app "lead" "u2" "model-b")
+    (incf now 100)
+    (%json-call app :post "/assistant/p/lead/api/conversations" :user "u1")
+    (is (= 3 (length agents)) "u1's conversation was not replaced")
+    (is (equal '() (%models app "u1")))
+    (is (equal '(("lead" "some-cli" "model-b")) (%models app "u2")))))
+
+(test only-the-conversation-s-own-session-counts
+  "A new session forgets what the last one ran on, and a session that one of the agent's tools starts
+during a turn of praxeon's own agent loop is not the conversation's."
+  (let* ((backend (%claude "text" (%record-file)))
+         (a (%backend-assistant backend))
+         (agent (actor:make-agent :name "lead")))
+    (setf (gethash agent (as::%a-agents a)) (cons "u1" "lead")
+          (gethash agent (as::%a-models a)) (cons "claude" "old"))
+    (unwind-protect
+         (progn (as::%open-session a agent (as::%make-session))
+                (is (null (gethash agent (as::%a-models a)))))
+      (as:close-backend-sessions a)))
+  (let ((a (%assistant :responder nil :turns :agent)) (agent (actor:make-agent)))
+    (funcall (as::%model-observer a agent) '(:type :backend-session :backend "cli" :model "m"))
+    (is (null (gethash agent (as::%a-models a))))))
 
 (test a-check-calls-the-backend-at-most-once-in-thirty-seconds
   (let* ((now 1000)
@@ -606,6 +691,9 @@ and a second turn goes to the same session."
                  "the session's arguments: ~S" args)
              (is (member "--disable-slash-commands" args :test #'equal)))
            (is (equal "ready" (gethash "state" (%status app "u1" t))))
+           ;; What it ran on, for this user and persona only (#1612).
+           (is (equal '(("lead" "claude" "claude-haiku-5-5")) (%models app "u1")))
+           (is (equal '() (%models app "u2")))
            ;; The second turn is the same process's second turn, not a new process's first.
            (let ((cursor (%send app (substitute-events events) "u1" "again")))
              (%turn-end app events "u1" cursor)
