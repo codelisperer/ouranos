@@ -382,7 +382,7 @@ body."
           (unless (member name skip :test #'string-equal)
             (unless (and (plusp (length name)) (every #'%token-char-p name))
               (error 'http-error :detail (format nil "not a header name: ~S" name)))
-            (push (format nil "~A: ~A" name (%field-safe (princ-to-string (cdr h)) name)) lines))))
+            (push (format nil "~A: ~A" name (%field-safe (map 'string #'code-char (%field-codes (cdr h))) name)) lines))))
       ;; CHECKED LIKE ANY OTHER FIELD: the generated type carries the caller's Content-Type, and
       ;; skipping the caller's header in the loop above also skipped its check, so a CR LF in it
       ;; would have written another header (Copilot's review of #1180).

@@ -236,6 +236,23 @@ the request bodies."
                      (rt:chunker-id (make-instance 'rt:structure-chunker
                                                    :tokenizer tokenizer))))))))
 
+(test (a-llama-server-tokenizer-sends-its-key-only-when-it-has-one :suite chunkers)
+  "A llama-server started with --api-key-file answers /tokenize only with a key (#1517)."
+  (flet ((authorization (&rest arguments)
+           (let ((sent :none))
+             (aion/test-http:with-server
+                 (s (lambda (request stream)
+                      (setf sent (aion/test-http:request-header request "Authorization"))
+                      (aion/test-http:write-response
+                       stream 200 '(("Content-Type" . "application/json"))
+                       "{\"tokens\":[{\"id\":1,\"piece\":\"Hi\"}]}")))
+               (rt:token-starts (apply #'rt:make-llama-server-tokenizer
+                                       (aion/test-http:server-url s "") "some-model" arguments)
+                                "Hi"))
+             sent)))
+    (is (equal "Bearer the-key" (authorization :api-key "the-key")))
+    (is (null (authorization)))))
+
 (test (octets-that-complete-a-character-and-start-the-next-advance-the-offset :suite chunkers)
   ;; From #1477's review: "a" and the first octet of e-acute in one piece, the second octet in
   ;; the next.

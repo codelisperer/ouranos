@@ -826,6 +826,33 @@
                "spinneret" "parenscript")
   :components ((:file "src/chat-ui")))
 
+;;; The offline question-answering service (#1517), the program deploy/praxeon-service runs.
+(defsystem "praxeon/service"
+  :description "The offline question-answering service: documents in over HTTP, and answers from them by local models (#1517)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon" "praxeon/models" "praxeon/retrieval" "praxeon/tika"
+               "mnemosyne" "mnemosyne/postgres"
+               ;; It is a program and not a library, so it chooses its HTTP server: the native one.
+               ;; Not hyperion itself: src/service.lisp says why.
+               "hyperion/server-uv" "quri"
+               "aion/evp" "aion/random" "aion/random/openssl"   ; the startup FIPS check (#1540)
+               "aion/log" "com.inuoe.jzon")
+  :components ((:file "src/service"))
+  :in-order-to ((test-op (test-op "praxeon/service/tests"))))
+
+(defsystem "praxeon/service/tests"
+  :description "praxeon/service end to end: stand-in model and Tika servers on loopback, and a real Postgres (#1517)."
+  :depends-on ("praxeon/service" "praxeon" "praxeon/retrieval" "mnemosyne" "mnemosyne/postgres"
+               "hyperion/server-uv"
+               "aion/test-http" "aion/http-client" "aion/log"
+               "aion/evp"                     ; asks whether libcrypto is installed
+               "ironclad"                     ; the manifests' digests, as a second implementation
+               "usocket" "sb-posix" "com.inuoe.jzon" "fiveam")
+  :components ((:module "tests" :components ((:file "service-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/service/tests :run-tests)))
+
 ;;; An assistant with personas, each its own praxeon/web conversation, served as a JSON API under
 ;;; one prefix for an app's own chat panel (#1544). Opt-in.
 (defsystem "praxeon/assistant"

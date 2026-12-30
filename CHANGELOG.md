@@ -12,6 +12,32 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **`hyperion/server-uv` limits the octets of requests it holds over all connections**
+  (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
+  and it is never less than one largest request needs. A connection that would pass it is answered 503
+  and closed; one that holds no more than `*max-head-octets*` may pass it by up to an eighth, so a
+  health check is still answered. Before, only one body was limited (`*max-body-octets*`), so enough
+  clients that sent most of a large body and stopped filled the heap and ended the process. An app that
+  takes many large uploads at once may need a larger heap or a larger limit. `server-buffered-octets`
+  reads the count.
+- **`aion/http-client` refuses a request it cannot write into a request's head as it is given**
+  (part of #1517). It signals `request-malformed`, an `http-error`, before anything connects, when the
+  URL or a header's value holds a CR, an LF or a NUL; when a header's value holds a character above
+  U+00FF; when a header's name is empty or holds anything but letters, digits and the punctuation RFC
+  9110 allows; and when the URL's host is not printable ASCII. Before, a line break in a value wrote
+  another header, or another request, and so did some other characters, because only the low eight bits
+  of each were written: U+010A went out as an LF. An app that put a user's text in a header had this
+  problem. It now gets the condition, and has to encode text beyond Latin-1 itself.
+- **`praxeon/tika` refuses a document name or a content type with a control character in it, and a
+  content type beyond ASCII** (part of #1517), with `praxeon/conditions:deliberation-failure`. Before,
+  the name went into a header sent to Tika with only the double quote removed.
+- **`praxeon/tika` reads a reply of at most 16 MiB** (part of #1517), and signals
+  `provider-request-failed` for a larger one. `praxeon/tika:*max-reply-octets*` is the limit. Before,
+  a reply had no limit of its own, and one with more than 1,048,576 characters of text failed with a
+  JSON limit error.
+
 ### Added
 
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
@@ -122,6 +148,19 @@ its tag.
   given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
+- **`praxeon/service`, an offline question-answering service, and the image that runs it**
+  (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
+  from the passages it finds with the id of every chunk the model was given, and answers `/healthz`
+  and `/readyz`. It uses only the deployment's own chat, embedding and rerank servers, Apache Tika
+  and Postgres, and runs only with `PRAXEON_OFFLINE` on. `deploy/praxeon-service` now builds this
+  program; before, its image made the startup checks and exited 0. The service does not
+  authenticate its callers, so it listens on loopback until `PRAXEON_SERVICE_HOST` says otherwise.
+  The settings are in the praxeon user guide, "An offline question-answering service".
+- **`praxeon/retrieval:passage-id` is the id of the chunk a passage came from**, on every search
+  function's results (part of #1517), so an answer can name the chunks it was given.
+- **`praxeon/retrieval:make-llama-server-tokenizer` takes `:api-key`** and sends it as a Bearer token
+  (part of #1517). A llama-server started with `--api-key-file` refuses `/tokenize` without one.
+  `tokenizer-api-key` reads it.
 
 ### Changed
 
@@ -168,6 +207,29 @@ its tag.
   backends, each state is recorded with the backend it is about, and only a turn on that backend ends
   it, so a turn on the second backend does not hide the first one's usage limit. A turn the user
   stops ends no state.
+- **`praxeon/tika` reads a document's markup without building a tree of it, and one reply at a time**
+  (part of #1517), so dense or deeply nested markup no longer fills the heap or exhausts the control
+  stack. One reply of 10 MB of short paragraphs took 2.8 GB of heap, and four at once ended a process
+  with 4 GB; four of 16 MB now take at most 1.4 GB. `make-llama-server-tokenizer` reads its server's
+  reply one token at a time for the same reason.
+- **`praxeon/tika` sends a document name beyond ASCII as `filename*`** (part of #1517), percent-encoded
+  as UTF-8, so Tika sees the name. Before, each character lost all but its low eight bits.
+- **`aion/http-client` percent-encodes the path and query of every request's URL** (part of #1517), as it did
+  for a request with a `:connect-address`. Before, a character beyond ASCII lost all but its low eight
+  bits. A redirect that this client follows itself, for a request with a credential, a body or `:stay-local`
+  and in `fetch-public`, may name its path in raw UTF-8. Redirects that dexador follows are not changed.
+  On Windows this was measured with the Windows-1252 code page only; with another, such a path may still be
+  sent wrongly.
+- **`hyperion/server-uv` starts a request that arrives during a streamed response after that response
+  ends** (part of #1517). Before, its answer was written into the middle of the streamed one. A client
+  that sends a request before it has read the last answer, on one connection, could meet this.
+- **`hyperion/server-uv` stops reading from a connection that has sent more than `*max-head-octets*`
+  ahead of an answer it is owed** (part of #1517), and goes on once the answer is written.
+- **Input nested so deeply that it exhausts the control stack no longer ends the process**
+  (part of #1517). `hyperion/server-uv` answers 500 for the request.
+- **`praxeon/retrieval:embed-pending` takes `:document`**, a document's id, and then embeds only that
+  document's chunks (part of #1517). Without it, one chunk the embedding server fails on makes every
+  later call fail, for any document.
 
 ## v0.1.10 — 2026-12-29
 

@@ -405,6 +405,8 @@ decision someone made, not an accident -- which is the difference that matters."
     :aion/schedule/uv
     ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
     :aion/folder-watch
+    ;; The offline question-answering service (#1517): a program that serves on server-uv.
+    :praxeon/service
     ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
     ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
     ;; built on, declares no server and is in +SYSTEMS+.
@@ -436,6 +438,8 @@ not evidence of anything.")
     ;; compiled; nothing EXERCISED it, so elise hand-rolled a sleep loop around a blocking
     ;; entry that did not exist and no check count ever moved.
     :praxeon/web/tests
+    ;; The offline service's suite (#1517). It needs Postgres as well as libuv.
+    :praxeon/service/tests
     ;; The Ouranos IDE example's suite (#1218), here with the example because it starts the IDE
     ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
     ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in
@@ -994,6 +998,7 @@ it, hades/credentials/tests on Windows, macOS and Linux.")
     (:praxeon/results-db/tests "postgres")
     (:praxeon/persona-db/tests "postgres")
     (:praxeon/retrieval/tests "postgres")
+    (:praxeon/service/tests "postgres")
     (:hyperion/list-db/tests "postgres")
     (:hyperion/notifications-db/tests "postgres"))
   "Each suite that must print a BACKEND-CHECKS line for a backend, as (SUITE BACKEND &key HOSTS),

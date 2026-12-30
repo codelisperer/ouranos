@@ -63,14 +63,21 @@ RUN --network=none set -eu \
  && (cd /build/sbcl-unpack && INSTALL_ROOT=/build/.local sh install.sh >/dev/null) \
  && rm -rf /build/xc-unpack /build/xc-host /build/sbcl-work /build/sbcl-unpack
 
+# libuv, which the service's HTTP server runs on, is built here from the source libuv.pin names.
+# The bill of materials comes after the program, because building the program is what installs the
+# libraries bootstrap.lisp does not need, and `cons sbom' describes only what is installed.
 RUN --network=none ./scripts/setup.sh --use-installed-sbcl \
+ && sbcl --script scripts/build-libuv.lisp \
+ && mkdir -p /out/libuv && cp vendor/libuv/lib/libuv.so.1 vendor/libuv/src/libuv-*/LICENSE* /out/libuv/ \
  && sbcl --dynamic-space-size 4096 --script bootstrap.lisp \
- && bin/cons sbom praxeon/models --output /out/sbom.cdx.json \
- && sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp /out/praxeon-service
+ && sbcl --dynamic-space-size 4096 --script deploy/praxeon-service/build.lisp /out/praxeon-service \
+ && bin/cons sbom praxeon/service --output /out/sbom.cdx.json
 
 FROM ${BASE_REGISTRY}/${BASE_IMAGE}:${BASE_TAG}
 
 COPY --from=builder /out/praxeon-service /usr/local/bin/praxeon-service
+COPY --from=builder /out/libuv/libuv.so.1 /usr/local/lib/praxeon-service/libuv.so.1
+COPY --from=builder /out/libuv/LICENSE* /usr/share/licenses/libuv/
 # The bill of materials for everything the program loads (#1461).
 COPY --from=builder /out/sbom.cdx.json /usr/share/praxeon/sbom.cdx.json
 
@@ -80,8 +87,10 @@ COPY --from=builder /out/sbom.cdx.json /usr/share/praxeon/sbom.cdx.json
 USER 1001
 ENV HOME=/tmp \
     TMPDIR=/tmp \
+    AION_UV_LIBRARY=/usr/local/lib/praxeon-service/libuv.so.1 \
     PRAXEON_OFFLINE=1
-# The port the service will listen on (#1517), above 1024.
+# PRAXEON_SERVICE_PORT's default. The service listens on loopback until PRAXEON_SERVICE_HOST says
+# otherwise, because it does not authenticate its callers (README.md).
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/praxeon-service"]

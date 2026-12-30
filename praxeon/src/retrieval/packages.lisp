@@ -43,7 +43,7 @@
    #:sync-report #:sync-report-added #:sync-report-replaced #:sync-report-updated
    #:sync-report-unchanged #:sync-report-removed
    ;; results
-   #:passage #:passage-text #:passage-provenance #:passage-distance
+   #:passage #:passage-id #:passage-text #:passage-provenance #:passage-distance
    #:provenance #:provenance-corpus #:provenance-document-id #:provenance-document-version
    #:provenance-section-id #:provenance-locator #:provenance-sub-locator
    #:provenance-locale #:provenance-locale-role #:provenance-derived-from
@@ -105,7 +105,7 @@
    #:sync-document #:sync-corpus
    #:sync-report #:sync-report-added #:sync-report-replaced #:sync-report-updated
    #:sync-report-unchanged #:sync-report-removed
-   #:passage #:passage-text #:passage-provenance #:passage-distance
+   #:passage #:passage-id #:passage-text #:passage-provenance #:passage-distance
    #:provenance #:provenance-corpus #:provenance-document-id #:provenance-document-version
    #:provenance-section-id #:provenance-locator #:provenance-sub-locator
    #:provenance-locale #:provenance-locale-role #:provenance-derived-from
@@ -149,7 +149,7 @@ argument.")
    #:embed-pending #:ingest #:retrieve-similar #:deriver-of
    ;; a model's tokens from llama-server, for STRUCTURE-CHUNKER (#1457)
    #:llama-server-tokenizer #:make-llama-server-tokenizer #:tokenizer-base-url
-   #:tokenizer-stay-local #:tokenize-post
+   #:tokenizer-stay-local #:tokenizer-api-key #:tokenize-post
    #:tokenizer-mismatch #:tokenizer-mismatch-url #:tokenizer-mismatch-offset
    ;; the agent-facing search
    #:retrieve #:register-corpus-search #:*search-description*
@@ -183,7 +183,7 @@ argument.")
    #:sync-document #:sync-corpus
    #:sync-report #:sync-report-added #:sync-report-replaced #:sync-report-updated
    #:sync-report-unchanged #:sync-report-removed
-   #:passage #:passage-text #:passage-provenance #:passage-distance
+   #:passage #:passage-id #:passage-text #:passage-provenance #:passage-distance
    #:provenance #:provenance-corpus #:provenance-document-id #:provenance-document-version
    #:provenance-section-id #:provenance-locator #:provenance-sub-locator
    #:provenance-locale #:provenance-locale-role #:provenance-derived-from

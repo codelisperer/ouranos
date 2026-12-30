@@ -1638,6 +1638,40 @@ FETCH-PUBLIC encodes each hop's URL before the request is made."
       (let ((line (let ((h (first (server-heads s)))) (subseq h 0 (position #\Return h)))))
         (is (string= "GET /a%20b HTTP/1.1" line) "the request line was ~S" line)))))
 
+(test a-redirect-to-a-path-beyond-ascii-is-not-encoded-twice
+  "The server names the path as raw UTF-8 octets, which are read as one character each."
+  (let ((raw (map 'string #'code-char (sb-ext:string-to-octets (format nil "/~C/x?q=~C" (code-char #x4E0A) (code-char #xE9))
+                                                               :external-format :utf-8))))
+    (flet ((target (location)
+             (http::%redirect-target (http::make-response :status 302 :headers (let ((h (make-hash-table :test 'equal)))
+                                                                                     (setf (gethash "location" h) location)
+                                                                                     h))
+                                     "http://h.test/a/b")))
+      (is (string= "http://h.test/%E4%B8%8A/x?q=%C3%A9" (target raw)))
+      (is (string= "http://other.test/%E4%B8%8A/x?q=%C3%A9"
+                   (target (concatenate 'string "http://other.test" raw))))
+      (is (string= "http://h.test/%E4%B8%8A" (target "/%E4%B8%8A")) "one already encoded is left as it is")
+      ;; WinHTTP's reading of the octets 8A 80 9F 81, and a character no octet gives, which is left for
+      ;; %SENDABLE-URL to encode as text.
+      (is (string= (format nil "http://h.test/%8A%80%9F%81~C" (code-char #x4E0A))
+                   (target (map 'string #'code-char '(47 #x160 #x20AC #x178 #x81 #x4E0A))))))
+    (with-server (s (lambda (path head stream)
+                      (declare (ignore head))
+                      (if (string= path "/start")
+                          (%write-response stream 302 (list (cons "Location" raw)) "")
+                          (%write-response stream 200 '() "arrived"))))
+      (flet ((arrived-at (response)
+               (is (= 200 (http:response-status response)))
+               (let ((line (let ((h (first (server-heads s)))) (subseq h 0 (position #\Return h)))))
+                 (is (string= "GET /%E4%B8%8A/x?q=%C3%A9 HTTP/1.1" line) "the request line was ~S" line))))
+        ;; A credential makes this client follow the redirect itself.
+        (arrived-at (http:send-request (http:make-request :url (%local s "/start") :read-timeout 5
+                                                          :headers '(("authorization" . "Bearer x")))
+                                       '()))
+        (arrived-at (http:fetch-public (%local s "/start" "start.test")
+                                       :resolve (%resolver '(("start.test" "127.0.0.1")))
+                                       :address-policy #'%loopback-allowed :read-timeout 5))))))
+
 (test the-request-target-is-percent-encoded-outside-printable-ascii
   "F1: a space, a TAB, a control character, a Latin-1 character and one above U+00FF are each
 sent as their UTF-8 octets, percent-encoded; an existing escape and printable ASCII are kept."
@@ -3679,3 +3713,71 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
         "control: 127.0.0.1 is sent")
     (is (null (http:request-stay-local (http:make-request :url "http://x/")))
         "the default is NIL, so every other caller is unchanged")))
+
+;;; --- a line break in a header is refused --------------------------------------------------
+
+(test a-header-or-url-that-would-start-another-line-is-refused-before-anything-is-sent
+  "A value with CR LF in it wrote a second header, and with two of them a second request."
+  (let ((seen (list 0)))
+    (with-server (s (lambda (path head stream) (declare (ignore path head))
+                      (sb-ext:atomic-incf (car seen))
+                      (%write-response stream 200 '() "ok")))
+      (flet ((send (&key (name "x-name") (value "v") (path "/") pinned)
+               (http:send-request (http:make-request :url (concatenate 'string (%local s "/") (subseq path 1))
+                                                     :headers (list (cons name value))
+                                                     :connect-address (and pinned "127.0.0.1"))
+                                  '())))
+        (dolist (pinned '(nil t))
+          (is (= 200 (http:response-status (send :pinned pinned))) "control")
+          (dolist (bad (list (format nil "a~C~CX-Evil: 1" #\Return #\Newline) (format nil "a~Cb" #\Newline)
+                             (format nil "a~Cb" #\Return) (format nil "a~Cb" (code-char 0))))
+            (signals http:request-malformed (send :value bad :pinned pinned))
+            (signals http:request-malformed (send :name bad :pinned pinned))
+            (signals http:request-malformed (send :path (concatenate 'string "/" bad) :pinned pinned)))
+          ;; dexador writes the low eight bits of a character, so these two went out as LF and CR.
+          (dolist (code '(#x10A #x10D #x4E0A))
+            (let ((bad (format nil "a~CX-Evil: 1" (code-char code))))
+              (signals http:request-malformed (send :value bad :pinned pinned))
+              (signals http:request-malformed (send :name (remove #\: (remove #\Space bad)) :pinned pinned))))
+          (dolist (code '(0 10 13))
+            (let ((octets (make-array 3 :element-type '(unsigned-byte 8) :initial-contents (list 97 code 98))))
+              (signals http:request-malformed (send :value octets :pinned pinned))
+              (signals http:request-malformed (send :name octets :pinned pinned))))
+          (signals http:request-malformed (send :name "a: b" :pinned pinned))
+          (signals http:request-malformed (send :name "" :pinned pinned)))
+        (signals http:request-malformed
+          (http:open-response-stream
+           (http:make-request :url (%local s "/") :headers (list (cons "x" (format nil "a~Cb" #\Newline))))))
+        (let ((e (handler-case (send :value (format nil "secret~C" #\Newline)) (http:http-error (e) e))))
+          (is (null (search "secret" (princ-to-string e))) "the value is not in the report")
+          (is-true (search "x-name" (princ-to-string e))))
+        (is (= 2 (car seen)) "only the two controls reached the server")))))
+
+(test dexador-is-given-a-header-value-as-text
+  "Its WinHTTP backend prints a value, so octets would arrive as #(97 98)."
+  (is (equal '(("x-a" . "ab") ("x-b" . "c"))
+             (http::%dex-headers (http:make-request :url "http://h.test/"
+                                                    :headers (list (cons "x-a" (sb-ext:string-to-octets "ab"))
+                                                                   (cons "x-b" "c")))))))
+
+(test a-url-is-percent-encoded-and-a-host-that-is-not-ascii-is-refused
+  "The path is sent the same way whichever client writes it."
+  (dolist (pinned '(nil t))
+    (let ((paths '()) (values '()))
+      (with-server (s (lambda (path head stream)
+                        (push path paths) (push head values)
+                        (%write-response stream 200 '() "ok")))
+        (flet ((send (path &optional (value "v"))
+                 (http:send-request
+                  (http:make-request :url (concatenate 'string (%local s "/") path)
+                                     :headers (list (cons "X-Name" value))
+                                     :connect-address (and pinned "127.0.0.1"))
+                  '())))
+          (send (format nil "a~Cb?q=~C&r=%20 c" (code-char #x10A) (code-char #x4E0A)))
+          (is (equal "/a%C4%8Ab?q=%E4%B8%8A&r=%20%20c" (first paths)) "~S" paths)
+          (send "x" (map '(vector (unsigned-byte 8)) #'char-code "plain"))
+          (is-true (search "plain" (princ-to-string (first values))) "a value given as octets is sent")
+          (send "x" (string (code-char 233))))
+        (is (= 3 (length paths)) "one request for each call, so nothing was read as another"))))
+  (signals http:request-malformed
+    (http:send-request (http:make-request :url (format nil "http://a~Cb.example.invalid/" (code-char #x10A))) '())))

@@ -1044,7 +1044,10 @@ made from is the original stored now, :OLDER-ORIGINAL when the original has chan
   derived-from translation chunker boundary)
 
 (defstruct (passage (:constructor %make-passage))
-  "A retrieved chunk. DISTANCE is the cosine distance for a similarity result, NIL otherwise.
+  "A retrieved chunk. ID is the chunk's id in the store, a string (#1517). It names a
+place, not a text: the corpus, document, section, locale and the chunk's position in the section. So
+it is the same in every result, and after a sync that changed the section it can name other text.
+DISTANCE is the cosine distance for a similarity result, NIL otherwise.
 SCORE is a keyword or hybrid result's score, higher meaning a better match, NIL otherwise: the
 BM25 score from RETRIEVE-KEYWORD, the reciprocal-rank-fusion score from RETRIEVE-HYBRID, or the
 reranker's score when a reranker ordered the result. They are on different scales, so compare
@@ -1055,7 +1058,7 @@ without the context. UNTRUSTED is the corpus's CORPUS-UNTRUSTED when the passage
 :VECTOR from RETRIEVE-SIMILAR, :KEYWORD from RETRIEVE-KEYWORD, :FUSED from RETRIEVE-HYBRID,
 :RERANKED when a reranker ordered the result, and NIL from RETRIEVE-EXACT and RETRIEVE-WHOLE,
 which do not rank (#1460)."
-  text provenance distance score context untrusted stage)
+  id text provenance distance score context untrusted stage)
 
 (defstruct (complete (:constructor make-complete))
   "Every chunk of the corpus was a candidate, and nothing was cut off.")
@@ -1073,7 +1076,7 @@ missing both says :NOT-EMBEDDED, and PENDING counts every chunk missing either."
   passages completeness)
 
 (defparameter +passage-columns+
-  '(:text :section_id :document_id :document_version :locator :sub_locator :locale
+  '(:id :text :section_id :document_id :document_version :locator :sub_locator :locale
     :locale_role :derived_from :source_fingerprint :chunker :boundary :context)
   "What a retrieval selects. Never the embedding.")
 
@@ -1129,6 +1132,7 @@ list of scores parallel to ROWS. STAGE is each passage's PASSAGE-STAGE."
   (let ((sources (%source-fingerprints corpus rows)))
     (mapcar (lambda (row score)
               (%make-passage
+               :id (param:row-value row :id)
                :text (param:row-value row :text)
                :context (param:row-value row :context)
                :untrusted (corpus-untrusted corpus)
@@ -1340,7 +1344,7 @@ average length."
         (list :select '(:m.chunk_id :m.tf :d.df :c2.term_count :st.n :st.avgdl)
               :from (list (list :as matches :m))
               :join joins)))
-    (list :select (append (%qualified "c" +passage-columns+) '(:c.id :s.score))
+    (list :select (append (%qualified "c" +passage-columns+) '(:s.score))
           :from (list (list :as chunks :c))
           :join (list (list :inner (list :as scored :s) '(:= :s.chunk_id :c.id)))
           :where (corpus-where corpus)
@@ -1373,7 +1377,7 @@ the passage rows of the LIMIT best, each with its SCORE. Ties are ordered by id,
            (best (subseq ranked 0 (min limit (length ranked)))))
       (when best
         (let ((by-id (make-hash-table :test #'equal)))
-          (dolist (row (%fetch store (list :select (append +passage-columns+ '(:id))
+          (dolist (row (%fetch store (list :select +passage-columns+
                                            :from (list (store-table store))
                                            :where (corpus-where corpus
                                                                 (list :in :id (mapcar #'car best))))))
