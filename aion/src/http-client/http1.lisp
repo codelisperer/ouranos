@@ -295,7 +295,7 @@ multipart/form-data, with a boundary of its own. The body is written by dexador'
 WRITE-MULTIPART-CONTENT, as dexador's WinHTTP backend writes it."
   (let ((boundary (dexador.util:make-random-string 12))
         (sink (make-instance '%octet-sink)))
-    (dexador.body:write-multipart-content content boundary sink)
+    (dexador.body:write-multipart-content (%part-names content) boundary sink)
     (values (coerce (%sink-octets sink) '(simple-array (unsigned-byte 8) (*)))
             (format nil "~A; boundary=~A" (%without-boundary (or content-type "multipart/form-data"))
                     boundary))))
@@ -352,8 +352,7 @@ body."
       ;; every alist and keep the caller's multipart/form-data header, so a server received
       ;; field=value under a multipart type (#1178). dexador writes a Content-Type with its own
       ;; boundary in place of the caller's, and so does this.
-      (let ((given (cdr (find "content-type" headers :key (lambda (h) (string (car h)))
-                                                     :test #'string-equal))))
+      (let ((given (%content-type-of headers)))
         (if (%multipart-p content given)
             (multiple-value-bind (octets type) (%multipart-octets content given)
               (values octets nil type))

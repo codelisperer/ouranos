@@ -230,6 +230,14 @@ its tag.
 - **`praxeon/retrieval:embed-pending` takes `:document`**, a document's id, and then embeds only that
   document's chunks (part of #1517). Without it, one chunk the embedding server fails on makes every
   later call fail, for any document.
+- **`aion/http-client` refuses a line break in a multipart field's name, file name or content type, and in a
+  request's `:method`** (part of #1517), with `request-malformed`, before it connects. Such a name could write
+  another header into its part, or end the part's headers. A field name is now sent as UTF-8, with a quote as
+  `%22`, as a browser sends it; before, a character beyond ASCII lost all but its low eight bits. A quote in a
+  file's name is sent as `%22` too; before, it ended the name.
+- **`hermes/blob`: `put-blob` checks `:content-type`** as `copy-blob` does (part of #1517), and signals
+  `blob-invalid-metadata` for one that is empty or holds a control character. The S3 store also refuses a
+  character above U+00FF in any header, which went out as its low eight bits and could be a line break.
 
 ## v0.1.10 — 2026-12-29
 

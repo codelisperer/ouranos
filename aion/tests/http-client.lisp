@@ -3753,6 +3753,51 @@ sent: a name that does not exist, an unroutable private address, and the NAT64 a
           (is-true (search "x-name" (princ-to-string e))))
         (is (= 2 (car seen)) "only the two controls reached the server")))))
 
+(test a-multipart-field-or-a-method-cannot-write-a-line-of-its-own
+  "By both clients: dexador, and this one's own when a request has a :CONNECT-ADDRESS."
+  (let ((crlf (format nil "a~C~CX-Evil: 1" #\Return #\Newline)))
+    (dolist (pinned '(nil t))
+      (with-server (s (lambda (path head stream)
+                        (declare (ignore path head))
+                        (%write-response stream 200 '() "ok")))
+        (flet ((send (content &key (method :post) (headers '(("Content-Type" . "multipart/form-data"))))
+                 (http:send-request
+                  (http:make-request :method method :url (%local s "/") :read-timeout 5 :content content
+                                     :headers headers :connect-address (and pinned "127.0.0.1"))
+                  '())))
+          (signals http:request-malformed (send (list (cons crlf "v"))))
+          (signals http:request-malformed (send (list (list "f" "v" :content-type crlf))))
+          (signals http:request-malformed
+            (send (list (list "f" "v" :content-type (format nil "a~Cb" (code-char #x10A))))))
+          (signals http:request-malformed
+            (send (list (cons "f" (make-pathname :name crlf :type "txt"))) :headers '()))
+          (signals http:request-malformed (send nil :method (intern (format nil "GET / HTTP/1.1~C~CX: 1" #\Return #\Newline) :keyword)
+                                                    :headers '()))
+          (signals http:request-malformed
+            (send (list (cons crlf "v")) :headers (list (cons "Content-Type" (sb-ext:string-to-octets "multipart/form-data")))))
+          (is (null (server-heads s)) "nothing was sent")
+          #-os-windows                    ; a Windows file name cannot hold a quote
+          (uiop:with-temporary-file (:pathname tmp :type "txt")
+            (let ((file (merge-pathnames (make-pathname :name (format nil "~A\"; x=\"b" (pathname-name tmp)) :type "txt") tmp)))
+              (unwind-protect
+                   (progn
+                     (alexandria:write-string-into-file "the file" file)
+                     (send (list (cons "f" file)) :headers '())
+                     (let* ((request (first (aion/test-http:server-requests s)))
+                            (body (aion/test-http:request-body-string request)))
+                       (is (eql 0 (search "multipart/form-data; boundary=" (aion/test-http:request-header request "Content-Type"))))
+                       (is-true (search (format nil "name=\"f\"; filename=\"~A%22; x=%22b.txt\"" (pathname-name tmp)) body)
+                                "~S" body)
+                       (is-true (search "Content-Type: text/plain" body))
+                       (is-true (search "the file" body))))
+                (uiop:delete-file-if-exists file))))
+          ;; A value is the part's body, so a line break in it is only text.
+          (send (list (cons "f" crlf) (cons (format nil "n~C\"x" (code-char #x10A)) "v")))
+          (let ((body (aion/test-http:request-body-string (first (aion/test-http:server-requests s)))))
+            (is-true (search (format nil "~C~C~C~C~A" #\Return #\Newline #\Return #\Newline crlf) body))
+            (is-true (search (format nil "name=\"n~C%22x\"" (code-char #x10A)) body)
+                     "a name beyond ASCII is sent as UTF-8: ~S" body)))))))
+
 (test dexador-is-given-a-header-value-as-text
   "Its WinHTTP backend prints a value, so octets would arrive as #(97 98)."
   (is (equal '(("x-a" . "ab") ("x-b" . "c"))
