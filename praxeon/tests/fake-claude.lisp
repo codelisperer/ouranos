@@ -17,7 +17,12 @@
 ;;;;   max-turns     the result has subtype error_max_turns
 ;;;;   exit          exits with status 1 after reading the first message
 ;;;;   schema        the result carries structured_output {"answer": 42}
-;;;;   hang          reads the first message and then writes nothing for 60 seconds
+;;;;   hang          reads the first message, writes nothing for 60 seconds, and exits
+;;;;   long-turn     a turn whose text has "long" writes a text delta and then lasts until an
+;;;;                 `interrupt' control request, which ends it as Claude Code 2.1.358 does (#1562);
+;;;;                 any other turn answers "answer N: TEXT"
+;;;;   deaf-once     as long-turn, but the first interrupt is answered and has no effect, as one
+;;;;                 that the real CLI reads before it has begun the turn
 ;;;;   no-version    --version exits with status 1
 ;;;;   logged-out    `auth status' says loggedIn false, and a turn gets the result the CLI gives
 ;;;;                 when it is not signed in: no init, is_error, no status, and "/login" in the text
@@ -138,13 +143,47 @@
                                                          "resolvedModel" "claude-opus-5-6")
                                                     (obj "value" "claude-opus-5-5")))))))))
 
-(loop for line = (read-line *standard-input* nil)
-      for n from 1
+(defvar *interrupts* 0)
+
+(defun interrupt-p (line)
+  "When LINE is an `interrupt' control request, record it, answer it, and return true."
+  (when (search "\"interrupt\"" line)
+    (record "interrupt")
+    (incf *interrupts*)
+    (let ((request (parse line)))
+      (send (obj "type" "control_response"
+                 "response" (obj "subtype" "success" "request_id" (gethash "request_id" request)
+                                 "response" (obj "still_queued" (vector))))))
+    t))
+
+(defun exit-after (seconds)
+  "End this process SECONDS from now, so a test whose turn is never stopped fails and does not hang."
+  (sb-thread:make-thread (lambda () (sleep seconds) (record "gave up") (sb-ext:exit :code 1 :abort t))))
+
+(defun long-turn (n)
+  (exit-after 60)
+  (send (obj "type" "stream_event"
+             "event" (obj "type" "content_block_delta"
+                          "delta" (obj "type" "text_delta" "text" "Drafting"))))
+  (loop for line = (read-line *standard-input* nil)
+        while line
+        do (when (and (interrupt-p line)
+                      (or (equal *mode* "long-turn") (> *interrupts* 1)))
+             (send (obj "type" "user"
+                        "message" (obj "role" "user"
+                                       "content" (vector (obj "type" "text" "text" "[Request interrupted by user]")))))
+             (result n "subtype" "error_during_execution" "is_error" t
+                       "terminal_reason" "aborted_streaming")
+             (return))))
+
+(loop with n = 0
+      for line = (read-line *standard-input* nil)
       while line
-      if (search "\"control_request\"" line)
+      if (search "\"initialize\"" line)
         do (answer-initialize)
-      else
-      do (let* ((message (parse line))
+      else unless (interrupt-p line)
+      do (incf n)
+         (let* ((message (parse line))
                 (text (gethash "content" (gethash "message" message))))
            (record "turn ~D" n)
            (when (equal *mode* "logged-out")
@@ -178,7 +217,11 @@
               (sleep 2)
               (result n "result" (format nil "slow answer ~D: ~A" n text)))
              ((equal *mode* "exit") (record "exiting") (sb-ext:exit :code 1 :abort t))
-             ((equal *mode* "hang") (sleep 60))
+             ((equal *mode* "hang") (sleep 60) (sb-ext:exit :code 1 :abort t))
+             ((and (member *mode* '("long-turn" "deaf-once") :test #'equal) (search "long" text))
+              (long-turn n))
+             ((member *mode* '("long-turn" "deaf-once") :test #'equal)
+              (result n "result" (format nil "answer ~D: ~A" n text)))
              ((equal *mode* "stubborn") (sleep 3600))
              ((equal *mode* "auth")
               (result n "is_error" t "api_error_status" 401 "api_error_type" "authentication_error"

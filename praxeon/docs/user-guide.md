@@ -288,7 +288,9 @@ turn through `praxeon/actor:*turn-cancel*`: the provider's connection is closed,
 published, and the transcript records the turn as ended with the outcome `:cancelled`, shown as
 "Stopped.". A custom responder that calls `run-turn` is stopped the same way, because the app
 binds `*turn-cancel*` around it. A responder that does its own model calls without `run-turn`
-stops only when its code checks `praxeon/actor:turn-cancelled-p`. A message sent while another
+stops only when its code checks `praxeon/actor:turn-cancelled-p`, or gives
+`praxeon/actor:on-cancel` the handle and a function that stops the work. A responder that calls
+`praxeon/agent-backend:send-turn` is stopped as well. A message sent while another
 turn runs waits for that turn and cannot be stopped until it starts. A JSON client posts to
 `/api/cancel` with `Accept: application/json` and gets `{"cancelled": true}`, or `false` when no
 turn was running. An app that renders its own page adds the button with
@@ -752,9 +754,14 @@ The routes, all under the prefix:
   `ID` the request may not see answers 404, and nothing is made for it. The first request for a
   persona makes its app; each user's first conversation with it calls `:agent-for`.
 
-Stop interrupts a turn that praxeon's own agent loop runs. It does not yet interrupt a turn run by
-a `praxeon/agent-backend` session, such as the Claude Code CLI's: the turn is shown as stopped,
-and the backend runs it to its end (#1562).
+Stop also ends a turn run by a `praxeon/agent-backend` session (#1562). Claude Code and Codex are
+asked to interrupt the turn, and the session stays open, so the persona still has the conversation
+when the user writes again. A CLI that has not ended the turn after
+`praxeon/agent-backend:*kill-seconds*` is stopped, and the next message opens a new session, which
+has none of the conversation so far. That is also what happens with a backend of the app's own,
+unless it has a method on `praxeon/agent-backend:session-open-p` that returns true for a session that
+can take another turn. No reply is shown for a stopped turn, even when the backend finished it.
+Tokens used before the stop are counted against the user's subscription or key as usual.
 
 ### A chat in the app's own page, themed by the app (`chat-fragment`)
 

@@ -165,14 +165,82 @@ signalled as a BACKEND-ERROR.
 
 When PRAXEON_OFFLINE was turned on after SESSION was opened, and its backend does not work offline,
 this sends nothing, closes SESSION, because its program could contact the vendor while it waits, and
-signals BACKEND-OFFLINE-REFUSED."))
+signals BACKEND-OFFLINE-REFUSED.
+
+When PRAXEON/ACTOR:*TURN-CANCEL* is bound to a handle, PRAXEON/ACTOR:CANCEL-TURN on it stops the turn
+with CANCEL-SESSION-TURN, and this signals BACKEND-TURN-FAILED with reason :CANCELLED, also when the
+backend finished the turn all the same (#1562). With a handle that is already cancelled, nothing is
+sent."))
+
+(defparameter *kill-seconds* 2
+  "How long a CLI has to end a turn it is asked to interrupt before it is asked to exit, and then to
+exit before it is killed (#1578, #1562).")
+
+(defparameter *cancel-again-seconds* 0.5
+  "How long after one CANCEL-SESSION-TURN returns, with the turn still running, the next is called.")
+
+(defun %call-cancellable (session cancel function)
+  "Call FUNCTION, which runs a turn on SESSION, so that cancelling CANCEL, a TURN-CANCEL, stops the
+turn. Returns what FUNCTION returns, or signals BACKEND-TURN-FAILED with reason :CANCELLED."
+  (let ((lock (sb-thread:make-mutex :name "backend turn cancel"))
+        (over (sb-thread:make-semaphore))
+        (kill-seconds *kill-seconds*)
+        (ended nil)
+        (thread nil))       ; ENDED and THREAD are read and written with LOCK held
+    (labels ((fail ()
+               (error 'backend-turn-failed
+                      :backend (let ((backend (session-backend session)))
+                                 (and (typep backend 'agent-backend) (backend-name backend)))
+                      :detail "the turn was cancelled" :reason :cancelled))
+             (stopping-p () (sb-thread:with-mutex (lock) thread))
+             (stop ()
+               ;; Again until the turn is over, because a backend does nothing when the cancel comes
+               ;; just before it has recorded the turn as running.
+               (loop (ignore-errors (cancel-session-turn session))
+                     (when (sb-thread:wait-on-semaphore over :timeout *cancel-again-seconds*)
+                       (return))))
+             (start-stopping ()
+               (sb-thread:with-mutex (lock)
+                 (unless ended
+                   (setf thread
+                         ;; THREAD-LIFETIME: independent. CANCEL-SESSION-TURN can take a few
+                         ;; seconds, and the thread that cancels may be a web request's. It ends
+                         ;; when the turn is over.
+                         (sb-thread:make-thread
+                          (lambda ()
+                            (aion/dynamic:unblock-interrupts)
+                            (let ((*kill-seconds* kill-seconds)) (stop)))
+                          :name "praxeon-agent-backend turn cancel")))))
+             (finish (hook)
+               (actor:remove-on-cancel cancel hook)
+               (let ((stopping (sb-thread:with-mutex (lock) (setf ended t) thread)))
+                 (when stopping
+                   (sb-thread:signal-semaphore over)
+                   ;; So that a cancel still on its way does not reach SESSION's next turn. No
+                   ;; longer than this, for a backend that does not return from it.
+                   (sb-thread:join-thread stopping :default nil :timeout (* 4 kill-seconds))))))
+      (when (actor:turn-cancelled-p cancel) (fail))
+      (let ((hook (actor:on-cancel cancel #'start-stopping))
+            (results '()))
+        (unwind-protect
+             ;; A program stopped before it was sent the message fails as :EXITED.
+             (handler-bind ((backend-turn-failed
+                              (lambda (c)
+                                (when (and (stopping-p)
+                                           (not (eq (backend-turn-failed-reason c) :cancelled)))
+                                  (fail)))))
+               (setf results (multiple-value-list (funcall function))))
+          (finish hook))
+        (when (stopping-p) (fail))
+        (values-list results)))))
 
 ;; Any condition SEND-TURN signals already names its backend, so the events are emitted here,
 ;; once, for every backend.
 (defmethod send-turn :around (session text)
   "Emit :BACKEND-STATE when the turn finds the user signed out (:LOGGED-OUT) or at a usage limit
 (:USAGE-LIMIT, with RESETS-AT as a universal time or NIL), before the condition goes on to the
-caller (#1546). First, refuse the turn while offline (#1459)."
+caller (#1546). First, refuse the turn while offline (#1459). Stop it when *TURN-CANCEL* is
+cancelled (#1562)."
   (declare (ignore text))
   (let ((backend (session-backend session)))
     (when (%refused-offline-p backend)
@@ -185,18 +253,27 @@ caller (#1546). First, refuse the turn while offline (#1459)."
                    (lambda (c)
                      (evt:emit :backend-state :backend (backend-error-backend c) :state :usage-limit
                                               :resets-at (backend-usage-limit-resets-at c)))))
-    (call-next-method)))
+    (if actor:*turn-cancel*
+        (%call-cancellable session actor:*turn-cancel* (lambda () (call-next-method)))
+        (call-next-method))))
 
 (defgeneric cancel-session-turn (session)
   (:documentation "Stop SESSION's turn in progress, from another thread. The SEND-TURN that is
 waiting signals BACKEND-TURN-FAILED with reason :CANCELLED. For a backend that cannot stop a
 turn without ending its process, the session ends, and a new one can RESUME its SESSION-ID.
 
-It should return soon and not wait for the turn: praxeon/assistant:close-user-sessions calls it for
+It may be called more than once for one turn, and SEND-TURN calls it when
+PRAXEON/ACTOR:*TURN-CANCEL* is cancelled. It should return soon and not wait for the turn: praxeon/assistant:close-user-sessions calls it for
 each of a user's running sessions in turn, so one that never returns keeps the others open."))
 
 (defgeneric session-id (session)
   (:documentation "SESSION's id for its conversation, or NIL before the backend has given one."))
+
+(defgeneric session-open-p (session)
+  (:documentation "True when SESSION can take another turn. PRAXEON/ASSISTANT asks after a turn that
+was cancelled, and keeps the session, with its conversation, when this is true (#1562). A backend
+that does not say answers NIL, and its session is closed.")
+  (:method ((session t)) nil))
 
 (defgeneric close-session (session)
   (:documentation "End SESSION and release what it holds. Closing a closed session does

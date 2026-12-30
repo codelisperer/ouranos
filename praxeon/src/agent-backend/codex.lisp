@@ -275,6 +275,9 @@ cannot be read. A line that is not a JSON object is skipped."
   (sb-thread:with-mutex ((%session-state-lock session))
     (%session-closed session)))
 
+(defmethod session-open-p ((session codex-session))
+  (and (not (%closed-p session)) (sb-ext:process-alive-p (%session-process session))))
+
 (defun %end-session (session)
   "Stop SESSION's process and mark the session closed. Returns within twice *KILL-SECONDS*."
   (sb-thread:with-mutex ((%session-state-lock session))

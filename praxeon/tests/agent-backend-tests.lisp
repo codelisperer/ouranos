@@ -15,6 +15,7 @@
                     (#:ex #:praxeon/examples/any-backend)
                     (#:llm #:praxeon/llm)
                     (#:th #:aion/test-http)
+                    (#:actor #:praxeon/actor)
                     (#:evt #:praxeon/event)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
@@ -300,6 +301,120 @@ dynamic binding does not reach a new thread."
                             (let ((cb:*kill-seconds* 1) (cb::*close-seconds* 1))
                               (handler-case (funcall function) (error (e) e)))))
    :default :timeout :timeout seconds))
+
+(defmacro with-turn-cancel ((cancel canceller-form) &body body)
+  "Run BODY with *TURN-CANCEL* bound to CANCEL, a new handle, and CANCELLER-FORM run on a thread of its
+own meanwhile."
+  (let ((thread (gensym "THREAD")))
+    `(let* ((,cancel (actor:make-turn-cancel))
+            ;; THREAD-LIFETIME: the test's; joined below.
+            (,thread (sb-thread:make-thread (lambda ()
+                                              (aion/dynamic:unblock-interrupts)
+                                              ,canceller-form))))
+       (unwind-protect (let ((actor:*turn-cancel* ,cancel)) ,@body)
+         (sb-thread:join-thread ,thread :default nil :timeout 40)))))
+
+(defun %turn-outcome (session text)
+  "The reply of a turn, or the REASON it failed with."
+  (handler-case (ab:turn-result-text (ab:send-turn session text))
+    (ab:backend-turn-failed (e) (ab:backend-turn-failed-reason e))))
+
+(defun %await-line (record line)
+  (%await (lambda () (member line (%record-lines record) :test #'equal))))
+
+(test cancelling-the-turn-s-handle-interrupts-the-cli-and-keeps-the-conversation
+  "#1562: CANCEL-TURN on the handle bound around SEND-TURN ends the turn. The same process then takes
+the next turn, which no late cancel reaches, though its handle is bound too."
+  (with-session (session "long-turn" record)
+    (let ((process (cb::%session-process session)))
+      (with-turn-cancel (cancel (progn (%await-line record "turn 1") (actor:cancel-turn cancel)))
+        (let ((started (get-internal-real-time)))
+          (is (eq :cancelled (%turn-outcome session "a long one")))
+          (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 20))))
+      (is (member "interrupt" (%record-lines record) :test #'equal))
+      (is (ab:session-open-p session))
+      (let ((actor:*turn-cancel* (actor:make-turn-cancel)))
+        (is (equal "answer 2: next" (%turn-outcome session "next")))
+        ;; Nothing of a turn that has ended is left on the handle.
+        (is (null (actor::turn-cancel-hooks actor:*turn-cancel*)))
+        (actor:cancel-turn actor:*turn-cancel*))
+      (is (equal "answer 3: more" (%turn-outcome session "more")))
+      (is (eq process (cb::%session-process session)))
+      (is (sb-ext:process-alive-p process)))))
+
+(test cancel-session-turn-on-its-own-interrupts-the-turn-as-well
+  "With no handle bound: the turn fails as cancelled, not with the CLI's error_during_execution."
+  (with-session (session "long-turn" record)
+    ;; THREAD-LIFETIME: the test's; joined below.
+    (let ((canceller (sb-thread:make-thread
+                      (lambda ()
+                        (aion/dynamic:unblock-interrupts)
+                        (%await-line record "turn 1")
+                        (ab:cancel-session-turn session)))))
+      (is (eq :cancelled (%turn-outcome session "a long one")))
+      (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
+      (is (ab:session-open-p session)))))
+
+(test an-interrupt-the-cli-reads-too-early-is-sent-again
+  (with-session (session "deaf-once" record)
+    (with-turn-cancel (cancel (progn (%await-line record "turn 1") (actor:cancel-turn cancel)))
+      (is (eq :cancelled (%turn-outcome session "a long one"))))
+    (is (<= 2 (count "interrupt" (%record-lines record) :test #'equal)))
+    (is (ab:session-open-p session))
+    (is (equal "answer 2: next" (%turn-outcome session "next")))))
+
+(test a-cli-that-does-not-answer-the-interrupt-is-stopped
+  "The stand-in reads nothing more during its turn, so its process is ended (#1562)."
+  (with-session (session "hang" record)
+    (let ((process (cb::%session-process session))
+          (started (get-internal-real-time)))
+      (with-turn-cancel (cancel (progn (%await-line record "turn 1") (actor:cancel-turn cancel)))
+        (is (eq :cancelled (%turn-outcome session "x"))))
+      ;; Well before the stand-in's 60 seconds.
+      (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30))
+      (is (not (ab:session-open-p session)))
+      (is (not (sb-ext:process-alive-p process))))))
+
+(test a-turn-whose-handle-is-already-cancelled-is-not-sent
+  (with-session (session "long-turn" record)
+    (let ((actor:*turn-cancel* (actor:make-turn-cancel)))
+      (actor:cancel-turn actor:*turn-cancel*)
+      (is (eq :cancelled (%turn-outcome session "x"))))
+    (is (equal "answer 1: next" (%turn-outcome session "next")))))
+
+(test a-cancel-with-no-turn-in-progress-leaves-the-session-as-it-is
+  (with-session (session "long-turn" record)
+    (is (equal "answer 1: a" (%turn-outcome session "a")))
+    (ab:cancel-session-turn session)
+    (is (equal "answer 2: b" (%turn-outcome session "b")))
+    (is (not (member "interrupt" (%record-lines record) :test #'equal)))))
+
+(defclass %late-session ()
+  ((calls :initform 0 :accessor %late-calls)
+   (stopped :initform (sb-thread:make-semaphore) :reader %late-stopped)
+   (heeds :initarg :heeds :reader %late-heeds)
+   (deadline :initform nil :accessor %late-deadline))
+  (:documentation "A session that does nothing on a cancel before the HEEDS'th for its turn, and one
+that has no backend to name."))
+(defmethod ab:cancel-session-turn ((s %late-session))
+  (setf (%late-deadline s) ab:*kill-seconds*)
+  (when (>= (incf (%late-calls s)) (%late-heeds s)) (sb-thread:signal-semaphore (%late-stopped s))))
+(defmethod ab:send-turn ((s %late-session) text)
+  (sb-thread:wait-on-semaphore (%late-stopped s) :timeout 20)
+  (ab:make-turn-result :text text))
+
+(test send-turn-cancels-again-until-the-turn-ends-and-shows-no-reply-after-a-cancel
+  "The first two cancels are lost, as one is that comes before the backend has recorded its turn. The
+session then returns a reply all the same, and SEND-TURN still says the turn was cancelled."
+  (let ((session (make-instance '%late-session :heeds 3))
+        (ab:*kill-seconds* 7))
+    (with-turn-cancel (cancel (progn (sleep 0.2) (actor:cancel-turn cancel)))
+      (is (eq :cancelled (%turn-outcome session "x"))))
+    ;; The cancel runs on another thread, under the deadline bound around SEND-TURN.
+    (is (eql 7 (%late-deadline session)))
+    (is (eql 3 (%late-calls session)))
+    (sleep 1)
+    (is (eql 3 (%late-calls session)) "a cancel came after the turn had ended")))
 
 (test closing-a-cli-that-ignores-sigterm-kills-it-and-returns
   "#1578: a CLI that ignores SIGTERM and does not exit at the end of its input is killed once

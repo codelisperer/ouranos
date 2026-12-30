@@ -82,6 +82,21 @@ its tag.
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **Stop ends a turn that Claude Code or Codex runs** (part of #1562). `POST .../api/cancel` in an app
+  made with `praxeon/assistant:make-assistant` and `:backend` used to show the turn as stopped while
+  the CLI ran it to its end. Now `praxeon/agent-backend:send-turn` stops the turn when the handle in
+  `praxeon/actor:*turn-cancel*` is cancelled, and signals `backend-turn-failed` with reason
+  `:cancelled`. The assistant keeps the session, so the conversation goes on. An app that calls
+  `send-turn` in a responder of its own gets the stop too, and can drop code it had for that.
+  - New in `praxeon/actor`: `on-cancel` gives a `turn-cancel` a function to call when it is cancelled,
+    and `remove-on-cancel` takes it back.
+  - New in `praxeon/agent-backend`: the generic function `session-open-p`. An app's own backend class
+    that can take another turn after a cancel should have a method that returns true; without one, the
+    assistant closes the session after a Stop. Its `cancel-session-turn` can now be called more than
+    once for one turn.
+  - The Claude backend's `cancel-session-turn` interrupts the turn and keeps the process, where it used
+    to end the process and the session. It does nothing when no turn is in progress. A CLI that does
+    not end the turn within `*kill-seconds*` is stopped as before.
 - **A tool server that Claude Code or Codex started can ask the user in the chat** (part of #1618). Make
   the server with `:on-hold (praxeon/mcp-server:ask-the-app)` and give `praxeon/assistant:make-assistant`
   its `:approvals`. The assistant sets `PRAXEON_APPROVALS` in the environment of each server in
