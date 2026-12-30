@@ -6,15 +6,18 @@
 ;;;; trusted). Pass :allow-html t only for content you trust. Fenced code blocks are
 ;;;; supported.
 ;;;;
-;;;; HOW THE SAFE MODE WORKS (#559). Every `<' and `>' in the source is replaced by a
-;;;; placeholder character before 3bmd parses it, so the parser finds no raw HTML, no HTML
-;;;; block and no autolink: each of those needs a real `<'. After parsing, the placeholders
-;;;; are turned back into `<' and `>' in the document, and 3bmd's printer escapes them once,
-;;;; with the rest of the text. Until #559 the source was escaped to `&lt;' and `&gt;'
-;;;; instead, and the printer escaped code spans, indented code and colourised fenced blocks
-;;;; a second time, so `(< a b)' in inline code reached the reader as `(&lt; a b)'. `&' is
-;;;; left as written, so an entity such as `&amp;' or `&copy;' renders as its character;
-;;;; 3bmd's grammar reads an entity only as `&' followed by letters or digits and `;'.
+;;;; THE BLOCKS ARE FOUND IN markdown-blocks.lisp (#1611): lists, quotes, code, tables, headings
+;;;; and paragraphs. 3bmd parses the text inside them and prints the document.
+;;;;
+;;;; HOW THE SAFE MODE WORKS (#559). Every `<' and `>' in that text is replaced by a stand-in
+;;;; character before 3bmd parses it, so the parser finds no raw HTML, no HTML block and no
+;;;; autolink: each of those needs a real `<'. After parsing, the stand-ins are turned back
+;;;; into `<' and `>' in the document, and 3bmd's printer escapes them once, with the rest of
+;;;; the text. Until #559 the source was escaped to `&lt;' and `&gt;' instead, and the printer
+;;;; escaped code a second time, so `(< a b)' in inline code reached the reader as
+;;;; `(&lt; a b)'. `&' is left as written, so an entity such as `&amp;' or `&copy;' renders as
+;;;; its character; 3bmd's grammar reads an entity only as `&' followed by letters or digits
+;;;; and `;'.
 ;;;;
 ;;;; LINK AND IMAGE URLS ARE CHECKED AND ESCAPED HERE, NOT BY 3BMD (#66). Escaping the
 ;;;; source stops raw HTML, but a Markdown link is not raw HTML: `[x](javascript:...)'
@@ -338,131 +341,16 @@ that is all text is one string, and one that contains an entity is text and enti
          (if url (list (list :link url)) (list (first rest)))))
       (t (list (cons tag (%sanitize rest references)))))))
 
-(defparameter +less-than+ (code-char #xFDD0)
-  "Stands for `<' in the source while 3bmd parses it in the safe mode. A Unicode
-noncharacter, so text does not use it; any found in the source is replaced first.")
-
-(defparameter +greater-than+ (code-char #xFDD1)
-  "Stands for `>' in the source while 3bmd parses it in the safe mode.")
-
-(defun %quote-markers (markdown)
-  "The positions in MARKDOWN of each `>' that may mark a block quote: each `>' with nothing
-before it on its line but spaces, tabs, other `>'s and list markers (#574, #584). A list marker
-is `-', `+' or `*', or digits and a `.', followed by a space or tab.
-
-3bmd parses a list item's text again as a document of its own, with the marker and one indent
-taken off, so `- > x' and a continuation line `    > x' are block quotes in a list item. This
-marks more than 3bmd reads as markers: a `>' after four or more spaces, or after a marker in a
-paragraph that 3bmd does not take for a list, is marked too. That changes nothing, because 3bmd
-gives a marked `>' every role it has with :ALLOW-HTML T, and prints one it reads as text or code
-escaped once, the same as a hidden one. What must stay hidden is a `>' in an explicit link's URL,
-`[text](url)', which ends the URL there; that URL contains no space or line break, so none of these
-is in one. A reference definition can put its URL on the next line, so `[x]:' followed by the line
-`    >u' gives the URL `>u' with the `>' marked. There `>' is an ordinary URL character, 3bmd reads
-it the same way in both modes, and %SAFE-URL escapes it in the href."
-  (let ((n (length markdown))
-        (markers '()))
-    (labels ((blank-end (i)
-               (or (position-if-not (lambda (c) (member c '(#\Space #\Tab))) markdown :start i)
-                   n))
-             (marker-end (i)
-               ;; The position after the list marker at I and the space or tab after it, or NIL.
-               (let ((after (cond ((member (char markdown i) '(#\- #\+ #\*)) (1+ i))
-                                  ((digit-char-p (char markdown i))
-                                   (let ((d (or (position-if-not #'digit-char-p markdown :start i)
-                                                n)))
-                                     (and (< d n) (char= #\. (char markdown d)) (1+ d)))))))
-                 (and after (< after n) (member (char markdown after) '(#\Space #\Tab))
-                      after))))
-      (loop with line = 0
-            while (< line n)
-            do (loop with i = (blank-end line)
-                     while (< i n)
-                     do (cond ((char= #\> (char markdown i))
-                               (push i markers)
-                               (setf i (blank-end (1+ i))))
-                              ((marker-end i) (setf i (blank-end (marker-end i))))
-                              (t (loop-finish))))
-               (setf line (let ((newline (position #\Newline markdown :start line)))
-                            (if newline (1+ newline) n)))))
-    (nreverse markers)))
-
-(defun %hide-brackets (markdown)
-  "MARKDOWN with each < and > replaced by its placeholder, and each placeholder character
-already in it replaced by U+FFFD, so that only this function's placeholders become brackets. A
-`>' that marks a block quote is left for 3bmd to read (#574). It cannot form HTML, because every
-`<' is hidden, and 3bmd escapes a `>' wherever it prints one as text or code."
-  (let ((markers (%quote-markers markdown)))
-    (with-output-to-string (out)
-      (loop for c across markdown
-            for i from 0
-            do (write-char (cond ((and markers (= i (first markers))) (pop markers) c)
-                                 ((char= c #\<) +less-than+)
-                                 ((char= c #\>) +greater-than+)
-                                 ((or (char= c +less-than+) (char= c +greater-than+))
-                                  (code-char #xFFFD))
-                                 (t c))
-                           out)))))
-
-(defun %restore-brackets (string)
-  (substitute #\> +greater-than+ (substitute #\< +less-than+ string)))
-
-(defun %language-name-p (lang)
-  "Whether LANG, a fenced block's info string, is a language name: letters, digits and
-+ - _ . # only, and not empty. 3bmd writes a fenced block's language into a class attribute
-without escaping it under some renderers, so any other info string is dropped (#559)."
-  (and (stringp lang) (plusp (length lang))
-       (every (lambda (c) (or (alphanumericp c) (find c "+-_.#"))) lang)))
-
-(defun %escaping-renderer-p (lang)
-  "Whether the current 3bmd code-block renderer escapes `&' in a fenced block named LANG.
-:NOHIGHLIGHT does not: it uses 3bmd's ESCAPE-PRE-STRING, which escapes only < and >. :COLORIZE
-escapes a block it colours, and sends any other block through ESCAPE-PRE-STRING. :PYGMENTS and
-:CHROMA hand the code to an external program that writes escaped HTML, so they do. A renderer an
-app defines is assumed to escape its output, as those two do. This follows RENDER-CODE-BLOCK's
-own choice, and the markdown suite checks each case."
-  (case 3bmd-code-blocks::*renderer*
-    (:nohighlight nil)
-    (:colorize (and (or (and lang (3bmd-code-blocks::find-coloring-type lang))
-                        (and (zerop (length (or lang "")))
-                             3bmd-code-blocks:*code-blocks-default-colorize*))
-                    t))
-    (t t)))
-
-(defun %restore-code-block (rest)
-  "A fenced block's plist REST with its brackets restored, its language dropped unless it is a
-language name, and its content escaped for `&' when the renderer will not do that itself."
-  (let* ((lang (let ((l (getf rest :lang)))
-                 (and l (%language-name-p (%restore-brackets l)) (%restore-brackets l))))
-         (content (getf rest :content))
-         (content (and content
-                       (%restore-brackets
-                        (if (%escaping-renderer-p lang)
-                            content
-                            (with-output-to-string (out)
-                              (loop for c across content
-                                    do (if (char= c #\&)
-                                           (write-string "&amp;" out)
-                                           (write-char c out)))))))))
-    (list* :lang lang :content content
-           (loop for (k v) on rest by #'cddr
-                 unless (member k '(:lang :content))
-                   nconc (list k (if (stringp v) (%restore-brackets v) v))))))
-
-(defun %restore (tree)
-  "TREE, a 3bmd document or part of one, with the safe mode's placeholders turned back into
-< and >. 3bmd's printer escapes them, with all other text."
-  (cond ((stringp tree) (%restore-brackets tree))
-        ((and (consp tree) (eq (car tree) '3bmd-code-blocks::code-block))
-         (cons (car tree) (%restore-code-block (cdr tree))))
-        ((consp tree) (cons (%restore (car tree)) (%restore (cdr tree))))
-        (t tree)))
-
 (defun render (markdown &key allow-html (images t) (links t))
   "Render MARKDOWN (a string) to an HTML string. SAFE by default: raw HTML in the
 source is shown as text (suitable for user/untrusted content), and the text of code spans
 and code blocks is escaped once (#559). ALLOW-HTML t passes raw HTML through -- trusted
 content only. Returns \"\" for NIL/empty input.
+
+Lists, quotes, code blocks, headings and tables follow CommonMark and GitHub's Markdown, with the
+differences markdown-blocks.lisp names. Lists and quotes may be 24 deep inside each other, and a
+paragraph may hold 24 marks that nothing closes; past either limit the text is shown as typed, so
+that no text can exhaust the stack (#1611).
 
 Link and image URLs are checked in both modes (#66). Only http, https and mailto are
 allowed, plus URLs with no scheme (relative, or `//host/path'); the list is deliberately
@@ -521,7 +409,6 @@ permissive one and a typo in a security option must not read as `render everythi
   (if (and markdown (plusp (length markdown)))
       (let ((*images* images)
             (*links* links)
-            (3bmd-code-blocks:*code-blocks* t)
             ;; NIL in the safe mode: each of these makes 3bmd print some text without escaping
             ;; it, which the safe mode's escaping relies on not happening (#559). :ALLOW-HTML T
             ;; keeps the app's values, as it did before #559.
@@ -533,11 +420,7 @@ permissive one and a typo in a security option must not read as `render everythi
             ;; colorize/HyperSpec console noise; client-side highlighting can be
             ;; layered on later if wanted.
             (3bmd-code-blocks:*code-blocks-default-colorize* nil))
-        (let* ((source (if allow-html markdown (%hide-brackets markdown)))
-               ;; What 3BMD:PARSE-STRING-AND-PRINT-TO-STREAM does, split in two so the
-               ;; document can be rewritten between parsing and printing.
-               (parsed (3bmd-grammar::parse-doc (3bmd::expand-tabs source :add-newlines t)))
-               (doc (if allow-html parsed (%restore parsed))))
+        (let ((doc (let ((*trusted* allow-html)) (%parse-document markdown))))
           (with-output-to-string (out)
             (3bmd:print-doc-to-stream (%sanitize doc (%references doc)) out))))
       ""))

@@ -116,6 +116,7 @@
                              (:file "unsaved")  ; the unsaved-changes guard for autosave forms; uses notice's region (#982)
                              (:file "appearance") ; theme, contrast and look, and the --hy-* tokens (#981)
                              (:file "static")   ; static asset serving
+                             (:file "markdown-blocks") ; its blocks: lists, tables, quotes, code
                              (:file "markdown") ; Markdown -> HTML (safe by default)
                              (:file "js")       ; Parenscript (poller + helpers)
                              (:file "dev")      ; hot-reload dev loop

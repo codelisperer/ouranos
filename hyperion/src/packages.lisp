@@ -592,7 +592,7 @@
   (:documentation
    "Markdown -> HTML (via 3bmd). SAFE by default: raw HTML in the source is escaped
     so user/untrusted content cannot inject markup; pass :allow-html t only for
-    trusted content. Fenced code blocks (```lang) are supported. Used by chat
+    trusted content. Fenced code blocks (```lang) and tables are supported. Used by chat
     bubbles, CMS content, and anywhere user-authored prose becomes HTML.")
   (:export #:render #:escape-html
            ;; Signalled when RENDER is asked for something it cannot do, so an app can catch

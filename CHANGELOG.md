@@ -43,6 +43,22 @@ its tag.
 
 ### Fixed
 
+- **`hyperion/markdown:render` reads lists, tables and headings as GitHub does** (#1611). This also
+  changes what `praxeon/chat-ui`'s bubbles and klio's pages show, which use it.
+  - A list right after a sentence, with no blank line between them, is a list.
+  - A list nested by 2 or 3 spaces stays nested.
+  - A table is a `<table>`, with `align` on the cells of a column whose dashes have colons. An app that
+    drew tables itself before calling `render` can stop. Its CSS may need rules for `table`, `th` and
+    `td`.
+  - `#145 is done` is text. A heading needs a space after its `#`.
+  - Text with hundreds of marks that nothing closes, such as `*a _b ` repeated, no longer exhausts the
+    control stack, which signalled a `storage-condition`. An app that caught that around `render` can
+    stop. Lists and quotes may be 24 deep inside each other, and a paragraph may hold 24 such marks.
+    Past either limit the text is shown as typed.
+  - klio keeps an HTML comment that its page shows as code, and removes the others. Some comments change
+    sides, because code is found differently: one indented by 4 spaces right after a heading, for
+    example, is now code, so the page shows it. Look for notes in `<!-- -->` that are indented or near a
+    fence, and move them.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`

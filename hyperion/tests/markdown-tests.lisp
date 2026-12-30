@@ -184,7 +184,7 @@ renderer; it does not run pygments or chroma."
   (flet ((content (renderer lang)
            (let ((3bmd-code-blocks:*renderer* renderer)
                  (3bmd-code-blocks:*code-blocks-default-colorize* nil))
-             (getf (md::%restore-code-block (list :lang lang :content "a & b")) :content))))
+             (getf (md::%safe-code-block (list :lang lang :content "a & b")) :content))))
     (is (equal "a &amp; b" (content :nohighlight "python")))
     (is (equal "a &amp; b" (content :colorize nil)) "colorize leaves an unlabelled block plain")
     (is (equal "a & b" (content :colorize "python")) "colorize escapes a block it colours")
@@ -620,3 +620,150 @@ the reader see the spelling the author typed."
           "entities reach the alt as themselves with ~S" options)
       (is (equal "a &amp;copy; b" (apply #'alt "![a `&copy;` b](o.png)" options))
           "an entity spelling inside a code span stays literal with ~S" options))))
+
+;;; --- blocks (#1611) ----------------------------------------------------------------------
+
+(defun %blocks-of (&rest lines)
+  "LINES rendered, on one line and with no space around the tags, so that a test reads the
+structure."
+  (flet ((squeeze (html)
+           (with-output-to-string (out)
+             (loop with gap = nil
+                   with last = #\>
+                   for c across html
+                   do (if (member c '(#\Space #\Newline))
+                          (setf gap t)
+                          (progn (when (and gap (char/= last #\>) (char/= c #\<))
+                                   (write-char #\Space out))
+                                 (write-char c out)
+                                 (setf gap nil last c)))))))
+    (squeeze (hyperion/markdown:render (format nil "~{~A~^~%~}" lines)))))
+
+(test a-list-right-after-a-sentence-is-a-list
+  (let ((list "<p>Clients:</p><ul><li>a</li><li>b</li></ul>"))
+    (is (equal list (%blocks-of "Clients:" "- a" "- b")))
+    (is (equal list (%blocks-of "Clients:" "* a" "* b")))
+    (is (equal list (%blocks-of "Clients:" "" "- a" "- b")) "the control: after a blank line"))
+  (is (equal "<p>Steps:</p><ol><li>a</li><li>b</li></ol>" (%blocks-of "Steps:" "1. a" "2. b")))
+  (is (equal "<p>It shipped in 2026. Then</p>" (%blocks-of "It shipped in" "2026. Then"))
+      "a number other than 1 does not start a list inside a paragraph")
+  (is (equal "<p>5 - 3 -2</p>" (%blocks-of "5 - 3" "-2")) "a dash with no space is text"))
+
+(test a-nested-list-stays-nested-at-any-indent
+  (let ((nested "<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ul>"))
+    (dolist (step '(2 3 4))
+      (flet ((in (depth) (make-string (* depth step) :initial-element #\Space)))
+        (is (equal nested (%blocks-of "- a"
+                                      (format nil "~A- b" (in 1))
+                                      (format nil "~A- c" (in 2))
+                                      "- d"))
+            "~D spaces" step))))
+  (dolist (indent '("  " "   " "    "))
+    (is (equal "<ol><li>a<ul><li>b</li></ul></li><li>c</li></ol>"
+               (%blocks-of "1. a" (format nil "~A- b" indent) "2. c"))
+        "under a number, ~D spaces" (length indent)))
+  (is (equal "<ul><li>a</li><li>b</li></ul>" (%blocks-of "- a" " - b"))
+      "one space does not nest"))
+
+(test a-list-item-holds-more-than-one-line-and-block
+  (is (equal "<ul><li>a more</li><li>b</li></ul>" (%blocks-of "- a" "more" "- b")))
+  (is (equal "<ul><li><p>a</p><p>more</p></li><li><p>b</p></li></ul>"
+             (%blocks-of "- a" "" "  more" "- b")))
+  (is (equal "<ul><li>a<pre><code>- x</code></pre></li><li>b</li></ul>"
+             (%blocks-of "- a" "  ```" "  - x" "  ```" "- b")))
+  (is (equal "<ul><li>a<pre><code>x</code></pre></li><li>b</li></ul>"
+             (%blocks-of "- a" "  ```" "x" "  ```" "- b"))
+      "code that is indented less than its fence stays in the item")
+  (is (equal "<ul><li><p>a</p></li><li><p>b</p></li></ul>" (%blocks-of "- a" "" "- b")))
+  (is (equal "<ul><li>a</li></ul><p>after</p>" (%blocks-of "- a" "" "after"))))
+
+(test indented-code-with-a-blank-line-in-it-is-one-block
+  (is (= 1 (%count-of "<pre>" (hyperion/markdown:render (format nil "    a~%~%    b"))))))
+
+(test a-table-is-a-table
+  (is (equal (concatenate 'string
+                          "<table><thead><tr><th>a</th><th align=\"right\">b</th></tr></thead>"
+                          "<tbody><tr><td>1</td><td align=\"right\"><strong>2</strong></td></tr>"
+                          "</tbody></table><p>after</p>")
+             (%blocks-of "| a | b |" "|---|--:|" "| 1 | **2** |" "" "after")))
+  (is (equal (concatenate 'string
+                          "<p>Totals:</p><table><thead><tr><th align=\"left\">a</th>"
+                          "<th align=\"center\">b</th></tr></thead><tbody>"
+                          "<tr><td align=\"left\">1</td><td align=\"center\"></td></tr>"
+                          "<tr><td align=\"left\">1</td><td align=\"center\">2</td></tr>"
+                          "</tbody></table>")
+             (%blocks-of "Totals:" "a | b" ":-- | :-:" "1 |" "1 | 2 | 3"))
+      "with no outer bars, and rows with too few and too many cells")
+  (is (search "<td><code>x|y</code></td>" (%blocks-of "|a|" "|-|" "|`x\\|y`|"))
+      "an escaped bar is part of its cell")
+  (is (equal "<p>a | b no</p>" (%blocks-of "a | b" "no")) "bars with no line of dashes")
+  (is (not (search "<table" (%blocks-of "| a | b |" "|---|" "| 1 | 2 |")))
+      "dashes for another number of columns"))
+
+(test a-table-cell-is-as-safe-as-other-text
+  (let ((html (hyperion/markdown:render
+               (format nil "| <b> |~%|---|~%| <script>x</script> [y](javascript:1) ![i](u) |")
+               :images nil :links :text)))
+    (is (search "<table>" html))
+    (is (search "&lt;b&gt;" html))
+    (is (search "&lt;script&gt;x&lt;/script&gt; y i" html))
+    (dolist (bad '("<b>" "<script" "href" "<img"))
+      (is (not (search bad html)) "~A" bad))))
+
+(test a-heading-needs-a-space-after-its-marks
+  (is (equal "<p>#145 is done</p>" (%blocks-of "#145 is done")))
+  (is (equal "<p>See #145 and #146</p>" (%blocks-of "See" "#145 and" "#146")))
+  (is (equal "<ul><li>#145 is done</li></ul>" (%blocks-of "- #145 is done")))
+  (is (equal "<h1>One</h1><h2>Two</h2><p>text</p>" (%blocks-of "# One" "## Two ##" "text")))
+  (is (equal "<p>text</p><h3>C#</h3>" (%blocks-of "text" "### C#"))))
+
+(test only-a-closed-fence-of-backticks-is-a-code-block
+  (is (equal "<p>text</p><pre><code>- a</code></pre><p>more</p>"
+             (%blocks-of "text" "```" "- a" "```" "more")))
+  (dolist (lines '(("```" "a") ("````" "a" "```") ("~~~" "a" "~~~")))
+    (is (not (search "<pre>" (apply #'%blocks-of lines))) "~S" lines))
+  (is (search "<pre><code>a</code></pre>" (%blocks-of "``````" "x" "" "```" "a" "```"))
+      "a longer fence that nothing closes does not hide a shorter one"))
+
+(defun %render-in-a-small-stack (markdown)
+  "The length of MARKDOWN's HTML, rendered in a new thread, or the condition that stopped it. A new
+thread, because a server renders in one and its stack is smaller than some main threads'."
+  (sb-thread:join-thread
+   ;; INTERRUPTS: nothing interrupts this thread; the test joins it at once.
+   (sb-thread:make-thread
+    (lambda ()
+      (handler-case (length (hyperion/markdown:render markdown))
+        (serious-condition (c) c))))))
+
+(test text-with-hundreds-of-open-marks-renders
+  "#1611: `*a _b ' 300 times exhausted the control stack. That is a STORAGE-CONDITION, which a
+caller's HANDLER-CASE on ERROR does not catch."
+  (dolist (unit (list "*a _b " "**a __b " "[a " "![*a " "[x](" "(" "> " "- " "1. " "`a " "*a* "
+                      (format nil "- a~%  ") (format nil "```~%") "| a "))
+    (let* ((count 2000)
+           (text (with-output-to-string (o) (loop repeat count do (write-string unit o))))
+           (result (%render-in-a-small-stack text)))
+      (is (integerp result) "~S ~D times gave ~A" unit count result)))
+  (let ((nested (with-output-to-string (o)
+                  (dotimes (i 200) (format o "~vA- x~D~%" (* 2 i) "" i)))))
+    (is (integerp (%render-in-a-small-stack nested)))
+    (is (search "x199" (hyperion/markdown:render nested)) "text past the limit is kept"))
+  (flet ((times (count string)
+           (with-output-to-string (o) (loop repeat count do (write-string string o)))))
+    (is (= 24 (%count-of "<blockquote>"
+                         (hyperion/markdown:render (concatenate 'string (times 40 ">") " a"))))
+        "quotes stop at the limit")
+    (loop for (open close) in '(("[" "]") ("*a " " b*") ("[*" "*]"))
+          for text = (concatenate 'string (times 2000 open) "x" (times 2000 close))
+          for result = (%render-in-a-small-stack text)
+          do (is (integerp result) "2000 ~S, each closed, gave ~A" open result))))
+
+(test text-past-the-limit-on-marks-is-shown-as-typed
+  (let* ((many (with-output-to-string (o) (loop repeat 300 do (write-string "*a _b " o))))
+         (html (hyperion/markdown:render (format nil "~A~%~%*emphasis*" many))))
+    (is (= 300 (count #\* html)))
+    (is (= 300 (count #\_ html)))
+    (is (search "<em>emphasis</em>" html) "the next paragraph has its own limit"))
+  (let ((closed (with-output-to-string (o) (loop repeat 300 do (write-string "*a* " o)))))
+    (is (= 300 (%count-of "<em>a</em>" (hyperion/markdown:render closed)))
+        "marks that are closed do not count")))
