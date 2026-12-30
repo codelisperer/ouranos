@@ -161,6 +161,16 @@ its tag.
 - **`praxeon/retrieval:make-llama-server-tokenizer` takes `:api-key`** and sends it as a Bearer token
   (part of #1517). A llama-server started with `--api-key-file` refuses `/tokenize` without one.
   `tokenizer-api-key` reads it.
+- **`praxeon/service` takes documents in beside the questions, and not in their place** (#1609).
+  `PRAXEON_SERVICE_CONCURRENCY` now counts questions only, and the new
+  `PRAXEON_SERVICE_INGEST_CONCURRENCY`, 2 by default, counts uploads, so slow uploads cannot keep a question
+  from being answered. The service uses that many more database connections. An upload that waits 30 seconds
+  for a lock another upload holds gets a 503 with the error `busy`.
+- **`praxeon/retrieval:embed-pending` with `:document` waits only for another run for the same document**
+  (#1609), and `with-corpus-run-lock` takes `:document` for that. Without it, one run per corpus as before.
+- **`mnemosyne/conn:db-lock-timeout`**, a `db-error`, is what `exec`, `query` and `map-query` signal when
+  Postgres gave up waiting for a lock, after the connection's `lock_timeout` or for `NOWAIT` (#1609). It was a
+  plain `db-error`.
 
 ### Changed
 

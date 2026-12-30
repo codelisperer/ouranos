@@ -74,6 +74,9 @@ Build a typed backend, then open a connection. Backends are constructed from CL 
   message, so a server whose `lc_messages` is not English reports a timeout as a plain
   `db-error` too.
 
+  A wait for a lock that Postgres gives up, after the connection's `lock_timeout` or for
+  `NOWAIT`, signals `db-lock-timeout`, also a `db-error`. The connection stays usable.
+
   The server-side fallback, which also covers connections mnemosyne does not open, such as
   a `psql` session or another service using the same role:
 

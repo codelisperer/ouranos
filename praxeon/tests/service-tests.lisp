@@ -48,6 +48,7 @@
     "PRAXEON_LLAMA_CPP_EMBED_MODEL" "PRAXEON_EMBED_DIMENSIONS" "PRAXEON_RERANK_IMPL"
     "PRAXEON_RERANK_BASE_URL" "PRAXEON_TEI_BASE_URL" "PRAXEON_TIKA_BASE_URL"
     "PRAXEON_TOKENIZER_BASE_URL" "PRAXEON_CHUNK_TOKENS" "PRAXEON_SERVICE_CONCURRENCY"
+    "PRAXEON_SERVICE_INGEST_CONCURRENCY"
     "PRAXEON_SERVICE_HOST" "PRAXEON_SERVICE_PORT" "PRAXEON_SERVICE_PASSAGES" "PRAXEON_SERVICE_RERANK_CANDIDATES"
     "PRAXEON_SERVICE_ANSWER_TOKENS" "PRAXEON_SERVICE_TIMEOUT_SECONDS"
     "PRAXEON_SERVICE_MAX_DOCUMENT_BYTES" "PRAXEON_SERVICE_NAMES"
@@ -113,11 +114,13 @@ retrieved that passage and put it in the prompt."
           (format nil "It is sent on the first business day ~A."
                   (subseq prompt open (1+ (position #\] prompt :start open))))))))
 
-(defun %stand-in (requests &key chat-status before-chat embed-fails-on chat-says)
+(defun %stand-in (requests &key chat-status before-chat embed-fails-on chat-says before-embed
+                              before-tokenize)
   "The handler. It pushes each request onto REQUESTS's car. CHAT-STATUS, when given, is the status
 every chat request gets, and BEFORE-CHAT is called before one is answered. CHAT-SAYS, when given, is
 a list of the text and the finish reason every chat reply has. An embedding request with
-EMBED-FAILS-ON in a text gets a 500."
+EMBED-FAILS-ON in a text gets a 500. BEFORE-EMBED and BEFORE-TOKENIZE, when given, are called with the
+texts, or the text, of an embedding or a tokenizer request before it is answered."
   (lambda (request stream)
     (sb-ext:atomic-push request (car requests))
     (let ((path (th:request-path request)))
@@ -128,6 +131,8 @@ EMBED-FAILS-ON in a text gets a 500."
         (cond
           ((string= path "/v1/embeddings")
            (let ((input (gethash "input" (body))))
+             (when before-embed
+               (funcall before-embed (if (stringp input) (list input) (coerce input 'list))))
              (when (and embed-fails-on
                         (some (lambda (text) (search embed-fails-on text))
                               (if (stringp input) (vector input) input)))
@@ -138,8 +143,10 @@ EMBED-FAILS-ON in a text gets a 500."
                                                 collect (%json "index" i "embedding" (%embedding text)))
                                           'vector)))))
           ((string= path "/tokenize")
-           (reply (%json "tokens" (map 'vector (lambda (p) (%json "id" 1 "piece" p))
-                                       (%pieces (gethash "content" (body)))))))
+           (let ((content (gethash "content" (body))))
+             (when before-tokenize (funcall before-tokenize content))
+             (reply (%json "tokens" (map 'vector (lambda (p) (%json "id" 1 "piece" p))
+                                         (%pieces content))))))
           ((string= path "/v1/chat/completions")
            (when before-chat (funcall before-chat))
            (if chat-status
@@ -220,7 +227,7 @@ requests in. The service is made by the checks after the model manifest's, which
 and have tests of their own."
   (%ensure-extension)
   (let ((requests (list nil)) (table (%table-name)))
-    (th:with-server (server (apply #'%stand-in requests stand-in))
+    (th:with-server (server (apply #'%stand-in requests stand-in) :concurrent t)
       (unwind-protect
            (with-settings ((apply #'%with (%settings-for server) changes))
              (let ((service (praxeon/service::%assemble table)) (handler nil))
@@ -425,6 +432,8 @@ allowed. The second value is true when it could not be sent, because the server 
   (let ((socket (usocket:socket-connect "127.0.0.1" port :element-type '(unsigned-byte 8))))
     (handler-case
         (let ((stream (usocket:socket-stream socket)))
+          ;; A server that stops reading and does not refuse fails the test, and does not hang it.
+          (setf (sb-impl::fd-stream-timeout stream) 5.0)
           (write-sequence (sb-ext:string-to-octets
                            (format nil "POST /ingest?document=x HTTP/1.1~C~CHost: evil.example~C~CContent-Length: ~D~C~C~C~C"
                                    #\Return #\Newline #\Return #\Newline body
@@ -513,6 +522,74 @@ before the Host is looked at, so the server's own bound is what holds."
         (is (= 200 (%call :get (concatenate 'string base "/readyz"))))
         (sb-thread:signal-semaphore go-on)
         (is (= 200 (sb-thread:join-thread first :timeout 60)) "the request being worked on finished")))))
+
+(defun %document-about (word)
+  (format nil "<html><body><h1>~A</h1><p>This page is about ~:*~A and nothing else.</p></body></html>" word))
+
+(defun %ingest-in-thread (base id text)
+  "A thread that returns the upload's status, or the error it ended with."
+  (sb-thread:make-thread (lambda () (handler-case (values (%ingest base id text)) (error (e) e)))))
+
+(defun %call-with-held (function &key hook changes)
+  "Call FUNCTION with a service whose stand-in server holds each request at HOOK that has the word Slow in
+a text, a function that waits until a request is held, and one that lets every held and later one go."
+  (let ((held (sb-thread:make-semaphore)) (go-on (sb-thread:make-semaphore)))
+    (with-service (base requests
+                   :changes changes
+                   :stand-in (list hook (lambda (texts)
+                                          (when (some (lambda (text) (search "Slow" text))
+                                                      (if (listp texts) texts (list texts)))
+                                            (sb-thread:signal-semaphore held)
+                                            (sb-thread:wait-on-semaphore go-on :timeout 60)))))
+      (unwind-protect
+           (funcall function base
+                    (lambda () (sb-thread:wait-on-semaphore held :timeout 60))
+                    (lambda () (sb-thread:signal-semaphore go-on 100)))
+        ;; A check that fails must not leave a request held.
+        (sb-thread:signal-semaphore go-on 100)))))
+
+(def-test slow-uploads-do-not-keep-a-question-from-being-answered (:suite with-database)
+  "#1609. Every upload slot is held by an embedding server that does not answer."
+  (%call-with-held
+   (lambda (base held go-on)
+     (is (= 200 (%ingest base "handbook" +handbook+)))
+     (let ((uploads (loop for i below 2
+                          collect (%ingest-in-thread base (format nil "slow-~D" i) (%document-about "Slow")))))
+       (is-true (funcall held))
+       (is-true (funcall held) "the second upload is embedding too, and is not waiting for the first")
+       (is-error (503 "busy") (%ingest base "third" (%document-about "Privacy")))
+       (is (= 200 (%ask base "When is my payout sent?")) "a question is still answered")
+       (funcall go-on)
+       (dolist (upload uploads)
+         (is (eql 200 (sb-thread:join-thread upload :timeout 60))))))
+   :hook :before-embed))
+
+(def-test an-upload-is-stored-while-another-document-is-being-embedded (:suite with-database)
+  (%call-with-held
+   (lambda (base held go-on)
+     (let ((slow (%ingest-in-thread base "slow" (%document-about "Slow"))))
+       (is-true (funcall held))
+       (is (= 200 (%ingest base "handbook" +handbook+)))
+       (funcall go-on)
+       (is (eql 200 (sb-thread:join-thread slow :timeout 60)))))
+   :hook :before-embed))
+
+(def-test an-upload-that-waits-too-long-for-another-gets-a-503 (:suite with-database)
+  "The first upload holds the corpus's lock, because the tokenizer's server does not answer it."
+  (let ((saved praxeon/service::*lock-wait-seconds*))
+    (unwind-protect
+         (%call-with-held
+          (lambda (base held go-on)
+            ;; The service's own threads read it, so it is set and not bound.
+            (setf praxeon/service::*lock-wait-seconds* 1)
+            (let ((slow (%ingest-in-thread base "slow" (%document-about "Slow"))))
+              (is-true (funcall held))
+              (is-error (503 "busy") (%ingest base "handbook" +handbook+))
+              (funcall go-on)
+              (is (eql 200 (sb-thread:join-thread slow :timeout 60)))
+              (is (= 200 (%ingest base "handbook" +handbook+)) "control: it is taken once the lock is free")))
+          :hook :before-tokenize)
+      (setf praxeon/service::*lock-wait-seconds* saved))))
 
 (def-test the-log-holds-no-question-answer-or-document-text (:suite with-database)
   (let ((out (make-string-output-stream)))

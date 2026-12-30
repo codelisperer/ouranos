@@ -83,7 +83,7 @@ a sync of the same corpus, and searches on the same store, run during the call i
 waiting for the whole rebuild. The guarded write above is what makes that safe: a chunk a sync
 replaced during the call is not written, and is pending next time. One run per corpus at a time
 is kept by WITH-CORPUS-RUN-LOCK, which syncs do not take, so two runs do not pay for the same
-batch."
+batch. A run for one DOCUMENT waits only for another run for that document (#1609)."
   (unless (typep batch-size '(integer 1))
     (error "praxeon/retrieval: :batch-size must be a positive integer, not ~S" batch-size))
   (%check-width corpus embedder)
@@ -92,7 +92,7 @@ batch."
          (deriver (deriver-of embedder))
          (last-id nil)
          (count 0))
-    (with-corpus-run-lock (corpus)
+    (with-corpus-run-lock (corpus :document document)
       (loop
         (let ((rows (with-corpus-lock (corpus)
                       (rc::%fetch store
