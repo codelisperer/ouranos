@@ -11,8 +11,14 @@
 #
 #   docker buildx imagetools inspect registry.access.redhat.com/ubi9/ubi-minimal:9.9
 #
-# and set `read' to the date. For a new tag, change the Dockerfiles' and the manifests' tags too.
-registry registry.access.redhat.com
-read     2026-12-29
-builder  ubi9/ubi:9.9 sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096
-base     ubi9/ubi-minimal:9.9 sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
+# For a new tag, change `version' and the Dockerfiles' and the manifests' tags too.
+#
+# `reviewed' is the date both images, at the digests here, were last scanned for known
+# vulnerabilities. On 2026-12-29 Grype found none critical in either and no fix available for a high
+# one, so no newer image had one to give (#1462).
+version    9.9
+registry   registry.access.redhat.com
+advisories https://access.redhat.com/security/security-updates/
+reviewed   2026-12-29
+builder    ubi9/ubi:9.9 sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096
+base       ubi9/ubi-minimal:9.9 sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
