@@ -232,6 +232,23 @@ isDefault model rather than leaving the model to the configuration (#1534)."
     ;; Codex is told of no server, so it starts none.
     (is (not (nth-value 1 (gethash "mcp_servers" (%path (%thread-params record) "config")))))))
 
+(test a-server-gets-a-variable-of-the-app-s-only-when-it-is-given-none
+  "PATH is a variable every process here has."
+  (let ((path (uiop:getenv "PATH")))
+    (is (equal `(("A" . "1") ("PATH" . ,path)) (ab::%server-environment '(("A" . "1")) '("PATH"))))
+    (is (equal '(("PATH" . "mine")) (ab::%server-environment '(("PATH" . "mine")) '("PATH"))))
+    (is (equal '(("Path" . "")) (ab::%server-environment '(("Path" . "")) '("PATH"))))
+    (is (equal '() (ab::%server-environment '() '("PRAXEON_NO_SUCH_VARIABLE")))))
+  ;; What a session's servers are started with.
+  (let ((environment (praxeon/mcp:connection-environment
+                      (praxeon/mcp:client-connection
+                       (ab::%server-client '(:name "app" :command ("x") :environment (("A" . "1")))
+                                           (uiop:temporary-directory))))))
+    (is (equal "1" (cdr (assoc "A" environment :test #'equal))))
+    #+win32
+    (is (equal (uiop:getenv "ALLUSERSPROFILE")
+               (cdr (assoc "ALLUSERSPROFILE" environment :test #'equal))))))
+
 (test codex-tool-names-are-ones-codex-accepts
   (flet ((name (event-name &rest taken)
            (let ((table (make-hash-table :test #'equal)))

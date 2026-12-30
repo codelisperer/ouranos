@@ -724,8 +724,9 @@ The routes, all under the prefix:
     their names, when one did not. It waits `praxeon/agent-backend/codex:*server-start-seconds*` (25)
     for each answer and asks a silent server twice, so one that hangs is reported after about 50 seconds;
   - a server gets a few of the app's own environment variables: `HOME`, `LOGNAME`, `PATH`, `SHELL`,
-    `TERM`, `USER`, `LANG` and `TMPDIR` on Unix, and the standard system ones on Windows. Pass anything
-    else it needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`;
+    `TERM`, `USER`, `LANG` and `TMPDIR` on Unix, and the standard system ones on Windows, with
+    `ALLUSERSPROFILE`, which ASDF needs. Pass anything else it needs, such as `CL_SOURCE_REGISTRY` or a
+    database address, in the server's `:environment`;
   - a tool that is running when the user stops the turn runs to its end, and its result is not used;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
     access to files is off.

@@ -118,7 +118,9 @@ its tag.
   - praxeon now starts the app's `:mcp-servers` and runs the calls; before, Codex did. The agent can no
     longer list or read a server's resources (#1617). A server may have the same name as one in the
     user's Codex configuration. The model gets a tool's result as text, so an image is not shown to it.
-    A server gets the environment variables `praxeon/mcp` gives a local server, and its `:environment`.
+    A server gets the environment variables `praxeon/mcp` gives a local server, and its `:environment`;
+    on Windows also `ALLUSERSPROFILE`, without which one that loads its code with ASDF stops. The local
+    backend's servers get it too.
   - A name in `:allowed-tools` that no server has is refused with `backend-option-unsupported`, as on
     the local backend. Before, it was ignored.
   - `+enabled-features+` is gone from `praxeon/agent-backend/codex`, and `code_mode_host` is back in
