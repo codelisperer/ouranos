@@ -37,6 +37,14 @@ its tag.
   `provider-request-failed` for a larger one. `praxeon/tika:*max-reply-octets*` is the limit. Before,
   a reply had no limit of its own, and one with more than 1,048,576 characters of text failed with a
   JSON limit error.
+- **`hyperion/oauth:sign-in-return-handler` passes every error of a sign-in to `:on-failure`** (#1604),
+  not only an `aion/oauth:oauth-error`. One example is `praxeon/conditions:offline-host-refused`, which a
+  broker's `:url-checks` can signal; the user got the server's generic error page. Before an `:on-failure`
+  function shows a condition's report, or calls a reader such as `oauth-error-detail`, it must check the
+  condition's type. Without `:on-failure`, such an error gives a 500 with a fixed sentence. Its type is
+  logged as a warning, and the server no longer sees it.
+- **An `oauth-error` that the app's own `:on-success` or `:principal-of` signals no longer goes to
+  `:on-failure`** (#1604). It leaves the handler, like any other error of those functions.
 
 ### Added
 

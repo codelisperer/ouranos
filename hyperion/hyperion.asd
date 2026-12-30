@@ -746,7 +746,7 @@
   :description "The routes an app mounts for aion/oauth sign-ins: the return page and the client metadata document (#527)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion" "hyperion/forwarding" "aion/oauth")
+  :depends-on ("hyperion" "hyperion/forwarding" "aion/oauth" "aion/log")
   :components ((:file "src/oauth"))
   :in-order-to ((test-op (test-op "hyperion/oauth/tests"))))
 

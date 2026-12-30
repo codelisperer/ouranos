@@ -26,7 +26,7 @@ It follows the authorization section of the MCP specification, revision 2026-07-
   `memory-store` is for tests and for an app that runs as one process. An app with several instances cannot use it, because a sign-in started on one instance would not be found on another.
   Every slot of a `token-set` and of a `pending` sign-in is exported, with `make-token-set` and `make-pending`, so a store can save each as strings and rebuild it. A `pending` record's verifier and a token set's tokens are `aion/secret` values: save `aion/secret:reveal`'s text, encrypted at rest, and rebuild with `aion/secret:make-secret`. `memory-store` drops expired pending sign-ins when it stores a new one. The test suite has a store of strings written with exported symbols only.
 - **Two routes**, from `hyperion/oauth`:
-  - `sign-in-return-handler` at the redirect URI. It needs a `:principal-of` function that reads the signed-in user from the request's session.
+  - `sign-in-return-handler` at the redirect URI. It needs a `:principal-of` function that reads the signed-in user from the request's session. Its `:on-failure` gets any error that ends the sign-in: an `oauth-error`, whose report is safe to show, or another one, such as the condition of a URL check, whose report the app has to read before showing.
   - `client-metadata-handler` at the client metadata URL, when the app publishes one.
 
   It also has `forwarding-response`, for an app that starts a sign-in from a form; see the next section.
