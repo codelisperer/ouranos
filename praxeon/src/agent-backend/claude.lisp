@@ -234,6 +234,63 @@ CLI gets no ANTHROPIC_API_KEY at all."
       (make-instance 'claude-session :backend backend :process process :directory directory
                                      :made-directory made))))
 
+;;; --- the models (#1546) ---------------------------------------------------------------------
+
+(defparameter *list-seconds* 30
+  "How long LIST-MODELS waits for the CLI, which took a few seconds to start when measured.")
+
+(defparameter +initialize-request+
+  "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}"
+  "The control request whose answer lists the models. It starts no turn.")
+
+(defun %initialize-models (output)
+  "The models in OUTPUT, the CLI's stream-json lines, as MODEL-CHOICEs, or :UNKNOWN. Only the
+control_response's models are read. The same answer names the account, which is discarded."
+  (with-input-from-string (lines output)
+    (loop for line = (read-line lines nil)
+          while line
+          do (let* ((message (ignore-errors (jzon:parse line)))
+                    (models (and (equal "control_response" (%get message "type"))
+                                 (%get message "response" "response" "models"))))
+               (when (and (vectorp models) (not (stringp models)))
+                 (return
+                   (loop for model across models
+                         for id = (%get model "value")
+                         for label = (%get model "displayName")
+                         when (stringp id)
+                           collect (make-model-choice id :label (if (stringp label) label id)
+                                                         :default-p (string= id "default"))))))
+          finally (return :unknown))))
+
+(defmethod list-models ((backend claude-backend) &key refresh)
+  "Ask the CLI with an `initialize' request over stream-json, which runs no turn (measured on
+2.1.349 and 2.1.358). The CLI's own ids are short names, such as \"opus\", and full model names.
+Signed in, it gives the user's list; signed out, a shorter one. So pass REFRESH once the user has
+signed in, or ask BACKEND-STATUS first. For :AUTH :API-KEY, BACKEND-NOT-LOGGED-IN without a key."
+  (let ((key (and (eq (claude-backend-auth backend) :api-key)
+                  (or (%api-key backend)
+                      (error 'backend-not-logged-in :backend (backend-name backend)
+                                                    :detail "no Anthropic API key has been given")))))
+    (%kept-models
+     backend refresh
+     (lambda ()
+       (multiple-value-bind (output code)
+           (handler-case (%run-briefly (append (claude-command backend) (%arguments))
+                                       :environment (%child-environment key)
+                                       :input (format nil "~A~%" +initialize-request+)
+                                       ;; Not this process's directory, which can hold a project,
+                                       ;; and not the shared temporary one, where another user of
+                                       ;; the machine can leave files for the CLI to find.
+                                       :directory :private
+                                       :seconds *list-seconds*)
+             (%cannot-start ()
+               (error 'backend-not-installed :backend (backend-name backend)
+                                             :detail "the Claude Code CLI could not be started")))
+         (if (eq code :timeout)
+             (error 'backend-error :backend (backend-name backend)
+                                   :detail "the Claude Code CLI did not list its models in time")
+             (%initialize-models output)))))))
+
 ;;; --- a turn ---------------------------------------------------------------------------------
 
 (defconstant +unix-epoch+ 2208988800 "The universal time of 1970-01-01T00:00:00Z.")
@@ -288,6 +345,9 @@ rate-limit information the turn reported, or NIL."
                   :window (%get limit "rateLimitType")))
           ((equal subtype "error_max_turns")
            (%fail session :max-turns "the turn used all of its model calls"))
+          ;; Measured on 2.1.358 with a model that does not exist (#1546).
+          ((and (eql status 404) (equal type "not_found_error"))
+           (%fail session :model-refused "Anthropic does not have the session's model, or this account may not use it"))
           (status
            (%fail session :api-error (format nil "the API answered ~A" status)))
           (t (%fail session :error (format nil "the turn ended with ~A" subtype))))))

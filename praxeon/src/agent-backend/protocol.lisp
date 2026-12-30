@@ -3,7 +3,12 @@
 (cl:in-package #:praxeon/agent-backend)
 
 (defclass agent-backend ()
-  ((name :initarg :name :initform "backend" :reader backend-name))
+  ((name :initarg :name :initform "backend" :reader backend-name)
+   ;; What %KEPT-MODELS keeps (#1546).
+   (models :initform nil :accessor %backend-models
+           :documentation "NIL, or (LIST . INTERNAL-REAL-TIME when it was read).")
+   (models-lock :initform (sb-thread:make-mutex :name "agent backend models")
+                :reader %backend-models-lock))
   (:documentation "An agent whose loop runs in another process. See the package documentation."))
 
 (defgeneric backend-vendor (backend)
@@ -94,6 +99,38 @@ asked: the state is :OFFLINE, and no program is run."))
       (make-status :offline :note +offline-note+)
       (call-next-method)))
 
+;;; --- the models a backend offers (#1546) ------------------------------------------------
+
+(defparameter *model-list-seconds* 300
+  "How long a vendor backend keeps the answer of LIST-MODELS before it starts the vendor's program
+to ask again.")
+
+(defmethod list-models ((backend agent-backend) &key refresh)
+  "A backend class that does not say what it offers."
+  (declare (ignore refresh))
+  :unknown)
+
+(defmethod list-models :around ((backend agent-backend) &key refresh)
+  (declare (ignore refresh))
+  (when (%refused-offline-p backend) (%refuse-offline backend))
+  (call-next-method))
+
+(defun %kept-models (backend refresh ask)
+  "The list ASK, a function of no arguments, returned for BACKEND within the last
+*MODEL-LIST-SECONDS*, or a new one from ASK, which REFRESH true asks for in any case. A second
+caller waits for the first one's answer, so one program is started for both. :UNKNOWN is not kept,
+and neither is a failure."
+  (sb-thread:with-mutex ((%backend-models-lock backend))
+    (let ((kept (%backend-models backend)))
+      (if (and kept (not refresh)
+               (< (- (get-internal-real-time) (cdr kept))
+                  (* *model-list-seconds* internal-time-units-per-second)))
+          (car kept)
+          (let ((models (funcall ask)))
+            (setf (%backend-models backend)
+                  (and (listp models) (cons models (get-internal-real-time))))
+            models)))))
+
 (defgeneric open-session (backend &key directory system-prompt append-system-prompt mcp-servers
                                        allowed-tools model json-schema resume max-turns)
   (:documentation "Start a session with BACKEND and return it.
@@ -104,7 +141,8 @@ give at most one. MCP-SERVERS is a list of plists, each (:NAME name :COMMAND (pr
 [:ENVIRONMENT ((name . value) ...)]), the MCP servers the agent may use. ALLOWED-TOOLS is the
 list of tool names the agent may call without asking, and the agent may call no other. An MCP
 server's tool is named mcp__SERVER__TOOL, which every backend accepts.
-MODEL is the backend's model name. JSON-SCHEMA is a JSON schema, as a hash table, for a
+MODEL is the backend's model name, such as the id of one LIST-MODELS gives.
+JSON-SCHEMA is a JSON schema, as a hash table, for a
 record each turn returns in TURN-RESULT-STRUCTURED. RESUME is a SESSION-ID from an earlier
 session to continue. MAX-TURNS bounds the model calls in one turn.
 
@@ -209,6 +247,7 @@ any turn. A backend that learns this only once a turn runs does not signal it.")
 (define-condition backend-turn-failed (backend-error)
   ((reason :initarg :reason :reader backend-turn-failed-reason))
   (:documentation "The turn ended without an answer. REASON is :MAX-TURNS, :API-ERROR,
+:MODEL-REFUSED (the vendor does not have the session's model, or the user may not use it),
 :CANCELLED, :EXITED (the backend's process ended), :TOO-LONG (the conversation does not fit the model's
 context, which PRAXEON/AGENT-BACKEND/LOCAL reports) or :ERROR."))
 

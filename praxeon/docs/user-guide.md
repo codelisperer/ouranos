@@ -581,6 +581,35 @@ key is billed and before another vendor is used:
 (praxeon/examples/any-backend:chat)   ; an empty line ends it
 ```
 
+**To let the user choose a model from a list**, call `praxeon/llm:list-models` with the backend, or
+with a provider. `praxeon/agent-backend` exports it too. It runs no model and costs nothing.
+
+```lisp
+(let ((models (praxeon/llm:list-models backend)))
+  (if (eq models :unknown)
+      nil                                  ; this backend cannot say, so show no list
+      (loop for m in models
+            collect (list (praxeon/llm:model-choice-id m)          ; what to pass as :model
+                          (praxeon/llm:model-choice-label m)       ; what to show
+                          (praxeon/llm:model-choice-default-p m)))))
+```
+
+- **The list is what is offered, not what this user may use.** A plan can refuse a model that is in it.
+  The turn then fails with `backend-turn-failed` and the reason `:model-refused`, so show that and let
+  the user choose another. A provider signals `provider-request-failed`, whose status is usually 404.
+- **Asking a CLI starts it, which can take a few seconds.** The backend object keeps the answer for
+  `praxeon/agent-backend:*model-list-seconds*` (300), so keep the object too, and do not ask on a
+  thread the user is waiting on. Claude Code and Codex answer with a different list when the user is
+  signed out. After a sign-in, pass `:refresh t`.
+- **A provider can be asked before a model is chosen:** make it with `:model nil`. The local backend
+  lists what `llama-server` has without `PRAXEON_LLAMA_CPP_MODEL`.
+- **What each one asks:** Anthropic's `/v1/models`, an OpenAI-compatible server's `/models`, and
+  Ollama's `/api/tags`, the models on its disk. A model the service marks as unable to answer in text is
+  left out. OpenAI's own list does not say, so it includes embedding and speech models.
+- **The empty list** means that the service has no model, such as an Ollama with nothing pulled.
+- **A failure is signalled**, such as `backend-not-installed` or `provider-request-failed`. While
+  `PRAXEON_OFFLINE` is on, no CLI is started and `backend-offline-refused` is signalled.
+
 **A local model** uses the `llama-cpp` provider's settings: `PRAXEON_LLAMA_CPP_MODEL`,
 `PRAXEON_LLAMA_CPP_BASE_URL` and `PRAXEON_LLAMA_CPP_API_KEY` (see "A local llama.cpp server" in §8).
 

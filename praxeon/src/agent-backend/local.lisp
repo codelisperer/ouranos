@@ -135,6 +135,30 @@ while it loads its model, when no model is named, or when its address is not on 
           (503 (make-status :unknown :note "llama-server is still loading its model."))
           (t (make-status :unknown :note "llama-server did not say that it is ready."))))))
 
+;;; --- the models (#1546) -------------------------------------------------------------------------
+
+(defmethod list-models ((backend local-backend) &key refresh)
+  "The models llama-server lists at /v1/models: the one it was started with, or several from a server
+that switches between them. No model need be named in the environment. An address that is not on
+this machine is refused, as it is for a session."
+  (declare (ignore refresh))
+  (let ((provider (or (local-backend-provider backend)
+                      (make-instance 'llm:openai-compatible :impl "llama-cpp" :stay-local t
+                                                            :model nil))))
+    (flet ((refuse (type detail) (error type :backend (backend-name backend) :detail detail)))
+      (unless (llm:endpoint-loopback-p (ignore-errors (llm:provider-endpoint provider)))
+        (refuse 'backend-error "the local model's address is not on this machine"))
+      (handler-case (list-models provider)
+        (cnd:provider-request-failed (c)
+          (let ((status (cnd:provider-request-failed-status c)))
+            (cond ((eql status 401) (refuse 'backend-not-logged-in "llama-server refused the API key"))
+                  (status (refuse 'backend-error (format nil "llama-server answered ~A" status)))
+                  ((eq :no-answer (%ask provider "/health"))
+                   (refuse 'backend-not-installed "nothing is listening at the local model's address"))
+                  (t (refuse 'backend-error "llama-server did not answer")))))
+        (http:stay-local-refused ()
+          (refuse 'backend-error "llama-server redirected the request to another machine, and it was not followed"))))))
+
 ;;; --- a session ------------------------------------------------------------------------------
 
 (defclass local-session ()

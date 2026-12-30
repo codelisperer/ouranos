@@ -464,12 +464,34 @@ Nothing else from the configuration is kept."
       (maphash (lambda (name value) (declare (ignore value)) (push name names)) servers))
     names))
 
+(defun %listed-models (session)
+  "The models `model/list' gives, every page of them, as JSON objects, or :UNKNOWN when it gives no
+list."
+  (let ((cursor nil) (seen '()) (models '()))
+    (loop
+      (let* ((answer (%open-request session "model/list"
+                                    (apply #'%object (and cursor (list "cursor" cursor)))))
+             (data (%get answer "data")))
+        (unless (and (vectorp data) (not (stringp data))) (return :unknown))
+        (setf models (append models (coerce data 'list))
+              cursor (%get answer "nextCursor"))
+        (when (or (not (stringp cursor)) (member cursor seen :test #'equal))
+          (return models))
+        (push cursor seen)))))
+
 (defun %default-model (session)
   "The model `model/list' marks isDefault, or NIL."
-  (let ((models (%get (%open-request session "model/list" (%object)) "data")))
-    (when (vectorp models)
-      (loop for model across models
-            when (eq t (%get model "isDefault")) return (%get model "model")))))
+  (let ((models (%listed-models session)))
+    (when (listp models)
+      (%get (find t models :key (lambda (model) (%get model "isDefault"))) "model"))))
+
+(defun %initialize (session)
+  (%open-request session "initialize"
+                 (%object "clientInfo" (%object "name" "praxeon" "title" "praxeon"
+                                                "version" "0.1")
+                          ;; Without this app-server refuses thread/start's "environments".
+                          "capabilities" (%object "experimentalApi" t)))
+  (%send session (%object "jsonrpc" "2.0" "method" "initialized")))
 
 (defun %server-statuses (session seconds)
   "What `mcpServerStatus/list' reports for the thread now, as a list of (NAME . STATUS), within
@@ -547,12 +569,7 @@ moment later."
   "Initialize app-server, check the sign-in, turn off the user's MCP servers, start the thread,
 and check that it has no environment, that those servers are off and that the session's own have
 started. Signals, with the session ended, on any failure."
-  (%open-request session "initialize"
-                 (%object "clientInfo" (%object "name" "praxeon" "title" "praxeon"
-                                                "version" "0.1")
-                          ;; Without this app-server refuses thread/start's "environments".
-                          "capabilities" (%object "experimentalApi" t)))
-  (%send session (%object "jsonrpc" "2.0" "method" "initialized"))
+  (%initialize session)
   (let ((account (%get (%open-request session "account/read" (%object)) "account")))
     (cond ((not (hash-table-p account))
            (%end-session session)
@@ -617,20 +634,9 @@ started. Signals, with the session ended, on any failure."
         (evt:emit :backend-session :backend (%name session) :session-id (%session-thread-id session)
                                    :model (or model (%get thread "model")))))))
 
-(defmethod open-session ((backend codex-backend)
-                         &key directory system-prompt append-system-prompt mcp-servers
-                              allowed-tools model json-schema resume max-turns)
-  (flet ((unsupported (option detail)
-           (error 'backend-option-unsupported :backend (backend-name backend) :option option
-                                              :detail detail)))
-    (when (and system-prompt append-system-prompt)
-      (unsupported :append-system-prompt "give :system-prompt or :append-system-prompt, not both"))
-    (when resume
-      (unsupported :resume "the codex backend keeps no conversation on disk, so it cannot resume one"))
-    (when max-turns
-      (unsupported :max-turns "codex app-server has no bound on the model calls in a turn")))
-  (unless (and (listp allowed-tools) (every #'stringp allowed-tools))
-    (error "open-session: :allowed-tools must be a list of tool names"))
+(defun %launch (backend &key directory json-schema)
+  "Start app-server for BACKEND in DIRECTORY, or in a new directory when it is NIL, and return the
+session, to which nothing has been sent. Signals BACKEND-NOT-INSTALLED when it cannot be started."
   (let* ((command (codex-command backend))
          (arguments (append (rest command) (list "app-server")
                             (loop for feature in +enabled-features+
@@ -664,6 +670,23 @@ started. Signals, with the session ended, on any failure."
                                                   :json-schema json-schema))))
     (log:info "praxeon/agent-backend: session started" :backend (backend-name backend)
                                                         :pid (sb-ext:process-pid process))
+    session))
+
+(defmethod open-session ((backend codex-backend)
+                         &key directory system-prompt append-system-prompt mcp-servers
+                              allowed-tools model json-schema resume max-turns)
+  (flet ((unsupported (option detail)
+           (error 'backend-option-unsupported :backend (backend-name backend) :option option
+                                              :detail detail)))
+    (when (and system-prompt append-system-prompt)
+      (unsupported :append-system-prompt "give :system-prompt or :append-system-prompt, not both"))
+    (when resume
+      (unsupported :resume "the codex backend keeps no conversation on disk, so it cannot resume one"))
+    (when max-turns
+      (unsupported :max-turns "codex app-server has no bound on the model calls in a turn")))
+  (unless (and (listp allowed-tools) (every #'stringp allowed-tools))
+    (error "open-session: :allowed-tools must be a list of tool names"))
+  (let ((session (%launch backend :directory directory :json-schema json-schema)))
     (let ((done nil))
       (unwind-protect
            (progn (%start session :system-prompt system-prompt
@@ -673,6 +696,30 @@ started. Signals, with the session ended, on any failure."
                   (setf done t))
         (unless done (%end-session session))))
     session))
+
+;;; --- the models (#1546) ---------------------------------------------------------------------
+
+(defmethod list-models ((backend codex-backend) &key refresh)
+  "Ask app-server's `model/list', which starts no thread and runs no turn. A model it marks hidden is
+left out. The list differs when the user is signed out (measured on 0.179.0), so pass REFRESH once
+the user has signed in, or ask BACKEND-STATUS first."
+  (%kept-models
+   backend refresh
+   (lambda ()
+     (let ((session (%launch backend)))
+       (unwind-protect
+            (progn
+              (%initialize session)
+              (let ((models (%listed-models session)))
+                (if (eq models :unknown)
+                    :unknown
+                    (loop for model in models
+                          for id = (%get model "model")
+                          for label = (%get model "displayName")
+                          when (and (stringp id) (not (eq t (%get model "hidden"))))
+                            collect (make-model-choice id :label (if (stringp label) label id)
+                                                          :default-p (eq t (%get model "isDefault")))))))
+         (%end-session session))))))
 
 ;;; --- a turn ---------------------------------------------------------------------------------
 
@@ -724,6 +771,8 @@ snapshot the session saw, or NIL. The error's message is not copied, only its ki
              (%fail session nil "a usage limit was reached" 'backend-usage-limit
                     :resets-at (%universal-time (%get window "resetsAt"))
                     :window (%window-name window))))
+          ((equal info "modelNotFound")   ; measured with a model the plan does not have (#1546)
+           (%fail session :model-refused "OpenAI does not have the session's model, or this account may not use it"))
           ((stringp info) (%fail session :api-error (format nil "the turn failed: ~A" info)))
           (status (%fail session :api-error (format nil "the API answered ~A" status)))
           (t (%fail session :error "the turn failed")))))

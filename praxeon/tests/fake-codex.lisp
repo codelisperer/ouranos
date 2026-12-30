@@ -53,6 +53,9 @@
 ;;;;   limit          a rate-limit update with rateLimitReachedType, then the turn fails with
 ;;;;                  usageLimitExceeded
 ;;;;   failed         the turn fails with codexErrorInfo "serverOverloaded"
+;;;;   refused-model  the turn fails with codexErrorInfo "modelNotFound"
+;;;;   model-pages    model/list gives its models in two pages, and then the second page again
+;;;;   no-models      model/list answers without data
 ;;;;   schema         the answer is the JSON text {"answer": 42}
 ;;;;   ask            before answering, sends an approval request, and records the reply
 ;;;;   hang           a turn starts and then nothing is written until turn/interrupt, which ends
@@ -225,6 +228,8 @@ interrupt is answered with an error whose id is null."
                                       "secondary" (obj "usedPercent" 40 "windowDurationMins" 10080 "resetsAt" 1800500000)
                                       "rateLimitReachedType" "rate_limit_reached")))
        (complete n "failed" :error (obj "message" "limit" "codexErrorInfo" "usageLimitExceeded")))
+      ((equal *mode* "refused-model")
+       (complete n "failed" :error (obj "message" "no such model" "codexErrorInfo" "modelNotFound")))
       ((equal *mode* "failed")
        (complete n "failed" :error (obj "message" "overloaded" "codexErrorInfo" "serverOverloaded")))
       (t
@@ -312,8 +317,14 @@ it gives no list, as 0.179.0 does (#1617), unless the mode says otherwise."
                                               "mcp_servers" (configured-servers))
                                 "origins" (obj))))
                ((equal method "model/list")
-                (answer id (obj "data" (vector (obj "model" "other-model" "isDefault" nil)
-                                               (obj "model" "default-model" "isDefault" t)))))
+                (let ((first (vector (obj "model" "other-model" "displayName" "Other Model" "isDefault" nil)
+                                     (obj "model" "hidden-model" "displayName" "Hidden" "hidden" t)))
+                      (second (vector (obj "model" "default-model" "isDefault" t))))
+                  (answer id (cond ((equal *mode* "no-models") (obj))
+                                   ((not (equal *mode* "model-pages"))
+                                    (obj "data" (concatenate 'vector first second)))
+                                   ((get* params "cursor") (obj "data" second "nextCursor" "page-2"))
+                                   (t (obj "data" first "nextCursor" "page-2"))))))
                ;; As 0.179.0 does (#1617).
                ((and (equal method "thread/start") (nth-value 1 (gethash "environments" params))
                      (not *experimental*))

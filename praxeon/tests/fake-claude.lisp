@@ -28,6 +28,10 @@
 ;;;;                 with nothing written, then the answer "slow answer N: TEXT" (#1546)
 ;;;;   fail-once     on the subscription: the first turn of all the processes that share
 ;;;;                 RECORD-FILE ends with an API error, and every later turn answers (#1578)
+;;;;   refused-model  the result says 404 not_found_error, as for a --model that does not exist
+;;;;                 (measured on 2.1.358, #1546)
+;;;;   no-models     the answer to `initialize' has no models
+;;;;   models-hang   records "pid N" when asked to `initialize', and then never exits
 ;;;;   version-hang  --version records "pid N" and then never exits (#1546)
 ;;;;   status-hang   `auth status' records "pid N" and then never exits (#1546)
 ;;;;   stubborn      ignores SIGTERM, records "pid N", and writes nothing for an hour after a
@@ -35,6 +39,9 @@
 ;;;;
 ;;;; Every --version appends "version" to RECORD-FILE. A --resume is refused as the real CLI
 ;;;; refuses an id it has no transcript for: this stand-in keeps none (#1578).
+;;;;
+;;;; An `initialize' control request, whose answer lists the models, records "initialize" and is
+;;;; answered in the shape measured on 2.1.349 and 2.1.358 (#1546), with the account it names.
 ;;;;
 ;;;; `auth status --json' answers loggedIn true in every other mode, and appends
 ;;;; "auth-status ANTHROPIC_API_KEY=<value or none>" to RECORD-FILE.
@@ -116,9 +123,27 @@
                "model_usage_since_last_result" (usage) "total_cost_usd" (* n 0.00014749d0)
                more)))
 
+(defun answer-initialize ()
+  (record "initialize")
+  (record "in ~A" (namestring (truename "")))
+  (when (equal *mode* "models-hang") (hang))
+  (send (obj "type" "control_response"
+             "response" (obj "subtype" "success" "request_id" "models"
+                             "response"
+                             (apply #'obj "account" (obj "email" "someone@example.invalid")
+                                    (unless (equal *mode* "no-models")
+                                      (list "models"
+                                            (vector (obj "value" "default" "displayName" "Default (recommended)")
+                                                    (obj "value" "opus" "displayName" "Opus 5.6"
+                                                         "resolvedModel" "claude-opus-5-6")
+                                                    (obj "value" "claude-opus-5-5")))))))))
+
 (loop for line = (read-line *standard-input* nil)
       for n from 1
       while line
+      if (search "\"control_request\"" line)
+        do (answer-initialize)
+      else
       do (let* ((message (parse line))
                 (text (gethash "content" (gethash "message" message))))
            (record "turn ~D" n)
@@ -158,6 +183,9 @@
              ((equal *mode* "auth")
               (result n "is_error" t "api_error_status" 401 "api_error_type" "authentication_error"
                       "result" "Invalid API key"))
+             ((equal *mode* "refused-model")
+              (result n "is_error" t "api_error_status" 404 "api_error_type" "not_found_error"
+                      "result" "There's an issue with the selected model."))
              ((equal *mode* "limit")
               (send (obj "type" "rate_limit_event"
                          "rate_limit_info" (obj "status" "rejected" "resetsAt" 1800000000

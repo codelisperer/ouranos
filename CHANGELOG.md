@@ -32,6 +32,15 @@ its tag.
     is out of sight or there is none, starts minimized. Opening and minimizing it there does not
     dispatch `pane:change`.
   - `data-hy-pane-off` on `<html>` hides every pane.
+- **`praxeon/llm:list-models` lists the models an agent backend or a provider offers**, so an app can
+  show its user a list to choose from (part of #1546). Each one is a `model-choice` with an id to pass as
+  `:model`, a label and whether it is the default. The answer is `:unknown` for a backend or a provider
+  that cannot say. It works for the Claude Code, Codex and local backends, and for the `anthropic`,
+  `openai-compatible` (Ollama and `llama-server` included) and `openai-responses` providers. It runs no
+  model. The list is what is offered: a plan can still refuse a model in it. See the user guide.
+  - The two CLI backends keep the answer for `praxeon/agent-backend:*model-list-seconds*` (300).
+    `:refresh t` asks again.
+  - A provider or a backend of the app's own answers `:unknown` until it defines a method.
 - **An agent can run on a model on the user's own machine**: `PRAXEON_AGENT_BACKEND=local:llama-cpp`
   runs it on the model llama.cpp's `llama-server` is serving (part of #1546). It is the same
   protocol as the Claude Code and Codex backends, so an app that calls
@@ -112,6 +121,10 @@ its tag.
   #1617). An app acts if its server takes a lock or changes a database when it starts.
 - `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
   says when that vendor's CLI must be installed first (part of #1546).
+- **A turn on a model the vendor refuses fails with its own reason** (part of #1546).
+  `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
+  exist or that the user's account may not use, on the Claude Code and Codex backends. It was
+  `:api-error`, so an app that handles that reason adds this one.
 
 ### Fixed
 

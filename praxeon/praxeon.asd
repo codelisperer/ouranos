@@ -58,6 +58,7 @@
                              (:file "results")      ; tool results outside the prompt (#319)
                              (:file "memory")       ; observational memory (pre-publication issue 60)
                              (:file "llm")          ; provider protocol + Anthropic
+                             (:file "model-list")   ; which models a provider offers (#1546)
                              (:file "embedding")    ; the embedding seam (#138, #150)
                              (:file "rerank")       ; the rerank seam (#316)
                              (:file "structured")   ; forced tool calls (pre-publication issue 416)
@@ -426,6 +427,7 @@
                (:file "tests/choice-tests")
                (:file "tests/local-backend-tests")
                (:file "tests/any-backend-tests")
+               (:file "tests/backend-model-list-tests")   ; after them, whose helpers it uses (#1546)
                (:file "tests/backend-offline-tests")   ; after them, whose helpers it uses (#1459)
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
@@ -767,7 +769,9 @@
                              ;; praxeon-tests, whose stub server and fixtures it uses
                              (:file "responses-tests")
                              ;; #1171: where an Ollama model runs
-                             (:file "ollama-location-tests"))))
+                             (:file "ollama-location-tests")
+                             ;; #1546: which models a provider offers
+                             (:file "model-list-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
