@@ -42,6 +42,8 @@
 (defparameter *fake*
   (asdf:system-relative-pathname :praxeon "tests/fake-claude.lisp"))
 
+(defparameter *missing* '("praxeon-no-such-cli-program"))
+
 (defun %quicklisp-setup ()
   (namestring (merge-pathnames "setup.lisp"
                                (symbol-value (find-symbol "*QUICKLISP-HOME*" "QL")))))

@@ -387,7 +387,7 @@
                "aion/log"          ; a turn's duration and step count, never its text
                "aion/secret"       ; an API key given as a secret
                "aion/http-client"  ; the local model server's health check
-               "praxeon/mcp"       ; the app's MCP servers, for a local model
+               "praxeon/mcp"       ; the app's MCP servers, for Codex and a local model
                "com.inuoe.jzon"    ; stream-json messages
                (:feature :unix (:require "sb-posix")))  ; a status check's 0700 directory, killpg
   :serial t
@@ -419,6 +419,7 @@
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
                "aion/dynamic"   ; unblock-interrupts in the threads the tests start
                "aion/test-http" ; the stand-in for llama-server
+               "praxeon/mcp"    ; what a session's servers are started with
                "praxeon/examples/any-backend"
                (:feature (:not :win32) "sb-posix"))
   :serial t

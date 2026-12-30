@@ -8,6 +8,7 @@
                     (#:cnd #:praxeon/conditions)
                     (#:llm #:praxeon/llm)
                     (#:actor #:praxeon/actor)
+                    (#:mcp #:praxeon/mcp)
                     (#:evt #:praxeon/event))
   (:import-from #:praxeon/llm
                 #:list-models #:model-choice #:make-model-choice
@@ -58,7 +59,7 @@
   ;; backend's package can import them.
   (:intern #:%none-ready-detail #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
            #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process
-           #:%kept-models))
+           #:%kept-models #:%check-server #:%server-client))
 
 (cl:defpackage #:praxeon/agent-backend/claude
   (:use #:cl)
@@ -94,18 +95,21 @@
                 #:backend-mcp-servers-not-started
                 #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%run-briefly #:%object #:%get #:%signal-group
-                #:%ended-within-p #:%stop-process #:%kept-models)
+                #:%ended-within-p #:%stop-process #:%kept-models #:%check-server #:%server-client)
   (:import-from #:praxeon/llm #:list-models #:make-model-choice)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
+                    (#:mcp #:praxeon/mcp)
+                    (#:actor #:praxeon/actor)
+                    (#:cnd #:praxeon/conditions)
                     (#:evt #:praxeon/event))
   (:documentation
    "OpenAI's Codex CLI as a PRAXEON/AGENT-BACKEND backend, over `codex app-server' (#1546). It
     runs on the user's own Codex sign-in. See codex.lisp's header for what app-server is given and
     what is checked.")
   (:export #:codex-backend #:make-codex-backend #:codex-session
-           #:+disabled-features+ #:+enabled-features+ #:*open-seconds* #:*server-start-seconds* #:*turn-silence-seconds* #:*tool-seconds*
-           #:codex-environment-not-off
+           #:+disabled-features+ #:*open-seconds* #:*server-start-seconds* #:*turn-silence-seconds* #:*tool-seconds*
+           #:codex-not-isolated #:codex-environment-not-off
            #:codex-mcp-servers-not-off #:codex-mcp-servers-not-off-count))
 
 (cl:defpackage #:praxeon/agent-backend/local
@@ -113,11 +117,11 @@
   (:import-from #:praxeon/agent-backend
                 #:agent-backend #:backend-name #:backend-status #:status-state #:status-note
                 #:make-status #:open-session #:send-turn #:cancel-session-turn #:session-id
-                #:close-session #:make-turn-result #:backend-vendor #:backend-billed-p
+                #:close-session #:session-open-p #:make-turn-result #:backend-vendor #:backend-billed-p
                 #:backend-error #:backend-mcp-servers-not-started #:backend-not-installed
                 #:backend-not-logged-in #:backend-option-unsupported #:backend-turn-failed
                 #:backend-works-offline-p #:session-backend
-                #:*status-seconds* #:%get)
+                #:*status-seconds* #:%get #:%check-server #:%server-client)
   (:import-from #:praxeon/llm #:list-models)
   (:local-nicknames (#:actor #:praxeon/actor)
                     (#:llm #:praxeon/llm)

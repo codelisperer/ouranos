@@ -81,19 +81,6 @@ such a template does, it answers 500 when the user's and the assistant's message
   (map 'list (lambda (tool) (gethash "name" (gethash "function" tool)))
        (or (gethash "tools" body) #())))
 
-(defun %mcp-server (record)
-  "The MCP server for a session: the one praxeon/mcp's tests use, with the variables its SBCL needs."
-  (list :name "app"
-        :command (list (namestring sb-ext:*runtime-pathname*)
-                       "--core" (namestring sb-ext:*core-pathname*)
-                       "--script" (namestring (asdf:system-relative-pathname
-                                               :praxeon "tests/mcp-stdio-server.lisp"))
-                       "modern" (%quicklisp-setup) (namestring record))
-        :environment (loop for name in '("SBCL_HOME" "XDG_CACHE_HOME" "ASDF_OUTPUT_TRANSLATIONS"
-                                         "ALLUSERSAPPDATA" "ALLUSERSPROFILE")
-                           for value = (uiop:getenv name)
-                           when value collect (cons name value))))
-
 (defun %closed-port-url ()
   "A loopback base URL nothing listens at: a server's, after it has stopped."
   (let ((server (th:start-server (%llama))))

@@ -8,8 +8,6 @@
 
 (in-suite agent-backend)
 
-(defparameter *missing* '("praxeon-no-such-cli-program"))
-
 (defun %fake-command (script mode record)
   (list (namestring sb-ext:*runtime-pathname*)
         "--core" (namestring sb-ext:*core-pathname*)

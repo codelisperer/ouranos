@@ -118,3 +118,32 @@ that its id cannot belong to another process."
       (progn (%signal-group process t)
              (%ended-within-p process *kill-seconds*))))
 
+;;; --- the app's MCP servers, for a backend that runs their tools itself ---------------------------
+
+(defun %check-server (server)
+  (destructuring-bind (&key name command environment) server
+    (declare (ignore environment))
+    (unless (and (stringp name) (consp command) (every #'stringp command))
+      (error "open-session: an MCP server needs :name, a string, and :command, a list of strings"))))
+
+(defparameter +passed-variables+ '(#+win32 "ALLUSERSPROFILE")
+  "Variables of this process that each server gets beside the ones PRAXEON/MCP gives it, when the app
+gives it none of that name. On Windows ASDF makes one of its directories from ALLUSERSPROFILE, and a
+server that loads its code with ASDF stops when it is missing (#1617). It is a path, and no secret.")
+
+(defun %server-environment (environment &optional (variables +passed-variables+))
+  "ENVIRONMENT, an alist of a server's variables, with those of VARIABLES that this process has and
+ENVIRONMENT does not. Windows does not tell the case of a name apart, so neither does this."
+  (append environment
+          (loop for name in variables
+                for value = (uiop:getenvp name)
+                when (and value (not (assoc name environment :test #'string-equal)))
+                  collect (cons name value))))
+
+(defun %server-client (server directory &rest limits)
+  "A PRAXEON/MCP client for SERVER, one of OPEN-SESSION's MCP-SERVERS. It is started when first used.
+LIMITS are MAKE-CONNECTION's options for how long it waits."
+  (destructuring-bind (&key name command environment) server
+    (mcp:make-client (apply #'mcp:make-connection :name (format nil "mcp__~A" name)
+                                                  :command command :directory directory
+                                                  :environment (%server-environment environment) limits))))
