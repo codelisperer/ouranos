@@ -59,8 +59,8 @@ ends the program and reports :UNKNOWN. Those programs normally answer at once (#
 (defgeneric backend-works-offline-p (backend)
   (:documentation "True when BACKEND may be used while PRAXEON_OFFLINE is on, because its turns and
 its status check send only to hosts CHECK-OFFLINE-URL allows. NIL by default, so a backend that
-says nothing is refused. The Claude Code and Codex backends answer NIL. A backend that runs a model on
-this machine, and checks its own URL, defines a method that returns true.")
+says nothing is refused. The Claude Code and Codex backends answer NIL, and the local model's
+(praxeon/agent-backend/local) answers true, because it refuses an address off this machine.")
   (:method ((backend t)) nil))
 
 (defgeneric session-backend (session)
@@ -162,7 +162,7 @@ each of a user's running sessions in turn, so one that never returns keeps the o
 
 (defgeneric close-session (session)
   (:documentation "End SESSION and release what it holds. Closing a closed session does
-nothing."))
+nothing. A backend may wait for a tool call in progress to end, as PRAXEON/AGENT-BACKEND/LOCAL does."))
 
 ;;; --- conditions -------------------------------------------------------------------------
 
@@ -209,7 +209,8 @@ any turn. A backend that learns this only once a turn runs does not signal it.")
 (define-condition backend-turn-failed (backend-error)
   ((reason :initarg :reason :reader backend-turn-failed-reason))
   (:documentation "The turn ended without an answer. REASON is :MAX-TURNS, :API-ERROR,
-:CANCELLED, :EXITED (the backend's process ended) or :ERROR."))
+:CANCELLED, :EXITED (the backend's process ended), :TOO-LONG (the conversation does not fit the model's
+context, which PRAXEON/AGENT-BACKEND/LOCAL reports) or :ERROR."))
 
 (define-condition no-backend-ready (backend-error)
   ((statuses :initarg :statuses :reader no-backend-ready-statuses))

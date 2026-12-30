@@ -32,6 +32,34 @@ its tag.
     is out of sight or there is none, starts minimized. Opening and minimizing it there does not
     dispatch `pane:change`.
   - `data-hy-pane-off` on `<html>` hides every pane.
+- **An agent can run on a model on the user's own machine**: `PRAXEON_AGENT_BACKEND=local:llama-cpp`
+  runs it on the model llama.cpp's `llama-server` is serving (part of #1546). It is the same
+  protocol as the Claude Code and Codex backends, so an app that calls
+  `praxeon/agent-backend/choice:choose-backend` needs no other change.
+  - The new package `praxeon/agent-backend/local` exports `make-local-backend`. The model and its
+    address come from `PRAXEON_LLAMA_CPP_MODEL`, `PRAXEON_LLAMA_CPP_BASE_URL` and
+    `PRAXEON_LLAMA_CPP_API_KEY`. An address that is not on this machine is refused.
+  - `choose-backend` uses it only when the setting names it, never under `auto` and never as a
+    fallback. Its vendor is `:llama-cpp` and it is not billed, so moving between it and another
+    backend asks for the user's consent to a change of vendor
+    (`vendor-change-consent-required`), and moving to it asks for none to billing. The first backend
+    in an app's list needs no consent, so going back to it from the local model asks nothing.
+  - `detect-backends` reports it when `:vendors` includes `:llama-cpp`. The default is still the
+    two CLIs.
+  - `open-session` refuses `:json-schema`, `:resume` and an unknown name in `:allowed-tools` with
+    `backend-option-unsupported`. A turn makes at most 20 model calls
+    (`praxeon/agent-backend/local:*max-turns*`, or `:max-turns`).
+  - A turn that does not fit the model's context signals `backend-turn-failed` with the new reason
+    `:too-long`, and what did not fit is dropped, so the next turn can run.
+    `praxeon/agent-backend/local:*history-budget*` (120000 estimated tokens) limits how much of the
+    conversation is sent; set it to less than llama-server's `--ctx-size`.
+  - `close-session` waits for a running tool call, for up to 120 seconds, and so do
+    `praxeon/assistant:close-user-sessions` and `close-backend-sessions`.
+  - A turn runs in the app's process and emits the events of praxeon's own agent loop, beside
+    `:backend-session`.
+  - It runs while `PRAXEON_OFFLINE` is on, unlike the two CLIs.
+- `praxeon/examples/any-backend` is a terminal chat that runs on any of the backends by its
+  setting alone (part of #1546).
 - **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
   `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
   `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
@@ -82,6 +110,8 @@ its tag.
   up to 2 seconds longer.
 - **The praxeon user guide says that Codex runs two copies of an app's MCP server at once** (part of
   #1617). An app acts if its server takes a lock or changes a database when it starts.
+- `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
+  says when that vendor's CLI must be installed first (part of #1546).
 
 ### Fixed
 
