@@ -288,7 +288,9 @@ turn through `praxeon/actor:*turn-cancel*`: the provider's connection is closed,
 published, and the transcript records the turn as ended with the outcome `:cancelled`, shown as
 "Stopped.". A custom responder that calls `run-turn` is stopped the same way, because the app
 binds `*turn-cancel*` around it. A responder that does its own model calls without `run-turn`
-stops only when its code checks `praxeon/actor:turn-cancelled-p`. A message sent while another
+stops only when its code checks `praxeon/actor:turn-cancelled-p`, or gives
+`praxeon/actor:on-cancel` the handle and a function that stops the work. A responder that calls
+`praxeon/agent-backend:send-turn` is stopped as well. A message sent while another
 turn runs waits for that turn and cannot be stopped until it starts. A JSON client posts to
 `/api/cancel` with `Accept: application/json` and gets `{"cancelled": true}`, or `false` when no
 turn was running. An app that renders its own page adds the button with
@@ -461,8 +463,8 @@ The arguments stay in the transcript, so an app that stores transcripts stores t
 
 #### On a CLI backend (Claude Code, Codex)
 
-A `praxeon/agent-backend` CLI starts the tool servers in `:session-options`'s `:mcp-servers` itself. A
-server made with `praxeon/mcp-server` asks in the chat when its `:on-hold` is
+Claude Code starts the tool servers in `:session-options`'s `:mcp-servers` itself; for Codex, praxeon
+starts them. A server made with `praxeon/mcp-server` asks in the chat when its `:on-hold` is
 `(praxeon/mcp-server:ask-the-app)`:
 
 ```lisp
@@ -486,8 +488,8 @@ the same rules decide. What is particular to these turns:
   `praxeon/agent-backend:backend-vendor` of the session's backend. In a turn of praxeon's own loop there
   is no `:vendor`, so `(getf call :vendor)` is `NIL`.
 - **Time limits.** `expires_at` is the earlier of `:approval-seconds` and what is left of the turn's
-  `:turn-seconds`, and the card closes when the turn ends. Codex also stops waiting for a tool after
-  `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
+  `:turn-seconds`, and the card closes when the turn ends. On Codex, praxeon also stops waiting for a
+  tool after `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
   stops waiting for a stdio server after 30 minutes without an answer, unless
   `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MCP_TOOL_TIMEOUT` or the server's `timeout` says otherwise; we
   have not measured it. Keep `:approval-seconds` below these. The server does not see that the CLI has
@@ -544,6 +546,101 @@ With a prefix or without, a request that writes (not GET, HEAD or OPTIONS) from 
 origin is refused with 403, unless it carries an `Authorization: Grant` or `Authorization: Session`
 credential, as the embed surface sends. The browser sends the app's cookies with a form any site
 posts, so without this another site could start or stop a turn in the user's conversation.
+
+### One setting for the agent backend (`praxeon/agent-backend/choice`)
+
+An app can run its agent on the user's own Claude Code or Codex subscription, on an API key, or on a
+model on the user's machine, and change between them with one setting. The code that opens a session
+and sends a turn is the same for all of them.
+
+```lisp
+(let* ((backend (praxeon/agent-backend/choice:choose-backend))   ; reads PRAXEON_AGENT_BACKEND
+       (session (praxeon/agent-backend:open-session backend :append-system-prompt "Be brief.")))
+  (unwind-protect
+       (praxeon/agent-backend:turn-result-text
+        (praxeon/agent-backend:send-turn session "What is a fasl?"))
+    (praxeon/agent-backend:close-session session)))
+```
+
+| `PRAXEON_AGENT_BACKEND` | The agent runs on |
+|---|---|
+| `subscription:claude` | the Claude Code CLI, on the user's own sign-in |
+| `subscription:codex` | the Codex CLI, on the user's own ChatGPT sign-in |
+| `api-key:claude` | the Claude Code CLI, on the key the app passes in `:api-keys` |
+| `local:llama-cpp` | a model `llama-server` runs on this machine |
+| `auto`, or not set | the first subscription that is signed in, then an API key |
+
+`choose-backend` signals a condition instead of deciding for the user when the backend the setting
+names is not set up (`backend-setup-required`), when it would change to another vendor
+(`vendor-change-consent-required`), and when it would start per-token billing
+(`billing-consent-required`). `detection-summary` says the same in a sentence an app can show.
+
+`praxeon/examples/any-backend` is a terminal chat written this way. It asks the user before an API
+key is billed and before another vendor is used:
+
+```lisp
+(asdf:load-system "praxeon/examples/any-backend")
+(praxeon/examples/any-backend:chat)   ; an empty line ends it
+```
+
+**To let the user choose a model from a list**, call `praxeon/llm:list-models` with the backend, or
+with a provider. `praxeon/agent-backend` exports it too. It runs no model and costs nothing.
+
+```lisp
+(let ((models (praxeon/llm:list-models backend)))
+  (if (eq models :unknown)
+      nil                                  ; this backend cannot say, so show no list
+      (loop for m in models
+            collect (list (praxeon/llm:model-choice-id m)          ; what to pass as :model
+                          (praxeon/llm:model-choice-label m)       ; what to show
+                          (praxeon/llm:model-choice-default-p m)))))
+```
+
+- **The list is what is offered, not what this user may use.** A plan can refuse a model that is in it.
+  The turn then fails with `backend-turn-failed` and the reason `:model-refused`, so show that and let
+  the user choose another. A provider signals `provider-request-failed`, whose status is usually 404.
+- **Asking a CLI starts it, which can take a few seconds.** The backend object keeps the answer for
+  `praxeon/agent-backend:*model-list-seconds*` (300), so keep the object too, and do not ask on a
+  thread the user is waiting on. Claude Code and Codex answer with a different list when the user is
+  signed out. After a sign-in, pass `:refresh t`.
+- **A provider can be asked before a model is chosen:** make it with `:model nil`. The local backend
+  lists what `llama-server` has without `PRAXEON_LLAMA_CPP_MODEL`.
+- **What each one asks:** Anthropic's `/v1/models`, an OpenAI-compatible server's `/models`, and
+  Ollama's `/api/tags`, the models on its disk. A model the service marks as unable to answer in text is
+  left out. OpenAI's own list does not say, so it includes embedding and speech models.
+- **The empty list** means that the service has no model, such as an Ollama with nothing pulled.
+- **A failure is signalled**, such as `backend-not-installed` or `provider-request-failed`. While
+  `PRAXEON_OFFLINE` is on, no CLI is started and `backend-offline-refused` is signalled.
+
+**A local model** uses the `llama-cpp` provider's settings: `PRAXEON_LLAMA_CPP_MODEL`,
+`PRAXEON_LLAMA_CPP_BASE_URL` and `PRAXEON_LLAMA_CPP_API_KEY` (see "A local llama.cpp server" in §8).
+
+- Its address must be on this machine. Any other address is refused. Praxeon cannot tell when a
+  program that listens on this machine passes the requests on to another one, as a tunnel does.
+- `auto` never chooses it, and `choose-backend` never falls back to it. In a list of backends given
+  to `praxeon/assistant`, moving to it or from it needs the user's consent to a change of vendor, with
+  one exception: the list's first backend needs none, because the app chose it. So when the first one
+  is a vendor's and is ready again, the user's next session runs on it, and nothing is asked. The
+  local model is not billed, so moving to it needs no consent to billing.
+- Praxeon runs the agent's loop itself, for at most `praxeon/agent-backend/local:*max-turns*` model
+  calls a turn (20) unless `open-session` is given `:max-turns`.
+- `open-session` refuses `:json-schema`, `:resume` and a name in `:allowed-tools` that is no tool of
+  the session's MCP servers, with `backend-option-unsupported`.
+- After a turn that failed or was cancelled, the conversation keeps the user's message and any tool
+  results, with a note that the turn had no answer.
+- A turn that does not fit the model's context fails with `backend-turn-failed` and the reason
+  `:too-long`. The message that did not fit is dropped from the conversation. When it was a tool's
+  results that did not fit, they are dropped and the calls stay. The session can take another turn;
+  when every turn ends this way, open a new session.
+- Set `praxeon/agent-backend/local:*history-budget*` to less than the context llama-server was
+  started with (`--ctx-size`), leaving room for the system prompt, the tools and the answer. The
+  oldest exchanges beyond it are not sent. It is counted in estimated tokens, its default is 120000,
+  which is more than many local models have, and it is read when a session opens.
+- `close-session` waits for a tool call that is running, for up to 120 seconds, so that a tool is not
+  stopped halfway. `praxeon/assistant:close-user-sessions` and `close-backend-sessions` wait too, on
+  the thread that calls them.
+- The app's MCP servers get a short list of ordinary environment variables and the ones the app
+  names in `:environment`, not the whole environment of the app's process.
 
 ### An assistant with personas, for an app's own chat panel (`praxeon/assistant`)
 
@@ -621,26 +718,26 @@ The routes, all under the prefix:
   only, and the mark is not read. A backend passed by itself in first place is not asked about.
 - An agent on a CLI backend calls the app's own tools through an MCP server the app gives
   `open-session` in `:mcp-servers`, and only the tools `:allowed-tools` names. On Codex:
-  - naming a tool there is the app's consent, so Codex runs it without asking again;
-  - `:allowed-tools` limits tools only: the agent can list and read every MCP resource of the app's
-    servers, so give a server only the resources the agent may see;
-  - `open-session` waits for the app's servers to start, and signals
-    `backend-mcp-servers-not-started`, with their names, when one did not. Codex tries each twice, for
-    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so a server that hangs is
-    reported after about 50 seconds;
-  - Codex starts two copies of an app's server at the same time when a session opens, and two more when
-    they do not answer in time (measured with codex-cli 0.179.0 on Windows; other systems were not
-    measured). So a server must not take a lock that another copy needs, or run migrations, when it
-    starts: do that in the app, before `open-session`;
-  - Codex starts a server with only a few of the app's own environment variables: `HOME`, `PATH` and
-    `LC_CTYPE` on Linux, and on Windows `PATH`, `TEMP`, `USERPROFILE`, `APPDATA` and the other standard
-    system ones (measured with codex-cli 0.179.0; macOS was not measured). Pass anything else the server
-    needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`. A server
-    that stops without it is reported as not started;
+  - the model gets the session's prompt and the app's tools and nothing else. The user's personal
+    `AGENTS.md`, their MCP servers and Codex's own tools are left out. When Codex does not report that,
+    as a version without the setting would not, `open-session` signals `codex-not-isolated`. The version
+    measured is codex-cli 0.179.0;
+  - Codex's own prompt, which is written for a coding agent, is not sent either. Give a `:system-prompt`;
+    without one the session has a two-sentence general one;
+  - praxeon starts the app's MCP servers and runs the calls, so naming a tool in `:allowed-tools` is the
+    app's consent and nothing asks again. A name no server has is refused with
+    `backend-option-unsupported`. The model gets a tool's result as text, and does not see a server's
+    resources or prompts;
+  - `open-session` waits for the servers to start, and signals `backend-mcp-servers-not-started`, with
+    their names, when one did not. It waits `praxeon/agent-backend/codex:*server-start-seconds*` (25)
+    for each answer and asks a silent server twice, so one that hangs is reported after about 50 seconds;
+  - a server gets a few of the app's own environment variables: `HOME`, `LOGNAME`, `PATH`, `SHELL`,
+    `TERM`, `USER`, `LANG` and `TMPDIR` on Unix, and the standard system ones on Windows, with
+    `ALLUSERSPROFILE`, which ASDF needs. Pass anything else it needs, such as `CL_SOURCE_REGISTRY` or a
+    database address, in the server's `:environment`;
+  - a tool that is running when the user stops the turn runs to its end, and its result is not used;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
-    access to files is off. That check cannot see a Codex version that reports it off and still reads
-    files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex
-    version changes. The version measured is codex-cli 0.179.0.
+    access to files is off.
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
@@ -657,9 +754,14 @@ The routes, all under the prefix:
   `ID` the request may not see answers 404, and nothing is made for it. The first request for a
   persona makes its app; each user's first conversation with it calls `:agent-for`.
 
-Stop interrupts a turn that praxeon's own agent loop runs. It does not yet interrupt a turn run by
-a `praxeon/agent-backend` session, such as the Claude Code CLI's: the turn is shown as stopped,
-and the backend runs it to its end (#1562).
+Stop also ends a turn run by a `praxeon/agent-backend` session (#1562). Claude Code and Codex are
+asked to interrupt the turn, and the session stays open, so the persona still has the conversation
+when the user writes again. A CLI that has not ended the turn after
+`praxeon/agent-backend:*kill-seconds*` is stopped, and the next message opens a new session, which
+has none of the conversation so far. That is also what happens with a backend of the app's own,
+unless it has a method on `praxeon/agent-backend:session-open-p` that returns true for a session that
+can take another turn. No reply is shown for a stopped turn, even when the backend finished it.
+Tokens used before the stop are counted against the user's subscription or key as usual.
 
 ### A chat in the app's own page, themed by the app (`chat-fragment`)
 
@@ -1000,6 +1102,9 @@ a backend the app opens itself as well as one `choose-backend` picks:
 - `choose-backend`, `first-ready-backend` and `detection-summary` say that offline mode is why.
 - `praxeon/claude-code`'s hook does not start the `claude` CLI to summarise a tool's output, and
   passes the output through unchanged.
+
+The local model backend (`PRAXEON_AGENT_BACKEND=local:llama-cpp`) runs while offline mode is on. It
+refuses an address that is not on this machine, also one `PRAXEON_OFFLINE_HOSTS` lists.
 
 A backend an app writes is refused too, unless it defines a method on `backend-works-offline-p` that
 returns true. Its session then answers `session-backend` with the backend, so that a turn can be

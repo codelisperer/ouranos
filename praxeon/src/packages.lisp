@@ -226,6 +226,9 @@
    #:anthropic #:anthropic-model #:anthropic-api-key
    #:openai-compatible #:openai-responses #:openai-connection #:model-of
    #:ollama-model-location
+   ;; which models a provider or an agent backend offers (#1546)
+   #:list-models #:model-choice #:make-model-choice #:model-choice-p
+   #:model-choice-id #:model-choice-label #:model-choice-default-p
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection
@@ -403,6 +406,7 @@
    #:run-turn-through #:*principal* #:*on-hold*
    ;; cancelling a turn (#984)
    #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
+   #:on-cancel #:remove-on-cancel   ; for work a closed connection does not stop (#1562)
    ;; work that finishes after the call that started it (#532)
    #:started-result #:started-result-p #:started-result-text #:*tool-call-id*
    ;; holding a call until the user decides (#531)

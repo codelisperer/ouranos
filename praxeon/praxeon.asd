@@ -58,6 +58,7 @@
                              (:file "results")      ; tool results outside the prompt (#319)
                              (:file "memory")       ; observational memory (pre-publication issue 60)
                              (:file "llm")          ; provider protocol + Anthropic
+                             (:file "model-list")   ; which models a provider offers (#1546)
                              (:file "embedding")    ; the embedding seam (#138, #150)
                              (:file "rerank")       ; the rerank seam (#316)
                              (:file "structured")   ; forced tool calls (pre-publication issue 416)
@@ -378,13 +379,15 @@
 ;;; Agents whose loop runs in another process, such as the Claude Code CLI (#1534). Opt-in,
 ;;; outside core; it adds no library the tree lacks.
 (defsystem "praxeon/agent-backend"
-  :description "Agents whose loop runs in another process, with the Claude Code CLI (#1534) and codex app-server (#1546) as backends."
+  :description "One protocol for running an agent on the Claude Code CLI (#1534), codex app-server or a local model (#1546)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon"
                "aion/dynamic"      ; unblock-interrupts, first in the codex reader thread (#541)
                "aion/log"          ; a turn's duration and step count, never its text
                "aion/secret"       ; an API key given as a secret
+               "aion/http-client"  ; the local model server's health check
+               "praxeon/mcp"       ; the app's MCP servers, for Codex and a local model
                "com.inuoe.jzon"    ; stream-json messages
                (:feature :unix (:require "sb-posix")))  ; a status check's 0700 directory, killpg
   :serial t
@@ -395,23 +398,38 @@
                              (:file "support")
                              (:file "claude")
                              (:file "codex")
+                             (:file "local")
                              (:file "choice"))))
   :in-order-to ((test-op (test-op "praxeon/agent-backend/tests"))))
 
+;;; The example app that runs on any backend by its setting alone (#1546).
+(defsystem "praxeon/examples/any-backend"
+  :description "A terminal chat that runs on a subscription CLI, an API key or a local model, chosen by one setting (#1546)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/agent-backend")
+  :components ((:file "examples/any-backend/chat")))
+
 (defsystem "praxeon/agent-backend/tests"
-  :description "praxeon/agent-backend against stand-ins for the Claude Code CLI and codex app-server, run with this image's SBCL (#1534, #1546)."
+  :description "praxeon/agent-backend against stand-ins for the Claude Code CLI, codex app-server and llama-server, run with this image's SBCL (#1534, #1546)."
   ;; log4cl, which aion/log is built on, to put the log's setup back after the test that
   ;; captures it. sb-posix, on Unix, to set the variables the environment test checks.
   ;; tests/fake-claude.lisp and tests/fake-codex.lisp are the programs the tests start; they are
   ;; never loaded here.
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
                "aion/dynamic"   ; unblock-interrupts in the threads the tests start
+               "aion/test-http" ; the stand-in for llama-server
+               "praxeon/mcp"    ; what a session's servers are started with
+               "praxeon/examples/any-backend"
                (:feature (:not :win32) "sb-posix"))
   :serial t
   :components ((:file "tests/agent-backend-tests")
                (:file "tests/codex-backend-tests")
                (:file "tests/choice-tests")
-               (:file "tests/backend-offline-tests")   ; after both, whose helpers it uses (#1459)
+               (:file "tests/local-backend-tests")
+               (:file "tests/any-backend-tests")
+               (:file "tests/backend-model-list-tests")   ; after them, whose helpers it uses (#1546)
+               (:file "tests/backend-offline-tests")   ; after them, whose helpers it uses (#1459)
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))
@@ -752,7 +770,9 @@
                              ;; praxeon-tests, whose stub server and fixtures it uses
                              (:file "responses-tests")
                              ;; #1171: where an Ollama model runs
-                             (:file "ollama-location-tests"))))
+                             (:file "ollama-location-tests")
+                             ;; #1546: which models a provider offers
+                             (:file "model-list-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 

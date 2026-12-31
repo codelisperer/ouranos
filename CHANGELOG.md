@@ -32,6 +32,43 @@ its tag.
     is out of sight or there is none, starts minimized. Opening and minimizing it there does not
     dispatch `pane:change`.
   - `data-hy-pane-off` on `<html>` hides every pane.
+- **`praxeon/llm:list-models` lists the models an agent backend or a provider offers**, so an app can
+  show its user a list to choose from (part of #1546). Each one is a `model-choice` with an id to pass as
+  `:model`, a label and whether it is the default. The answer is `:unknown` for a backend or a provider
+  that cannot say. It works for the Claude Code, Codex and local backends, and for the `anthropic`,
+  `openai-compatible` (Ollama and `llama-server` included) and `openai-responses` providers. It runs no
+  model. The list is what is offered: a plan can still refuse a model in it. See the user guide.
+  - The two CLI backends keep the answer for `praxeon/agent-backend:*model-list-seconds*` (300).
+    `:refresh t` asks again.
+  - A provider or a backend of the app's own answers `:unknown` until it defines a method.
+- **An agent can run on a model on the user's own machine**: `PRAXEON_AGENT_BACKEND=local:llama-cpp`
+  runs it on the model llama.cpp's `llama-server` is serving (part of #1546). It is the same
+  protocol as the Claude Code and Codex backends, so an app that calls
+  `praxeon/agent-backend/choice:choose-backend` needs no other change.
+  - The new package `praxeon/agent-backend/local` exports `make-local-backend`. The model and its
+    address come from `PRAXEON_LLAMA_CPP_MODEL`, `PRAXEON_LLAMA_CPP_BASE_URL` and
+    `PRAXEON_LLAMA_CPP_API_KEY`. An address that is not on this machine is refused.
+  - `choose-backend` uses it only when the setting names it, never under `auto` and never as a
+    fallback. Its vendor is `:llama-cpp` and it is not billed, so moving between it and another
+    backend asks for the user's consent to a change of vendor
+    (`vendor-change-consent-required`), and moving to it asks for none to billing. The first backend
+    in an app's list needs no consent, so going back to it from the local model asks nothing.
+  - `detect-backends` reports it when `:vendors` includes `:llama-cpp`. The default is still the
+    two CLIs.
+  - `open-session` refuses `:json-schema`, `:resume` and an unknown name in `:allowed-tools` with
+    `backend-option-unsupported`. A turn makes at most 20 model calls
+    (`praxeon/agent-backend/local:*max-turns*`, or `:max-turns`).
+  - A turn that does not fit the model's context signals `backend-turn-failed` with the new reason
+    `:too-long`, and what did not fit is dropped, so the next turn can run.
+    `praxeon/agent-backend/local:*history-budget*` (120000 estimated tokens) limits how much of the
+    conversation is sent; set it to less than llama-server's `--ctx-size`.
+  - `close-session` waits for a running tool call, for up to 120 seconds, and so do
+    `praxeon/assistant:close-user-sessions` and `close-backend-sessions`.
+  - A turn runs in the app's process and emits the events of praxeon's own agent loop, beside
+    `:backend-session`.
+  - It runs while `PRAXEON_OFFLINE` is on, unlike the two CLIs.
+- `praxeon/examples/any-backend` is a terminal chat that runs on any of the backends by its
+  setting alone (part of #1546).
 - **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
   `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
   `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
@@ -45,6 +82,21 @@ its tag.
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **Stop ends a turn that Claude Code or Codex runs** (part of #1562). `POST .../api/cancel` in an app
+  made with `praxeon/assistant:make-assistant` and `:backend` used to show the turn as stopped while
+  the CLI ran it to its end. Now `praxeon/agent-backend:send-turn` stops the turn when the handle in
+  `praxeon/actor:*turn-cancel*` is cancelled, and signals `backend-turn-failed` with reason
+  `:cancelled`. The assistant keeps the session, so the conversation goes on. An app that calls
+  `send-turn` in a responder of its own gets the stop too, and can drop code it had for that.
+  - New in `praxeon/actor`: `on-cancel` gives a `turn-cancel` a function to call when it is cancelled,
+    and `remove-on-cancel` takes it back.
+  - New in `praxeon/agent-backend`: the generic function `session-open-p`. An app's own backend class
+    that can take another turn after a cancel should have a method that returns true; without one, the
+    assistant closes the session after a Stop. Its `cancel-session-turn` can now be called more than
+    once for one turn.
+  - The Claude backend's `cancel-session-turn` interrupts the turn and keeps the process, where it used
+    to end the process and the session. It does nothing when no turn is in progress. A CLI that does
+    not end the turn within `*kill-seconds*` is stopped as before.
 - **A tool server that Claude Code or Codex started can ask the user in the chat** (part of #1618). Make
   the server with `:on-hold (praxeon/mcp-server:ask-the-app)` and give `praxeon/assistant:make-assistant`
   its `:approvals`. The assistant sets `PRAXEON_APPROVALS` in the environment of each server in
@@ -73,15 +125,31 @@ its tag.
 
 ### Changed
 
-- **`praxeon/agent-backend/codex`: a session is refused when an MCP server it did not ask for was
-  starting, also when that server is off a moment later** (part of #1617). Before, `open-session`
-  could accept it while it waited for the app's own servers. It signals `codex-mcp-servers-not-off`
-  as before.
-- **`praxeon/agent-backend/codex`: `open-session` asks for the servers' statuses less often while the
-  app's servers start** (part of #1617). The pause doubles from 0.2 to 2 seconds, so opening can take
-  up to 2 seconds longer.
-- **The praxeon user guide says that Codex runs two copies of an app's MCP server at once** (part of
-  #1617). An app acts if its server takes a lock or changes a database when it starts.
+- **On Codex, the model no longer gets the user's personal `AGENTS.md`** (part of #1626). A
+  `praxeon/agent-backend/codex` session is now an isolated thread, in which the model sees the
+  session's prompt and the app's tools and nothing else. Before, Codex added the instructions in the
+  user's Codex home directory to every conversation. Claude Code sessions are not changed.
+  - `open-session` signals the new `praxeon/agent-backend/codex:codex-not-isolated` when Codex does not
+    report that it did this. codex-cli 0.179.0 does; a version without the setting is refused.
+  - **Codex's own prompt is no longer sent.** It describes a coding agent. A session without a
+    `:system-prompt` gets a two-sentence general prompt, so give one if the app relied on Codex's.
+  - praxeon now starts the app's `:mcp-servers` and runs the calls; before, Codex did. The agent can no
+    longer list or read a server's resources (#1617). A server may have the same name as one in the
+    user's Codex configuration. The model gets a tool's result as text, so an image is not shown to it.
+    A server gets the environment variables `praxeon/mcp` gives a local server, and its `:environment`;
+    on Windows also `ALLUSERSPROFILE`, without which one that loads its code with ASDF stops. The local
+    backend's servers get it too.
+  - A name in `:allowed-tools` that no server has is refused with `backend-option-unsupported`, as on
+    the local backend. Before, it was ignored.
+  - `+enabled-features+` is gone from `praxeon/agent-backend/codex`, and `code_mode_host` is back in
+    `+disabled-features+`: the app's tools no longer need it.
+  - Events still name a tool `mcp__SERVER__TOOL`.
+- `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
+  says when that vendor's CLI must be installed first (part of #1546).
+- **A turn on a model the vendor refuses fails with its own reason** (part of #1546).
+  `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
+  exist or that the user's account may not use, on the Claude Code and Codex backends. It was
+  `:api-error`, so an app that handles that reason adds this one.
 
 ### Fixed
 

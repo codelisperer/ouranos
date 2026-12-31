@@ -87,9 +87,12 @@
 ;;;;   - :TURN-SECONDS covers the turn, not the opening of its session: a backend that does not
 ;;;;     return from OPEN-SESSION holds that request until it does.
 ;;;;
-;;;; STOP. POST PREFIX/p/ID/api/cancel stops a turn that praxeon's own agent loop runs. It does
-;;;; not yet interrupt a turn run by an agent-backend session, such as the Claude Code CLI's
-;;;; (#1562): the turn is shown as stopped, and the backend runs it to its end.
+;;;; STOP. POST PREFIX/p/ID/api/cancel stops the running turn, whether praxeon's own agent loop runs
+;;;; it or an agent-backend session does, such as the Claude Code CLI's (#1562). For a session,
+;;;; AB:SEND-TURN stops it, because PRAXEON/WEB binds PRAXEON/ACTOR:*TURN-CANCEL* around the turn. The
+;;;; session is kept when it can take another turn, so the conversation goes on from there. Otherwise
+;;;; it is closed, and the next message opens a new one. A Stop while the session is still being opened takes effect once it is open, and no message
+;;;; is sent.
 
 (cl:defpackage #:praxeon/assistant
   (:use #:cl)
@@ -857,9 +860,10 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
 
 (defun %backend-turn (a agent message)
   "Run one turn of AGENT's conversation on its backend session, opening one first if it has
-none, and return the reply. When the turn does not finish, for any reason, the session is closed,
-and the next turn opens a new one."
-  (let (s (completed nil))
+none, and return the reply. When the turn does not finish, the session is closed, and the next turn
+opens a new one, which has none of the conversation so far (%OPEN-SESSION). A turn the user stopped is
+the exception: its session is kept when it can take another turn (AB:SESSION-OPEN-P, #1562)."
+  (let (s (completed nil) (stopped nil))
     (sb-thread:with-mutex ((%a-lock a))
       (setf s (or (gethash agent (%a-sessions a))
                   (setf (gethash agent (%a-sessions a)) (%make-session)))
@@ -881,13 +885,21 @@ and the next turn opens a new one."
              ;; Before the turn, because an app's own backend may take a turn on a closed session;
              ;; and after it, because the reply may have been finished just before the close.
              (%check-not-ended a s)
-             (let ((result (ab:send-turn session message)))
+             (let ((result (handler-bind ((ab:backend-turn-failed
+                                            (lambda (c)
+                                              (when (eq (ab:backend-turn-failed-reason c) :cancelled)
+                                                (setf stopped (ignore-errors
+                                                               (ab:session-open-p session)))))))
+                             (ab:send-turn session message))))
                (%check-not-ended a s)
                (setf completed t)
                (ab:turn-result-text result))))
       (let ((stale nil))
         (sb-thread:with-mutex ((%a-lock a))
-          (unless completed
+          (unless (or completed
+                      ;; The reaper and CLOSE-USER-SESSIONS cancel a turn to end its session.
+                      (and stopped (not (%session-timed-out s)) (not (%session-ended s))
+                           (not (%a-closed a))))
             (setf stale (%session-session s) (%session-session s) nil))
           (setf (%session-turn-started s) nil
                 (%session-asking s) nil
@@ -971,7 +983,8 @@ the reaper."
 
 (defun close-backend-sessions (assistant)
   "End every agent-backend session ASSISTANT holds open, for an app that is stopping, on the
-calling thread, and stop the reaper and wait for it to end. From then on a turn that needs a new
+calling thread, and stop the reaper and wait for it to end. A session on a local model waits for a tool
+call in progress first (see PRAXEON/AGENT-BACKEND:CLOSE-SESSION). From then on a turn that needs a new
 session fails, rather than opening one. A question that waits for a user's answer (:APPROVALS) is
 declined, and no more are asked. Returns how many sessions were open."
   (let ((open '()) (reaper nil) (asking '()))
@@ -999,7 +1012,9 @@ declined, and no more are asked. Returns how many sessions were open."
 
 (defun close-user-sessions (assistant key)
   "End the agent-backend sessions ASSISTANT holds for the user with KEY, which is what
-:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. For an app
+:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. A session on a
+local model waits for a tool call in progress first, for as long as the call may take, so a request
+handler calls this on a thread of its own. For an app
 whose user withdraws a consent: call it after recording the answer, because the next turn opens a
 new session and asks for the consents again. A turn that is running is stopped and fails, and so
 does one that is still opening its session. A question that waits for the user's answer
