@@ -471,10 +471,6 @@ Nothing else from the configuration is kept."
       (loop for model across models
             when (eq t (%get model "isDefault")) return (%get model "model")))))
 
-(defparameter +pending-statuses+ '("notStarted" "starting")
-  "The runtimeStatus values of a server that has not finished starting. A null status is one too:
-Codex gives it when it does not know yet.")
-
 (defun %server-statuses (session seconds)
   "What `mcpServerStatus/list' reports for the thread now, as a list of (NAME . STATUS), within
 SECONDS. STATUS is a string, or NIL for null."
@@ -510,6 +506,9 @@ does not answer twice, each time for *SERVER-START-SECONDS*, before it says it f
 0.179.0, #1617), so this is longer than two of those."
   (* 5/2 *server-start-seconds*))
 
+(defparameter +longest-pause+ 2
+  "The longest time, in seconds, between two requests for the servers' statuses.")
+
 (defun %server-problems (session)
   "Wait until every MCP server of the thread has started, failed or is off, and return two values:
 how many the session did not ask for are not \"disabled\", and the names of the session's own that
@@ -517,27 +516,32 @@ are not \"connected\".
 
 app-server can answer `mcpServerStatus/list' while a server is still starting, so a status that is
 not final is asked for again, until %SERVER-WAIT-SECONDS have passed; one that is still not final
-then is a problem. A server the session did not ask for that is starting is already one, because
-it is not off."
+then is a problem. The pause between two requests doubles from 0.2 seconds to +LONGEST-PAUSE+,
+so a server that takes long to start is not asked about several times a second (#1617).
+
+A server the session did not ask for may only be off, or not looked at yet, which is \"notStarted\"
+or null. The first other status returns at once: one that was starting has run, even if it is off a
+moment later."
   (let* ((own (%session-own-servers session))
          (limit (if own (%server-wait-seconds) *open-seconds*))
-         (deadline (%deadline limit)))
+         (deadline (%deadline limit))
+         (pause 1/5))
     (loop
-      (let ((count 0) (pending nil) (missing (copy-list own)))
+      (let ((on 0) (unknown 0) (pending nil) (missing (copy-list own)))
         (loop for (name . status) in (%server-statuses session (%seconds-left deadline))
-              for own-p = (member name own :test #'equal)
-              do (cond ((and own-p (equal status "connected"))
-                        (setf missing (remove name missing :test #'equal)))
-                       ((and (not own-p) (equal status "disabled")))
-                       (t
-                        (unless own-p (incf count))
-                        (when (or (null status)
-                                  (and (member status +pending-statuses+ :test #'equal)
-                                       (or own-p (equal status "notStarted"))))
-                          (setf pending t)))))
-        (when (or (not pending) (>= (get-internal-real-time) deadline))
-          (return (values count missing)))
-        (sleep 0.2)))))
+              for unfinished = (or (null status) (equal status "notStarted"))
+              do (cond ((member name own :test #'equal)
+                        (cond ((equal status "connected")
+                               (setf missing (remove name missing :test #'equal)))
+                              ((or unfinished (equal status "starting")) (setf pending t))))
+                       ((equal status "disabled"))
+                       (unfinished (incf unknown) (setf pending t))
+                       (t (incf on))))
+        (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+          (when (or (plusp on) (not pending) (<= left 0))
+            (return (values (+ on unknown) missing)))
+          (sleep (min pause left)))
+        (setf pause (min (* 2 pause) +longest-pause+))))))
 
 (defun %start (session &key system-prompt append-system-prompt mcp-servers allowed-tools model)
   "Initialize app-server, check the sign-in, turn off the user's MCP servers, start the thread,

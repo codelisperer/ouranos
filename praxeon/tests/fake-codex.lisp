@@ -43,6 +43,10 @@
 ;;;;                  then as "starting", and from the fourth answer on as "connected"
 ;;;;   own-stuck      mcpServerStatus/list reports "app" as "starting" every time
 ;;;;   hidden-starting  as hidden-server, but "user-hidden" is "starting"
+;;;;   hidden-brief   as own-starting, and "user-hidden" is "starting" in the first answer and
+;;;;                  "disabled" after it
+;;;;   hidden-late    as own-starting, and "user-hidden" is "notStarted" in the first answer, null in
+;;;;                  the second and "disabled" after them
 ;;;;   own-missing    mcpServerStatus/list does not report the server "app"
 ;;;;   cursor-loop    mcpServerStatus/list always gives the same next cursor
 ;;;;   auth           the turn fails with codexErrorInfo {httpConnectionFailed: {httpStatusCode: 401}}
@@ -263,9 +267,14 @@ interrupt is answered with an error whose id is null."
   (cond ((member name *disabled* :test #'equal) "disabled")
         ((and (equal *mode* "own-failed") (equal name "app")) "failed")
         ((and (equal *mode* "own-stuck") (equal name "app")) "starting")
-        ((and (equal *mode* "own-starting") (equal name "app"))
+        ((and (member *mode* '("own-starting" "hidden-brief" "hidden-late") :test #'equal)
+              (equal name "app"))
          (case *status-answers* (1 "notStarted") (2 'null) (3 "starting") (t "connected")))
         ((and (equal *mode* "hidden-starting") (equal name "user-hidden")) "starting")
+        ((and (equal *mode* "hidden-brief") (equal name "user-hidden"))
+         (if (eql *status-answers* 1) "starting" "disabled"))
+        ((and (equal *mode* "hidden-late") (equal name "user-hidden"))
+         (case *status-answers* (1 "notStarted") (2 'null) (t "disabled")))
         (t "connected")))
 
 (defun thread-environments (params)
@@ -334,7 +343,8 @@ it gives no list, as 0.179.0 does (#1617), unless the mode says otherwise."
                ((equal method "mcpServerStatus/list")
                 (incf *status-answers*)
                 (let ((names (append '("user-one" "user-two") (reverse *added*)
-                                     (and (member *mode* '("hidden-server" "hidden-starting") :test #'equal)
+                                     (and (member *mode* '("hidden-server" "hidden-starting" "hidden-brief" "hidden-late")
+                                                  :test #'equal)
                                           '("user-hidden")))))
                   (when (equal *mode* "own-missing")
                     (setf names (remove "app" names :test #'equal)))

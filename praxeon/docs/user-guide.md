@@ -398,7 +398,7 @@ call waits while the user whose conversation it is gets asked:
 
 - **The question** is an item in the conversation's events, so it is there again after a reload:
   `{"kind": "approval", "id": AID, "turn": N, "name": "publish", "title": ..., "text": ...,
-  "arguments": {...}, "arguments_text": "...", "estimate": {...}|null, "untrusted": true|false,
+  "arguments": {...}, "arguments_text": "...", "estimate": {...}|null, "untrusted": true|false|"unknown",
   "choices": [{"id": "allow", "label": null, "allow": true}, ...], "expires_at": 1798560000}`.
   `title`, `text` and the labels are `null` when the app gave none, and the front end uses its own.
 - **The answer** is `POST .../conversations/CID/approvals/AID` with `{"answer": CHOICE-ID}`.
@@ -437,6 +437,7 @@ What a front end of your own must do:
   for about a second. Two questions can follow each other, and the second click of a double click would
   answer the second one. So would the second click on the Close button of a dialog.
 - When `untrusted` is true, warn that the assistant has read content from outside the conversation.
+  When it is `"unknown"`, warn that it may have. Only a call from a CLI backend has `"unknown"`.
 
 `untrusted` covers the whole conversation: it is true when a tool has returned such content in any turn
 so far, because the model still sees it. When `:make-agent` gives the agent an earlier history, of any
@@ -458,8 +459,63 @@ that spend money or change something outside the app.
 
 The arguments stay in the transcript, so an app that stores transcripts stores them as well.
 
-This covers turns that praxeon's own agent loop runs. A `praxeon/agent-backend` CLI, such as Claude
-Code, starts its tool servers itself, and they cannot ask in the chat yet.
+#### On a CLI backend (Claude Code, Codex)
+
+A `praxeon/agent-backend` CLI starts the tool servers in `:session-options`'s `:mcp-servers` itself. A
+server made with `praxeon/mcp-server` asks in the chat when its `:on-hold` is
+`(praxeon/mcp-server:ask-the-app)`:
+
+```lisp
+(praxeon/mcp-server:make-server
+ agent :only '("publish")                      ; the agent whose means are the server's tools
+ :on-hold (praxeon/mcp-server:ask-the-app)
+ :principal "chat")                            ; any name: the app that asks uses its own user
+```
+
+The app gives the assistant `:approvals`, and nothing else is needed. The user sees the same card, and
+the same rules decide. What is particular to these turns:
+
+- **Register the tool with `:requires-user-intent nil`** as well as `:confirm` when the server also has
+  tools that read content from outside. Otherwise the server refuses the call once such a tool has
+  run in the session, and the user is not asked (`docs/confirm.md`).
+- **Name the tool in `:allowed-tools`** of `:session-options`, as for any tool on a CLI backend. The CLI
+  then calls it without a question of its own, and the card is the only one.
+- **`untrusted` is `true` or `"unknown"`, never `false`.** praxeon does not see what else the CLI has
+  read, for example with its own web search.
+- **The call has `:vendor`**, for `:approvals` and `:on-approval`:
+  `praxeon/agent-backend:backend-vendor` of the session's backend. In a turn of praxeon's own loop there
+  is no `:vendor`, so `(getf call :vendor)` is `NIL`.
+- **Time limits.** `expires_at` is the earlier of `:approval-seconds` and what is left of the turn's
+  `:turn-seconds`, and the card closes when the turn ends. Codex also stops waiting for a tool after
+  `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
+  stops waiting for a stdio server after 30 minutes without an answer, unless
+  `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MCP_TOOL_TIMEOUT` or the server's `timeout` says otherwise; we
+  have not measured it. Keep `:approval-seconds` below these. The server does not see that the CLI has
+  stopped waiting. A yes that comes later in the same turn runs a call that the model was told had failed.
+- **`:on-approval` records the answer, not that the tool ran.** If the server ends just before the user
+  answers, `:on-approval` can be told of a yes, and the chat shows it, while nothing runs. Record what a
+  tool did in the tool.
+
+How the server finds the app: for each session, the assistant writes a small file that only this user
+of the machine can open, and sets `PRAXEON_APPROVALS` in the environment of every server in
+`:mcp-servers` to its path. The file holds a port of 127.0.0.1 and two secrets for that session. Closing
+the session deletes the file and ends its secrets. If the file cannot be made so that only this user can
+open it, the app logs a warning, the variable is set to the empty string, and the server's `:confirm`
+calls are declined. `ask-the-app` reads the file once, when it is called, so call it when the server
+starts and not when its image is built. A server that starts
+another server, or that passes calls on to the app by a way of its own, gives the path to `ask-the-app`
+as its argument.
+
+What this does not protect against:
+
+- **Every server in `:mcp-servers` must be one you trust.** Each gets the path. It can show the user a
+  question, and it can change the file so that another server that starts later asks it instead of the
+  app, and gets a yes that the user never gave.
+- **Any other program that runs as the same user of the machine can do the same.** So do not give the CLI
+  a tool that writes files outside its project, or one that runs any command.
+- **On a machine that several people use, another user can keep the questions from being asked,** by
+  opening many connections to the port. Those calls are declined. That user cannot see or answer a
+  question.
 
 ### Several chats on one origin, each under its own path (`:prefix`)
 
@@ -532,6 +588,14 @@ The routes, all under the prefix:
   between gets the state the last check found. A request waits for a check at most 10 seconds
   (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
   sign-out was recorded and finds the backend ready forgets the sign-out.
+
+  A turn that succeeds ends the state at once. Each state is kept with the backend it is about, and
+  only a turn on that backend ends it: with several in `:backend`, the first one's usage limit is
+  still the answer while turns run on the second. A turn the user stopped ends no state. In an app
+  that runs turns with its own `:responder` and gives several backends, the assistant does not know
+  which one ran the turn, so a state that names its backend stays until its reset time, until a check
+  finds a backend ready (not for a usage limit), or until the idle time. For both reasons, show such
+  a state beside the chat and leave the chat usable: turns can be working while it is the answer.
 - With a list in `:backend`, a turn runs on the first backend that is ready. Moving from the first
   one in the list to another vendor's, or to one billed per token, needs that user's consent. The
   app keeps the answers and gives two functions: `:vendor-consent`, called with the user's key and
@@ -564,6 +628,10 @@ The routes, all under the prefix:
     `backend-mcp-servers-not-started`, with their names, when one did not. Codex tries each twice, for
     `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so a server that hangs is
     reported after about 50 seconds;
+  - Codex starts two copies of an app's server at the same time when a session opens, and two more when
+    they do not answer in time (measured with codex-cli 0.179.0 on Windows; other systems were not
+    measured). So a server must not take a lock that another copy needs, or run migrations, when it
+    starts: do that in the app, before `open-session`;
   - Codex starts a server with only a few of the app's own environment variables: `HOME`, `PATH` and
     `LC_CTYPE` on Linux, and on Windows `PATH`, `TEMP`, `USERPROFILE`, `APPDATA` and the other standard
     system ones (measured with codex-cli 0.179.0; macOS was not measured). Pass anything else the server
@@ -608,7 +676,7 @@ and the backend runs it to its end (#1562).
 - **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
 - **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one after the same waits, counted with the failures, so a service that keeps answering 404 is asked six times at most. A successful poll resets the count, and so does sending a message or pressing Stop.
 - **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
-- **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
+- **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true, and in milder words when it is `"unknown"`. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. The script does not see the open list of a `<select>` either, so keep one from opening over the card. The chat can be inside a shadow root when that root is open. In a closed one the choices never become usable, because the script cannot see what is there. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
 - **Keys.** Enter sends, and Shift+Enter starts a new line.
 - **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.
 
@@ -623,7 +691,33 @@ and the backend runs it to its end (#1562).
 | `--px-chat-border` | the composer's borders | `--bulma-border` |
 | `--px-chat-radius` | the corners | `--bulma-radius` |
 
-The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language. The card's words are `:approval-title`, `:approval-allow`, `:approval-decline`, `:approval-untrusted`, `:approval-hidden` (which must have `{n}` where the number of characters goes), `:approval-show-all`, `:approval-allowed`, `:approval-declined`, `:approval-timeout` and `:approval-stopped`. A title, text or choice label that the app gives for one question comes before them.
+The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language. The card's words are `:approval-title`, `:approval-allow`, `:approval-decline`, `:approval-untrusted`, `:approval-untrusted-unknown`, `:approval-hidden` (which must have `{n}` where the number of characters goes), `:approval-show-all`, `:approval-allowed`, `:approval-declined`, `:approval-timeout` and `:approval-stopped`. A title, text or choice label that the app gives for one question comes before them.
+
+### The assistant in a pane, with a persona picker (`praxeon/assistant-pane`)
+
+The opt-in system `praxeon/assistant-pane` puts one chat per persona in `hyperion/kit/pane`, which the user docks, floats, drags, resizes and minimizes (#1544). It uses the routes of `praxeon/assistant` above:
+
+```lisp
+(:link :rel "stylesheet" :href (hyperion/assets:url :kit))
+(:style (:raw (praxeon/assistant-pane:assistant-pane-css)))
+...
+;; at the end of <body>
+(praxeon/assistant-pane:assistant-pane "assistant" "Assistant"
+  :prefix "/assistant" :personas *personas*   ; as make-assistant takes them
+  :persona saved-persona-id :saved saved-pane ; what the app kept from the two events below
+  :dock-id "side")                            ; the page's element for a docked pane
+(:script (:raw (praxeon/assistant-pane:assistant-pane-js)))
+```
+
+- **One script and one stylesheet.** `assistant-pane-js` has `pane-js` and `chat-fragment-js` in it, and `assistant-pane-css` has `chat-fragment-css`.
+- **Personas.** Each keeps its own conversation. The picker is in the pane's header, and there is none for one persona. A persona's chat makes no request until it is first shown, and then stays in the page, so a turn goes on and a half-written message is kept while the user looks at another persona. Its `:accent` colours its chat, with black or white text on it, whichever is easier to read. Its name is on each of its replies.
+- **What the app keeps.** `pane:change` says where the pane is, and `assistant:persona` which persona the user chose, in `event.detail.id`. Both bubble. Pass them back as `:saved` and `:persona`.
+- **A question that waits.** When a persona that is not shown asks before a tool runs, a line above the chat names it. When the pane is minimized, the launcher shows that something waits, whichever persona asked. A persona whose chat has not been shown since the page was loaded is not known to wait. A chat that comes into sight is scrolled to its open question.
+- **The backend's state.** The pane shows a line such as "The assistant's program is not signed in." with a "Check again" button, from the status route. It asks when the pane is first open, after a turn that did not finish, and after a reply while the line shows. The assistant checks a backend at most once in 30 seconds. `:status nil` turns this off.
+- **On a phone.** In a window narrower than `:breakpoint`, the pane starts minimized while the side panel is out of sight, and the launcher opens it over the page. `pane:change` is not dispatched for that, so what the app saved for a wide window stays.
+- **Words and style.** `:labels` replaces the chat's words, `:texts` the pane's, and `:assistant-texts` those in `+assistant-pane-texts+`, such as `:logged-out`; an empty string shows nothing for that state. `:icon` is a function that draws a persona's `:icon`, and `:header` and `:footer` write the app's own parts. The `--px-chat-*` and `--hy-pane-*` properties are the theme.
+
+`praxeon/examples/assistant-pane` is a page with all three states and two personas. It needs no model: `(praxeon/examples/assistant-pane:start)`, then open `http://127.0.0.1:8080/`.
 
 ### Talk to Elise in your language
 

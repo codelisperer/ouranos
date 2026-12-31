@@ -791,15 +791,21 @@ error, and runs on no agent, neither one made from the expired grant nor the one
       (unless (equal terms (conversation-built-with conv))
         (let ((agent (funcall (conversation-rebuild conv) grant)))
           ;; The new agent may delegate to other agents than the ones whose content is in here.
-          (when (and (conversation-desk conv) (%conversation-untrusted-p conv))
+          ;; One of those may have been made with a history too. The new agent's own is not looked
+          ;; at, because CONV's replaces it.
+          (when (and (conversation-desk conv)
+                     (or (%conversation-untrusted-p conv)
+                         (%started-untrusted-p
+                          (set-difference (actor:agent-delegates agent)
+                                          (actor:agent-delegates (conversation-agent conv))))))
             (setf (conversation-started-untrusted conv) t))
           (actor:move-conversation (conversation-agent conv) agent)
           (setf (conversation-agent conv) agent
                 (conversation-built-with conv) terms))))))
 
-(defun %started-untrusted-p (agent)
-  "Whether the history AGENT was made with, or that of an agent it can delegate to, has content from
-outside the conversation, or may have. Only a recorded :CONVERSATION-TAINT of :CLEAN says that a
+(defun %started-untrusted-p (agents)
+  "Whether the history that one of AGENTS was made with has content from outside the conversation, or
+may have. Only a recorded :CONVERSATION-TAINT of :CLEAN says that a
 history has none, whoever wrote its messages, and a call in it whose result may be untrusted outweighs
 that."
   (flet ((untrusted-p (agent)
@@ -807,7 +813,7 @@ that."
              (and history
                   (or (not (eq :clean (actor:agent-conversation-taint agent)))
                       (funcall (actor:untrusted-window-predicate agent) history))))))
-    (and (some #'untrusted-p (cons agent (actor:agent-delegates agent))) t)))
+    (and (some #'untrusted-p agents) t)))
 
 (defun %conversation-untrusted-p (conv)
   "Whether content from outside CONV has entered it, in any turn, for its cards to say. The agent
@@ -1230,7 +1236,7 @@ returns its desk."
     (when make-desk
       (setf (conversation-desk conv) (funcall make-desk (lambda (item) (%publish conv item)))
             (conversation-started-untrusted conv)
-            (%started-untrusted-p agent)))
+            (%started-untrusted-p (cons agent (actor:agent-delegates agent)))))
     (setf (conversation-turns conv)
           (count :user history :key (lambda (item) (getf item :kind))))
     conv))
@@ -1467,7 +1473,8 @@ GET /api/conversations/ID/events carries it: \"kind\" is \"approval\", with \"id
 (the means), \"title\", \"text\", \"arguments\" (the JSON object), \"arguments_text\" (the same as text
 to show, complete, with each invisible or text-reordering character written as its escape),
 \"estimate\", \"untrusted\" (whether content from outside the conversation has entered it,
-in any turn, or may have been in the history its agent was made with), \"choices\" (objects with
+in any turn, or may have been in the history its agent was made with; the string \"unknown\" for a
+call from a CLI backend that praxeon cannot say it of, see `praxeon/assistant:make-assistant'), \"choices\" (objects with
 \"id\", \"label\" and \"allow\") and \"expires_at\" in Unix time. The title, the text and the labels are
 null when the app gave none. POST /api/conversations/ID/approvals/APPROVAL-ID with
 {\"answer\": CHOICE-ID} answers it: 200 when that was recorded, 409 with what was recorded when it

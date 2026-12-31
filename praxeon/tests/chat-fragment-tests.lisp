@@ -439,7 +439,8 @@ reverses the text after it.")
 
 (defun %card-host-app (default worded short refuse-one)
   "A page with three fragments, each on an app of its own. The answer route of /worded fails once,
-while the car of REFUSE-ONE is true, and its questions are marked untrusted."
+while the car of REFUSE-ONE is true, and its questions are marked untrusted. /short's are marked
+\"unknown\", as a CLI backend's can be."
   (lambda (env)
     (let* ((path (getf env :path-info))
            (cut (position #\/ path :start 1))
@@ -465,11 +466,13 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
             (t (let ((response (funcall app (list* :query-string
                                                    (format nil "who=ann~@[&~A~]" (getf env :query-string))
                                                    env))))
-                 (if (and (eq app worded) (search "/events" path))
+                 (if (and (or (eq app worded) (eq app short)) (search "/events" path))
                      (list (first response) (second response)
                            (list (cl-ppcre:regex-replace-all "\"untrusted\":false"
                                                              (format nil "~{~A~}" (third response))
-                                                             "\"untrusted\":true")))
+                                                             (if (eq app short)
+                                                                 "\"untrusted\":\"unknown\""
+                                                                 "\"untrusted\":true"))))
                      response)))))))
 
 (defun %buttons (page fragment)
@@ -602,6 +605,9 @@ while the car of REFUSE-ONE is true, and its questions are marked untrusted."
                  (is (equal '("always") chosen))
                  ;; No answer in time.
                  (%send-in page "#short" "go")
+                 (is-true (%within page "document.querySelector('#short .px-chat-approval')"))
+                 (is (equal "The assistant may have read content from outside this conversation. Check the details before you allow it."
+                            (%card-text page "#short" "warning")))
                  (is-true (%decided-p page "#short" "There was no answer in time, so it was not done."))
                  (is (null (car ran-short)))
                  ;; Reloaded, each card is there with what was decided, and offers nothing.
@@ -910,6 +916,44 @@ land where Allow is, as those of a double click on a dialog's Close button would
           (click)
           (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
           (is (eql 1 (funcall ran))))))))
+
+(test a-card-in-a-shadow-root-can-be-answered
+  "The chat, with its styles, is moved into a shadow root inside another. In a closed one the script
+cannot see what a click would hit, so nothing becomes usable, as the user guide says."
+  (dolist (mode '("open" "closed"))
+    (with-scripted-chat (page ran)
+      (%js-in page (format nil "(() => { const chat = document.getElementById('chat'), style = document.querySelector('style'); let at = document.getElementById('box'); for (const m of ['open', '~A']) { const host = document.createElement('div'); host.style.height = '100%'; at.append(host); at = host.attachShadow({mode: m}); at.append(style.cloneNode(true)); } at.append(chat); window.inner = at; return true; })()" mode))
+      (%js-in page "(() => { inner.querySelector('.px-chat-input').value = 'buy 1'; inner.querySelector('.px-chat-send').click(); return true; })()")
+      (is-true (%within page (format nil "!!inner.querySelector('~A')" +open-allow+)))
+      (let ((ready (format nil "inner.querySelector('~A').getAttribute('aria-disabled') === 'false'" +open-allow+)))
+        (cond ((string= mode "open")
+               (is-true (%within page ready))
+               (let ((at (%js-in page (format nil "(r => [r.left + r.width / 2, r.top + r.height / 2])(inner.querySelector('~A').getBoundingClientRect())" +open-allow+))))
+                 (%mouse page "mousePressed" (aref at 0) (aref at 1))
+                 (%mouse page "mouseReleased" (aref at 0) (aref at 1)))
+               (is-true (%within page "inner.querySelector('.px-chat-stop').hidden"))
+               (is (eql 1 (funcall ran))))
+              (t (sleep 1.6)
+                 (is (null (%js-in page ready)))))))))
+
+(test a-host-that-takes-the-pointer-from-disabled-elements-does-not-lock-a-card
+  (with-scripted-chat (page ran)
+    (%js-in page "(() => { const s = document.createElement('style'); s.textContent = '[aria-disabled=true]{pointer-events:none}'; document.head.append(s); return true; })()")
+    (%send-in page "#chat" "buy 1")
+    (is-true (%cards-shown page 1))
+    (%press page "#chat" "allow")
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))))
+
+(test a-window-s-inner-size-does-not-decide-what-is-in-view
+  "A phone's browser may make it smaller while the user has zoomed in."
+  (with-scripted-chat (page ran)
+    (%js-in page "(() => { for (const p of ['innerWidth', 'innerHeight']) Object.defineProperty(window, p, {value: 40, configurable: true}); return true; })()")
+    (%send-in page "#chat" "buy 1")
+    (is-true (%cards-shown page 1))
+    (%press page "#chat" "allow")
+    (is-true (%within page "document.querySelector('.px-chat-stop').hidden"))
+    (is (eql 1 (funcall ran)))))
 
 (test time-in-which-nobody-looked-does-not-count
   "As in a background tab, whose timers run rarely: the page's script stands still for 1.5 seconds."

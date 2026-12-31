@@ -113,7 +113,8 @@
                     (#:http #:aion/http-client)
                     (#:json #:com.inuoe.jzon)
                     (#:base64 #:cl-base64)
-                    (#:rand #:aion/random))
+                    (#:rand #:aion/random)
+                    (#:private #:aion/private-directory))
   (:documentation
    "Fetch, verify and decide -- the effectful half of the desktop self-updater.
 

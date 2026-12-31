@@ -14,19 +14,49 @@ its tag.
 
 ### Added
 
+- **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
+  minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
+  with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
+  persona asks before a tool runs. `assistant-pane-css` and `assistant-pane-js` are all it needs
+  besides `hyperion/assets`' `:kit` stylesheet. The page gets the event `assistant:persona` when the
+  user picks a persona. The example is `praxeon/examples/assistant-pane`.
+- **`hyperion/kit/pane`, a panel the user docks, floats, drags, resizes and minimizes** (part of
+  #1544). `pane` writes the panel around whatever the app's `:body` writes, and its launcher;
+  `pane-js` is the script, once per page; the styles are in `kit.css`, themed with `--hy-pane-*`.
+  - Changing posture moves the one element and never writes its contents again. When the page swaps
+    the side panel (`:dock-id`) the pane is docked in, the same pane goes into the new one.
+  - The app keeps the state: it passes `:saved`, and the pane dispatches `pane:change`, with
+    `posture`, `reopen`, `x`, `y`, `w` and `h`, once per change. Nothing is kept in `localStorage`.
+  - `:attention` names what in the pane waits for the user; the launcher then shows it.
+  - On a window narrower than `:breakpoint`, a pane that would cover the page, because its side panel
+    is out of sight or there is none, starts minimized. Opening and minimizing it there does not
+    dispatch `pane:change`.
+  - `data-hy-pane-off` on `<html>` hides every pane.
 - **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
   `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
   `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
   `:confirm` then waits, and the events carry a new item kind, `approval`. The front end answers with
   `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
   Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
-  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
-  not yet those of a CLI backend. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
+  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop, and
+  those of a CLI backend as the next entry says. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
   Three things change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
   while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **A tool server that Claude Code or Codex started can ask the user in the chat** (part of #1618). Make
+  the server with `:on-hold (praxeon/mcp-server:ask-the-app)` and give `praxeon/assistant:make-assistant`
+  its `:approvals`. The assistant sets `PRAXEON_APPROVALS` in the environment of each server in
+  `:session-options`'s `:mcp-servers`, which replaces a value the app set there. Every one of those
+  servers must be trusted: the user guide says what one could do. The new system
+  `praxeon/approval-link` carries the question over 127.0.0.1. The call given to `:approvals` and
+  `:on-approval` has `:vendor`, and its `:untrusted` can be `:unknown`. The item's `untrusted` is then
+  `"unknown"`, for which `chat-fragment` has the label `:approval-untrusted-unknown`. An app with a
+  server that had its own `:on-hold` is not affected.
+- **`aion/private-directory`** makes a directory that only the user running the process can open, on
+  Unix and Windows, and signals `directory-not-private` when that cannot be proven. `hyperion/update`
+  uses it for its staging directory, which had the same code before.
 - **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
   tool's name, its arguments, the estimate, a warning when the conversation has content from outside
   it, and a button for each choice. The buttons work once they have been in view, in the same place and
@@ -41,6 +71,18 @@ its tag.
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
 
+### Changed
+
+- **`praxeon/agent-backend/codex`: a session is refused when an MCP server it did not ask for was
+  starting, also when that server is off a moment later** (part of #1617). Before, `open-session`
+  could accept it while it waited for the app's own servers. It signals `codex-mcp-servers-not-off`
+  as before.
+- **`praxeon/agent-backend/codex`: `open-session` asks for the servers' statuses less often while the
+  app's servers start** (part of #1617). The pause doubles from 0.2 to 2 seconds, so opening can take
+  up to 2 seconds longer.
+- **The praxeon user guide says that Codex runs two copies of an app's MCP server at once** (part of
+  #1617). An app acts if its server takes a lock or changes a database when it starts.
+
 ### Fixed
 
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
@@ -52,8 +94,14 @@ its tag.
   v0.1.10, which ignored a misspelled one (part of #1459).
 - **`praxeon/assistant`'s status route answers `"offline"` without `?check=1` too**, when offline mode is
   on and none of the backends may be used in it (part of #1459).
+- **`praxeon/assistant`: a turn that succeeds ends a recorded signed-out, not-installed or
+  usage-limit state at once** (part of #1544). Before, the status route went on answering
+  `"logged-out"` until a backend check that started later found the backend ready. With several
+  backends, each state is recorded with the backend it is about, and only a turn on that backend ends
+  it, so a turn on the second backend does not hide the first one's usage limit. A turn the user
+  stops ends no state.
 
-## v0.1.10 — 2026-12-30
+## v0.1.10 — 2026-12-29
 
 ### An app may have to act
 
