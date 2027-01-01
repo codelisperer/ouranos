@@ -48,6 +48,11 @@ its tag.
 
 ### Added
 
+- **`hyperion/kit/form` has labelled form fields** (part of #1547): `text-field`, `text-area`, `lines-field`
+  (a list of items, one on each line), `select-field`, `checkbox-group`, `colour-field`, and `locale-fields`
+  for a text in several languages. Each takes a help text and the problems the server found, and ties them to
+  the control for screen readers. `form-text`, `form-lines`, `form-colour` and `form-locales` read them back.
+  They need no script. Their styles are in `kit.css`.
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
   minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
   with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
