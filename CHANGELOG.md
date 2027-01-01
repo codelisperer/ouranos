@@ -27,6 +27,9 @@ its tag.
   message, so an app that reads the original from `:answer` or the history reads `:written` instead. An error a
   stage signals after the model replied arrives as `praxeon/conditions:reply-check-failed`, with the error in
   `reply-check-failed-cause`.
+- **`praxeon/assistant` runs an agent's own stages around a turn on an agent backend** (#1667). Before, with
+  `:backend` and no `:responder`, `:stages` were not run at all: a guard did not stop a message, and a check did
+  not see the reply. The backend's own conversation still has the reply as the model wrote it.
 - **A halted turn ends with the outcome `:halted`** in `praxeon/web`'s transcript (#1667), with the stage's reason as
   `:message`, and has no reply item. Before, the page said that the model returned no text. A `:render-item`
   function, or a front end that reads `/api/conversations/ID/events`, should show it. `POST /api/message` answers

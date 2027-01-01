@@ -3087,6 +3087,11 @@ A `:responder` can also change what the reader is shown. `praxeon/web` then keep
 text. An app that runs something else as the agent's turn puts the stages around it with
 `praxeon/actor:run-with-stages`.
 
+`praxeon/assistant` does that for a persona's turn on an agent backend, such as the Claude Code CLI. The
+stages see the message before the backend does and the reply before the page does, and no draft is shown. The
+backend keeps its own conversation, though, and a stage cannot change that: in the next turn the model still
+has the reply as it wrote it.
+
 ### Labelled tool results
 
 A tool whose result may not go to every provider says what kind of data it is:

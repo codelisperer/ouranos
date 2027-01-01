@@ -651,7 +651,11 @@ condition that ends a turn offered to %RECORD first. A turn that succeeds ends t
              (let ((values (multiple-value-list
                             (handler-bind ((error (lambda (c) (%record a agent c))))
                               (cond (inner (funcall inner agent message locale))
-                                    ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+                                    ((eq (%a-turns a) :backend)
+                                     ;; RUN-TURN is not what runs this turn, so the agent's own
+                                     ;; stages go around it here (#1667).
+                                     (actor:run-with-stages
+                                      agent message (lambda (input) (%backend-turn a agent input))))
                                     (t (actor:run-turn agent message)))))))
                (unless (or (%stopped-p (first values)) (eq :halted (second values))) (%forget-states a agent recorded))
                (values-list values))

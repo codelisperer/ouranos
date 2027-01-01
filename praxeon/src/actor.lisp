@@ -2062,8 +2062,23 @@ they made of it, and a turn they halted gives NIL, :HALTED and the turn's note."
   "FUNCTION's values with AGENT's own stages around it, for a turn that something other than RUN-TURN
 runs, such as a CLI backend's session (#1667). FUNCTION takes the turn's input and returns the reply.
 The values are RUN-TURN's: a turn a stage halted gives NIL, :HALTED and the reason. While FUNCTION runs for
-an agent that checks its replies, the observer gets no :TEXT-DELTA event."
-  (%through-own-stages agent input function))
+an agent that checks its replies, the observer gets no :TEXT-DELTA event. An :ANSWER event that FUNCTION
+causes, as a local backend's session does by running an agent of its own, is emitted after the stages with
+the reply they left."
+  (%through-own-stages
+   agent input
+   (lambda (input)
+     (let ((check (%held-back agent))
+           (observer evt:*observer*))
+       (if (and check observer)
+           (evt:with-observer ((lambda (event)
+                                 (if (eq :answer (evt:event-type event))
+                                     (setf (reply-check-answer check)
+                                           (list (loop for (k v) on event by #'cddr
+                                                       unless (member k '(:type :text)) append (list k v))))
+                                     (funcall observer event))))
+             (funcall function input))
+           (funcall function input))))))
 
 (defun run-turn (agent user-input &rest options &key max-steps permit max-tokens principal on-hold
                                                   held claim cancel on-step-limit)
