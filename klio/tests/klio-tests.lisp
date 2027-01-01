@@ -1931,6 +1931,26 @@ is read the way klio's is."
     (loop for c across text
           do (if (char= c #\<) (write-string "&lt;" out) (write-char c out)))))
 
+(test which-comments-are-code-follows-the-renderer
+  "#1611 changed what hyperion/markdown reads as code, so these comments changed sides. Each kept one
+is code on GitHub too. The CHANGELOG lists them, because a note that was hidden is now on the page."
+  (flet ((kept-p (lines)
+           (and (search "<!--" (k:strip-html-comments (format nil "~{~A~%~}" lines))) t)))
+    (dolist (lines '(("-     <!-- n -->")
+                     ("1.      <!-- n -->")
+                     ("***" "    <!-- n -->")
+                     ("| a | b |" "|---|---|" "| c | d |" "    <!-- n -->")
+                     ("[a]: b" "    <!-- n -->")
+                     ("  # h" "    <!-- n -->")
+                     ("```" "a" "<!-- n -->" "````")))
+      (is-true (kept-p lines) "~S is code, so its comment is shown" lines))
+    (dolist (lines '(("-    <!-- n -->")
+                     ("a" "    <!-- n -->")
+                     ("- a" "    <!-- n -->")
+                     ("> q" "    <!-- n -->")
+                     ("```" "a" "````" "<!-- n -->" "```")))
+      (is-false (kept-p lines) "~S is not code, so its comment is removed" lines))))
+
 (test a-comment-is-kept-only-while-every-pass-of-the-renderer-shows-it-as-code
   "Removing a comment can change how the text around it renders, so the body is rendered again
 until a pass removes nothing. Each pass removes at least one comment or ends the loop. A removal

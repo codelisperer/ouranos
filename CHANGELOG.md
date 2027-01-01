@@ -218,14 +218,26 @@ its tag.
     drew tables itself before calling `render` can stop. Its CSS may need rules for `table`, `th` and
     `td`.
   - `#145 is done` is text. A heading needs a space after its `#`.
-  - Text with hundreds of marks that nothing closes, such as `*a _b ` repeated, no longer exhausts the
-    control stack, which signalled a `storage-condition`. An app that caught that around `render` can
-    stop. Lists and quotes may be 24 deep inside each other, and a paragraph may hold 24 such marks.
-    Past either limit the text is shown as typed.
-  - klio keeps an HTML comment that its page shows as code, and removes the others. Some comments change
-    sides, because code is found differently: one indented by 4 spaces right after a heading, for
-    example, is now code, so the page shows it. Look for notes in `<!-- -->` that are indented or near a
-    fence, and move them.
+  - Text over a line of `---` or `===` is one heading, also when it has several lines. To draw a rule,
+    put a blank line before the `---`.
+  - A link definition, such as `[name]: address`, does not need a blank line after it.
+  - No text exhausts the control stack. `*a _b ` repeated 300 times did, which signalled a
+    `storage-condition`; an app that caught that around `render` can stop. Lists and quotes may be 24
+    deep inside each other, and one emphasis, link text or link address may be 2000 characters long with
+    100 marks in it. Past either limit the text is shown as typed.
+  - Long paragraphs, and with `:allow-html t` many tags that nothing closes, no longer take time that
+    grows with the square of their length.
+  - **klio publishes some HTML comments that it used to hide.** It keeps a comment that its page shows as
+    code and removes the others, and code is found differently now. Before upgrading, look in your
+    content for a note in `<!-- -->` in one of these places, and move it:
+    - after a list marker and five or more spaces;
+    - indented by four or more spaces, on the line after a rule, a table, a closed fence, a link
+      definition, an indented heading, or a quote whose fence is not closed;
+    - after a fence whose closing fence is longer or indented differently, or inside a fence that is in
+      a list item.
+
+    A comment after a closing fence that is longer than the opening one used to be shown and is now
+    removed.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`

@@ -348,9 +348,9 @@ and code blocks is escaped once (#559). ALLOW-HTML t passes raw HTML through -- 
 content only. Returns \"\" for NIL/empty input.
 
 Lists, quotes, code blocks, headings and tables follow CommonMark and GitHub's Markdown, with the
-differences markdown-blocks.lisp names. Lists and quotes may be 24 deep inside each other, and a
-paragraph may hold 24 marks that nothing closes; past either limit the text is shown as typed, so
-that no text can exhaust the stack (#1611).
+differences markdown-blocks.lisp names. So that no text can exhaust the stack (#1611), lists and
+quotes may be 24 deep inside each other, and one emphasis, link text or link address may be 2000
+characters long with 100 marks in it; past either limit the text is shown as typed.
 
 Link and image URLs are checked in both modes (#66). Only http, https and mailto are
 allowed, plus URLs with no scheme (relative, or `//host/path'); the list is deliberately
