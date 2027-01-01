@@ -166,7 +166,7 @@
            #:*sqlite-busy-timeout-ms*
            #:*postgres-connect-timeout-seconds* #:*postgres-statement-timeout-ms*
            #:db-connect-timeout #:db-connect-timeout-host #:db-connect-timeout-port
-           #:db-connect-timeout-seconds #:db-statement-timeout
+           #:db-connect-timeout-seconds #:db-statement-timeout #:db-lock-timeout
            #:exec #:query #:map-query #:with-transaction
            #:db-error #:db-error-message #:db-error-cause
            ;; a backend whose system is not loaded (#1427)

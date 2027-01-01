@@ -212,19 +212,58 @@ turn (#531).")
 (defstruct (turn-cancel (:constructor make-turn-cancel ()))
   "A handle that cancels a turn (#984). Make one, pass it to RUN-TURN as :CANCEL, and call
 CANCEL-TURN on it from another thread. One handle cancels for good: a turn started with a handle
-already cancelled ends before its first model call."
-  (request (http:make-request-cancel) :read-only t))
+already cancelled ends before its first model call. ON-CANCEL adds a function that CANCEL-TURN
+calls, for work that a closed connection does not stop."
+  (request (http:make-request-cancel) :read-only t)
+  (lock (sb-thread:make-mutex :name "turn cancel") :read-only t)
+  (hooks '()))   ; conses (FUNCTION), read and written with LOCK held
 
 (defun cancel-turn (cancel)
   "Cancel the turn running with CANCEL, a TURN-CANCEL, from any thread. A model call in progress
 on a provider that streams (PRAXEON/LLM:SUPPORTS-STREAMING-P) has its connection closed, so the
 provider stops generating. A tool call in progress is not interrupted; the turn ends before the
-next model call. Returns T."
-  (http:cancel-request (turn-cancel-request cancel)))
+next model call. Then each function given to ON-CANCEL is called, on this thread. Returns T."
+  (http:cancel-request (turn-cancel-request cancel))
+  (mapc #'%call-cancel-hook
+        ;; Taken out as they are read, so a second CANCEL-TURN calls none of them again.
+        (sb-thread:with-mutex ((turn-cancel-lock cancel))
+          (shiftf (turn-cancel-hooks cancel) '())))
+  t)
 
 (defun turn-cancelled-p (cancel)
   "True once CANCEL-TURN has been called on CANCEL."
   (http:request-cancelled-p (turn-cancel-request cancel)))
+
+(defun %call-cancel-hook (hook)
+  "Call HOOK's function. An error in it is logged and goes no further, so the other hooks are still
+called and the thread that cancels is not stopped by it."
+  (handler-case (funcall (car hook))
+    (error (e)
+      (log:warn "praxeon/actor: a function given to on-cancel failed"
+                :condition (prin1-to-string (type-of e))))))
+
+(defun on-cancel (cancel function)
+  "Have FUNCTION, of no arguments, called once when CANCEL, a TURN-CANCEL, is cancelled, on the
+thread that calls CANCEL-TURN; or now, on this thread, when CANCEL already is (#1562). FUNCTION
+should return soon, because the thread that cancels, such as a web request's, waits for it. Returns
+a token for REMOVE-ON-CANCEL."
+  (let ((hook (list function)))
+    ;; CANCEL-TURN marks the handle before it takes the lock for the hooks. So a hook added here is
+    ;; one that CANCEL-TURN will find, and one that is not added is called below.
+    (unless (sb-thread:with-mutex ((turn-cancel-lock cancel))
+              (unless (turn-cancelled-p cancel)
+                (push hook (turn-cancel-hooks cancel))))
+      (%call-cancel-hook hook))
+    hook))
+
+(defun remove-on-cancel (cancel token)
+  "Take back the function that ON-CANCEL returned TOKEN for. Returns true when it will not be called.
+NIL means that it already was, or is being called now on another thread."
+  (sb-thread:with-mutex ((turn-cancel-lock cancel))
+    (let ((found (member token (turn-cancel-hooks cancel) :test #'eq)))
+      (when found
+        (setf (turn-cancel-hooks cancel) (remove token (turn-cancel-hooks cancel) :test #'eq))
+        t))))
 
 (defvar *turn-cancel* nil
   "The TURN-CANCEL of the running turn, or NIL. RUN-TURN binds it from :CANCEL; a delegated

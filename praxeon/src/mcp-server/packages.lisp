@@ -4,7 +4,8 @@
   (:use #:cl)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
-                    (#:actor #:praxeon/actor))
+                    (#:actor #:praxeon/actor)
+                    (#:link #:praxeon/approval-link))
   (:documentation
    "An MCP server, over stdio, that offers some of an agent's means as tools (#1536).
 
@@ -24,5 +25,5 @@
     results.")
   (:export
    #:server #:make-server #:server-agent #:server-tool-names #:server-untrusted-p
-   #:new-turn #:serve #:serve-stdio
+   #:new-turn #:serve #:serve-stdio #:ask-the-app
    #:+protocol-version+ #:+legacy-protocol-versions+))

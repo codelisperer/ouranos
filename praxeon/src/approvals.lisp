@@ -18,7 +18,7 @@
   (:use #:cl)
   (:local-nicknames (#:jzon #:com.inuoe.jzon) (#:log #:aion/log))
   (:export #:make-desk #:desk #:policy #:begin-turn #:stop-turn #:end-turn #:answer
-           #:closer #:*close-turn*
+           #:closer #:*close-turn* #:*asker* #:make-asker
            #:visible-text #:*default-approval-seconds*))
 
 (in-package #:praxeon/approvals)
@@ -30,6 +30,17 @@
   "While a turn runs with a desk, a function of no arguments that declines what that turn is asking
 and whatever it asks later, or NIL. `praxeon/web' binds it on the turn's thread, and code that ends a
 user's sessions keeps it to call from another thread (`praxeon/assistant:close-user-sessions').")
+
+(defvar *asker* nil
+  "While a policy decides a call that another process asks about, an ASKER; NIL otherwise.")
+
+(defstruct asker
+  "The process that waits for a decision. GONE-P, a function of no arguments, returns true once it no
+longer waits. SECONDS-LEFT is how long its turn may still run, or NIL for no limit."
+  (gone-p (constantly nil) :read-only t)
+  (seconds-left nil :read-only t))
+
+(defparameter *asker-look-seconds* 0.5 "How often a waiting card looks at whether its asker is gone.")
 
 (defparameter +default-choices+ '((:id "allow" :allow t) (:id "decline" :allow nil))
   "The choices of a card for which the app gave none. They have no label, so the front end uses its
@@ -120,7 +131,8 @@ the user reads must not be able to differ from what will run."
 
 (defun %card (approval call json wording seconds untrusted)
   "The transcript item that asks about CALL. JSON is the text of its arguments, and UNTRUSTED whether
-content from outside the conversation has entered it."
+content from outside the conversation has entered it: true, NIL, or :UNKNOWN. SECONDS is how long the
+card waits, which is shorter when the asker's turn ends before that."
   (flet ((shown (text) (if text (visible-text text) 'null)))
     (let ((arguments (jzon:parse json)))
       (list :kind :approval :turn (approval-turn approval) :id (approval-id approval)
@@ -133,13 +145,14 @@ content from outside the conversation has entered it."
                           (%object (loop for (k v) on (getf call :estimate) by #'cddr
                                          collect k collect (if (stringp v) (visible-text v) v)))
                           'null)
-            :untrusted (and untrusted t)
+            :untrusted (if (eq untrusted :unknown) "unknown" (and untrusted t))
             :choices (map 'vector
                           (lambda (c) (%object (list :id (getf c :id) :label (shown (getf c :label))
                                                      :allow (and (getf c :allow) t))))
                           (approval-choices approval))
             :expires_at (+ (- (get-universal-time) #.(encode-universal-time 0 0 0 1 1 1970 0))
-                           seconds)))))
+                           (let ((left (and *asker* (asker-seconds-left *asker*))))
+                             (if left (max 0 (min seconds (floor left))) seconds)))))))
 
 ;;; --- recording an answer ----------------------------------------------------------------
 
@@ -219,18 +232,29 @@ TURN left running when it ended stays refused, whatever turn runs now."
 
 (defun %wait (desk approval)
   "Wait until APPROVAL is decided, or its time is up, and return its record. A thread that leaves
-the wait another way, such as an interrupted one, declines it."
-  (let ((reason :closed))
+the wait another way, such as an interrupted one, declines it, and so does an asker that is gone."
+  (let ((reason :closed)
+        (deadline (+ (get-internal-real-time)
+                     (* (desk-seconds desk) internal-time-units-per-second))))
     (unwind-protect
-         (unless (sb-thread:wait-on-semaphore (approval-decided approval) :timeout (desk-seconds desk))
-           (setf reason :timeout))
+         (loop
+           (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+             ;; WAIT-ON-SEMAPHORE signals an error for a timeout of 0.
+             (cond ((if (plusp left)
+                        (sb-thread:wait-on-semaphore
+                         (approval-decided approval)
+                         :timeout (if *asker* (min left *asker-look-seconds*) left))
+                        (sb-thread:try-semaphore (approval-decided approval)))
+                    (return))
+                   ((not (plusp left)) (setf reason :timeout) (return))
+                   ((and *asker* (funcall (asker-gone-p *asker*))) (return)))))
       (sb-thread:with-mutex ((desk-lock desk))
         (%record desk approval nil nil reason)))
     (approval-record approval)))
 
 (defun %open (desk turn call json wording untrusted)
-  "Publish the card for CALL, made in TURN. UNTRUSTED: see %CARD. Returns the approval, or NIL and the text for the model when the
-turn was stopped or has ended."
+  "Publish the card for CALL, made in TURN. UNTRUSTED: see %CARD. Returns the approval, or NIL and
+the text for the model when the turn was stopped or has ended."
   (sb-thread:with-mutex ((desk-lock desk))
     (let ((refused (%refused-because-locked desk turn)))
       (if refused
@@ -270,7 +294,8 @@ turn was stopped or has ended."
           (t
            (multiple-value-bind (approval refused)
                (%open desk turn call json (%check-wording wording)
-                      (or (getf call :untrusted) (funcall untrusted)))
+                      (let ((own (getf call :untrusted)))
+                        (if (eq own :unknown) (or (funcall untrusted) own) (or own (funcall untrusted)))))
              (if (null approval)
                  (list :decline refused)
                  (destructuring-bind (&key allowed choice reason) (%wait desk approval)
@@ -289,7 +314,9 @@ turn was stopped or has ended."
 (defun policy (desk turn &key (untrusted (constantly nil)))
   "A function for `praxeon/actor:run-turn's :ON-HOLD that asks DESK's user about the calls of TURN.
 A card is marked untrusted when its call's :UNTRUSTED says that the turn is, or when UNTRUSTED, a
-function of no arguments, returns true. The app's functions get the call as it is. An error, in the app's functions or here, declines the call."
+function of no arguments, returns true. It is marked \"unknown\" when the call says :UNKNOWN and that
+function returns NIL. The app's functions get the call as it is. An error, in the app's functions or
+here, declines the call."
   (lambda (call)
     (handler-case (%decide desk turn call untrusted)
       (error (e)

@@ -69,6 +69,7 @@
            #:tls-transport-maker #:tls-release #:tls-unclaim
            #:server-loops #:server-loop-connections #:*default-loops* #:*default-scheme*
            #:*dispatch* #:*max-body-octets* #:*max-head-octets* #:*max-chunk-overhead-octets*
+           #:*max-buffered-octets* #:server-buffered-octets
            #:*max-requests-per-connection* #:*keep-alive-timeout-ms* #:*inline-dispatch*
            ;; a connection taken over after a 101 (#376)
            #:upgrade #:upgrade-p #:make-upgrade
@@ -124,9 +125,16 @@
 
 ;;; --- the seam --------------------------------------------------------------
 
+(defun %call-handler (app env)
+  "APP's response to ENV, or the condition it signalled. SBCL's report that the control stack is
+exhausted is a STORAGE-CONDITION and not an ERROR, and an input nested deeply enough causes one in any
+recursive reader, so it is caught too. Uncaught it ends the process, not the request."
+  (handler-case (funcall app env)
+    ((or error storage-condition) (e) e)))
+
 (defvar *inline-dispatch*
   (lambda (app env k)
-    (funcall k (handler-case (funcall app env) (error (e) e))))
+    (funcall k (%call-handler app env)))
   "The default *DISPATCH*: run the handler inline, on the loop thread.
 
 A NAMED value rather than an anonymous initform, so \"is the installed dispatcher the
@@ -250,7 +258,7 @@ the 503 is for new requests only."
   "Queue a job on POOL that runs APP on ENV and gives K the result. NIL when POOL refuses it."
   (pool:try-submit pool
                    (lambda ()
-                     (funcall k (handler-case (funcall app env) (error (e) e))))))
+                     (funcall k (%call-handler app env)))))
 
 (defun %pool-submit (pool app env k)
   "Run APP on ENV on a worker of POOL and give K the result, or give K *BUSY-RESPONSE* at
@@ -274,6 +282,33 @@ complete, which is what the limit is for. It also bounds a chunked body's traile
   "Most octets a chunked body may spend on framing -- chunk-size lines, the CRLF after each
 chunk, and trailers -- before 413 (#374). Without it, a peer sending one octet per chunk holds
 about six octets of buffer for each octet of body the cap counts.")
+
+(defvar *max-buffered-octets* nil
+  "Most octets of requests one server holds at once, over all its connections, or NIL for an eighth
+of the heap (SB-EXT:DYNAMIC-SPACE-SIZE). It counts what has been read and not yet handled, and the
+body of each request a handler is working on. *MAX-BODY-OCTETS* bounds one body; without this, enough
+clients sending bodies at once, or sending most of one and stopping, filled the heap and ended the
+process.
+
+Any other connection whose next octets would pass the limit is answered 503 and closed,
+which frees what it held, and the others go on. If a response is already owed on it, it is closed without another answer.
+A connection that holds no more than *MAX-HEAD-OCTETS* may pass the limit by up to an eighth of it, so
+small requests, a health check among them, are still answered while large bodies fill the limit. While an
+answer is owed on a connection, reading from it stops once *MAX-HEAD-OCTETS* of later requests are here.
+The limit is never less than what one request of the largest allowed size needs, whatever this is set
+to. The heap in use is larger than the count, because buffers are copied as they grow and the old ones
+wait for the garbage collector: 51 clients that each sent 49 MB of a body and stopped, against a 4 GB
+heap and so a limit of 512 MiB, took the heap to about 2 GB.")
+
+(defun %buffered-limit ()
+  (max (or *max-buffered-octets* (floor (sb-ext:dynamic-space-size) 8))
+       ;; A chunked body is held as it arrived and decoded at the same time.
+       (+ (* 2 *max-body-octets*) *max-chunk-overhead-octets* *max-head-octets* 65536)))
+
+(defstruct (held (:constructor make-held ()) (:copier nil))
+  "How many octets of requests a server holds (*MAX-BUFFERED-OCTETS*). Shared by every connection of
+one server, on every loop, so it is changed only with ATOMIC-INCF."
+  (octets 0 :type sb-ext:word))
 
 ;;; --- env synthesis ---------------------------------------------------------
 ;;;
@@ -1149,7 +1184,8 @@ left, and it is what every client renders as a truncated response -- the same an
       ;; everything between the head and the last piece is answered to nobody else. A
       ;; pipelined request that arrived meanwhile is in the buffer, and %RESUME below is
       ;; where it gets served.
-      (setf (conn-state-in-flight state) nil)
+      (setf (conn-state-in-flight state) nil
+            (conn-state-streaming state) nil)
       (if (conn-state-done state)
           nil
           (ecase (%file-outcome fo)
@@ -1262,8 +1298,11 @@ not to ration anything.")
 Restarted on every chunk, so this is inactivity, not a deadline on the request. Two very
 different situations reach it, and they get different answers -- see %IDLE-EXPIRE.")
 
+(defun %empty-buffer ()
+  (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+
 (defstruct (conn-state (:constructor %make-conn-state) (:copier nil))
-  (buffer (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  (buffer (%empty-buffer))
   (requests 0)
   (continued nil)     ; have we already sent 100 Continue for the request being read?
   (timer nil)
@@ -1298,6 +1337,14 @@ different situations reach it, and they get different answers -- see %IDLE-EXPIR
   ;; The server's drain box, a cons whose CAR is true once BEGIN-DRAIN or a draining STOP has
   ;; run (#388). Shared by every connection of one server, so draining is one SETF.
   (drain (list nil))
+  ;; The server's count of octets held, how many of them are this connection's, and how many of
+  ;; those are the body of the request in flight. See %SETTLE.
+  (held (make-held))
+  (held-here 0)
+  (body-here 0)
+  ;; Reading has stopped because the peer sent more than one request's worth ahead of the answer
+  ;; it is owed. See %HOLD-BACK.
+  (held-back nil)
   ;; A streamed response is being written on this connection. IN-FLIGHT is already NIL by
   ;; then, so without this an open stream would look like an idle keep-alive connection
   ;; to a draining STOP, which closes those at once (#388).
@@ -1375,9 +1422,62 @@ host) was 2% of the loop thread's time on #430's profile."
 when that server was started with :WORKERS, else *DISPATCH*."
   (or (conn-state-dispatch state) *dispatch*))
 
+(defun %settle (state)
+  "Make the server's count of octets held agree with what STATE's connection holds now: its buffer, a
+chunked body being decoded, and the body of the request in flight, which stays until its handler
+returns even when the peer has gone. A finished connection's buffer is given up here."
+  (when (conn-state-done state)
+    (setf (conn-state-buffer state) (%empty-buffer)
+          (conn-state-chunk-data state) nil))
+  (let* ((now (+ (fill-pointer (conn-state-buffer state))
+                 (length (conn-state-chunk-data state))
+                 (conn-state-body-here state)))
+         (change (- now (conn-state-held-here state))))
+    (unless (zerop change)
+      (setf (conn-state-held-here state) now)
+      (sb-ext:atomic-incf (held-octets (conn-state-held state)) change))))
+
+(defun %answering-p (state)
+  "Whether an answer is owed on STATE's connection: a request is with its handler, or a streamed response
+is being written."
+  (or (conn-state-in-flight state) (conn-state-streaming state)))
+
+(defun %room-for-p (state n)
+  "Whether the server may hold N more octets for STATE's connection. An eighth beyond the limit is kept
+for connections that hold no more than one head's worth, so a health check is still answered while large
+bodies fill the rest."
+  (let ((all (+ (held-octets (conn-state-held state)) n)) (limit (%buffered-limit)))
+    (or (<= all limit)
+        (and (<= (+ (conn-state-held-here state) n) *max-head-octets*)
+             (<= all (+ limit (floor limit 8)))))))
+
+(defun %hold-back (conn state)
+  "Stop reading from CONN while an answer is owed on it and more than *MAX-HEAD-OCTETS* of later requests
+are already here, so one connection cannot take the whole of *MAX-BUFFERED-OCTETS* behind a slow request.
+The peer's writes wait. %READ-ON starts reading again."
+  (when (and (%answering-p state)
+             (not (conn-state-done state))
+             (not (conn-state-upgraded state))
+             (not (conn-state-held-back state))
+             (> (fill-pointer (conn-state-buffer state)) *max-head-octets*))
+    (setf (conn-state-held-back state) t)
+    (ignore-errors (net:pause-reading conn))))
+
+(defun %read-on (conn state)
+  (when (conn-state-held-back state)
+    (setf (conn-state-held-back state) nil)
+    (unless (conn-state-closed state)
+      (ignore-errors (net:resume-reading conn)))))
+
 (defun %append-octets (state chunk)
-  (let ((buf (conn-state-buffer state)))
-    (loop for b across chunk do (vector-push-extend b buf))
+  (let* ((buf (conn-state-buffer state))
+         (old (fill-pointer buf))
+         (new (+ old (length chunk))))
+    (when (> new (array-dimension buf 0))
+      ;; An adjustable array is changed in place, so BUF is still the connection's.
+      (adjust-array buf (max new (* 2 (array-dimension buf 0)))))
+    (setf (fill-pointer buf) new)
+    (replace buf chunk :start1 old)
     buf))
 
 (defun %drop-consumed (state n)
@@ -1392,8 +1492,14 @@ REPLACE on a sequence with itself is defined to behave as if the source were cop
 so the overlap here is safe rather than merely untested."
   (let* ((buf (conn-state-buffer state))
          (remaining (- (fill-pointer buf) n)))
-    (replace buf buf :start2 n)
-    (setf (fill-pointer buf) remaining)
+    (if (> (array-dimension buf 0) (max 65536 (* 4 remaining)))
+        ;; A buffer that has grown for a large body is not kept for the life of the connection:
+        ;; its empty space is memory %SETTLE does not see.
+        (let ((small (%empty-buffer)))
+          (loop for i from n below (+ n remaining) do (vector-push-extend (aref buf i) small))
+          (setf (conn-state-buffer state) small))
+        (progn (replace buf buf :start2 n)
+               (setf (fill-pointer buf) remaining)))
     (setf (conn-state-continued state) nil)))
 
 (defun %parse-view (buffer &optional (start 0) (limit *max-head-octets*))
@@ -1507,6 +1613,7 @@ Idempotent, and the only place a connection's handle is closed."
   (unless (conn-state-closed state)
     (setf (conn-state-closed state) t
           (conn-state-done state) t)
+    (%settle state)
     (%timer-release state)
     (let ((live (conn-state-live state)))
       (when live (remhash conn live)))
@@ -1535,8 +1642,11 @@ already finished, whose timer %FINISH could no longer release."
 (defun %shutdown (conn state)
   "Half-close CONN once its queued writes have gone out, then end it: at once if the peer has
 already ended its side, otherwise when it does or after a grace period. Once only."
+  (%settle state)
   (unless (or (conn-state-closed state) (conn-state-shutdown state))
     (setf (conn-state-shutdown state) :pending)
+    ;; The peer's end-of-stream is what ends the connection from here, so it has to be read.
+    (%read-on conn state)
     (handler-case
         (%shutdown-write conn
                          :on-complete (lambda (size)
@@ -1588,6 +1698,8 @@ dispatcher a request completes INSIDE %SERVE-ONE, and %COMPLETE calls back here;
 the guard that recurses once per pipelined request, so a peer choosing how deeply to
 pipeline would be choosing this server's stack depth.
 
+A request that arrives while a streamed response is being written waits in the buffer for its end.
+
 The idle timer is armed only when the connection is genuinely idle -- not while a request
 is in flight, because a connection waiting on its own handler is not a peer that has gone
 quiet, and closing it for inactivity would be closing it for being busy."
@@ -1595,10 +1707,11 @@ quiet, and closing it for inactivity would be closing it for being busy."
     (setf (conn-state-draining state) t)
     (unwind-protect
          (loop while (and (not (conn-state-done state))
-                          (not (conn-state-in-flight state))
+                          (not (%answering-p state))
                           (%serve-one conn app state)))
       (setf (conn-state-draining state) nil))
-    (unless (or (conn-state-done state) (conn-state-in-flight state))
+    (unless (or (conn-state-done state) (%answering-p state))
+      (%read-on conn state)
       (%idle-arm conn state))))
 
 (defun %serve (conn app state chunk)
@@ -1612,10 +1725,19 @@ next write -- which never comes, because the peer is waiting for the responses."
       (cond
         ;; Taken over after a 101 (#376): the octets belong to the new protocol.
         (upgraded (%upgraded-data upgraded chunk))
+        ((not (%room-for-p state (length chunk)))
+         (if (%answering-p state)
+             ;; A response is owed or being written, so another one here would be read as its
+             ;; answer. Close, which is what a peer that sends this much ahead gets.
+             (progn (log:warn "server-uv: connection closed, the server holds too many octets of requests")
+                    (%close-after conn state))
+             (%fail conn state 503 "the server holds too many octets of requests")))
         (t
          (%append-octets state chunk)
          (%idle-cancel state)
-         (%resume conn app state))))))
+         (%resume conn app state)
+         (%settle state)
+         (%hold-back conn state))))))
 
 (defun %serve-one (conn app state)
   "Serve at most one request from the front of the buffer.
@@ -1794,11 +1916,16 @@ written into a closed socket."
     ;; body is closed now rather than by its finalizer (#314).
     (%close-file-body result))
   (when (conn-state-in-flight state)
-    (setf (conn-state-in-flight state) nil)
+    (setf (conn-state-in-flight state) nil
+          (conn-state-body-here state) 0)
+    (%settle state)
     ;; A request that arrived before a drain began is answered after it: its response still
     ;; closes the connection, and says so (#388).
     (when (car (conn-state-drain state)) (setf keep-alive nil))
     (unless (conn-state-done state)
+      ;; Set before the response is written, because a stream can end before this returns, and its end
+      ;; clears it.
+      (setf (conn-state-streaming state) t)
       (let ((kept
               (cond
                 ((typep result 'condition)
@@ -1825,7 +1952,8 @@ written into a closed socket."
         ;; owns the connection until %STREAM-FINISH ends it -- resuming would start the
         ;; next pipelined request underneath a response still being written, and closing
         ;; would truncate the one we just promised.
-        (cond ((eq kept :streaming) (setf (conn-state-streaming state) t))
+        (unless (eq kept :streaming) (setf (conn-state-streaming state) nil))
+        (cond ((eq kept :streaming))
               ;; :UPGRADED: the connection is no longer HTTP's to resume or close (#376).
               ((eq kept :upgraded))
               (kept (%resume conn app state))
@@ -1915,6 +2043,7 @@ accept work, or a seam somebody rebound badly. Without it that condition escapes
 callback guard and the request hangs -- the exact failure the boundary exists to prevent,
 one level up."
   (setf (conn-state-in-flight state) t
+        (conn-state-body-here state) (length body-octets)
         (conn-state-http-1-0 state) (string= "HTTP/1.0" (h1:head-version head)))
   (multiple-value-bind (host port) (%peer conn state)
     (let* ((env (append (%env head (and (plusp (length body-octets)) body-octets) (or host "") port)
@@ -2236,6 +2365,9 @@ NIL after a 500 when the response cannot take the connection over."
                          (coerce buffer '(simple-array (unsigned-byte 8) (*))))))
          (setf (fill-pointer buffer) 0
                (conn-state-upgraded state) u)
+         ;; Those octets are the new protocol's now, which has a limit of its own.
+         (%settle state)
+         (%read-on conn state)
          (%upgraded-post u (lambda () (funcall (upgrade-on-open upgrade) u)))
          (when rest (%upgraded-data u rest))
          :upgraded)))))
@@ -2448,8 +2580,14 @@ connections it owns, CONN -> CONN-STATE, touched only on its thread."
   ;; handed to (:HANDOFF), in the CAR. They are in no shard's LIVE table meanwhile, so a
   ;; drain counts them here.
   (handoffs (list 0))
+  ;; The count every connection's state shares; see *MAX-BUFFERED-OCTETS*.
+  (held (make-held))
   ;; START's :TLS, or NIL for plain HTTP (#125). STOP releases it with TLS-RELEASE.
   (tls nil))
+
+(defun server-buffered-octets (server)
+  "How many octets of requests SERVER holds now, as *MAX-BUFFERED-OCTETS* counts them."
+  (held-octets (server-held server)))
 
 (defun server-loops (server)
   "SERVER's loops, first to last."
@@ -2516,6 +2654,7 @@ still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server
                         (%resolve-scheme (or scheme *default-scheme*) requested)))
          (loops (if (eq scheme :single) 1 requested))
          (drain (list nil))
+         (held (make-held))
          (transport-maker (if tls (tls-transport-maker tls) *%transport-maker*))
          (handoffs (list 0))
          (shards (%make-shards loops tls))
@@ -2534,7 +2673,7 @@ still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server
                ;; ON SHARD'S LOOP THREAD: the connection is SHARD's from here on.
                (incf (shard-accepted shard))
                (let ((state (%make-conn-state :live (shard-live shard) :dispatch dispatch
-                                              :drain drain)))
+                                              :drain drain :held held)))
                  (setf (gethash conn (shard-live shard)) state)
                  (when transport-maker
                    (setf (net:connection-data conn) (funcall transport-maker conn))
@@ -2621,7 +2760,7 @@ still owns it. HYPERION/SERVER-UV/TLS:RELOAD-CERTIFICATES gives a running server
                                                 :loops loops :loops-from loops-from
                                                 :scheme scheme)
                (prog1 (%make-server :shards shards :host bound-host :port bound-port
-                                    :scheme scheme :workers workers-pool :drain drain
+                                    :scheme scheme :workers workers-pool :drain drain :held held
                                     :handoffs handoffs :tls tls)
                  (setf started t))))
         ;; START has not returned a SERVER, so the caller has nothing to STOP: release what

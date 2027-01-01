@@ -8,8 +8,6 @@
 
 (in-suite agent-backend)
 
-(defparameter *missing* '("praxeon-no-such-cli-program"))
-
 (defun %fake-command (script mode record)
   (list (namestring sb-ext:*runtime-pathname*)
         "--core" (namestring sb-ext:*core-pathname*)
@@ -405,6 +403,31 @@ read from the environment, an API-key setting still asks for consent. Passed in 
       (is (equal "Claude Code is not installed. Install it to use its API key."
                  (ch:detection-summary codex-only :setting "api-key:claude"
                                                   :api-keys '(:claude "sk-test-key")))))))
+
+(test the-summary-under-auto-names-an-api-key-when-no-cli-is-signed-in
+  (with-record (record)
+    (let* ((commands (%commands record :claude "logged-out" :codex "logged-out"))
+           (keys '(:claude "sk-test-key"))
+           (found (ch:detect-backends :commands commands)))
+      (is (equal (format nil "No signed-in CLI was found. ~A"
+                         "Claude Code's API key will be used once you agree to per-token billing.")
+                 (ch:detection-summary found :setting :auto :api-keys keys)))
+      ;; What it says is what CHOOSE-BACKEND does.
+      (signals ch:billing-consent-required
+        (ch:choose-backend :setting :auto :api-keys keys :commands commands))
+      (is (equal "claude-api-key"
+                 (ab:backend-name (ch:choose-backend :setting :auto :api-keys keys
+                                                     :commands commands :consent (constantly t)))))
+      (is (equal "No signed-in CLI was found. Sign in to one, or enter an API key."
+                 (ch:detection-summary found :setting :auto :api-keys '(:claude "")))))
+    ;; The key runs through the CLI, so it needs the CLI.
+    (let* ((commands (%commands record :claude nil :codex "logged-out"))
+           (found (ch:detect-backends :commands commands)))
+      (is (equal "No signed-in CLI was found. Install Claude Code to use its API key."
+                 (ch:detection-summary found :setting :auto :api-keys '(:claude "sk-test-key"))))
+      (signals ab:backend-error
+        (ch:choose-backend :setting :auto :api-keys '(:claude "sk-test-key")
+                           :commands commands :consent (constantly t))))))
 
 (test billing-consent-alone-does-not-move-a-codex-user-to-a-claude-api-key
   "The setting names Codex, and both subscriptions are passed over, as at their usage limits, so

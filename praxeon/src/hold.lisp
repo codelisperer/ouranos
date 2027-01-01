@@ -590,6 +590,33 @@ object."
        :max-tokens (field "max_tokens") :created-at (field "created_at")
        :expires-at (field "expires_at")))))
 
+;;; A held call, not a whole turn, for a tool server in another process that asks the app about it
+;;; (`praxeon/approval-link', #1618). The principal and the agent are left out: the app that is
+;;; asked knows whose conversation it is, and must not take that from the server.
+
+(defun held-call-to-json (call)
+  "CALL, the plist an :ON-HOLD function gets, as JSON text without its :PRINCIPAL and :AGENT.
+HELD-CALL-FROM-JSON reads it back."
+  (com.inuoe.jzon:stringify
+   (%held-object "name" (getf call :name)
+                 "source" (%names-out (getf call :source))
+                 "arguments" (%or-null (getf call :arguments))
+                 "estimate" (%names-out (getf call :estimate))
+                 "untrusted" (%untrusted-out (getf call :untrusted)))))
+
+(defun held-call-from-json (text)
+  "The plist (:NAME :SOURCE :ARGUMENTS :ESTIMATE :UNTRUSTED) that HELD-CALL-TO-JSON wrote as TEXT.
+Signals an error when TEXT is not such an object."
+  (let ((o (com.inuoe.jzon:parse text)))
+    (unless (and (hash-table-p o) (stringp (gethash "name" o))
+                 (typep (gethash "arguments" o) '(or hash-table (eql null))))
+      (error "held-call-from-json: the text is not a call"))
+    (list :name (gethash "name" o)
+          :source (%names-in (gethash "source" o))
+          :arguments (%from-null (gethash "arguments" o))
+          :estimate (%names-in (gethash "estimate" o))
+          :untrusted (%untrusted-in (gethash "untrusted" o)))))
+
 ;;; --- deciding once ---------------------------------------------------------------------
 
 (defvar *claims* (make-hash-table :test #'equal)

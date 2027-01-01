@@ -155,3 +155,34 @@ them with SB-EXT:RUN-PROGRAM too."
         (is (equal "Claude Code will be used." (ch:detection-summary found)) "control")
         (with-parent-variable ("PRAXEON_OFFLINE" "1")
           (is (search "PRAXEON_OFFLINE" (ch:detection-summary found))))))))
+
+(test the-local-backend-says-it-works-offline
+  (with-llama (backend server)
+    (is (ab:backend-works-offline-p backend))
+    (with-local-session (session backend)
+      (is (eq backend (ab:session-backend session))))))
+
+#-win32
+(test offline-a-local-model-still-runs
+  "Its status, a session opened and used while offline, and one that was opened before. No program is
+started. Control: an address off this machine is refused, also when PRAXEON_OFFLINE_HOSTS lists it."
+  (with-llama (backend server :replies (list (%says "One.") (%says "Two.")))
+    (let ((earlier (ab:open-session backend)))
+      (with-parent-variable ("PRAXEON_OFFLINE" "1")
+        (is (eq :ready (ab:status-state (ab:backend-status backend))))
+        (multiple-value-bind (text starts)
+            (%starts (lambda ()
+                       (with-local-session (session backend)
+                         (ab:turn-result-text (ab:send-turn session "Hello?")))))
+          (is (equal "One." text))
+          (is (eql 0 starts)))
+        (is (equal "Two." (ab:turn-result-text (ab:send-turn earlier "Hello?"))))
+        (ab:close-session earlier)
+        (with-parent-variable ("PRAXEON_OFFLINE_HOSTS" "llama-chat")
+          ;; Without the proxy of whoever runs this: with one, making the provider is refused.
+          (let* ((dexador.util:*default-proxy* nil)
+                 (away (lb:make-local-backend
+                       :provider (make-instance 'llm:openai-compatible
+                                                :impl "llama-cpp" :model "test-model"
+                                                :base-url "http://llama-chat:8080/v1" :api-key nil))))
+            (is (typep (%signalled (lambda () (ab:open-session away))) 'error))))))))

@@ -295,7 +295,7 @@ multipart/form-data, with a boundary of its own. The body is written by dexador'
 WRITE-MULTIPART-CONTENT, as dexador's WinHTTP backend writes it."
   (let ((boundary (dexador.util:make-random-string 12))
         (sink (make-instance '%octet-sink)))
-    (dexador.body:write-multipart-content content boundary sink)
+    (dexador.body:write-multipart-content (%part-names content) boundary sink)
     (values (coerce (%sink-octets sink) '(simple-array (unsigned-byte 8) (*)))
             (format nil "~A; boundary=~A" (%without-boundary (or content-type "multipart/form-data"))
                     boundary))))
@@ -352,8 +352,7 @@ body."
       ;; every alist and keep the caller's multipart/form-data header, so a server received
       ;; field=value under a multipart type (#1178). dexador writes a Content-Type with its own
       ;; boundary in place of the caller's, and so does this.
-      (let ((given (cdr (find "content-type" headers :key (lambda (h) (string (car h)))
-                                                     :test #'string-equal))))
+      (let ((given (%content-type-of headers)))
         (if (%multipart-p content given)
             (multiple-value-bind (octets type) (%multipart-octets content given)
               (values octets nil type))
@@ -382,7 +381,7 @@ body."
           (unless (member name skip :test #'string-equal)
             (unless (and (plusp (length name)) (every #'%token-char-p name))
               (error 'http-error :detail (format nil "not a header name: ~S" name)))
-            (push (format nil "~A: ~A" name (%field-safe (princ-to-string (cdr h)) name)) lines))))
+            (push (format nil "~A: ~A" name (%field-safe (map 'string #'code-char (%field-codes (cdr h))) name)) lines))))
       ;; CHECKED LIKE ANY OTHER FIELD: the generated type carries the caller's Content-Type, and
       ;; skipping the caller's header in the loop above also skipped its check, so a CR LF in it
       ;; would have written another header (Copilot's review of #1180).

@@ -244,6 +244,29 @@ case-insensitively, from the text or the locator."
           "every term must match")
       (is (null (ids (rt:retrieve-exact corpus '("payout" "refund"))))))))
 
+(test every-retrieval-gives-a-chunk-its-id-in-the-store
+  "A caller cites a chunk by PASSAGE-ID (#1517), so it is the row's own id and the same whichever
+function found the chunk."
+  (with-store (store)
+    (let ((corpus (rt:make-corpus store "ids" :strategy :hybrid))
+          (embedder (make-instance 'word-embedder)))
+      (rt:ingest corpus +policy+ embedder)
+      (let ((stored (mapcar (lambda (row) (param:row-value row :id))
+                            (conn:query (rt:store-connection store)
+                                        (format nil "SELECT id FROM ~A" (rt:store-table store))))))
+        (is (= 3 (length stored)))
+        (flet ((id-of-refund (result)
+                 (rt:passage-id (find "refund" (rt:retrieval-result-passages result)
+                                      :test (lambda (word p) (search word (rt:passage-text p)))))))
+          (let ((ids (mapcar #'id-of-refund
+                             (list (rt:retrieve-whole corpus)
+                                   (rt:retrieve-exact corpus "refund")
+                                   (rt:retrieve-keyword corpus "refund")
+                                   (rt:retrieve-similar corpus embedder "refund")
+                                   (rt:retrieve-hybrid corpus embedder "refund")))))
+            (is (member (first ids) stored :test #'equal))
+            (is (= 1 (length (remove-duplicates ids :test #'equal))) "~S" ids)))))))
+
 (test exact-retrieval-matches-percent-and-underscore-literally
   "The caller's % and _ are escaped, so they match themselves. Control: the same text without
 them is not matched by the escaped term."
