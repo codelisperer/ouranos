@@ -1161,7 +1161,8 @@ curl -H 'Content-Type: application/pdf' --data-binary @handbook.pdf \
 
 curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
 # {"answer":"It is sent on the first business day [1].","truncated":false,"searched_everything":true,
-#  "chunks":[{"id":"e23a95...","document":"handbook","locator":"Payouts","text":"...","cited":true}, ...]}
+#  "chunks":[{"id":"e23a95...","document":"handbook","locator":"Payouts","text":"...",
+#    "untrusted":true,"cited":true}, ...]}
 ```
 
 - `result` is `added`, `replaced` or `unchanged`. `embedded` is how many of the document's chunks were
@@ -1170,8 +1171,10 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
   documents are not affected.
 - After the embedding model changes, each document is embedded again when it is next sent. Until then
   `searched_everything` is false.
-- `chunks` lists every passage the model was given, and `cited` marks those the answer names. When
-  nothing is found the model is not asked, `answer` is null and `chunks` is empty.
+- `chunks` lists every passage the model was given, and `cited` marks those the answer names.
+  `untrusted` is always true here, because the service takes documents from any caller; "Search over
+  HTTP" in section 12 says what a client should do with it. When nothing is found the model is not
+  asked, `answer` is null and `chunks` is empty.
 - `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
   is false while some chunk is not indexed yet.
 - When the model gives no text, the reply is 502 `answer_empty`. A model that reasons before it
@@ -2279,7 +2282,7 @@ curl -H 'Content-Type: application/json' -H 'Authorization: Session ID' \
   https://app.example.com/api/retrieve
 # {"corpus":"terms","stages":["vector_distance","bm25","fused","reranker"],"searched_everything":true,
 #  "chunks":[{"id":"e23a95...","document":"doc-7","section":"4.2","locator":"§4.2","sub_locator":null,
-#    "locale":"en","text":"...",
+#    "locale":"en","text":"...","untrusted":true,
 #    "scores":{"vector_distance":0.21,"bm25":3.4,"fused":0.032,"reranker":0.97}}, ...]}
 ```
 
@@ -2294,6 +2297,11 @@ curl -H 'Content-Type: application/json' -H 'Authorization: Session ID' \
 - `chunks` are in final order. `stages` lists the scores this search computes. A chunk that has no
   entry for one of them was not among that stage's candidates; it is never given a zero. In
   `vector_distance` lower is better, and in the others higher is better.
+- `untrusted` is true when the corpus's documents came from outside the app, as they do unless it was
+  made with `:untrusted nil` (#907). Text like that can hold instructions written to steer a model. A
+  client that puts the chunk in a model's prompt should treat it as data, and not let a model that has
+  read it spend, send or write for the user without asking. `praxeon`'s own agents follow that rule
+  only for passages retrieved in their own image, so the client has to apply it.
 - `searched_everything` is false while some chunk that passes the filters has no embedding or terms.
 - It always runs `retrieve-hybrid`, also for a corpus whose strategy is `:whole`, which has no scores.
 - **Who may call it.** It gives out the corpus's text, so `make-app` refuses `:retrieve` without

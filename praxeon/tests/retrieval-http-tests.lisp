@@ -157,6 +157,18 @@ query, and calls ON-QUERY first when it has one."))
         (is (= (length "A payout, a payout and another payout.") (%get chunk "scores" "reranker")))
         (is (realp (%get chunk "scores" "fused")))))))
 
+(test a-chunk-says-whether-its-corpus-is-untrusted
+  (with-corpus (corpus embedder)
+    ;; The same stored chunks, as a corpus of the app's own text.
+    (let* ((own (rt:make-corpus (rt:corpus-store corpus) (rt:corpus-name corpus) :untrusted nil))
+           (handler (rh:make-retrieval-handler
+                     (list (%served corpus embedder) (rh:make-served-corpus "own" own embedder)))))
+      (flet ((marks (name)
+               (map 'list (lambda (c) (gethash "untrusted" c :missing))
+                    (%get (nth-value 1 (%ask handler (%json "query" "payout" "corpus" name))) "chunks"))))
+        (is (equal '(t t t) (marks "docs")) "a corpus is untrusted unless the app says otherwise")
+        (is (equal '(nil nil nil) (marks "own")) "false, and not left out")))))
+
 (test a-search-is-restricted-by-its-filters-and-k
   (with-corpus (corpus embedder)
     (let ((handler (rh:make-retrieval-handler (list (%served corpus embedder)))))

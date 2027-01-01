@@ -219,6 +219,8 @@ figure where lower is better.")
                "sub_locator" (text (rt:provenance-sub-locator from))
                "locale" (text (rt:provenance-locale from))
                "text" (rt:passage-text passage)
+               ;; A client that puts the text in a model's prompt has to know (#907, #1663).
+               "untrusted" (and (rt:passage-untrusted passage) t)
                "scores" (%scores-object passage)))))
 
 (defun %milliseconds-since (start)
