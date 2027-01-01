@@ -878,3 +878,40 @@ the machine is; each bound is well above what the input takes now."
     (is (search "<p><!-- note --> <em>text</em></p>" (html "<!-- note --> *text*"))
         "text after a comment on its line is read")
     (is (search "<em>text</em>" (html "<div>a</div> *text*")) "and after a tag")))
+
+;;; --- every input is read to its end ---------------------------------------------------------
+
+(defun %render-in-every-mode (markdown)
+  "MARKDOWN's HTML in the default mode, with no images or links, and trusted. An error when one takes
+more than 5 seconds, so that a loop with no end fails the test before it fills the heap."
+  (loop for options in '(() (:images nil :links :text) (:allow-html t))
+        collect (ports:with-deadline (5 (format nil "rendering ~S with ~S" markdown options))
+                  (apply #'hyperion/markdown:render markdown options))))
+
+(test a-link-definition-with-a-label-after-it-is-text
+  ;; 3bmd reads the definition and stops before the label. The same line was then read for ever.
+  (dolist (line '("[a]: /x [b]" "[a]: https://example.com/b [b]" "[x]: a []()" "- [ ]: a []"))
+    (finishes (%render-in-every-mode line)))
+  (is (search "/x b" (hyperion/markdown:render "[a]: /x [b]")) "its text is shown")
+  (let ((html (hyperion/markdown:render (format nil "[a]: /x~%[b]: /y~%~%[a] [c]~%~%[b]"))))
+    (is (search "href=\"/y\"" html) "a label on the next line is not after it: ~S" html)
+    (is (not (search "/x" (%untrusted (format nil "[a]: /x~%[b]: /y~%~%text")))))))
+
+(test random-marks-are-read-to-the-end
+  ;; Hostile inputs written by hand did not find the loop above; short random ones do. The seed is
+  ;; fixed, so a failure names an input that fails again.
+  (let ((marks (vector "[" "]" "]:" "](" "[]" "[]()" "[a]: " "[a]: /x" ")" "(" "<" ">" "<!--" "-->"
+                       "<div>" "</div>" "&#106;" "&" "\"" "'" " " "    " (string #\Newline)
+                       (format nil "~%~%") (format nil "~%  ") (string #\Tab) "*" "_" "**" "`" "```"
+                       "- " "1. " "> " "# " "|" "|-" "---" "===" "![" "\\" ":" "a" "/x"
+                       "http://x.example"))
+        (random (sb-ext:seed-random-state 1611)))
+    (is (null (loop repeat 3000
+                    for text = (with-output-to-string (o)
+                                 (loop repeat (+ 3 (random 40 random))
+                                       do (write-string (aref marks (random (length marks) random)) o)))
+                    for problem = (handler-case
+                                      (notevery #'%no-script-url-p
+                                                (butlast (%render-in-every-mode text)))
+                                    (error (c) (princ-to-string c)))
+                    when problem return (list text problem))))))
