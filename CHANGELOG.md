@@ -12,6 +12,8 @@ its tag.
 
 ## Unreleased
 
+## v0.1.11 — 2027-01-01
+
 ### An app may have to act
 
 - **`hyperion/server-uv` limits the octets of requests it holds over all connections**
@@ -48,6 +50,11 @@ its tag.
 
 ### Added
 
+- **`hyperion/kit/form` has labelled form fields** (part of #1547): `text-field`, `text-area`, `lines-field`
+  (a list of items, one on each line), `select-field`, `checkbox-group`, `colour-field`, and `locale-fields`
+  for a text in several languages. Each takes a help text and the problems the server found, and ties them to
+  the control for screen readers. `form-text`, `form-lines`, `form-colour` and `form-locales` read them back.
+  They need no script. Their styles are in `kit.css`.
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
   minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
   with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
@@ -273,6 +280,15 @@ its tag.
 - **`hermes/blob`: `put-blob` checks `:content-type`** as `copy-blob` does (part of #1517), and signals
   `blob-invalid-metadata` for one that is empty or holds a control character. The S3 store also refuses a
   character above U+00FF in any header, which went out as its low eight bits and could be a line break.
+- **A persona with a value its file cannot hold is refused** (part of #1547). Before, a name with a line break
+  in it was saved, and with `praxeon/persona-db` the text after the break was read back as another field, such
+  as a tool the persona may use, or made `list-personas` signal for the whole store. `validate-persona`,
+  `edit-persona`, `author-persona` and `make-library` now find `:line-break`, `:bad-name` (a comma in a tool's or
+  a corpus's name), `:section-line` (a line that begins `--- `), `:bad-locale` and `:repeated-locale`. An app
+  that stored personas written by users can run `validate-persona` on a persona before it stores it with
+  `persona-put` itself, which does not check. A name, title, summary or role of only white space now counts
+  as missing, and `persona-text` writes the items of `must-not` and `samples` without spaces around them, so
+  a persona built in Lisp with such an item has the same `persona-version` before and after it is stored.
 
 ## v0.1.10 — 2026-12-29
 

@@ -14,6 +14,7 @@
                     (#:dock #:hyperion/kit/dock)
                     (#:pane #:hyperion/kit/pane)
                     (#:picker #:hyperion/kit/appearance)
+                    (#:form #:hyperion/kit/form)
                     (#:app #:hyperion/appearance)
                     (#:http #:hyperion/http)
                     (#:csrf #:hyperion/csrf)
@@ -1027,3 +1028,104 @@ detail, with null for one that follows the system."
     (is (null (search "sessionStorage" js)))
     (is (null (search "htmx =" js)))
     (is (null (search "define(" js)))))
+
+;;; --- form fields (#1547) ----------------------------------------------------------
+
+(defun %post (&rest pairs)
+  "A urlencoded body of PAIRS, a plist of names and values."
+  (format nil "~{~A=~A~^&~}" (mapcar (lambda (s) (quri:url-encode s)) pairs)))
+
+(test a-field-ties-its-label-help-and-problems-to-the-control
+  (let* ((dom (%dom (lambda () (form:text-field "title[ru]" "Title" "A \"b\" <c>" :help "Shown in the list."
+                                                :problems '((:error "It is too long.") (:warning "Odd."))))))
+         (input (%one dom "input")))
+    (is (equal "title[ru]" (%attr input "name")))
+    (is (equal (%attr input "id") (%attr (%one dom "label") "for")))
+    (is (equal "A \"b\" <c>" (plump:decode-entities (%attr input "value"))))
+    (is (equal "true" (%attr input "aria-invalid")))
+    (let ((notes (mapcar (lambda (id) (%text (%by-id dom id)))
+                         (uiop:split-string (%attr input "aria-describedby") :separator " "))))
+      (is (= 2 (length notes)))
+      (is (search "Error: It is too long." (first notes)))
+      (is (search "Warning: Odd." (first notes)))
+      (is (equal "Shown in the list." (second notes))))))
+
+(test a-warning-alone-does-not-mark-the-field-invalid
+  (let ((input (%one (%dom (lambda () (form:text-field "a" "A" "" :problems '((:warning "Odd."))))) "input")))
+    (is (null (%attr input "aria-invalid")))
+    (is (not (null (%attr input "aria-describedby")))))
+  (let ((input (%one (%dom (lambda () (form:text-field "a" "A" ""))) "input")))
+    (is (null (%attr input "aria-describedby")) "control: no notes, nothing to name"))
+  (signals error (%dom (lambda () (form:text-field "a" "A" "" :problems '("plain"))))))
+
+(test a-text-area-holds-its-text-exactly
+  "A parser drops one line break after <textarea>. What is left must be the text, and a long line must
+not be broken."
+  (let ((text (format nil "~%first~%~%  <b>two</b> & ~A~%" (make-string 300 :initial-element #\x))))
+    (setf text (concatenate 'string text (format nil "~{~A ~}" (loop repeat 80 collect "word"))))
+    (dolist (*print-pretty* '(t nil))
+      (let* ((html (spin:with-html-string (:div (:section (form:text-area "b" "B" text)))))
+             (start (1+ (position #\> html :start (search "<textarea" html))))
+             (body (subseq html start (search "</textarea>" html))))
+        (is (char= #\Newline (char body 0)))
+        (is (equal text (plump:decode-entities (subseq body 1))))))))
+
+(test lines-are-written-one-a-line-and-read-back
+  (let ((dom (%dom (lambda () (form:lines-field "must-not" "Must not" '("Invent." "Rewrite."))))))
+    (is (equal (format nil "Invent.~%Rewrite.") (%text (%one dom "textarea")))))
+  (is (equal '("Invent." "Rewrite.")
+             (form:form-lines (%post "must-not" (format nil " Invent. ~C~%~C~%Rewrite.~C~%" #\Return #\Return #\Return))
+                              "must-not")))
+  (is (null (form:form-lines (%post "other" "x") "must-not")))
+  (signals error (%dom (lambda () (form:lines-field "a" "A" (list (format nil "x~%y")))))))
+
+(test a-posted-text-has-lf-line-ends
+  (is (equal (format nil "a~%~%b") (form:form-text (%post "t" (format nil "a~C~%~Cb" #\Return #\Return)) "t")))
+  (is (equal "" (form:form-text (%post "t" "") "t")))
+  (is (null (form:form-text (%post "u" "") "t"))))
+
+(test a-select-has-its-choice-and-refuses-one-it-does-not-offer
+  (let ((dom (%dom (lambda () (form:select-field "v" "V" '(("user" "User") ("operator" "Operator")) :selected "operator")))))
+    (is (equal '("operator") (mapcar (lambda (o) (%attr o "value"))
+                                     (remove-if-not (lambda (o) (%attr o "selected")) (%all dom "option"))))))
+  (signals error (%dom (lambda () (form:select-field "v" "V" '(("user" "User")) :selected "other")))))
+
+(test checkboxes-share-a-name-in-a-named-group
+  (let* ((dom (%dom (lambda () (form:checkbox-group "means" "Tools" '(("search" "Search") ("read" "Read"))
+                                                    :checked '("read") :problems '((:error "No."))))))
+         (group (%one dom "fieldset")))
+    (is (equal "Tools" (%text (%one dom "legend"))))
+    (is (equal "true" (%attr group "aria-invalid")))
+    (is (equal '("search" "read") (mapcar (lambda (i) (%attr i "value")) (%all dom "input"))))
+    (is (equal '("read") (mapcar (lambda (i) (%attr i "value"))
+                                 (remove-if-not (lambda (i) (%attr i "checked")) (%all dom "input")))))))
+
+(test a-colour-can-be-none
+  (flet ((inputs (value)
+           (let ((found (%all (%dom (lambda () (form:colour-field "accent" "Colour" value :fallback "#112233"))) "input")))
+             (list (and (%attr (first found) "checked") t) (%attr (second found) "value")))))
+    (is (equal '(nil "#3366cc") (inputs "#3366CC")))
+    (is (equal '(t "#112233") (inputs "")))
+    (is (equal '(t "#112233") (inputs "red"))))
+  (is (equal "#3366cc" (form:form-colour (%post "accent" "#3366CC") "accent")))
+  (is (equal "" (form:form-colour (%post "accent-none" "1" "accent" "#3366cc") "accent")))
+  (is (null (form:form-colour (%post "accent" "red;x") "accent")))
+  (is (null (form:form-colour "" "accent"))))
+
+(test each-locale-has-its-own-control
+  (let* ((locales '(("en" "English") ("ru" "Русский") ("de" "Deutsch")))
+         (dom (%dom (lambda ()
+                      (form:locale-fields "role" "Role" '(("en" . "You edit.") ("ru" . "Вы редактируете.")) locales
+                                          :default "en" :problems '(("de" (:warning "Missing.")))))))
+         (details (%all dom "details")))
+    (is (equal '("role[en]" "role[ru]" "role[de]") (mapcar (lambda (e) (%attr e "name")) (%all dom "textarea"))))
+    (is (equal '("en" "ru" "de") (mapcar (lambda (e) (%attr e "lang")) (%all dom "textarea"))))
+    (is (= 3 (length (remove-duplicates (mapcar (lambda (e) (%attr e "id")) (%all dom "textarea")) :test #'equal))))
+    (is (= 2 (length details)) "the default is shown, outside any")
+    (is (equal '(nil t) (mapcar (lambda (d) (and (%attr d "open") t)) details)) "the one with a problem is open")
+    (is (equal '(nil t) (mapcar (lambda (d) (and (search "(empty)" (%text (%one d "summary"))) t)) details)))
+    (signals error (%dom (lambda () (form:locale-fields "r" "R" '(("fr" . "x")) locales)))
+      "a value that would not be shown, and so would be lost on saving"))
+  (let ((body (%post "role[en]" "You edit." "role[ru]" " " "role[fr]" "x" "not[en]" (format nil "a~C~%b" #\Return))))
+    (is (equal '(("en" . "You edit.")) (form:form-locales body "role" '("en" "ru" "de"))))
+    (is (equal '(("en" "a" "b")) (form:form-locales body "not" '("en" "ru") :kind :lines)))))

@@ -121,18 +121,69 @@ every member is told besides its own instructions. ORIGIN and BASE-VERSION are a
   (origin :shipped)
   (base-version nil))
 
+(defun %locale-entries (default &rest entries)
+  "The locales for %WRITABLE-FINDINGS: DEFAULT, the definition's own, and ENTRIES, lists of (FIELD . LOCALES).
+None when the default one is missing, which has a finding of its own."
+  (unless (string= default "") (cons (list "locale" default) (apply #'append entries))))
+
+(defun %writable-findings (&key lines names bodies per-locale)
+  "The findings for the values the file format cannot hold. Each argument is a list of (FIELD . VALUES):
+LINES are the values with one line in the file, NAMES the lists separated by commas, BODIES the sections'
+texts, and PER-LOCALE the locales each field has a text in."
+  (flet ((check (function entries)
+           (let ((fields (loop for (field . values) in entries
+                               append (make-list (length values) :initial-element field)))
+                 (values (loop for (nil . values) in entries append values)))
+             (funcall function
+                      (boundary:check-elements fields 'string :function 'validate-persona :argument "fields")
+                      (boundary:check-elements values 'string :function 'validate-persona :argument "values")))))
+    (append (check #'core:check-lines lines) (check #'core:check-names names)
+            (check #'core:check-bodies bodies) (check #'core:check-locales per-locale))))
+
+(defun %per-locale-entries (definition fields)
+  "For %WRITABLE-FINDINGS: for each (FIELD . READER) of FIELDS, the locales and the values of DEFINITION's
+text, as two lists of (FIELD . THINGS)."
+  (loop for (field . reader) in fields
+        for texts = (funcall reader definition)
+        collect (cons field (mapcar #'car texts)) into locales
+        collect (cons field (mapcar #'cdr texts)) into values
+        finally (return (values locales values))))
+
 (defun validate-persona (persona)
-  "PERSONA's findings, as a list of FINDING, empty when there are none."
+  "PERSONA's findings, as a list of FINDING, empty when there are none. Besides what a definition must
+have, they cover each value its file could not hold: :LINE-BREAK, :BAD-NAME, :SECTION-LINE, :BAD-LOCALE and
+:REPEATED-LOCALE. Such a value would read back as something else, for example a name with a line break in
+it as a name and another field."
   (let ((default (persona-locale persona)))
     (mapcar #'%finding
-            (core:check-structure (persona-format persona) (persona-id persona) default
-                                  (persona-name persona)
-                                  (or (localized (persona-title persona) default default) "")
-                                  (or (localized (persona-summary persona) default default) "")
-                                  (persona-accent persona)
-                                  (or (localized (persona-role persona) default default) "")
-                                  (%keyword-text (persona-visibility persona))
-                                  (%keyword-text (persona-owner persona))))))
+            (append
+             (core:check-structure (persona-format persona) (persona-id persona) default
+                                   (persona-name persona)
+                                   (or (localized (persona-title persona) default default) "")
+                                   (or (localized (persona-summary persona) default default) "")
+                                   (persona-accent persona)
+                                   (or (localized (persona-role persona) default default) "")
+                                   (%keyword-text (persona-visibility persona))
+                                   (%keyword-text (persona-owner persona)))
+             (multiple-value-bind (head-locales heads)
+                 (%per-locale-entries persona '(("title" . persona-title) ("summary" . persona-summary)))
+               (multiple-value-bind (text-locales texts)
+                   (%per-locale-entries persona '(("role" . persona-role) ("expertise" . persona-expertise)
+                                                  ("tone" . persona-tone) ("brief" . persona-brief)))
+                 (multiple-value-bind (list-locales lists)
+                     (%per-locale-entries persona '(("must-not" . persona-must-not) ("samples" . persona-samples)))
+                   (let ((names (list (cons "means" (persona-means persona))
+                                      (cons "corpora" (persona-corpora persona))))
+                         (items (loop for (field . items) in lists
+                                      collect (cons field (%tidy-items (apply #'append items))))))
+                     (%writable-findings
+                      :lines (append (list (list "name" (persona-name persona)) (list "icon" (persona-icon persona))
+                                           (list "model" (persona-model persona)))
+                                     heads names items)
+                      :names names
+                      :bodies (append texts items)
+                      :per-locale (%locale-entries default head-locales text-locales
+                                          list-locales))))))))))
 
 ;;; --- the quality checks -----------------------------------------------------------------
 
@@ -246,16 +297,27 @@ for a locale that has some of the persona's text and not its role."
 
 (defun validate-team (team)
   "TEAM's findings, as VALIDATE-PERSONA gives a persona's: :NO-MEMBERS, :REPEATED-MEMBER,
-:TEAM-LEAD-NOT-MEMBER, and the codes a persona's header can have."
+:TEAM-LEAD-NOT-MEMBER, and the codes a persona's header and its brief can have."
   (let ((default (team-locale team)))
     (mapcar #'%finding
-            (core:check-team-structure (team-format team) (team-id team) default (team-name team)
-                                       (or (localized (team-title team) default default) "")
-                                       (or (localized (team-summary team) default default) "")
-                                       (team-accent team)
-                                       (boundary:check-elements (team-members team) 'string
-                                                                :function 'validate-team :argument "members")
-                                       (team-lead team)))))
+            (append
+             (core:check-team-structure (team-format team) (team-id team) default (team-name team)
+                                        (or (localized (team-title team) default default) "")
+                                        (or (localized (team-summary team) default default) "")
+                                        (team-accent team)
+                                        (boundary:check-elements (team-members team) 'string
+                                                                 :function 'validate-team :argument "members")
+                                        (team-lead team))
+             (multiple-value-bind (head-locales heads)
+                 (%per-locale-entries team '(("title" . team-title) ("summary" . team-summary)))
+               (multiple-value-bind (brief-locales briefs) (%per-locale-entries team '(("brief" . team-brief)))
+                 (let ((names (list (cons "members" (team-members team)))))
+                   (%writable-findings
+                    :lines (append (list (list "name" (team-name team)) (list "icon" (team-icon team)))
+                                   heads names)
+                    :names names
+                    :bodies briefs
+                    :per-locale (%locale-entries default head-locales brief-locales)))))))))
 
 (defun check-team (team personas &key rules budget count-tokens)
   "TEAM's findings before it is saved: VALIDATE-TEAM's, then :TEAM-MEMBER-MISSING for each member that is
@@ -297,8 +359,15 @@ whose instructions, with the team's brief and RULES, are the longest."
 (defun %join-lines (items)
   (format nil "~{~A~^~%~}" items))
 
+(defun %tidy-items (items)
+  "ITEMS as the file holds them: without spaces and tabs at either end, and without blank ones."
+  (remove "" (mapcar (lambda (i) (string-trim '(#\Space #\Tab) i)) items) :test #'string=))
+
+(defun %items-text (items)
+  (%join-lines (%tidy-items items)))
+
 (defun %list-text (items)
-  (format nil "~{~A~^, ~}" items))
+  (format nil "~{~A~^, ~}" (%tidy-items items)))
 
 (defun %canonical-text (default header sections)
   "The canonical text of a definition whose default locale is DEFAULT. HEADER is a list of (KEY LOCALE
@@ -336,9 +405,9 @@ version is taken over. See the commentary of praxeon/persona/core for the rules.
    (append (%per-locale "role" (persona-role persona))
            (%per-locale "expertise" (persona-expertise persona))
            (%per-locale "tone" (persona-tone persona))
-           (%per-locale "must-not" (persona-must-not persona) #'%join-lines)
+           (%per-locale "must-not" (persona-must-not persona) #'%items-text)
            (%per-locale "brief" (persona-brief persona))
-           (%per-locale "samples" (persona-samples persona) #'%join-lines))))
+           (%per-locale "samples" (persona-samples persona) #'%items-text))))
 
 (defun team-text (team)
   "TEAM's definition as canonical text, as PERSONA-TEXT is a persona's."
@@ -423,8 +492,7 @@ version is taken over. See the commentary of praxeon/persona/core for the rules.
         do (setf start (1+ end))))
 
 (defun %items (body)
-  (remove "" (mapcar (lambda (l) (string-trim '(#\Space #\Tab) l)) (%split-lines body))
-          :test #'string=))
+  (%tidy-items (%split-lines body)))
 
 (defun %read-definition (text source header-keys section-names)
   "The header and the sections of TEXT, a definition file's contents, each as a list of (NAME LOCALE

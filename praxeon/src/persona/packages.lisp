@@ -13,7 +13,8 @@ and the canonical text of a definition. Pure.")
    #:finding-blocking? #:finding-code #:finding-field #:finding-message
    #:normalize-text #:canonical-list #:accent-ok?
    #:canonical-text #:check-structure
-   #:check-text #:check-offered #:check-excluded #:check-name #:check-length #:check-team-structure #:check-members))
+   #:check-text #:check-offered #:check-excluded #:check-name #:check-length #:check-team-structure #:check-members
+   #:check-lines #:check-names #:check-bodies #:check-locales))
 
 (cl:defpackage #:praxeon/persona
   (:use #:cl)
