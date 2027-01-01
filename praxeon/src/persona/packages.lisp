@@ -13,7 +13,7 @@ and the canonical text of a definition. Pure.")
    #:finding-blocking? #:finding-code #:finding-field #:finding-message
    #:normalize-text #:canonical-list #:accent-ok?
    #:canonical-text #:check-structure
-   #:check-text #:check-offered #:check-excluded #:check-name #:check-length))
+   #:check-text #:check-offered #:check-excluded #:check-name #:check-length #:check-team-structure #:check-members))
 
 (cl:defpackage #:praxeon/persona
   (:use #:cl)
@@ -41,6 +41,10 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:parse-persona #:persona-text #:persona-version #:load-persona-file
    #:load-persona-directory #:persona-file-invalid #:persona-file-invalid-field
    #:persona-file-invalid-reason #:persona-file-invalid-source #:persona-file-invalid-line
+   ;; teams
+   #:team #:team-p #:make-team #:copy-team #:team-id #:team-format #:team-locale #:team-name
+   #:team-title #:team-summary #:team-accent #:team-icon #:team-members #:team-lead #:team-brief
+   #:parse-team #:team-text #:team-version #:load-team-file #:validate-team #:check-team
    ;; findings
    #:validate-persona #:check-persona #:persona-instructions #:finding #:finding-severity #:finding-code #:finding-field
    #:finding-message #:persona-invalid #:persona-invalid-id #:persona-invalid-findings
@@ -49,6 +53,7 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:memory-persona-store #:make-memory-persona-store #:new-persona-id
    ;; the library
    #:library #:make-library #:library-store #:library-shipped
+   #:library-teams #:resolve-team #:list-teams
    #:resolve-persona #:list-personas #:edit-persona #:author-persona #:persona-diff
    #:persona-revert #:delete-persona #:no-shipped-definition #:no-shipped-definition-id
    ;; choosing one

@@ -125,7 +125,9 @@ the rest sorted, joined with \", \"."
   (declare field-order (List String))
   (define field-order
     (make-list "format" "id" "locale" "name" "title" "summary" "accent" "icon" "visibility"
-               "owner" "model" "means" "corpora"))
+               "owner" "model" "means" "corpora"
+               ;; A team's own fields. They come last, so that they change no persona's version.
+               "members" "lead"))
 
   (declare section-order (List String))
   (define section-order
@@ -328,4 +330,34 @@ advice when it is over four fifths of it. ESTIMATED says that no tokenizer count
       (%when (or over (> (* 5 tokens) (* 4 budget)))
              (if over
                  (%blocking "too-long" "brief" message)
-                 (%advisory "too-long" "brief" message))))))
+                 (%advisory "too-long" "brief" message)))))
+
+  ;; --- teams ------------------------------------------------------------------------------
+
+  (declare %repeated ((List String) -> (List String)))
+  (define (%repeated names)
+    "Each of NAMES that is there more than once, once."
+    (list:remove-duplicates
+     (list:filter (fn (n) (> (list:length (list:filter (fn (m) (== m n)) names)) 1)) names)))
+
+  (declare check-team-structure (String * String * String * String * String * String * String
+                                 * (List String) * String -> (List Finding)))
+  (define (check-team-structure format id locale name title summary accent members lead)
+    "The findings that stop a team from loading: those a persona's own header has, no members, a member
+named twice, and a LEAD that is not one of MEMBERS. Empty means absent."
+    (list:concat
+     (make-list
+      ;; A team has no role, visibility or owner, so those are given as good ones.
+      (check-structure format id locale name title summary accent "team" "user" "system")
+      (%when (list:null? members)
+             (%blocking "no-members" "members" "The team has no members."))
+      (map (fn (m) (%blocking "repeated-member" "members" (<> m " is in the team twice.")))
+           (%repeated members))
+      (%when (and (not (== lead "")) (not (list:member lead members)))
+             (%blocking "team-lead-not-member" "lead" (<> lead " leads the team and is not one of its members."))))))
+
+  (declare check-members ((List String) * (List String) -> (List Finding)))
+  (define (check-members members ids)
+    "A blocking finding for each of MEMBERS that is not in IDS, the personas there are."
+    (map (fn (m) (%blocking "team-member-missing" "members" (<> "There is no persona with the id " (<> m "."))))
+         (%absent members ids))))

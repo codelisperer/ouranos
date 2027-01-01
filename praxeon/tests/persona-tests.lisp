@@ -308,6 +308,106 @@ You edit.
 - Invent."
                (p:persona-instructions e :locale "ru")))))
 
+;;; --- teams --------------------------------------------------------------------------------
+
+(defparameter +desk+
+  "format: 1
+id: desk
+locale: en
+name: The Desk
+title: Two editors
+summary: One edits and one checks facts.
+members: editor, checker
+lead: checker
+
+--- brief
+Work from the same draft.
+
+--- brief [ru]
+Работайте над одним черновиком.
+")
+
+(defun desk (&rest changes)
+  (let ((team (p:parse-team +desk+)))
+    (loop for (slot value) on changes by #'cddr
+          do (funcall (fdefinition `(setf ,slot)) value team))
+    team))
+
+(defun checker (&rest changes)
+  (apply #'editor 'p:persona-id "checker" 'p:persona-name "Ada" changes))
+
+(defun team-codes (team &rest arguments)
+  (mapcar (lambda (f) (list (p:finding-code f) (p:finding-field f) (p:finding-severity f)))
+          (if arguments (apply #'p:check-team team arguments) (p:validate-team team))))
+
+(test the-fields-of-a-team-do-not-change-a-persona-s-version
+  "Recorded before teams were added. A stored persona's version must not change with a release."
+  (is (equal "4e8506db8c12efd050e0597485054316fc114d39883fc78abe410444f8a24471"
+             (p:persona-version (editor)))))
+
+(test a-team-file-is-read-and-has-a-version
+  (let ((team (desk)))
+    (is (equal '("editor" "checker") (p:team-members team)))
+    (is (equal "checker" (p:team-lead team)))
+    (is (equal "Two editors" (p:localized (p:team-title team) "ru" "en")))
+    (is (equal +desk+ (p:team-text team)))
+    (is (equal (p:team-version team)
+               (p:team-version (p:parse-team (crlf (uiop:frob-substrings +desk+ '("editor, checker") "editor ,checker"))))))
+    (is (not (equal (p:team-version team) (p:team-version (desk 'p:team-members '("checker" "editor")))))
+        "the order of the members is part of the definition"))
+  (signals p:persona-file-invalid (p:parse-team (format nil "id: x~%means: search~%")))
+  (signals p:persona-file-invalid (p:parse-team (format nil "id: x~%~%--- role~%You edit.~%")))
+  (signals p:persona-file-invalid (p:parse-persona +desk+)))
+
+(test each-rule-for-a-team-has-a-finding
+  (is (null (team-codes (desk))) "control")
+  (is (null (team-codes (desk 'p:team-lead ""))) "a lead is optional")
+  (is (equal '((:bad-id "id" :blocking)) (team-codes (desk 'p:team-id "a b"))))
+  (is (equal '((:missing-display "summary" :blocking)) (team-codes (desk 'p:team-summary '()))))
+  (is (equal '((:no-members "members" :blocking)) (team-codes (desk 'p:team-members '() 'p:team-lead ""))))
+  (is (equal '((:repeated-member "members" :blocking))
+             (team-codes (desk 'p:team-members '("editor" "checker" "editor" "editor")))))
+  (is (equal '((:team-lead-not-member "lead" :blocking)) (team-codes (desk 'p:team-lead "nobody"))))
+  (is (null (team-codes (desk) (list (editor) (checker)))) "control")
+  (is (equal '((:team-member-missing "members" :blocking)) (team-codes (desk) (list (editor))))))
+
+(test the-length-of-a-team-is-its-longest-member-s-with-the-team-s-brief
+  (let* ((long (checker 'p:persona-brief (list (cons "en" (make-string 500 :initial-element #\x)))))
+         (personas (list (editor) long (editor 'p:persona-id "other" 'p:persona-brief
+                                                (list (cons "en" (make-string 900 :initial-element #\x))))))
+         (n (length (p:persona-instructions long :team (desk)))))
+    (is (> n (length (p:persona-instructions long))))
+    (is (equal '((:too-long "brief" :blocking)) (team-codes (desk) personas :budget (1- n) :count-tokens #'length)))
+    (is (null (team-codes (desk) personas :budget (* 2 n) :count-tokens #'length))
+        "control, and a persona outside the team does not count")))
+
+(test the-team-s-brief-comes-before-the-persona-s-parts
+  (is (eql 0 (search (format nil "## Your team~%Work from the same draft.~%~%## Role~%")
+                     (p:persona-instructions (editor) :team (desk)))))
+  (is (eql 0 (search (format nil "## Your team~%Работайте над одним черновиком.~%~%## Role~%Вы")
+                     (p:persona-instructions (editor) :team (desk) :locale "ru")))))
+
+(test a-team-s-choices-are-its-members-with-the-lead-first
+  (let* ((others (list (editor) (checker) (editor 'p:persona-id "third")))
+         (library (p:make-library :shipped others :teams (list (desk)))))
+    (flet ((ids (&rest arguments) (mapcar (lambda (c) (getf c :id)) (apply #'p:persona-choices library arguments))))
+      (is (equal '("checker" "editor") (ids :team "desk")))
+      (is (equal '("editor" "checker" "third") (ids)) "control: without a team, all of them")
+      (signals error (ids :team "nobody"))
+      (p:edit-persona library (editor 'p:persona-name "Vera B."))
+      (is (equal "Vera B." (getf (second (p:persona-choices library :team "desk")) :name))
+          "a member's local edit applies in the team"))
+    (is (equal "desk" (p:team-id (p:resolve-team library "desk"))))
+    (is (null (p:resolve-team library "x")))
+    (is (= 1 (length (p:list-teams library)))))
+  (let ((library (p:make-library :shipped (list (editor) (checker 'p:persona-visibility :operator)) :teams (list (desk)))))
+    (is (equal '("editor") (mapcar (lambda (c) (getf c :id)) (p:persona-choices library :team "desk")))
+        "a user does not see the operator's persona, although it leads the team")
+    (is (equal '("checker" "editor")
+               (mapcar (lambda (c) (getf c :id)) (p:persona-choices library :team "desk" :caller :operator)))))
+  (signals p:persona-invalid (p:make-library :shipped (list (editor)) :teams (list (desk))))
+  (signals error (p:make-library :shipped (list (editor) (checker)) :teams (list (desk) (desk)))))
+
 ;;; --- files on disk ------------------------------------------------------------------------
 
 (defmacro with-fresh-directory ((dir) &body body)
@@ -340,6 +440,21 @@ You edit.
         (is (equal '(:bad-id) (mapcar #'p:finding-code (p:persona-invalid-findings c))))))))
 
 ;;; --- the store and the library -----------------------------------------------------------------
+
+(test a-directory-s-teams-are-its-second-value
+  (with-fresh-directory (dir)
+    (write-file (merge-pathnames "personas/editor.persona" dir) +editor+)
+    (is (null (nth-value 1 (p:load-persona-directory dir))) "control: no teams")
+    (write-file (merge-pathnames "teams/desk.team" dir) +desk+)
+    (handler-case (progn (p:load-persona-directory dir) (fail "a team with a missing member was loaded"))
+      (p:persona-invalid (c)
+        (is (equal "desk" (p:persona-invalid-id c)))
+        (is (equal '(:team-member-missing) (mapcar #'p:finding-code (p:persona-invalid-findings c))))))
+    (write-file (merge-pathnames "personas/checker.persona" dir) (p:persona-text (checker)))
+    (multiple-value-bind (personas teams) (p:load-persona-directory dir)
+      (is (equal '("checker" "editor") (mapcar #'p:persona-id personas)))
+      (is (equal '("desk") (mapcar #'p:team-id teams)))
+      (is (p:make-library :shipped personas :teams teams)))))
 
 (test the-memory-store-keeps-copies
   (let ((s (p:make-memory-persona-store))
