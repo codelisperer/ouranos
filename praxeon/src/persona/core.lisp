@@ -236,12 +236,18 @@ left out. See the file's commentary for the rules."
   (define (%when bad f)
     (if bad (make-list f) Nil))
 
+  (declare %blank? (String -> Boolean))
+  (define (%blank? s)
+    "Whether the file would hold nothing for S: it is empty, or only white space."
+    (== (normalize-text s) ""))
+
   (declare check-structure (String * String * String * String * String * String * String
                             * String * String * String -> (List Finding)))
   (define (check-structure format id locale name title summary accent role visibility owner)
     "The findings that stop a definition from loading: an unsupported format, an id outside
 [A-Za-z0-9_-], no default locale, no name, title, summary or role in the default locale, an accent
-that is not #rrggbb, and a visibility or owner that is not one of its values. Empty means absent."
+that is not #rrggbb, and a visibility or owner that is not one of its values. Empty means absent, and so
+does only white space in the name, title, summary or role."
     (list:concat
      (make-list
       (%when (not (== format "1"))
@@ -250,13 +256,13 @@ that is not #rrggbb, and a visibility or owner that is not one of its values. Em
              (%blocking "bad-id" "id" "The id must be letters, digits, '_' or '-', and not empty."))
       (%when (== locale "")
              (%blocking "missing-locale" "locale" "The definition must name its default locale."))
-      (%when (== name "")
+      (%when (%blank? name)
              (%blocking "missing-display" "name" "The persona needs a name."))
-      (%when (== title "")
+      (%when (%blank? title)
              (%blocking "missing-display" "title" "The persona needs a title in its default locale."))
-      (%when (== summary "")
+      (%when (%blank? summary)
              (%blocking "missing-display" "summary" "The persona needs a summary in its default locale."))
-      (%when (== role "")
+      (%when (%blank? role)
              (%blocking "missing-role" "role" "The persona needs a role: what it is for, in its default locale."))
       (%when (and (not (== accent "")) (not (accent-ok? accent)))
              (%blocking "bad-accent" "accent" "The accent must be a colour written as #rrggbb."))
@@ -264,6 +270,62 @@ that is not #rrggbb, and a visibility or owner that is not one of its values. Em
              (%blocking "bad-visibility" "visibility" "The visibility must be user or operator."))
       (%when (not (or (== owner "system") (== owner "user")))
              (%blocking "bad-owner" "owner" "The owner must be system or user.")))))
+
+  ;; --- what the file format can hold ----------------------------------------------------------
+  ;;
+  ;; A definition is kept as its canonical text, so a value the text cannot hold would read back as
+  ;; something else: a name with a line break in it as a name and another field. These find each such
+  ;; value. The arguments are parallel lists, one element for each value of the definition.
+
+  (declare %each ((String * String -> Boolean) * String * String * (List String) * (List String)
+                  -> (List Finding)))
+  (define (%each bad? code message fields values)
+    "A blocking finding for each of VALUES that BAD? is true of, on the field at its place in FIELDS."
+    (list:concat
+     (list:zipWith (fn (field value) (%when (bad? field value) (%blocking code field message)))
+                   fields values)))
+
+  (declare %line-break? (String -> Boolean))
+  (define (%line-break? s)
+    (lisp (-> Boolean) (s)
+      (cl:and (cl:find-if (cl:lambda (c) (cl:or (cl:char= c #\Newline) (cl:char= c #\Return))) s)
+              cl:t)))
+
+  (declare check-lines ((List String) * (List String) -> (List Finding)))
+  (define (check-lines fields values)
+    "A finding for each value with a line break in it, where the file has one line."
+    (%each (fn (_ v) (%line-break? v)) "line-break"
+           "This must be one line, with no line break in it." fields values))
+
+  (declare check-names ((List String) * (List String) -> (List Finding)))
+  (define (check-names fields names)
+    "A finding for each name with a comma in it, where the file separates names with commas."
+    (%each (fn (_ n) (lisp (-> Boolean) (n) (cl:and (cl:find #\, n) cl:t)))
+           "bad-name" "A name here must not have a comma in it." fields names))
+
+  (declare check-bodies ((List String) * (List String) -> (List Finding)))
+  (define (check-bodies fields bodies)
+    "A finding for each section's text with a line that the file would read as the next section's head."
+    (%each (fn (_ body)
+             (let ((text (normalize-text body)))
+               (lisp (-> Boolean) (text)
+                 (cl:or (cl:eql 0 (cl:search "--- " text))
+                        (cl:and (cl:search (cl:format cl:nil "~%--- ") text) cl:t)))))
+           "section-line" "A line here must not begin with three hyphens and a space, which starts a section."
+           fields bodies))
+
+  (declare check-locales ((List String) * (List String) -> (List Finding)))
+  (define (check-locales fields locales)
+    "A finding for each locale that is not letters, digits, '_' or '-', and for each that a field has
+twice."
+    (<> (%each (fn (_ l) (not (%id-ok? l))) "bad-locale"
+               "A locale must be letters, digits, '_' or '-', and not empty." fields locales)
+        (map (fn (field) (%blocking "repeated-locale" field "This has two texts for one locale."))
+             (map %until-space (%repeated (list:zipWith (fn (f l) (<> f (<> " " l))) fields locales))))))
+
+  (declare %until-space (String -> String))
+  (define (%until-space s)
+    (lisp (-> String) (s) (cl:subseq s 0 (cl:position #\Space s))))
 
   ;; --- the quality checks -----------------------------------------------------------------
   ;;
