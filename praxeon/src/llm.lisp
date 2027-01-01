@@ -124,11 +124,14 @@ key, or the next request to such a server goes without it."
           ;; :PROVIDER-ITEMS and sent back unchanged.
           (when provider-items (list :provider-items provider-items))))
 
-(defun tool-result-part (tool-use-id content &optional is-error)
+(defun tool-result-part (tool-use-id content &optional is-error labels)
   "A neutral part carrying the RESULT of the call TOOL-USE-ID back to the model.
-CONTENT is a string; IS-ERROR marks a failed application."
-  (list :type :tool-result :tool-use-id tool-use-id :content content
-        :is-error is-error))
+CONTENT is a string; IS-ERROR marks a failed application. LABELS, a list of strings, says what kind of
+data CONTENT is, for an agent's data policy (ACTOR:LABELLED-RESULT). They are kept in the part, so they
+stay with the history, and no provider is sent them."
+  (list* :type :tool-result :tool-use-id tool-use-id :content content
+         :is-error is-error
+         (and labels (list :labels labels))))
 
 ;;; --- an image the model is shown (#995) ------------------------------------------------
 ;;;
@@ -461,6 +464,16 @@ lookup, so another name that resolves to a loopback address is answered NIL. NIL
 The rule is aion/http-client's LOOPBACK-HOST-P, the one a request made with :STAY-LOCAL is held
 to, so the two cannot disagree about which hosts are this machine."
   (and endpoint (http:loopback-host-p (endpoint-host endpoint)) t))
+
+(defgeneric provider-on-this-machine-p (provider)
+  (:documentation "True when the model PROVIDER calls runs on this machine, so that what is sent to it
+stays here. An app's data policy reads it (ADR-0004). NIL, the default, when that is not known.
+
+An OpenAI-compatible provider answers from its settings, with no request: its base URL is a loopback
+address (ENDPOINT-LOOPBACK-P), and, for Ollama, its model's name is not that of a model Ollama runs in
+its cloud. A server on this machine that forwards requests elsewhere cannot be told from one that does
+not. OLLAMA-MODEL-LOCATION asks an Ollama server where a model runs.")
+  (:method ((provider t)) nil))
 
 (defgeneric supports-tool-choice-p (provider)
   (:documentation "True when PROVIDER can honour a TOOL-CHOICE other than :auto.
@@ -2066,6 +2079,17 @@ LABEL; a STAY-LOCAL refusal is signalled as itself (#1293)."
 
 (defmethod provider-endpoint ((p openai-connection))
   (parse-endpoint (oai-base-url p)))
+
+(defmethod provider-on-this-machine-p ((p openai-connection))
+  (endpoint-loopback-p (ignore-errors (provider-endpoint p))))
+
+(defun ollama-provider-p (provider)
+  "True when PROVIDER is the OpenAI-compatible backend made for Ollama."
+  (and (typep provider 'openai-compatible) (equalp "ollama" (oai-impl provider))))
+
+(defmethod provider-on-this-machine-p ((p openai-compatible))
+  (and (call-next-method)
+       (not (and (ollama-provider-p p) (model-of p) (%cloud-name-p (model-of p))))))
 
 (defmethod initialize-instance :after ((p openai-compatible) &key)
   (unless (slot-boundp p 'image-input)

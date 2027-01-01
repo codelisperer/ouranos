@@ -447,6 +447,23 @@ returns it with a second value, :TRUNCATED."
   (let ((r (find-restart 'accept-truncated condition)))
     (when r (invoke-restart r))))
 
+(define-condition decision-required (condition) ()
+  (:documentation "Mixed into an error that waits for the app to choose a restart of the turn, such as
+CEILING:BUDGET-EXHAUSTED. ACT does not turn one into a MEANS-FAILURE, so when the turn that signals it is
+a delegated one, the app's handler around the outermost turn still gets it, with its restarts."))
+
+(defun continue-over-budget (&optional condition)
+  "Invoke CONTINUE-OVER-BUDGET: make the model call although the budget does not allow it. The call is
+charged to the ledger as usual, and the next one asks again."
+  (let ((r (find-restart 'continue-over-budget condition)))
+    (when r (invoke-restart r))))
+
+(defun refuse-turn (&optional condition)
+  "Invoke REFUSE-TURN: end the turn that CEILING:BUDGET-GUARD stopped as a halted turn whose note gives
+the reason, without calling the model."
+  (let ((r (find-restart 'refuse-turn condition)))
+    (when r (invoke-restart r))))
+
 (defun abandon-turn (&optional condition)
   "Invoke ABANDON-TURN: end the turn with no answer. RUN-TURN returns NIL with a second value,
 :ABANDONED."
