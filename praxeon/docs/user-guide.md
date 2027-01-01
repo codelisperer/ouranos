@@ -2499,6 +2499,7 @@ persona goes in the app's own rules, which come first and which no persona can c
 | Code | | |
 |---|---|---|
 | `:missing-role`, `:missing-display`, and the other codes of `validate-persona` | blocking | |
+| `:line-break`, `:bad-name`, `:section-line`, `:bad-locale`, `:repeated-locale` | blocking | From `validate-persona` too: a value the file would read back as something else, such as a name with a line break. |
 | `:means-not-offered`, `:corpus-not-offered`, `:means-excluded-by-rules` | blocking | One for each name. |
 | `:too-long` | blocking over the budget, advisory over four fifths of it | For the longest locale. |
 | `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |

@@ -28,6 +28,16 @@ its tag.
   `praxeon/persona-db:make-db-team-store`. A persona store an app wrote itself can hold teams too, in a second
   instance, if it reads a definition with `definition-id` and `definition-text`.
 
+### Fixed
+
+- **A persona with a value its file cannot hold is refused** (part of #1547). Before, a name with a line break
+  in it was saved, and with `praxeon/persona-db` the text after the break was read back as another field, such
+  as a tool the persona may use, or made `list-personas` signal for the whole store. `validate-persona`,
+  `edit-persona`, `author-persona` and `make-library` now find `:line-break`, `:bad-name` (a comma in a tool's or
+  a corpus's name), `:section-line` (a line that begins `--- `), `:bad-locale` and `:repeated-locale`. An app
+  that stored personas written by users can run `validate-persona` on a persona before it stores it with
+  `persona-put` itself, which does not check.
+
 ## v0.1.10 — 2026-12-30
 
 ### An app may have to act
