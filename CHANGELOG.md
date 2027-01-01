@@ -48,6 +48,14 @@ its tag.
 
 ### Added
 
+- **New system `praxeon/persona-ui`: pages to create and edit personas and teams** (part of #1547).
+  `make-persona-editor` takes the app's library, a function that says who the caller is, and the app's page
+  layout, and `wrap-editor` serves the pages under a prefix. They show what `check-persona` and `check-team`
+  find next to the field it is about, need no script, and answer 409 when somebody else has saved since the
+  form was opened. A user does not see an operator's persona and cannot change a locked field.
+- **`praxeon/persona:update-persona` and `update-team`** (part of #1547) store a changed version of an
+  authored definition, or of an edit whose definition is no longer shipped. Before, an app had to call
+  `persona-put`, which checks nothing.
 - **`hyperion/kit/form` has labelled form fields** (part of #1547): `text-field`, `text-area`, `lines-field`
   (a list of items, one on each line), `select-field`, `checkbox-group`, `colour-field`, and `locale-fields`
   for a text in several languages. Each takes a help text and the problems the server found, and ties them to

@@ -807,6 +807,29 @@ PERSONA has. Signals PERSONA-INVALID when it has a blocking finding. Returns the
           (persona-base-version p) nil)
     (persona-put (library-store library) (%check p))))
 
+(defun %local-or-lose (id store)
+  (or (persona-get store id)
+      (error "praxeon/persona: there is no local definition ~S to update" id)))
+
+(defun update-persona (library persona)
+  "Store PERSONA in place of the local definition with its id, which keeps its origin and the version it was
+copied from: for a change to an authored persona, or to an edit of one that is no longer shipped. Signals an
+error when there is no local definition with that id, and PERSONA-INVALID when PERSONA has a blocking
+finding. Returns the stored persona."
+  (let ((old (%local-or-lose (persona-id persona) (library-store library)))
+        (p (copy-persona (%check persona))))
+    (setf (persona-origin p) (persona-origin old)
+          (persona-base-version p) (persona-base-version old))
+    (persona-put (library-store library) p)))
+
+(defun update-team (library team)
+  "Store TEAM in place of the local team with its id, as UPDATE-PERSONA does a persona."
+  (let ((old (%local-or-lose (team-id team) (library-team-store library)))
+        (c (copy-team (%check-team team (list-personas library)))))
+    (setf (team-origin c) (team-origin old)
+          (team-base-version c) (team-base-version old))
+    (persona-put (library-team-store library) c)))
+
 (defun edit-team (library team)
   "Store TEAM as the local edit of the shipped team with its id, as EDIT-PERSONA does a persona. Its
 members may be any of LIBRARY's personas, authored ones too: PERSONA-INVALID when one does not exist."

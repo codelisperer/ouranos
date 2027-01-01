@@ -569,6 +569,26 @@ Work from the same draft.
 (defun library (&rest shipped)
   (p:make-library :shipped (or shipped (list (editor)))))
 
+(test an-update-keeps-where-a-definition-came-from
+  (let* ((lib (p:make-library :shipped (list (editor)) :teams '())) (new (p:author-persona lib (editor))))
+    (setf (p:persona-name new) "Nia" (p:persona-origin new) :edited)
+    (is (eq :authored (p:persona-origin (p:update-persona lib new))))
+    (is (equal "Nia" (p:persona-name (p:resolve-persona lib (p:persona-id new)))))
+    (setf (p:persona-name new) "")
+    (signals p:persona-invalid (p:update-persona lib new))
+    (signals error (p:update-persona lib (editor)) "nothing local has that id")
+    ;; An edit that outlives its shipped definition keeps the version it was copied from.
+    (let* ((edit (p:edit-persona lib (editor 'p:persona-name "E"))) (base (p:persona-base-version edit))
+           (later (p:make-library :shipped '() :store (p:library-store lib))))
+      (is (equal base (p:persona-base-version (p:update-persona later (editor 'p:persona-name "E2")))))
+      (is (eq :edited (p:persona-origin (p:resolve-persona later "editor")))))
+    (let ((team (p:author-team lib (p:make-team :name "T" :title '(("en" . "T")) :summary '(("en" . "S")) :members '("editor")))))
+      (setf (p:team-name team) "T2")
+      (is (eq :authored (p:team-origin (p:update-team lib team))))
+      (is (equal "T2" (p:team-name (p:resolve-team lib (p:team-id team)))))
+      (setf (p:team-members team) '("nobody"))
+      (signals p:persona-invalid (p:update-team lib team)))))
+
 (test an-edit-replaces-the-shipped-definition-and-reverts
   (let* ((lib (library))
          (shipped-version (p:persona-version (p:resolve-persona lib "editor"))))

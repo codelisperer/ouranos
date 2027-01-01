@@ -2917,6 +2917,7 @@ apart; it is not a signature.
 (praxeon/persona:persona-diff *personas* "editor")          ; => differences, :unchanged or :changed
 (praxeon/persona:persona-revert *personas* "editor")        ; drop the edit
 (praxeon/persona:author-persona *personas* new-persona)     ; a new one, under a generated id
+(praxeon/persona:update-persona *personas* changed)         ; a change to one that is stored already
 ```
 
 An edit records the version of the shipped definition it was copied from, so `persona-diff` can
@@ -2972,7 +2973,7 @@ Work from the same draft.
   example for a user when every member is an operator's persona. An app shows no picker then.
 - A team gives its members no tool they do not have, and cannot change the app's rules.
 - `validate-team` and `check-team` return findings as `validate-persona` and `check-persona` do.
-- `edit-team`, `author-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
+- `edit-team`, `author-team`, `update-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
   counterparts do for personas. A local team may have authored personas as members. When one of them is
   deleted, the team keeps its id, `persona-choices` leaves it out and `check-team` reports it.
 - Local teams are kept in `make-library`'s `:team-store`, a store apart from the personas'. It is in memory
@@ -2989,6 +2990,60 @@ project's, the user's default and a built-in one, and returns the first that exi
 
 Both take `:caller`, which is `:user` (the default) or `:operator`. A persona whose visibility is
 `operator` is never returned to a user, even when it is named first.
+
+### Pages to edit them
+
+`praxeon/persona-ui` is an editor an app puts in its own pages: a list of the personas and teams, and for
+each a form, a copy, and a way back to the shipped definition. The app writes the page around it:
+
+```lisp
+(asdf:load-system "praxeon/persona-ui")
+
+(defparameter *editor*
+  (praxeon/persona-ui:make-persona-editor
+   :prefix "/settings/personas"
+   :library (lambda (env) (library-of (signed-in-user env)))      ; or one library for everyone
+   :caller (lambda (env)                                          ; NIL is answered 403
+             (let ((user (signed-in-user env)))
+               (cond ((null user) nil) ((operator-p user) :operator) (t :user))))
+   :layout (lambda (env title contents)                           ; the whole page, as a string
+             (my-page env title contents))                        ; CONTENTS writes into spinneret:*html*
+   :locales '(("en" "English") ("ru" "Русский"))                  ; the default one first
+   :means '(("search" "Search the web") ("read-document" "Read a document"))
+   :corpora '(("style-guide" "The style guide"))
+   :rules *house-rules* :budget 2000))
+
+(praxeon/persona-ui:wrap-editor *editor* my-app)                  ; or EDITOR-APP, to route it yourself
+```
+
+The page needs the stylesheets `(hyperion/assets:url :bulma)` and `(hyperion/assets:url :kit)`. The pages are
+links and forms, and need no script.
+
+- **Give each user a library of their own when the app has accounts.** With one library for everyone, each
+  user sees the personas the others wrote and can change them. A user's library has the shipped
+  personas and a store that holds only that user's: a table of their own (`:table` of
+  `make-db-persona-store`), or the app's own store, over rows that name their user.
+- **Who may change what.** An operator may change everything. A user may change a persona whose owner is
+  `user` and a team written in the app, and may copy any they can see; the copy is theirs. Pass `:may-edit`,
+  a function of the env and the definition, and `:may-create`, a function of the env, for other rules.
+- **Locked fields.** A user cannot change `:visibility`, `:owner` or `:model`, and the form does not show them.
+  `:locked` is the list. The editor ignores a value posted for one.
+- **An operator's persona is hidden from users** in the list, in its own page, which answers 404, and in the
+  findings. A team that has one shows how many members are hidden and keeps them when a user saves it.
+- **What stops a save** is a blocking finding of `check-persona` or `check-team`, shown next to its field;
+  the draft stays in the form. Advisories are shown after the save. A tool that the persona has and the app
+  no longer offers is a blocking finding, and the form lists it until it is cleared. No tool ticked means no
+  tools.
+- **Two people at once.** When somebody else has saved since the form was opened, the answer is 409 with the
+  draft and a message, and saving again replaces their change. This holds within one process: two processes
+  that save at the same moment are not compared.
+- **Other languages.** `:labels` is a plist of the page's text, with the keys of
+  `praxeon/persona-ui:*default-labels*`, and `:finding-text` a function from a finding to its text. `:locale`, a
+  function of the env, chooses the language of the titles in the list.
+- **Posts from another site** are refused by their `Sec-Fetch-Site` or `Origin` header, and each form carries the
+  token of `hyperion/csrf:wrap-csrf` when the app uses it. A proxy in front must pass the `Host` header on.
+
+The editor cannot try a persona out.
 
 ## 18. Run the tests
 
