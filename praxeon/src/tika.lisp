@@ -21,10 +21,11 @@
                     (#:llm #:praxeon/llm)
                     (#:http #:aion/http-client)
                     (#:cnd #:praxeon/conditions)
+                    (#:log #:aion/log)
                     (#:jzon #:com.inuoe.jzon))
   (:documentation "Apache Tika server as a PRAXEON/RETRIEVAL document parser (#1457).")
   (:export #:tika-parser #:make-tika-parser #:tika-base-url #:tika-stay-local #:tika-put
-           #:tika-ocr-preset #:ocr-preset-name-p
+           #:tika-ocr-preset #:ocr-preset-name-p #:pages-not-read
            #:xhtml-text #:*max-reply-octets*))
 
 (in-package #:praxeon/tika)
@@ -75,7 +76,8 @@ Tika's reply does not say when one was not.
 
 Without OCR-PRESET, whether scanned pages are read is up to the server. A PDF or an image file that
 comes back with no text because nothing read its pages is TEXT-RECOGNITION-FAILED. One that has text
-on some pages comes back without the scanned ones."
+on some pages comes back without the scanned ones, with a warning in the log, and PAGES-NOT-READ says
+how many there may be."
   (check-type base-url string)
   (make-instance 'tika-parser :base-url (string-right-trim "/" base-url) :stay-local stay-local
                               :ocr-preset ocr-preset))
@@ -151,10 +153,14 @@ writes one value as a string and several as an array."
       (integer (list (princ-to-string value)))
       (t '()))))
 
+(defun %ocr-page-count (document)
+  "How many pages of DOCUMENT, a PDF, needed OCR, or 0 when Tika does not say."
+  (let ((pages (first (%values document +ocr-page-count-keys+))))
+    (max 0 (or (and pages (parse-integer pages :junk-allowed t)) 0))))
+
 (defun %needs-recognition-p (document)
   "Whether the text of DOCUMENT, or of some of its pages, is only in images, as far as Tika tells."
-  (or (let ((pages (first (%values document +ocr-page-count-keys+))))
-        (plusp (or (and pages (parse-integer pages :junk-allowed t)) 0)))
+  (or (plusp (%ocr-page-count document))
       (let ((type (first (%values document '("Content-Type")))))
         (and type (member (string-trim " " (subseq type 0 (position #\; type))) +image-types+
                           :test #'string-equal)
@@ -173,6 +179,22 @@ an exception in the document."
       (let ((reached (gethash "tk:exception:task-deadline-reached" document)))
         (or (eq t reached) (equal "true" reached)))))
 
+(defun %recognition-called-p (document)
+  "Whether Tika called an OCR engine, of any kind, for DOCUMENT."
+  (some (lambda (package) (%called-p document package)) '(".ocr." ".vlm.")))
+
+(defun pages-not-read (document)
+  "At most how many pages of DOCUMENT, a PARSED-DOCUMENT from a TIKA-PARSER, needed OCR and did not get
+it, so that their text is missing. It is 0 when an OCR engine read them.
+
+It is not exact. Tika counts a blank page too, and when it read some pages and left others out, it does
+not say how many, so all of them are counted. It counts a PDF's pages only. With an OCR preset a
+document with such a page is TEXT-RECOGNITION-FAILED, so this is for a parser without one."
+  (let ((metadata (rc:parsed-document-metadata document)))
+    (if (and (%recognition-called-p metadata) (not (%pages-left-out-p metadata)))
+        0
+        (%ocr-page-count metadata))))
+
 (defun %check-recognition (document text preset)
   "Signal TEXT-RECOGNITION-FAILED when DOCUMENT, whose text is TEXT, needed OCR and did not get it.
 With no PRESET, that is only when TEXT is blank and no OCR engine was called."
@@ -180,7 +202,7 @@ With no PRESET, that is only when TEXT is blank and no OCR engine was called."
     (when (%needs-recognition-p document)
       (cond ((null preset)
              (when (and (every (lambda (c) (member c '(#\Space #\Tab #\Newline #\Return))) text)
-                        (notany (lambda (package) (%called-p document package)) '(".ocr." ".vlm.")))
+                        (not (%recognition-called-p document)))
                (failed :not-run "the document's pages are images, and the Tika server has no OCR")))
             ((not (%called-p document ".TesseractOCRParser"))
              (failed :not-run "the document has pages that are images, and Tika did not call Tesseract for them"))
@@ -262,7 +284,13 @@ in filename*, percent-encoded as UTF-8 (RFC 6266), because a header has no encod
                first)
       (let ((text (xhtml-text xhtml)))
         (%check-recognition first text preset)
-        (rc:make-parsed-document :text text :metadata metadata)))))
+        (let* ((document (rc:make-parsed-document :text text :metadata metadata))
+               (pages (pages-not-read document)))
+          ;; The count and nothing else: a name or a title would be the document's own text.
+          (when (plusp pages)
+            (log:warn "praxeon/tika: a document has pages that needed OCR and were not read, or are blank"
+                      :pages pages))
+          document)))))
 
 ;;; --- XHTML to text ---------------------------------------------------------------
 

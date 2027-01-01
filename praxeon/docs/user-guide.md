@@ -1157,7 +1157,7 @@ settings below, load the system and call `(praxeon/service:serve (praxeon/servic
 ```sh
 curl -H 'Content-Type: application/pdf' --data-binary @handbook.pdf \
   'http://127.0.0.1:8080/ingest?document=handbook'
-# {"document":"handbook","result":"added","embedded":2}
+# {"document":"handbook","result":"added","embedded":2,"pages_not_read":0}
 
 curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
 # {"answer":"It is sent on the first business day [1].","truncated":false,"searched_everything":true,
@@ -1169,6 +1169,9 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
   embedded. If the embedding server fails on the document, it is stored and the reply is 502
   `embedding_failed` with its id in `document`; sending it again embeds what is missing. Other
   documents are not affected.
+- `pages_not_read` is at most how many of a PDF's pages were stored without their text, because the
+  text is in an image that nothing read. Blank pages are counted too. It is always 0 when
+  `PRAXEON_TIKA_OCR_PRESET` is set.
 - After the embedding model changes, each document is embedded again when it is next sent. Until then
   `searched_everything` is false.
 - `chunks` lists every passage the model was given, and `cited` marks those the answer names.
@@ -1196,7 +1199,9 @@ asks for it; [`deploy/tika`](../../deploy/tika/README.md) has a configuration wi
   The error is 502 `text_recognition_unavailable` when Tesseract did not run or Tika has no such
   preset, and 422 `document_partly_read` when some pages were left out, for example past a page limit.
 - Without it, a PDF or an image file that has no text at all is 422 `document_has_no_text`. **A PDF with
-  some typed pages and some scanned ones is stored without the scanned ones, and nothing says so.**
+  some typed pages and some scanned ones is stored without the scanned ones.** The reply's
+  `pages_not_read` is then more than 0, and the service logs a warning with the number. It is not
+  refused, because Tika counts blank pages too.
 - Text in a picture inside another kind of document, such as a Word file, is read too. When it was not
   read, Tika's reply does not say so, and neither does the service.
 - Tesseract reads text only. Pages with several columns or sidebars can come back in the wrong order,
