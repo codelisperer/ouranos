@@ -580,13 +580,13 @@ server. A change that drops one fails here rather than in a user's session."
 ;;; Finding 1: the praxeon backend.
 
 (test the-selection-spec-passes-praxeons-schema-check
-  "The schema declares maxItems, minimum and additionalProperties, which praxeon's schema
-validation does not read, so GENERATE-STRUCTURED refuses the spec before any request unless a
-validator enforces them. Control: the same schema with no validator is refused."
+  "The schema declares maxItems, minimum and additionalProperties, which praxeon's schema check
+reads (#987), so GENERATE-STRUCTURED takes the spec. Control: the same schema, checked at its top
+level only and with no validator, is refused."
   (finishes (llm:check-schema-enforceable (hook:selection-spec)))
   (signals llm:unenforceable-schema
     (llm:check-schema-enforceable
-     (llm:make-tool-spec :name "select_lines" :description "x"
+     (llm:make-tool-spec :name "select_lines" :description "x" :check :top-level
                          :schema (jzon:parse (jzon:stringify (llm:tool-spec-schema (hook:selection-spec))))))))
 
 (defun %range (from to &rest more)

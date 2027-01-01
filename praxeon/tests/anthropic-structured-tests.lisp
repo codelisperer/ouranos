@@ -152,7 +152,7 @@ properties.")
          (before (jzon:parse +constrained-schema-text+))
          (spec (llm:make-tool-spec :name "pick" :description "Pick." :schema schema
                                    :validators (list (constantly nil)))))
-    (multiple-value-bind (handler seen) (%provider-server "{\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"keep\\\":[]}\"}]}" '())
+    (multiple-value-bind (handler seen) (%provider-server "{\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"keep\\\":[{\\\"from\\\":1},{\\\"from\\\":2}]}\"}]}" '())
       (aion/test-http:with-server (s handler)
         (llm:generate-structured (%anthropic-model-at s "claude-opus-5-5") (list (llm:msg "user" "hi")) spec))
       (is (search "{maxItems: 40, minItems: 2}" (first (car seen))) "the copy was the one sent"))

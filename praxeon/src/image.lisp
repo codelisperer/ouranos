@@ -1240,6 +1240,9 @@ An app normally calls REGISTER-OPENAI-IMAGE, which registers nothing when there 
                                                 :agent (actor:agent-name agent)))))
        (format nil "~{~A~^~%~}"
                (mapcar (lambda (r) (%summary r (funcall on-image r))) results)))))
+   ;; The function below checks its arguments itself, and takes more than the schema says: a size in
+   ;; any case, and an image named twice, which counts once (#987).
+   :check-arguments nil
    :schema (%schema qualities default-size default-quality max-references
                     (image-provider-accepts-mask-p provider))
    :capability capability :source source :requires-user-intent requires-user-intent

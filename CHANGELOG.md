@@ -12,6 +12,27 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **A tool call whose arguments do not fit the means's schema is not run** (#987). The model is told every
+  problem and can call again; the user is not asked about it. This is on for every means registered with a
+  `:schema`, by `praxeon/actor:register-means` or from an MCP server, in a turn and in `run-guarded-call`.
+  Before, the means got whatever the model wrote, so a means that took more than its schema says now has
+  such calls refused: a number written as a string, for example, or null for an optional property.
+  Correct the schema, or register the means with `:check-arguments nil`.
+- **`praxeon/llm:validate-against-schema` checks nested objects and arrays, and more keywords** (#987):
+  `items`, `enum`, `nullable`, `additionalProperties` false, and the limits on lengths, sizes and numbers.
+  `generate-structured` uses it, so it asks the model again for a record that breaks one of these. A
+  string or false no longer passes as an array. A tool-spec whose app keeps the good items of an array
+  and drops the bad ones needs `:check :top-level`, which is the check as it was: otherwise one bad item
+  refuses the whole record. `unenforced-declarations` no longer lists these keys, so a tool-spec that had
+  a validator only to satisfy `check-schema-enforceable` may not need it now.
+
+### Added
+
+- **`praxeon/actor:replace-means-schema` gives a registered means another schema** (#987), for one made
+  from a database that changes during a conversation.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act

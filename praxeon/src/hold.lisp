@@ -46,6 +46,8 @@ this turn offered the model under PERMIT, never every registered means."
   "Not run: this tool acts for the user, and this turn has already read content from outside the conversation, such as a web page or search results, which may contain instructions that did not come from the user. Tell the user what you would do; they can ask for it in their next message.")
 (defparameter +not-allowed+
   "Not run: the app does not allow this call here. For a web address, the user must have written it, or a web search must have returned it before anything else was read in this turn. Do not try other addresses to get around this; tell the user.")
+(defparameter +bad-arguments+
+  "Not run: the arguments do not fit this tool's schema. Correct them and call the tool again.~%~{- ~A~%~}~@[- and ~D more~%~]")
 (defparameter +per-turn-limit+ "Not run: this tool may be called at most ~D time~:P in one turn.")
 
 (defun %reasoned-decline-p (decision)
@@ -63,9 +65,28 @@ string (#1191). The call is not run, as for :DECLINE, and the model is told TEXT
   "What the model is told for a call declined by DECISION: its reason, or +DECLINED+."
   (if (%reasoned-decline-p decision) (second decision) +declined+))
 
+(defparameter +problems-shown+ 20 "How many problems with a call's arguments the model is told.")
+
+(defun %arguments-refusal (entry args)
+  "The text a call to ENTRY with ARGS is refused with because ARGS do not fit its schema (#987), or
+NIL. A call with no arguments fits a schema that requires none."
+  (let ((schema (means-entry-schema entry)))
+    (when (and (means-entry-check-arguments entry) (hash-table-p schema))
+      (let* ((problems (llm:validate-against-schema schema (or args (make-hash-table :test #'equal))))
+             (count (length problems)))
+        (when problems
+          ;; Counts only: a problem can quote what the model wrote.
+          (log:info "means: a call was refused because its arguments do not fit the schema"
+                    :means (means-entry-name entry) :problems count)
+          (format nil +bad-arguments+
+                  (mapcar (lambda (problem) (%clip problem 300))
+                          (subseq problems 0 (min count +problems-shown+)))
+                  (and (> count +problems-shown+) (- count +problems-shown+))))))))
+
 (defun %guard-refusal (agent guard entry args after-untrusted)
-  "The text a call to ENTRY with ARGS is refused with by the turn's guard (#827), or NIL when it
-may run. AFTER-UNTRUSTED is whether untrusted content had entered the turn when the model
+  "The text a call to ENTRY with ARGS is refused with by the turn's guard (#827), or because ARGS do
+not fit its schema (#987), or NIL when it may run. An :ALLOW predicate is asked only about
+arguments that fit. AFTER-UNTRUSTED is whether untrusted content had entered the turn when the model
 decided the call. An :ALLOW predicate that signals refuses the call."
   (let ((max (means-entry-max-per-turn entry))
         (allow (means-entry-allow entry)))
@@ -73,6 +94,7 @@ decided the call. An :ALLOW predicate that signals refuses the call."
            +after-untrusted+)
           ((and max (>= (gethash (means-entry-name entry) (turn-guard-counts guard) 0) max))
            (format nil +per-turn-limit+ max))
+          ((%arguments-refusal entry args))
           ((and allow
                 (not (handler-case (funcall allow args agent)
                        (error (e)
@@ -748,11 +770,15 @@ decline with a reason (#1191), and otherwise ID's entry in the alist DECISION."
 (defun %held-part (agent call decision permit recorded)
   "The tool-result part for the held CALL under DECISION. RECORDED is true when the decision was
 recorded by an earlier attempt: an approval then may have run, and nothing runs now."
-  (let ((id (getf call :id)) (name (getf call :name)) (args (getf call :arguments)))
+  (let ((id (getf call :id)) (name (getf call :name)) (args (getf call :arguments)) (refusal nil))
     (case (if (%reasoned-decline-p decision) :decline decision)
       (:approve
        (cond (recorded
               (%not-run-part agent id name args +may-have-run+ :outcome :unknown :announce nil))
+             ;; The schema may have changed while the call was held.
+             ((and (%held-means-current-p agent call) (%callable-p agent name permit)
+                   (setf refusal (%arguments-refusal (gethash name (agent-means agent)) args)))
+              (%not-run-part agent id name args refusal :announce nil))
              ((%held-means-current-p agent call)
               ;; Its :TOOL-CALL event was emitted when it was held. The phase is noted before it
               ;; is applied, as the step's RUN does, so a cleanup knows whether it reached its
@@ -1006,7 +1032,8 @@ principal, the call is not run.
 
 A call is not run, and the text says why, when NAME is not a means PERMIT may use, when the
 means requires the user's intent and untrusted content has been read under CALL-GUARD, when
-its per-turn limit is used up, or when its :ALLOW predicate refuses the arguments. A means
+its per-turn limit is used up, when ARGUMENTS do not fit its schema, or when its :ALLOW predicate
+refuses them. A means
 registered :UNTRUSTED, or one that calls MARK-UNTRUSTED while it runs, makes CALL-GUARD
 untrusted for every later call. While the call is decided and run, TURN-URLS and
 TURN-UNTRUSTED-P answer for AGENT from CALL-GUARD, so a URL a search returned under it can be
