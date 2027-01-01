@@ -33,11 +33,12 @@
 #include "mbedtls/ssl_ticket.h"
 #include "psa/crypto.h"
 
-/* Raised whenever a function here is added, removed or changes meaning, so the binding can
- * refuse a library built from a different version of this file. */
+/* Raised whenever a function here is added, removed or changes meaning, and whenever mbedtls.pin
+ * moves, so the binding can refuse a library built from a different version of this file or from
+ * an earlier mbedTLS. 5 is mbedTLS 4.1.2. */
 int ouranos_tls_shim_version(void)
 {
-    return 4;
+    return 5;
 }
 
 /* Which threading implementation this library was built with: 1 for pthreads, 2 for the
