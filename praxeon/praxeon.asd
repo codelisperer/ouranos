@@ -788,6 +788,24 @@
 ;;; existing tests that mention it read its .asd rather than loading the system, so they pass
 ;;; with no handler in the image -- and a layer no suite loads cannot report that its
 ;;; consumers are working around it, which is how elise's hand-rolled sleep loop survived.
+(defsystem "praxeon/retrieval-http"
+  :description "A search of a corpus as a JSON request and reply, with each chunk's score from every stage (#1506)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  ;; Not hyperion: praxeon/service, which does not load it, serves this too.
+  :depends-on ("praxeon" "praxeon/retrieval" "mnemosyne" "aion/log" "com.inuoe.jzon")
+  :components ((:file "src/retrieval-http"))
+  :in-order-to ((test-op (test-op "praxeon/retrieval-http/tests"))))
+
+(defsystem "praxeon/retrieval-http/tests"
+  :description "praxeon/retrieval-http on SQLite, alone and behind praxeon/web's route (#1506)."
+  :depends-on ("praxeon/retrieval-http" "praxeon/retrieval" "praxeon" "praxeon/web" "hyperion"
+               "mnemosyne" "mnemosyne/sqlite" "aion/signature" "aion/test-threads"
+               "com.inuoe.jzon" "fiveam")
+  :components ((:module "tests" :components ((:file "retrieval-http-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/retrieval-http/tests '#:run-tests)))
+
 (defsystem "praxeon/web/tests"
   :description "Test suite for praxeon/web: the blocking entry, and the surface."
   :depends-on ("praxeon/web" "praxeon" "hyperion"   ; web-tests.lisp calls actor: and server:
@@ -833,6 +851,7 @@
   :license "MIT"
   :version "0.0.0"
   :depends-on ("praxeon" "praxeon/models" "praxeon/retrieval" "praxeon/tika"
+               "praxeon/retrieval-http"        ; POST /retrieve (#1506)
                "mnemosyne" "mnemosyne/postgres"
                ;; It is a program and not a library, so it chooses its HTTP server: the native one.
                ;; Not hyperion itself: src/service.lisp says why.

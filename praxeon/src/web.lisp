@@ -1220,6 +1220,13 @@ JSON client gets {\"cancelled\": true} when a turn was running and false when no
         (list 200 '(:content-type "text/html; charset=utf-8" :hx-trigger "px-poll")
               (list "")))))
 
+(defun %handle-retrieve (env retrieve caller)
+  "RETRIEVE's answer to the search in ENV's body, for CALLER (#1506). Called once the caller is
+known, so a refused request's body is not read."
+  (handler-case (funcall retrieve (http:body-string env) caller)
+    (http:body-too-large ()
+      (%json-response 413 "error" "request_too_large" "message" "The request's body is too large."))))
+
 (defun %new-conversation (key agent agent-name responder
                           &key built-with rebuild (clock #'get-universal-time) trusted-replies
                                stream-text render-item make-desk)
@@ -1329,7 +1336,7 @@ not before, and max_seconds says how long it can last at most."
                       (transport :poll) embed-origins trusted-replies (stream-text :auto)
                       render-item (surface :ui) (prefix "")
                       approvals on-approval
-                      (approval-seconds approvals:*default-approval-seconds*))
+                      (approval-seconds approvals:*default-approval-seconds*) retrieve)
   "A Clack app exposing an agent: GET / (chat page), POST /api/message (HTMX or JSON),
 GET /api/progress (live-progress poll). One agent holds one conversation, so turns
 are serialized; the HTMX turn runs on a background thread so no handler blocks.
@@ -1499,6 +1506,14 @@ While a turn runs, `praxeon/actor:*principal*' is bound to the conversation's ke
 The JSON form of POST /api/message, which waits for the reply, is refused with 400 while APPROVALS is
 given, because a question would hold its server thread. Use POST /api/conversations/ID/messages.
 
+SEARCHING A CORPUS (#1506). RETRIEVE, a handler from `praxeon/retrieval-http:make-retrieval-handler',
+adds POST /api/retrieve on every SURFACE: a search of a corpus the app serves, answered as JSON with
+each chunk's score from every stage. It gives out the corpus's text, so it needs GRANT-VERIFIER or
+CONVERSATION-KEY, and is refused as the other routes are, 401 without an open session and 403
+without a key. The handler is called with the request's body and its caller, the session's grant or
+the key, so the app can decide which corpora each caller may search. The request makes no
+conversation and no agent.
+
 SERVED UNDER A PREFIX (#1544). PREFIX, \"\" by default, is a path such as \"/assistant/helper\" that
 the app answers under: every route above, and the vendored assets, are then at PREFIX followed by
 the route, a request outside PREFIX is answered 404, and every URL the page, its fragments, its
@@ -1530,6 +1545,10 @@ could otherwise be started or stopped in the user's conversation from another si
          (error "praxeon/web: :ON-APPROVAL is used only with :APPROVALS."))
         ((not (typep on-approval '(or function symbol)))
          (error "praxeon/web: :ON-APPROVAL must be a function of a conversation's key, a call and a choice's id, not ~S." on-approval))
+        ((not (typep retrieve '(or null function symbol)))
+         (error "praxeon/web: :RETRIEVE must be a handler from praxeon/retrieval-http:make-retrieval-handler, not ~S." retrieve))
+        ((and retrieve (not (or grant-verifier conversation-key)))
+         (error "praxeon/web: :RETRIEVE needs :GRANT-VERIFIER or :CONVERSATION-KEY. It answers with a corpus's text, and without one of them every request that reached the server would be answered."))
         ((not (typep approval-seconds '(integer 1)))
          (error "praxeon/web: :APPROVAL-SECONDS must be a whole number of seconds, at least 1, not ~S." approval-seconds))
         ((and conversation-key (not make-agent))
@@ -1890,6 +1909,18 @@ could otherwise be started or stopped in the user's conversation from another si
                                                       (constantly t))
                                                   (lambda () (funcall touch conv))))))))))
                               :name :conversation-events))
+              (when retrieve
+                (router:route :post "/api/retrieve"
+                              (lambda (env)
+                                (let ((caller (if grant-verifier
+                                                  (ws:session-grant sessions
+                                                                    (%authorization env "Session"))
+                                                  (funcall conversation-key env))))
+                                  (cond (caller (%handle-retrieve env retrieve caller))
+                                        (grant-verifier
+                                         (%unauthenticated "send an open session as: Authorization: Session <id>"))
+                                        (t (%no-conversation)))))
+                              :name :retrieve))
               (router:route :post "/api/message"
                             (lambda (env)
                               (multiple-value-bind (conv grant) (funcall conversation-for env)
@@ -1949,7 +1980,7 @@ process's arguments unless it is given :SURFACE."
 (defun %build-app (agent agent-name title responder intro footer dev theme-css
                    dictionary gate conversation-key make-agent
                    grant-verifier audience sessions conversation-idle-seconds transport
-                   embed-origins trusted-replies stream-text render-item surface)
+                   embed-origins trusted-replies stream-text render-item surface retrieve)
   "The app START and SERVE-FOREVER serve: MAKE-APP, called with the arguments they share.
 
 BOTH ENTRY POINTS GO THROUGH HERE. START and SERVE-FOREVER differ in how they BLOCK, not
@@ -1968,20 +1999,21 @@ forget one."
             :conversation-idle-seconds (or conversation-idle-seconds 1800)
             :transport transport :embed-origins embed-origins
             :trusted-replies trusted-replies :stream-text stream-text
-            :render-item render-item :surface surface))
+            :render-item render-item :surface surface :retrieve retrieve))
 
 (defun start (&key agent (agent-name "Praxeon") (title "Praxeon")
                    (responder #'%default-responder) intro footer dev theme-css
                    dictionary gate conversation-key make-agent
                    grant-verifier audience sessions conversation-idle-seconds embed-origins
-                   trusted-replies (stream-text :auto) render-item (surface :ui) (transport :auto)
+                   trusted-replies (stream-text :auto) render-item (surface :ui) retrieve
+                   (transport :auto)
                    (server (default-server)) (port *default-port*) (host "127.0.0.1") debug)
   "Start a web server exposing AGENT and return a handler; stop it with STOP.
 Builds the agent/chat Clack app and hands it to hyperion/server:start. SERVER is
 the Clack backend (DEFAULT-SERVER, re-exported from Hyperion). RESPONDER, INTRO,
 FOOTER, THEME-CSS, DICTIONARY, CONVERSATION-KEY, MAKE-AGENT, GRANT-VERIFIER, AUDIENCE,
 SESSIONS, CONVERSATION-IDLE-SECONDS, EMBED-ORIGINS, TRUSTED-REPLIES, STREAM-TEXT, RENDER-ITEM,
-SURFACE and DEV pass
+SURFACE, RETRIEVE and DEV pass
 through to MAKE-APP -- DICTIONARY turns
 on per-request locale negotiation (title/intro/footer may be locale functions); DEV
 t embeds the hot-reload poller so the page auto-refreshes on (MARK-RELOADED). TRANSPORT is
@@ -1998,7 +2030,7 @@ SERVE-FOREVER instead."
                          dictionary gate conversation-key make-agent
                          grant-verifier audience sessions conversation-idle-seconds
                          (%resolve-transport transport server) embed-origins
-                         trusted-replies stream-text render-item surface)
+                         trusted-replies stream-text render-item surface retrieve)
              :server server :port port :host host :debug debug))
 
 (defun serve-forever (&key agent (agent-name "Praxeon") (title "Praxeon")
@@ -2006,7 +2038,7 @@ SERVE-FOREVER instead."
                            dictionary gate conversation-key make-agent
                            grant-verifier audience sessions conversation-idle-seconds embed-origins
                            trusted-replies (stream-text :auto) render-item
-                           (surface :command-line) (transport :auto)
+                           (surface :command-line) retrieve (transport :auto)
                            (server (default-server)) (port *default-port*)
                            (host "127.0.0.1") debug (log t)
                            (name agent-name) (banner :derive) (signals t) on-ready)
@@ -2040,7 +2072,8 @@ here rather than porting the symptom."
                                  trusted-replies stream-text render-item
                                  (if (eq surface :command-line)
                                      (surface-from-arguments (uiop:command-line-arguments))
-                                     surface))
+                                     surface)
+                                 retrieve)
                      :server server :port port :host host :debug debug :log log
                      :name name :banner banner :signals signals :on-ready on-ready))
 

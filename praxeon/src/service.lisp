@@ -8,6 +8,7 @@
 ;;;;                  embedded and indexed
 ;;;;   POST /ask      a question: retrieved, reranked, and answered by the chat model from the
 ;;;;                  passages found, with the id of every chunk the model was given
+;;;;   POST /retrieve a search: the chunks found, each with its score from every stage (#1506)
 ;;;;   GET  /healthz  the process answers
 ;;;;   GET  /readyz   the startup checks passed and the database answers
 ;;;;
@@ -34,7 +35,7 @@
 ;;;;
 ;;;; DEPENDENCIES. It serves on hyperion/server-uv and does not load hyperion itself. hyperion would
 ;;;; bring its HTML, JavaScript and Markdown layers and about thirty libraries into an image that
-;;;; answers four paths with JSON, and each library in that image is reviewed for its licence
+;;;; answers five paths with JSON, and each library in that image is reviewed for its licence
 ;;;; (praxeon/docs/licence-policy.md) and scanned. So the few lines of routing, the check on who
 ;;;; may call and the shutdown on SIGTERM are here.
 ;;;;
@@ -46,6 +47,7 @@
   (:use #:cl)
   (:local-nicknames (#:llm #:praxeon/llm)
                     (#:rt #:praxeon/retrieval)
+                    (#:search #:praxeon/retrieval-http)
                     (#:tika #:praxeon/tika)
                     (#:models #:praxeon/models)
                     (#:cnd #:praxeon/conditions)
@@ -590,6 +592,22 @@ does whose reasoning uses every token it is allowed, is an error and not an empt
                                                   collect (%chunk-object p (member n cited)))
                                             'vector))))))
 
+;;; --- POST /retrieve ---------------------------------------------------------------------
+
+(defun %retrieve (service env)
+  "Answer a search of the service's one corpus (PRAXEON/RETRIEVAL-HTTP). It shows its caller nothing
+of a new kind, since a POST /ask already returns the text of each chunk it used."
+  (let ((rt:*rerank-candidates* (service-rerank-candidates service)))
+    (search:answer-retrieval
+     (%body-octets env search:*max-body-octets* "request_too_large" "The request's body is too large.")
+     (list (search:make-served-corpus
+            +corpus+
+            (lambda (function)
+              (conn:with-connection (c (service-pool service))
+                (funcall function (%corpus service c))))
+            (service-embedder service)
+            :reranker (service-reranker service))))))
+
 ;;; --- health -----------------------------------------------------------------------------
 
 (defun %healthz (env)
@@ -644,7 +662,10 @@ are open because a platform's prober sends the container's address as the Host."
   (list (list "/healthz" :get #'%healthz :open)
         (list "/readyz" :get (%readyz service) :open)
         (list "/ingest" :post (%handler service :ingest (service-ingest-slots service) #'%ingest) :guarded)
-        (list "/ask" :post (%handler service :ask (service-slots service) #'%ask) :guarded)))
+        (list "/ask" :post (%handler service :ask (service-slots service) #'%ask) :guarded)
+        ;; It shares the questions' slots, because those are what the pool's connections are counted by.
+        (list "/retrieve" :post (%handler service :retrieve (service-slots service) #'%retrieve)
+              :guarded)))
 
 (defun service-app (service)
   "SERVICE's HTTP interface as a Ring handler."

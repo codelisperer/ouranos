@@ -332,6 +332,46 @@ and have tests of their own."
       (is (= 0 (length (%get reply "chunks")))))
     (is (null (%to "/v1/chat/completions" requests)))))
 
+;;; --- a search, with each stage's score (#1506) ------------------------------------------
+
+(defun %retrieve (base &rest pairs)
+  (%call :post (concatenate 'string base "/retrieve") :content (jzon:stringify (apply #'%json pairs))))
+
+(def-test a-search-returns-each-chunk-with-its-scores (:suite with-database)
+  (with-service (base requests)
+    (%ingest base "handbook" +handbook+)
+    (multiple-value-bind (status reply)
+        (%retrieve base "query" "When is my payout sent?" "corpus" "documents" "k" 2)
+      (is (= 200 status))
+      (is (equal '("vector_distance" "bm25" "fused" "reranker") (coerce (%get reply "stages") 'list)))
+      (is (eq t (%get reply "searched_everything")))
+      (is (= 2 (length (%get reply "chunks"))))
+      (let ((first (elt (%get reply "chunks") 0)))
+        (is (string= "handbook" (%get first "document")))
+        (is (string= "Payouts" (%get first "sub_locator")))
+        (is (search "first business day" (%get first "text")))
+        (is (every (lambda (name) (realp (%get first "scores" name)))
+                   '("vector_distance" "bm25" "fused" "reranker")))
+        (is (string= (%get first "id")
+                     (%get (elt (%get (nth-value 1 (%ask base "When is my payout sent?")) "chunks") 0) "id"))
+            "the id is the one an answer's chunks have")))
+    (is (= 0 (length (%get (nth-value 1 (%retrieve base "query" "payout" "corpus" "documents"
+                                                   "filters" (%json "document" "another")))
+                           "chunks"))))
+    (is-error (404 "corpus_not_found") (%retrieve base "query" "payout" "corpus" "others"))
+    (is-error (400 "field_invalid") (%retrieve base "query" "payout" "corpus" "documents" "k" 0))
+    (is-error (413 "request_too_large")
+              (%retrieve base "query" (make-string 70000 :initial-element #\a) "corpus" "documents"))
+    (is (= 403 (%call :post (concatenate 'string base "/retrieve")
+                      :content (jzon:stringify (%json "query" "payout" "corpus" "documents"))
+                      :headers '(("origin" . "https://page.example.invalid"))))
+        "a web page may not search, as it may not ask")
+    (is (= 1 (length (%to "/v1/chat/completions" requests))) "a search asks the chat model nothing")))
+
+(def-test a-search-says-which-server-failed (:suite with-database)
+  (with-service (base requests :stand-in '(:embed-fails-on "payout"))
+    (is-error (502 "model_server_failed") (%retrieve base "query" "payout" "corpus" "documents"))))
+
 ;;; --- requests it refuses ----------------------------------------------------------------
 
 (defun %is-error (status code expression-status reply)

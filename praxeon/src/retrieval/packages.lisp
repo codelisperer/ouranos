@@ -61,7 +61,7 @@
    ;; keyword retrieval, BM25 (#316)
    #:tokenize #:term-counts #:register-stop-words #:*stop-words* #:+tokenizer-id+
    #:terms-table #:index-pending #:retrieve-keyword #:*bm25-k1* #:*bm25-b* #:passage-score
-   #:passage-stage
+   #:passage-stage #:passage-scores
    ;; conditions
    #:retrieval-error #:invalid-section #:invalid-section-section #:invalid-section-problem
    #:embedding-width-changed #:embedding-width-changed-table
@@ -121,7 +121,7 @@
    #:passage-context #:passage-untrusted #:corpus-untrusted
    #:tokenize #:term-counts #:register-stop-words #:*stop-words* #:+tokenizer-id+
    #:terms-table #:index-pending #:retrieve-keyword #:*bm25-k1* #:*bm25-b* #:passage-score
-   #:passage-stage
+   #:passage-stage #:passage-scores
    #:retrieval-error #:invalid-section #:invalid-section-section #:invalid-section-problem
    #:embedding-width-changed #:embedding-width-changed-table
    #:embedding-width-changed-stored #:embedding-width-changed-configured
@@ -199,7 +199,7 @@ argument.")
    #:passage-context #:passage-untrusted #:corpus-untrusted
    #:tokenize #:term-counts #:register-stop-words #:*stop-words* #:+tokenizer-id+
    #:terms-table #:index-pending #:retrieve-keyword #:*bm25-k1* #:*bm25-b* #:passage-score
-   #:passage-stage
+   #:passage-stage #:passage-scores
    #:retrieval-error #:invalid-section #:invalid-section-section #:invalid-section-problem
    #:embedding-width-changed #:embedding-width-changed-table
    #:embedding-width-changed-stored #:embedding-width-changed-configured

@@ -191,6 +191,7 @@
     :aion/cdp
     :praxeon/translate :praxeon/web :praxeon/web-search :praxeon/memory-db :praxeon/results-db
     :praxeon/retrieval
+    :praxeon/retrieval-http
     ;; The model manifest, checked at startup (#1458).
     :praxeon/models
     ;; The licence and model-origin check of the offline service (#1464).
@@ -278,6 +279,8 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     :praxeon/results-db/tests
     ;; Document retrieval (#138), registered in the commit that adds it, for the reason above.
     :praxeon/retrieval/tests
+    ;; A corpus searched over HTTP (#1506), registered in the commit that adds it.
+    :praxeon/retrieval-http/tests
     ;; The model manifest (#1458): a check that decides whether a model file may be loaded.
     :praxeon/models/tests
     ;; The licence and model-origin check (#1464), registered in the commit that adds it.

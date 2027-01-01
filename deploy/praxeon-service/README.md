@@ -18,7 +18,7 @@ The same files also build the image anywhere else.
 
 A small HTTP service that answers questions from the deployment's own documents (#1517). It takes
 documents in at `POST /ingest`, answers at `POST /ask` with the id of every chunk the model was
-given, and answers a platform's probes at `GET /healthz` and `GET /readyz`. The requests, replies
+given, returns the chunks a search finds with their scores at `POST /retrieve`, and answers a platform's probes at `GET /healthz` and `GET /readyz`. The requests, replies
 and settings are in the user guide,
 ["An offline question-answering service"](../../praxeon/docs/user-guide.md#an-offline-question-answering-service-praxeonservice).
 
