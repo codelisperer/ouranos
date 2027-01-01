@@ -2,8 +2,8 @@
 ;;;;
 ;;;; A document parser turns a file's bytes into text a corpus can sync: one string, with the
 ;;;; document's headings written as Markdown heading lines, so a chunker that splits at headings
-;;;; can see them. Apache Tika server is the first backend (praxeon/tika); Docling can be a
-;;;; second, behind the same generic function.
+;;;; can see them. Apache Tika server is the first backend (praxeon/tika); Docling Serve is the
+;;;; second (praxeon/docling, #1507).
 ;;;;
 ;;;; A scanned page is an image, and reading it takes optical character recognition (OCR). A server
 ;;;; without it returns the document without that page and calls it a success, so a backend checks, and
