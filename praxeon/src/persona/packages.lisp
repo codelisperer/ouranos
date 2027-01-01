@@ -21,6 +21,10 @@ and the canonical text of a definition. Pure.")
   (:local-nicknames (#:core #:praxeon/persona/core)
                     (#:boundary #:aion/boundary)
                     (#:prompt #:praxeon/prompt)
+                    (#:actor #:praxeon/actor)
+                    (#:ceiling #:praxeon/ceiling)
+                    (#:llm #:praxeon/llm)
+                    (#:log #:aion/log)
                     (#:rnd #:aion/random)
                     (#:bt #:bordeaux-threads))
   (:documentation "Personas as versioned definitions an agent is built from (#1547, ADR-0004).
@@ -61,4 +65,7 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:resolve-persona #:list-personas #:edit-persona #:author-persona #:update-persona #:persona-diff
    #:persona-revert #:delete-persona #:no-shipped-definition #:no-shipped-definition-id
    ;; choosing one
-   #:select-persona #:persona-choices #:visible-p))
+   #:select-persona #:persona-choices #:visible-p
+   ;; an agent from one
+   #:persona-agent #:persona-unavailable #:persona-unavailable-id #:persona-unavailable-team
+   #:provider-not-local #:provider-not-local-id #:provider-not-local-reason))

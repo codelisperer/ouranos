@@ -12,6 +12,14 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **`praxeon/ceiling:budget-guard` signals when the budget does not allow a turn** (part of #1547): the error
+  `budget-exhausted`, with the restarts `praxeon/conditions:refuse-turn` and `continue-over-budget`. Before, it
+  halted the turn, with the reason in `turn-note`. To keep that, run the turn inside
+  `(handler-bind ((praxeon/ceiling:budget-exhausted #'praxeon/conditions:refuse-turn)) ...)`.
+  `budget-exhausted-limit` says which cap was reached, `:tokens` or `:calls`.
+
 ### Added
 
 - **New system `praxeon/persona-ui`: pages to create and edit personas and teams** (part of #1547).
@@ -22,6 +30,21 @@ its tag.
 - **`praxeon/persona:update-persona` and `update-team`** (part of #1547) store a changed version of an
   authored definition, or of an edit whose definition is no longer shipped. Before, an app had to call
   `persona-put`, which checks nothing.
+- **`praxeon/persona:persona-agent` builds an agent from a persona** (part of #1547): the app's rules, the
+  persona's instructions and tools, a provider from the app, and the caller's ledger, permit and data policy.
+  They hold on every path that runs the agent. It refuses a persona the caller may not see
+  (`persona-unavailable`) and, with `:policy :local-only`, a model not known to run on this machine
+  (`provider-not-local`). An app that joined its rules and `persona-instructions` itself can use it instead.
+- **An agent can carry its own rules** (part of #1547). `praxeon/actor:make-agent` takes `:stages`, `:permit`,
+  `:data-policy`, `:before-model-call`, `:after-model-call`, `:event-fields` and `:locale`. They apply in
+  `run-turn`, `run-turn-through`, `continue-turn` and when another agent calls it. A turn that one of its own
+  stages halts returns NIL, `:halted` and the reason. `ceiling:check-budget` is a check for
+  `:before-model-call`.
+- **A tool can label its result** (part of #1547): `praxeon/actor:labelled-result`. An agent with a
+  `:data-policy` keeps a result from a provider the policy refuses, and emits `:result-withheld`. An app that
+  stores `agent-history` itself must keep each tool result's `:labels`.
+- **`praxeon/llm:provider-on-this-machine-p`** (part of #1547) says whether a provider's model is known to run
+  on this machine. A provider class an app wrote answers NIL until it has a method.
 
 ### Fixed
 
