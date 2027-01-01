@@ -12,12 +12,14 @@ and the canonical text of a definition. Pure.")
   (:export
    #:finding-blocking? #:finding-code #:finding-field #:finding-message
    #:normalize-text #:canonical-list #:accent-ok?
-   #:canonical-text #:check-structure))
+   #:canonical-text #:check-structure
+   #:check-text #:check-offered #:check-excluded #:check-name #:check-length))
 
 (cl:defpackage #:praxeon/persona
   (:use #:cl)
   (:local-nicknames (#:core #:praxeon/persona/core)
                     (#:boundary #:aion/boundary)
+                    (#:prompt #:praxeon/prompt)
                     (#:rnd #:aion/random)
                     (#:bt #:bordeaux-threads))
   (:documentation "Personas as versioned definitions an agent is built from (#1547, ADR-0004).
@@ -40,7 +42,7 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:load-persona-directory #:persona-file-invalid #:persona-file-invalid-field
    #:persona-file-invalid-reason #:persona-file-invalid-source #:persona-file-invalid-line
    ;; findings
-   #:validate-persona #:finding #:finding-severity #:finding-code #:finding-field
+   #:validate-persona #:check-persona #:persona-instructions #:finding #:finding-severity #:finding-code #:finding-field
    #:finding-message #:persona-invalid #:persona-invalid-id #:persona-invalid-findings
    ;; stores
    #:persona-store #:persona-get #:persona-put #:persona-list #:persona-delete

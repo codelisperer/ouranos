@@ -2849,6 +2849,44 @@ or repeated field or section. `load-persona-file` also validates: `persona-inval
 findings, each with a code such as `:bad-id`, the field and a sentence.
 `load-persona-directory` reads an app's `personas/*.persona` files.
 
+### What a good definition holds
+
+Write to the agent ("You edit drafts"), in short sentences, and say each thing once.
+
+| Part | What to write | A pattern to start from |
+|---|---|---|
+| `role` | What it is for, and for whom, in one or two sentences. | You help NOVELISTS to CUT A DRAFT. You work on ONE CHAPTER at a time. |
+| `expertise` | What it knows that a general assistant would not use unasked. | You know THE HOUSE STYLE and HOW A SUBMISSION IS JUDGED. |
+| `tone` | How it writes, in a way a reader could check. | Plain and direct. Name the problem before the praise. At most FIVE sentences. |
+| `must-not` | One rule a line. Each names something a user could ask for, or a mistake a model makes. | Rewrite the user's sentences. / Invent a quotation. |
+| `brief` | Anything else, such as the steps to follow or what to do when the text is missing. | When there is no draft yet, ask for one. |
+| `samples` | Three or so prompts a user would really send, with one it should decline. | Shorten this paragraph. / Write my next chapter for me. |
+
+What it must not do goes in `must-not`, not in the brief, so that the check can see it. A rule for every
+persona goes in the app's own rules, which come first and which no persona can change.
+
+`check-persona` returns the findings an editor shows before it saves:
+
+```lisp
+(praxeon/persona:check-persona draft
+  :means '("search" "read-document")     ; the tools this app offers
+  :corpora '("style-guide")
+  :excluded-means '("write-document")    ; the tools no persona may use
+  :others (praxeon/persona:list-personas *personas*)
+  :rules *house-rules* :budget 2000      ; tokens, for the rules and the persona together
+  :count-tokens #'my-tokenizer)          ; without it, an estimate
+```
+
+| Code | | |
+|---|---|---|
+| `:missing-role`, `:missing-display`, and the other codes of `validate-persona` | blocking | |
+| `:means-not-offered`, `:corpus-not-offered`, `:means-excluded-by-rules` | blocking | One for each name. |
+| `:too-long` | blocking over the budget, advisory over four fifths of it | For the longest locale. |
+| `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |
+
+`edit-persona` and `author-persona` refuse only the findings of `validate-persona`, so an app that wants
+the others to stop a save checks first. No check can say whether a persona contradicts the app's rules.
+
 ### The version
 
 `persona-version` is the SHA-256 of the definition's canonical text (`persona-text`), as 64 hex

@@ -112,6 +112,101 @@ sentence for the person editing it."
                                   (%keyword-text (persona-visibility persona))
                                   (%keyword-text (persona-owner persona))))))
 
+;;; --- the quality checks -----------------------------------------------------------------
+
+(defparameter +parts+
+  '(("Role" . persona-role) ("Expertise" . persona-expertise) ("Tone" . persona-tone)
+    ("What you must not do" . persona-must-not) ("Further instructions" . persona-brief))
+  "The parts of a definition an agent is told, in order, each with its heading.")
+
+(defun %part-text (value)
+  "VALUE, a part's text or its list of items, as an agent is given it: \"\" when there is nothing in it."
+  (if (listp value)
+      (format nil "~{- ~A~^~%~}" (remove "" value :key #'core:normalize-text :test #'string=))
+      (core:normalize-text value)))
+
+(defun persona-instructions (persona &key locale)
+  "What PERSONA tells the agent built from it, as one string: its role, expertise, tone, what it must
+not do, and its brief, each under a heading. A part missing in LOCALE, by default the persona's own, is
+taken from the persona's default locale, and a part it does not have is left out. The app's rules are not
+in it: they come first in the agent's system prompt."
+  (let* ((default (persona-locale persona)) (locale (or locale default)))
+    (format nil "~{~A~^~%~%~}"
+            (loop for (heading . reader) in +parts+
+                  for texts = (loop for (l . value) in (funcall reader persona)
+                                    for text = (%part-text value)
+                                    unless (string= "" text) collect (cons l text))
+                  for text = (localized texts locale default)
+                  when text
+                    collect (format nil "## ~A~%~A" heading text)))))
+
+(defun %locales (persona)
+  "Every locale PERSONA has text in, the default one first."
+  (let ((locales (list (persona-locale persona))))
+    (dolist (reader '(persona-title persona-summary persona-role persona-expertise persona-tone
+                      persona-must-not persona-brief persona-samples)
+                    (nreverse locales))
+      (loop for (locale . value) in (funcall reader persona)
+            unless (string= "" (%part-text value)) do (pushnew locale locales :test #'string=)))))
+
+(defun %length-findings (persona rules budget count-tokens)
+  "The finding for the longest of PERSONA's locales, when it is too long."
+  (let ((longest nil) (tokens -1))
+    (dolist (locale (%locales persona))
+      (let* ((text (format nil "~@[~A~%~%~]~A" rules (persona-instructions persona :locale locale)))
+             (n (funcall (or count-tokens #'prompt:estimate-tokens) text)))
+        (when (> n tokens) (setf tokens n longest locale))))
+    (core:check-length tokens budget (null count-tokens) longest)))
+
+(defun check-persona (persona &key (means nil means-p) (corpora nil corpora-p) excluded-means others
+                                rules budget count-tokens)
+  "PERSONA's findings before it is saved: VALIDATE-PERSONA's, then those of the quality checks. A
+:BLOCKING finding should stop the save and an :ADVISORY one should be shown. EDIT-PERSONA and
+AUTHOR-PERSONA refuse only VALIDATE-PERSONA's, because the rest depend on what the app passes here:
+
+  MEANS, CORPORA    the names the app offers. A name in the persona's allowlist that is not among them is
+                    :MEANS-NOT-OFFERED or :CORPUS-NOT-OFFERED. Without the argument that is not checked.
+  EXCLUDED-MEANS    the means the app's rules let no persona use: :MEANS-EXCLUDED-BY-RULES.
+  OTHERS            the app's personas, such as LIST-PERSONAS returns. One with another id and the same
+                    name is :DUPLICATE-NAME, advisory.
+  BUDGET            the most tokens that RULES, the app's rules, and the persona's instructions may take
+                    together: :TOO-LONG, advisory from four fifths of it. COUNT-TOKENS is a function from
+                    a string to its number of tokens; without it they are estimated.
+
+The checks that need nothing from the app are all advisory: :EMPTY-MUST-NOT, :NO-SAMPLES, and :LOCALE-GAP
+for a locale that has some of the persona's text and not its role."
+  (check-type budget (or null (integer 1)))
+  (let ((default (persona-locale persona)))
+    (flet ((strings (list name)
+             (boundary:check-elements list 'string :function 'check-persona :argument name)))
+      (let ((wanted (strings (persona-means persona) "persona-means")))
+        (append
+         (validate-persona persona)
+         (mapcar
+          #'%finding
+          (append
+           (core:check-text (%join-lines (localized (persona-must-not persona) default default))
+                            (%join-lines (localized (persona-samples persona) default default))
+                            (strings (%locales persona) "locales")
+                            ;; A default locale without a role is VALIDATE-PERSONA's to report.
+                            (strings (cons default (loop for (l . role) in (persona-role persona)
+                                                         unless (string= "" (core:normalize-text role))
+                                                           collect l))
+                                     "role-locales"))
+           (when means-p
+             (core:check-offered "means-not-offered" "means" "tool" wanted (strings means "means")))
+           (core:check-excluded wanted (strings excluded-means "excluded-means"))
+           (when corpora-p
+             (core:check-offered "corpus-not-offered" "corpora" "collection of documents"
+                                 (strings (persona-corpora persona) "persona-corpora")
+                                 (strings corpora "corpora")))
+           (core:check-name (persona-name persona)
+                            (strings (loop for p in others
+                                           unless (string= (persona-id p) (persona-id persona))
+                                             collect (persona-name p))
+                                     "others"))
+           (when budget (%length-findings persona rules budget count-tokens)))))))))
+
 (defun %check (persona)
   "PERSONA, or a PERSONA-INVALID error when it has a blocking finding."
   (let ((blocking (remove :advisory (validate-persona persona) :key #'finding-severity)))

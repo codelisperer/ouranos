@@ -179,6 +179,11 @@ its tag.
 - **`mnemosyne/conn:db-lock-timeout`**, a `db-error`, is what `exec`, `query` and `map-query` signal when
   Postgres gave up waiting for a lock, after the connection's `lock_timeout` or for `NOWAIT` (#1609). It was a
   plain `db-error`.
+- **`praxeon/persona:check-persona` finds what to fix in a persona before it is saved** (part of #1547): no
+  role, an empty "must not", a locale without a role, tools or corpora the app does not offer, tools its rules
+  exclude, a name another persona has, and instructions too long for the app's budget. The user guide's
+  "What a good definition holds" says what to write in each part. `persona-instructions` returns the text an
+  agent gets from a persona.
 
 ### Changed
 
