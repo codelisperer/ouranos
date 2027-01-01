@@ -19,6 +19,23 @@ its tag.
   halted the turn, with the reason in `turn-note`. To keep that, run the turn inside
   `(handler-bind ((praxeon/ceiling:budget-exhausted #'praxeon/conditions:refuse-turn)) ...)`.
   `budget-exhausted-limit` says which cap was reached, `:tokens` or `:calls`.
+- **A reply is shown to nobody before the agent's own stages have checked it** (#1667). This is for an agent with
+  `:stages` of which one may act after the model, which is every stage but those of `turn:enter-stage` and
+  `turn:guard-stage`. Its turns emit no `:text-delta`, so a chat page shows no draft even with `:stream-text t`.
+  `:answer` comes after the stages and has their text, and so does the output in a trace. The history has the
+  checked reply, and the next request sends it. What the model wrote is kept only under `:written` on the
+  message, so an app that reads the original from `:answer` or the history reads `:written` instead. An error a
+  stage signals after the model replied arrives as `praxeon/conditions:reply-check-failed`, with the error in
+  `reply-check-failed-cause`.
+- **A halted turn ends with the outcome `:halted`** in `praxeon/web`'s transcript (#1667), with the stage's reason as
+  `:message`, and has no reply item. Before, the page said that the model returned no text. A `:render-item`
+  function, or a front end that reads `/api/conversations/ID/events`, should show it. `POST /api/message` answers
+  a JSON client with `"halted"` and the reason.
+- **A reopened conversation does not show text the model wrote beside a tool call** (#1667), for any agent. The page
+  did not show it as a reply when the turn ran.
+- **A conversation reopened after a custom `:responder` shows what the responder returned** (#1667), not the
+  model's text. `praxeon/web` records it under `:shown` on the message in `agent-history`, so an app that stores
+  the history must keep that key.
 
 ### Added
 
@@ -35,6 +52,9 @@ its tag.
 - **A tool can label its result** (part of #1547): `praxeon/actor:labelled-result`. An agent with a
   `:data-policy` keeps a result from a provider the policy refuses, and emits `:result-withheld`. An app that
   stores `agent-history` itself must keep each tool result's `:labels`.
+- **`praxeon/actor:agent-checks-replies-p`, `reply-held-back-p`, `run-with-stages` and `note-shown-reply`** (#1667), for
+  an app that shows an agent's events itself, runs something else as its turn, or has its own responder. A trace
+  records a halted turn with `praxeon.turn.outcome` `halted`.
 - **`praxeon/llm:provider-on-this-machine-p`** (part of #1547) says whether a provider's model is known to run
   on this machine. A provider class an app wrote answers NIL until it has a method.
 

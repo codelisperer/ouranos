@@ -26,6 +26,7 @@
                     (#:out #:hyperion/output)
                     (#:actor #:praxeon/actor)
                     (#:llm #:praxeon/llm)
+                    (#:turn #:praxeon/turn)
                     (#:ceiling #:praxeon/ceiling))
   (:export #:praxeon-web))
 

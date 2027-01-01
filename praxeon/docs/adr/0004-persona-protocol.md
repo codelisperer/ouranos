@@ -112,7 +112,8 @@ and the consent function is missing (see "How the rules in ADR-0003 apply" below
 - It carries the caller's permit, so capability-bearing means can run (ADR-0003, Consequences).
 - It has stages of its own, which `run-turn`, `run-turn-through` and `continue-turn` apply outside any
   stages a caller passes, so they run on every path that runs the agent. They are the app's check on
-  replies from the rules layer.
+  replies from the rules layer. What the model wrote is given to no event, page or history before they
+  have run (#1667); the history keeps the original under `:written`.
 - It belongs to one caller, because the permit, the ledger and the consent answers are that
   caller's. An app builds one for each user session and does not share it between users.
 

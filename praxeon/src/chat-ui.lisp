@@ -947,6 +947,8 @@ for one. An answer that could not be sent says so in the card, and the user can 
                                           ((= kind "approval-answered") (decided item))
                                           ((= kind "turn-ended")
                                            (cond ((= (@ item outcome) "error") (add "note" (label "error")))
+                                                 ((= (@ item outcome) "halted")
+                                                  (add "reply" (@ item message)))
                                                  ((= (@ item outcome) "cancelled")
                                                   (add "note" (label "stopped"))))))))
                                 (show (running text)

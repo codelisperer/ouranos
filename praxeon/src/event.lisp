@@ -58,6 +58,9 @@
 ;;;;   (:type :turn-ended   :reason :cancelled :step N)
 ;;;;                        -- the turn was cancelled with PRAXEON/ACTOR:CANCEL-TURN and ended at
 ;;;;                           step N (#984)
+;;;;   (:type :turn-ended   :reason :halted :message ..)
+;;;;                        -- a stage of the agent's own halted the turn after the model had
+;;;;                           replied; MESSAGE is the stage's reason (#1667)
 ;;;;   (:type :usage        :input .. :output .. :cache-read .. :cache-write ..
 ;;;;                        :estimated-input .. :breakdown ..
 ;;;;                        [:estimated-output .. :cancelled t])
@@ -131,7 +134,10 @@
 ;;;;                        -- step N stopped at the output limit M before the model had
 ;;;;                           finished; its text is not the answer and the named tool calls
 ;;;;                           were not run. OUTPUT-TRUNCATED is signalled next (#326).
-;;;;   (:type :answer       :text ..)                      -- the model's final reply
+;;;;   (:type :answer       :text ..)                      -- the turn's final reply. For an agent
+;;;;                                                          whose own stages may change a reply, it
+;;;;                                                          comes after them and has their text, and
+;;;;                                                          there are no :TEXT-DELTA events (#1667)
 ;;;;   (:type :answer       :text .. :truncated t)         -- cut-off text a handler accepted
 ;;;;                                                          as the answer (ACCEPT-TRUNCATED)
 ;;;; The agent backends in praxeon/agent-backend, whose agent loop runs in another process (#1534),
@@ -185,10 +191,10 @@ argument, tool result or reply (#983). A private agent's turn binds it (ACTOR:MA
 ;; agent (#158).
 (aion/dynamic:register-inheritable '*withhold-content*)
 
-(defparameter +content-keys+ '(:arguments :content :text :message :schema :url)
+(defparameter +content-keys+ '(:arguments :content :text :message :schema :url :written :shown)
   "The event fields that can hold content: a tool call's :ARGUMENTS, a tool result's :CONTENT, an
-answer's :TEXT, and an MCP task's :MESSAGE, :SCHEMA and :URL, which come from the server and can
-quote the request.
+answer's :TEXT, an MCP task's :MESSAGE, :SCHEMA and :URL, which come from the server and can
+quote the request, and the :WRITTEN and :SHOWN that a message of a history can have (#1667).
 
 :TASK is not one of them, because it means two things. On :TASK-INPUT-REQUIRED and the other
 MCP task events it is the task object an app passes back to answer, which holds no content of

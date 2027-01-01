@@ -424,11 +424,12 @@ give it REASON as its finish reason."
       (%end-turn tracer state turn now "answered"))))
 
 (defun %on-turn-ended (tracer state event now)
-  (declare (ignore event))
-  (let ((turn (%turn state)))
+  (let ((turn (%turn state))
+        ;; A stage halted the turn after its model call had finished (#1667).
+        (halted (eq :halted (evt:event-get event :reason))))
     (when turn
-      (%settle-chat tracer state turn now "cancelled")
-      (%end-turn tracer state turn now "cancelled"))))
+      (%settle-chat tracer state turn now (if halted "stop" "cancelled"))
+      (%end-turn tracer state turn now (if halted "halted" "cancelled")))))
 
 (defun %record (tracer event)
   "Update TRACER's spans on this thread for EVENT."

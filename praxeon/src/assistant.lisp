@@ -642,7 +642,7 @@ cancel was used. `praxeon/web' calls the same turns cancelled."
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
 condition that ends a turn offered to %RECORD first. A turn that succeeds ends the states
-%FORGET-STATES says; one the user stopped ends none, because it shows nothing about the backend."
+%FORGET-STATES says; one the user stopped ends none, nor does one a stage halted, because they show nothing about the backend."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (let ((recorded (%recorded a agent)))
@@ -653,7 +653,7 @@ condition that ends a turn offered to %RECORD first. A turn that succeeds ends t
                               (cond (inner (funcall inner agent message locale))
                                     ((eq (%a-turns a) :backend) (%backend-turn a agent message))
                                     (t (actor:run-turn agent message)))))))
-               (unless (%stopped-p (first values)) (%forget-states a agent recorded))
+               (unless (or (%stopped-p (first values)) (eq :halted (second values))) (%forget-states a agent recorded))
                (values-list values))
           (%note-asking a agent nil))))))
 

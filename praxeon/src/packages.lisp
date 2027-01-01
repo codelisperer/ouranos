@@ -72,6 +72,7 @@
    #:extra-body-unsupported #:extra-body-unsupported-provider #:extra-body-unsupported-fields
    #:image-part-invalid #:image-part-invalid-limit
    #:image-input-unsupported #:image-input-unsupported-provider #:image-input-unsupported-model
+   #:reply-check-failed #:reply-check-failed-cause
    #:missing-provenance #:missing-provenance-operation #:missing-provenance-subject
    #:embedding-dimension-mismatch #:embedding-dimension-mismatch-provider
    #:embedding-dimension-mismatch-expected #:embedding-dimension-mismatch-actual
@@ -410,6 +411,8 @@
    #:agent-tool-specs #:register-agent-as-means
    #:deliberate #:act #:run-turn #:converse-repl
    #:run-turn-through #:*principal* #:*on-hold*
+   ;; an agent's own check of its replies (#1667)
+   #:agent-checks-replies-p #:reply-held-back-p #:run-with-stages #:note-shown-reply #:+withheld-reply+
    ;; cancelling a turn (#984)
    #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
    #:on-cancel #:remove-on-cancel   ; for work a closed connection does not stop (#1562)
