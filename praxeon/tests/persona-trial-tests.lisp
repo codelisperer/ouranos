@@ -48,6 +48,21 @@
   (is (not (p:trial-charges (plan (judging) :charges nil))))
   (is (p:trial-charges (plan (make-instance 'judging :script '() :local t) :charges t))))
 
+(test a-trial-runs-on-the-provider-that-was-planned
+  ;; The app's setting changes from a model on this machine to a hosted one after the person has seen the plan.
+  (let* ((local (make-instance 'judging :script (list (answer "1") (answer "2") (found)) :local t)) (remote (judging))
+         (providers (list local)) (calls 0)
+         (plan (plan local :resolver (lambda (persona context)
+                                       (declare (ignore persona context))
+                                       (incf calls)
+                                       (or (pop providers) remote)))))
+    (is (not (p:trial-charges plan)))
+    (is (equal '(:answered :answered) (outcomes (p:run-trial plan))))
+    (is (= 3 (length (requests local))))
+    (is (null (requests remote)) "the prompts went to a model the person was not shown")
+    (is (= 1 calls)))
+  (signals error (plan (judging) :resolver nil)))
+
 (test each-sample-is-a-conversation-of-its-own-with-the-rules-first
   (let* ((provider (judging (answer "1") (answer "2") (found))) (seen '())
          (result (p:run-trial (plan provider) :on-reply (lambda (r) (push (p:trial-reply-text r) seen)))))

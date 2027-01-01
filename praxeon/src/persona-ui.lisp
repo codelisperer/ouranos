@@ -109,7 +109,7 @@
     :trial-skipped "Sample prompts that are not run, because there are too many: ~D."
     :trial-agree "I agree that this may cost money or use some of my plan."
     :trial-must-agree "Tick the box to say that you agree to the cost."
-    :trial-busy "Too many personas are being tried at the moment. Start it again in a minute."
+    :trial-busy "Too many trials are running, yours or other people's. Start this one again when one has ended."
     :trial-start "Start" :trial-stop "Stop" :trial-edit "Back to the form"
     :trial-running "Running: ~D of ~D prompts are done. This page shows each reply when it is ready."
     :trial-ended "The trial has ended. It used about ~:D tokens."

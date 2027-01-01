@@ -75,6 +75,7 @@ PROVIDER-NOT-LOCAL, as PERSONA-AGENT does.
 
   RULES, RESOLVER, POLICY, CONSENT, MEANS, EXCLUDED-MEANS, PERMIT, CALLER, LOCALE, CONTEXT, STAGES, OPTIONS
               as PERSONA-AGENT takes them. There is no LEDGER: a trial has its own. See ON-END.
+              RESOLVER is called once, here, and the whole trial runs on the provider it gives.
   SAFE-MEANS  the names of the tools that run. Every other is recorded and not run. A tool that calls a model
               itself is not counted by the trial, so it should not be named here.
   MAX-SAMPLES, MAX-STEPS, MAX-TOKENS
@@ -98,15 +99,19 @@ PROVIDER-NOT-LOCAL, as PERSONA-AGENT does.
          (all (localized (persona-samples persona) locale (persona-locale persona)))
          (samples (subseq all 0 (min max-samples (length all))))
          (count (or count-tokens #'prompt:estimate-tokens))
+         ;; RESOLVER is called once. What it gives then is what the plan shows and the person agrees to, so every
+         ;; sample runs on it, whatever the app's setting has become since.
+         (provider (if resolver
+                       (funcall resolver persona context)
+                       (error "praxeon/persona: PLAN-TRIAL needs :RESOLVER, a function that returns the provider")))
          (build (lambda (ledger)
                   (persona-agent library id
-                                 :rules rules :resolver resolver :ledger ledger :policy policy :consent consent
+                                 :rules rules :resolver (constantly provider) :ledger ledger :policy policy :consent consent
                                  :means means :excluded-means excluded-means :permit permit :caller caller
                                  :locale locale :context context :stages stages :private t
                                  :options (append (list :max-tokens max-tokens) options))))
          ;; Built here too, so that what is wrong with the arguments is known before the plan is shown.
          (agent (funcall build (ceiling:make-ledger (ceiling:local-grant "trial" :tokens 0 :calls 0))))
-         (provider (actor:agent-provider agent))
          (check-rules (and check-rules samples (string/= rules "") t))
          (system (%system-tokens agent count))
          (calls (+ (* (length samples) max-steps) (if check-rules 1 0)))

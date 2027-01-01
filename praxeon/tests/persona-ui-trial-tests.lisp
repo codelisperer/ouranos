@@ -192,6 +192,29 @@ Three?")))))
     (is (= 303 (status (start app :user (first (last urls))))) "it can be started when the others have ended")
     (ended app :user (first (last urls)))))
 
+(test one-person-cannot-use-every-place
+  (let* ((gate (sb-thread:make-semaphore))
+         (wait (lambda () (sb-thread:wait-on-semaphore gate :timeout 20)
+                 (praxeon/llm:make-completion :text "ok" :input-tokens 1 :output-tokens 1)))
+         (app (trying (model wait wait wait) (library)
+                      :person (lambda (env) (http:request-header env "x-person"))))
+         (runs (loop for person in '("ann" "ann" "ann" "bob")
+                     for who = (list (cons "x-person" (list person)))
+                     collect (cons who (location (ask app :user "/personas/trial/persona/editor" :method :post :headers who
+                                                      :body (encode (controls (ask app :user "/personas/persona/editor"
+                                                                                   :headers who)))))))))
+    (is (equal '(303 303 503 303)
+               (loop for (who . url) in runs
+                     collect (status (ask app :user (format nil "~A/start" url) :method :post :body "agreed=1"
+                                                                                :headers who)))))
+    (sb-thread:signal-semaphore gate 3)
+    (loop for (who . url) in runs
+          for n from 0
+          unless (= n 2)
+            do (is-true (loop repeat 500
+                              thereis (has "The trial has ended" (ask app :user url :headers who))
+                              do (sleep 0.02))))))
+
 (test trials-are-not-kept-for-ever
   (let* ((editor (ui::%make-editor)) (runs (loop repeat 101 collect (ui::make-run :token "t"))))
     (setf (ui::%run-state (first runs)) :running)

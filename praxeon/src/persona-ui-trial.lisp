@@ -18,6 +18,7 @@
 (cl:in-package #:praxeon/persona-ui)
 
 (defparameter +trials-at-once+ 4 "How many trials one editor runs at the same time.")
+(defparameter +trials-at-once-for-one+ 2 "How many of them may be one person's, when the app says who that is.")
 (defparameter +trials-kept+ 100 "How many trials one editor keeps. The oldest that is not running goes first.")
 (defparameter +trial-seconds+ 3600 "How long a trial is kept after it was planned.")
 
@@ -105,12 +106,16 @@ REPLIES and RESULT."
 ;;; --- running ------------------------------------------------------------------------------------
 
 (defun %start-run (editor run)
-  "Start RUN on a thread. Returns true, or NIL when as many trials run as may. A trial that is running, or has
-ended, is not started again."
+  "Start RUN on a thread. Returns true, or NIL when as many trials run as may, for everybody or for RUN's
+person. A trial that is running, or has ended, is not started again."
   (let ((started nil))
     (bt:with-lock-held ((editor-trials-lock editor))
       (cond ((not (eq (%run-state run) :planned)) (return-from %start-run t))
-            ((>= (count :running (editor-trials editor) :key #'%run-state) +trials-at-once+)
+            ((let ((running (remove :running (editor-trials editor) :key #'%run-state :test-not #'eq)))
+               (or (>= (length running) +trials-at-once+)
+                   (and (%run-person run)
+                        (>= (count (%run-person run) running :key #'%run-person :test #'equal)
+                            +trials-at-once-for-one+))))
              (return-from %start-run nil)))
       (setf (%run-state run) :running started t))
     (when started

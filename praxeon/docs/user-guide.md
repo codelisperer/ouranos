@@ -3150,6 +3150,8 @@ them against the draft:
   they must also tick a box that says they agree, and the server refuses to start without it. Every model
   not known to run on this machine counts as one that may cost something; pass `:charges nil` for a server of
   your own.
+- **The trial runs on the provider of the plan.** The resolver is called once, when the plan is made, so a
+  setting that changes afterwards does not send the draft to a model the person was not shown.
 - **A tool runs only when `:safe-means` names it.** The model is offered the others too, and a call of one is
   recorded and answered with "not run". Name only tools that read. A tool that calls a model itself spends tokens
   that the trial does not count.
@@ -3164,7 +3166,7 @@ them against the draft:
   it says as an opinion. It does not stop a save. A small model may not finish, and the page then says that the
   persona was not compared. `:check-rules nil` leaves it out.
 - **In one process.** The drafts and the results are kept in memory for an hour, up to 100 of them, and four
-  trials run at once in one editor. Behind several processes, a person's requests must reach the same one.
+  trials run at once in one editor, two of them for one `:person`. Behind several processes, a person's requests must reach the same one.
 - **Personas only.** A team's form has no such button, and a persona is tried without a team's brief.
 
 Without the editor, `(praxeon/persona:plan-trial persona ...)` gives the plan and `run-trial` runs it. The app
