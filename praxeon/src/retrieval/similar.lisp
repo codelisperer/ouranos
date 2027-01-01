@@ -157,11 +157,13 @@ embedded twice."
 to commit an embedding from another session at that moment and check that the result still
 describes one snapshot.")
 
-(defun %pending-count (corpus deriver)
+(defun %pending-count (corpus deriver &optional filters)
+  "Chunks of CORPUS that pass FILTERS and have no embedding from DERIVER."
   (let ((row (first (rc::%fetch (corpus-store corpus)
                                 (list :select (list (list :as (list :count :*) :n))
                                       :from (list (store-table (corpus-store corpus)))
-                                      :where (corpus-where corpus (%stale-clause deriver)))))))
+                                      :where (apply #'corpus-where corpus (%stale-clause deriver)
+                                                    (rc::filter-clauses filters)))))))
     (or (and row (param:row-value row :n)) 0)))
 
 (defgeneric retrieve-similar (corpus embedder query &key limit)
@@ -175,7 +177,7 @@ TRUNCATED with reason :NOT-EMBEDDED gives the number of chunks that were not, be
 no embedding from this model yet: the normal state while EMBED-PENDING catches up after a sync
 or a model change."))
 
-(defun %sqlite-similar-rows (corpus deriver query-octets limit)
+(defun %sqlite-similar-rows (corpus deriver query-octets limit filters)
   "%SIMILAR-ROWS on SQLite (#425). The chunks DERIVER embedded are read one at a time, with only
 their id and embedding, each embedding decoded into one reused array, and the LIMIT nearest kept
 as the scan goes, ties by id. Then the passage columns of those LIMIT chunks are read, in the
@@ -202,9 +204,10 @@ chunk written before the re-encode, still in the text form, is read too
                            (incf skipped))))
                    (list :select '(:id :embedding)
                          :from (list (store-table store))
-                         :where (corpus-where corpus
-                                              (list := :embedding_deriver deriver)
-                                              (list :is-not-null :embedding)))
+                         :where (apply #'corpus-where corpus
+                                       (list := :embedding_deriver deriver)
+                                       (list :is-not-null :embedding)
+                                       (rc::filter-clauses filters)))
                    :dialect :sqlite))
     (when (plusp skipped)
       (log:warn "praxeon/retrieval: chunks whose stored embedding could not be compared were left out"
@@ -222,20 +225,21 @@ chunk written before the re-encode, still in the text form, is read too
                                               :test #'string=)))
               kept))))
 
-(defun %similar-rows (corpus deriver vector-text limit)
-  "The rows of CORPUS's LIMIT chunks nearest VECTOR-TEXT among those DERIVER embedded, nearest
-first, with their ID and DISTANCE."
+(defun %similar-rows (corpus deriver vector-text limit &optional filters)
+  "The rows of CORPUS's LIMIT chunks nearest VECTOR-TEXT among those DERIVER embedded and FILTERS
+(FILTER-CLAUSES) let through, nearest first, with their ID and DISTANCE."
   (when (rc::%sqlite-p (corpus-store corpus))
-    (return-from %similar-rows (%sqlite-similar-rows corpus deriver vector-text limit)))
+    (return-from %similar-rows (%sqlite-similar-rows corpus deriver vector-text limit filters)))
   (let ((q:*warn-unindexed-vector-distance* nil)) ; the exact scan is the design
     (rc::%fetch (corpus-store corpus)
                 (list :select (append rc::+passage-columns+
                                       (list (list :as (list :<=> :embedding vector-text)
                                                   :distance)))
                       :from (list (store-table (corpus-store corpus)))
-                      :where (corpus-where corpus
-                                           (list := :embedding_deriver deriver)
-                                           (list :is-not-null :embedding))
+                      :where (apply #'corpus-where corpus
+                                    (list := :embedding_deriver deriver)
+                                    (list :is-not-null :embedding)
+                                    (rc::filter-clauses filters))
                       :order-by '(:distance)
                       :limit limit))))
 
@@ -270,15 +274,16 @@ figure.")
 (defparameter *rrf-k* 60
   "The constant K in reciprocal rank fusion: each list contributes 1 / (K + rank).")
 
-(defun %not-ready-count (corpus deriver)
-  "Chunks of CORPUS that one of the two searches could not consider: no embedding from
-DERIVER, or no terms from the current tokenizer."
+(defun %not-ready-count (corpus deriver &optional filters)
+  "Chunks of CORPUS that pass FILTERS and that one of the two searches could not consider: no
+embedding from DERIVER, or no terms from the current tokenizer."
   (let ((row (first (rc::%fetch (corpus-store corpus)
                                 (list :select (list (list :as (list :count :*) :n))
                                       :from (list (store-table (corpus-store corpus)))
-                                      :where (corpus-where corpus
-                                                           (list :or (%stale-clause deriver)
-                                                                 (rc::%unindexed-clause))))))))
+                                      :where (apply #'corpus-where corpus
+                                                    (list :or (%stale-clause deriver)
+                                                          (rc::%unindexed-clause))
+                                                    (rc::filter-clauses filters)))))))
     (or (and row (param:row-value row :n)) 0)))
 
 (defparameter *rerank-candidates* 150
@@ -298,11 +303,13 @@ the database lock."
           for i below limit
           collect (let ((p (aref by-index index)))
                     (setf (passage-score p) (coerce score 'double-float)
-                          (passage-stage p) :reranked)
+                          (passage-stage p) :reranked
+                          (passage-scores p) (append (passage-scores p)
+                                                     (list :reranked (passage-score p))))
                     p))))
 
 (defgeneric retrieve-hybrid (corpus embedder query &key limit locale candidates reranker
-                                                        rerank-candidates)
+                                                        rerank-candidates filters)
   (:documentation "The LIMIT chunks of CORPUS that best match QUERY by embedding similarity and
 BM25 together (#316). Each search contributes up to CANDIDATES chunks, and the two rankings are
 merged by reciprocal rank fusion (PRAXEON/RETRIEVAL/FUSION), which uses ranks only, so the
@@ -314,6 +321,14 @@ With a RERANKER (a PRAXEON/LLM:RERANKER), the first RERANK-CANDIDATES of the mer
 (*RERANK-CANDIDATES*, 150) are reordered by it against QUERY before the first LIMIT are taken,
 and each passage's SCORE is the reranker's. Chunks beyond RERANK-CANDIDATES are not returned.
 
+Each passage's PASSAGE-SCORES has the distance, the BM25 score, the fused score and the reranker's
+score, each when that step gave the chunk one (#1506).
+
+FILTERS is a plist with any of :DOCUMENT, :SECTION and :LOCALE, each a string or a list of strings,
+that restricts the result to the chunks of those documents, sections and locales (#1506). Both
+searches apply it before they take their CANDIDATES, so LIMIT chunks are returned when that many
+pass, and the completeness below is then about the chunks that pass.
+
 Returns a RETRIEVAL-RESULT. COMPLETE means every chunk was a candidate in both searches.
 TRUNCATED counts, as PENDING, the chunks that have no embedding from this model or no terms from
 the current tokenizer; its reason is :NOT-EMBEDDED if any chunk lacks an embedding, and
@@ -321,7 +336,8 @@ the current tokenizer; its reason is :NOT-EMBEDDED if any chunk lacks an embeddi
 
 (defmethod retrieve-hybrid ((corpus corpus) embedder query
                             &key (limit 20) locale (candidates *hybrid-candidates*) reranker
-                                 (rerank-candidates *rerank-candidates*))
+                                 (rerank-candidates *rerank-candidates*) filters)
+  (rc::filter-clauses filters)          ; a filter it cannot use is refused before the provider is called
   (%check-width corpus embedder)
   (let* ((store (corpus-store corpus))
          (deriver (deriver-of embedder))
@@ -331,15 +347,23 @@ the current tokenizer; its reason is :NOT-EMBEDDED if any chunk lacks an embeddi
     (rc::with-db (store)
       (conn:with-transaction ((store-connection store))
         (rc::%begin-snapshot store)
-        (setf similar (%similar-rows corpus deriver vector-text candidates)
-              keyword (rc::%keyword-rows corpus query candidates locale)
-              not-ready (%not-ready-count corpus deriver)
-              not-embedded (%pending-count corpus deriver))))
+        (setf similar (%similar-rows corpus deriver vector-text candidates filters)
+              keyword (rc::%keyword-rows corpus query candidates locale filters)
+              not-ready (%not-ready-count corpus deriver filters)
+              not-embedded (%pending-count corpus deriver filters))))
     (let* ((by-id (make-hash-table :test #'equal))
+           (found (make-hash-table :test #'equal)) ; id -> what the two searches gave it
            (rankings (list (mapcar (lambda (r) (param:row-value r :id)) similar)
                            (mapcar (lambda (r) (param:row-value r :id)) keyword))))
       (dolist (row (append keyword similar))
         (setf (gethash (param:row-value row :id) by-id) row))
+      (flet ((note (rows stage column)
+               (dolist (row rows)
+                 (let ((id (param:row-value row :id)) (n (rc::%row-number row column)))
+                   (when n
+                     (setf (gethash id found) (append (gethash id found) (list stage n))))))))
+        (note similar :vector :distance)
+        (note keyword :keyword :score))
       (let* ((rankings (boundary:check-elements rankings 'list
                                                 :function 'fusion:fused-ids :argument 'rankings))
              (ids (fusion:fused-ids *rrf-k* rankings))
@@ -349,7 +373,10 @@ the current tokenizer; its reason is :NOT-EMBEDDED if any chunk lacks an embeddi
                                             (mapcar (lambda (id) (gethash id by-id))
                                                     (subseq ids 0 n))
                                             :scores (subseq scores 0 n)
-                                            :stage :fused)))
+                                            :stage :fused
+                                            :stage-scores (lambda (row)
+                                                            (gethash (param:row-value row :id)
+                                                                     found)))))
         (rc::%make-retrieval-result
          (if reranker
              (%rerank-passages reranker query passages limit)

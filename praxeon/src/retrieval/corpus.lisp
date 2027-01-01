@@ -386,6 +386,25 @@ which the query DSL always binds as a parameter."
   (let ((own (list := :corpus (corpus-name corpus))))
     (if clauses (list* :and own clauses) own)))
 
+(defparameter +filter-columns+
+  '((:document . :document_id) (:section . :section_id) (:locale . :locale))
+  "Each key FILTER-CLAUSES takes, with the chunk column it compares.")
+
+(defun filter-clauses (filters)
+  "The query clauses for FILTERS, a plist that restricts a retrieval to some of a corpus's chunks
+(#1506). Its keys are :DOCUMENT, :SECTION and :LOCALE, and each value is a string or a non-empty
+list of strings. A chunk passes when each key given names its value, or one of its values. The
+strings are bound as parameters. Anything else signals an error: a filter that was ignored would
+return chunks the caller meant to leave out."
+  (loop for (key value) on filters by #'cddr
+        for column = (cdr (assoc key +filter-columns+))
+        for values = (if (listp value) value (list value))
+        unless column
+          do (error "praxeon/retrieval: a filter must be :DOCUMENT, :SECTION or :LOCALE, not ~S" key)
+        unless (and values (every #'stringp values))
+          do (error "praxeon/retrieval: the filter ~S needs a string or a non-empty list of strings" key)
+        collect (list :in column values)))
+
 ;;; --- schema --------------------------------------------------------------------
 
 (defmacro with-db ((store) &body body)
@@ -1067,8 +1086,13 @@ without the context. UNTRUSTED is the corpus's CORPUS-UNTRUSTED when the passage
 (#907). STAGE is the step that produced DISTANCE or SCORE and the passage's place in the result:
 :VECTOR from RETRIEVE-SIMILAR, :KEYWORD from RETRIEVE-KEYWORD, :FUSED from RETRIEVE-HYBRID,
 :RERANKED when a reranker ordered the result, and NIL from RETRIEVE-EXACT and RETRIEVE-WHOLE,
-which do not rank (#1460)."
-  id text provenance distance score context untrusted stage)
+which do not rank (#1460).
+
+SCORES is a plist of what each step gave the chunk (#1506): :VECTOR the cosine distance, lower
+being better, and :KEYWORD the BM25 score, :FUSED the fused score and :RERANKED the reranker's,
+higher being better. A step that did not run, or whose candidates did not include the chunk, has no
+entry. So a passage RETRIEVE-HYBRID found by similarity alone has no :KEYWORD."
+  id text provenance distance score context untrusted stage scores)
 
 (defstruct (complete (:constructor make-complete))
   "Every chunk of the corpus was a candidate, and nothing was cut off.")
@@ -1136,21 +1160,29 @@ the originals that ROWS' translations name."
             ((equal recorded current) :current)
             (t :older-original)))))
 
-(defun %rows->passages (corpus rows &key with-distance scores stage)
+(defun %row-number (row column)
+  "The number in ROW's COLUMN as a double, or NIL when the row has none."
+  (let ((n (param:row-value row column :if-missing nil)))
+    (and n (coerce n 'double-float))))
+
+(defun %rows->passages (corpus rows &key with-distance scores stage stage-scores)
   "Passages for ROWS. WITH-DISTANCE reads each row's DISTANCE column. SCORES, when given, is a
-list of scores parallel to ROWS. STAGE is each passage's PASSAGE-STAGE."
+list of scores parallel to ROWS. STAGE is each passage's PASSAGE-STAGE. STAGE-SCORES is a function
+of a row that returns what earlier steps gave it, as a plist, to go before STAGE's own figure in
+PASSAGE-SCORES."
   (let ((sources (%source-fingerprints corpus rows)))
-    (mapcar (lambda (row score)
+    (mapcar (lambda (row score &aux (distance (and with-distance (%row-number row :distance)))
+                                    (score (and score (coerce score 'double-float))))
               (%make-passage
                :id (param:row-value row :id)
                :text (param:row-value row :text)
                :context (param:row-value row :context)
                :untrusted (corpus-untrusted corpus)
                :stage stage
-               :score (and score (coerce score 'double-float))
-               :distance (and with-distance
-                              (let ((d (param:row-value row :distance :if-missing nil)))
-                                (and d (coerce d 'double-float))))
+               :score score
+               :distance distance
+               :scores (append (and stage-scores (funcall stage-scores row))
+                               (let ((own (or distance score))) (and own (list stage own))))
                :provenance
                (%make-provenance
                 :corpus (corpus-name corpus)
@@ -1318,11 +1350,12 @@ formatted in; nothing an app or a user supplies reaches this string."
   (format nil "LN((st.n - d.df + 0.5) / (d.df + 0.5) + 1) * (m.tf * ~F) / (m.tf + ~F * (1 - ~F + ~F * c2.term_count / NULLIF(st.avgdl, 0)))"
           (+ *bm25-k1* 1) *bm25-k1* *bm25-b* *bm25-b*))
 
-(defun %bm25-query (corpus terms limit)
+(defun %bm25-query (corpus terms limit &optional filters)
   "One SELECT returning the LIMIT chunks of CORPUS with the highest BM25 score for TERMS, best
 first, each with its passage columns, its ID and its SCORE. Each piece reads one table through
 CORPUS-WHERE: the matched terms, their document frequencies, and the corpus's chunk count and
-average length."
+average length. FILTERS (FILTER-CLAUSES) restrict the chunks returned and not those statistics, so a
+chunk has the same score with a filter as without."
   (let* ((store (corpus-store corpus))
          (chunks (store-table store))
          (terms-table (terms-table store))
@@ -1339,6 +1372,7 @@ average length."
          (stats (list :select '((:as (:count :*) :n) (:as (:avg :term_count) :avgdl))
                       :from (list chunks)
                       :where (corpus-where corpus (list := :terms_tokenizer +tokenizer-id+))))
+         (filter-clauses (filter-clauses filters))
          (joins (list (list :inner (list :as frequencies :d) '(:= :d.term :m.term))
                       (list :inner (list :as chunks :c2) '(:= :c2.id :m.chunk_id))
                       (list :cross (list :as stats :st))))
@@ -1351,13 +1385,15 @@ average length."
       ;; The numbers each matched term contributes, one row per chunk and term, for
       ;; %SQLITE-KEYWORD-ROWS to score.
       (return-from %bm25-query
-        (list :select '(:m.chunk_id :m.tf :d.df :c2.term_count :st.n :st.avgdl)
-              :from (list (list :as matches :m))
-              :join joins)))
+        (append (list :select '(:m.chunk_id :m.tf :d.df :c2.term_count :st.n :st.avgdl)
+                      :from (list (list :as matches :m))
+                      :join joins)
+                ;; Only C2, the chunk table, has the filters' columns.
+                (when filter-clauses (list :where (list* :and filter-clauses))))))
     (list :select (append (%qualified "c" +passage-columns+) '(:s.score))
           :from (list (list :as chunks :c))
           :join (list (list :inner (list :as scored :s) '(:= :s.chunk_id :c.id)))
-          :where (corpus-where corpus)
+          :where (apply #'corpus-where corpus filter-clauses)
           :order-by '((:s.score :desc) :c.id)
           :limit limit)))
 
@@ -1371,12 +1407,12 @@ functions."
                                      (* b (/ term-count avgdl))
                                      0))))))))
 
-(defun %sqlite-keyword-rows (corpus terms limit)
+(defun %sqlite-keyword-rows (corpus terms limit filters)
   "%KEYWORD-ROWS on SQLite: the per-term numbers from %BM25-QUERY, summed per chunk here, then
 the passage rows of the LIMIT best, each with its SCORE. Ties are ordered by id, as on Postgres."
   (let* ((store (corpus-store corpus))
          (sums (make-hash-table :test #'equal)))
-    (dolist (row (%fetch store (%bm25-query corpus terms limit)))
+    (dolist (row (%fetch store (%bm25-query corpus terms limit filters)))
       (flet ((num (key) (let ((v (param:row-value row key))) (and v (coerce v 'double-float)))))
         (incf (gethash (param:row-value row :chunk_id) sums 0d0)
               (%bm25-term-score (num :tf) (num :df) (num :term_count) (num :n) (num :avgdl)))))
@@ -1396,13 +1432,14 @@ the passage rows of the LIMIT best, each with its SCORE. Ties are ordered by id,
                 for row = (gethash id by-id)
                 when row collect (append row (list :score score))))))))
 
-(defun %keyword-rows (corpus query limit locale)
-  "The rows of the LIMIT best BM25 matches for QUERY, best first. NIL when QUERY has no terms."
+(defun %keyword-rows (corpus query limit locale &optional filters)
+  "The rows of the LIMIT best BM25 matches for QUERY among the chunks that pass FILTERS
+(FILTER-CLAUSES), best first. NIL when QUERY has no terms."
   (let ((terms (remove-duplicates (tokenize query :locale locale) :test #'string= :from-end t)))
     (and terms
          (if (%sqlite-p (corpus-store corpus))
-             (%sqlite-keyword-rows corpus terms limit)
-             (%fetch (corpus-store corpus) (%bm25-query corpus terms limit))))))
+             (%sqlite-keyword-rows corpus terms limit filters)
+             (%fetch (corpus-store corpus) (%bm25-query corpus terms limit filters))))))
 
 (defgeneric retrieve-keyword (corpus query &key limit locale)
   (:documentation "The LIMIT chunks of CORPUS that best match QUERY by BM25, best first, each

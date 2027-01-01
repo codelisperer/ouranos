@@ -29,6 +29,17 @@ its tag.
   agent-backend session, `{"backend": NAME, "model": MODEL or null}`. An app that wrapped its backend
   only to read `:model` from the `:backend-session` event can stop. A client that expects only `state`
   and `resets_at` in the body has to accept the new key.
+- **A corpus can be searched over HTTP, and each chunk comes with its score from every stage**
+  (#1506). `praxeon/web`'s `make-app`, `start` and `serve-forever` take `:retrieve`, a handler from
+  the new system `praxeon/retrieval-http` (`make-retrieval-handler`, `make-served-corpus`), and then
+  answer `POST /api/retrieve`. It needs `:grant-verifier` or `:conversation-key`, and the app chooses
+  which corpora each caller may search. `praxeon/service` answers the same request at
+  `POST /retrieve`. The praxeon user guide has the request and the reply, "Search over HTTP".
+- **`praxeon/retrieval:passage-scores`** is a plist of what each step of a search gave a passage:
+  `:vector`, `:keyword`, `:fused` and `:reranked` (#1506). Before, a passage from `retrieve-hybrid`
+  had only its last score. `passage-score`, `passage-distance` and `passage-stage` are unchanged.
+- **`praxeon/retrieval:retrieve-hybrid` takes `:filters`**, which restricts it to some documents,
+  sections or locales of the corpus (#1506).
 
 ### Fixed
 
