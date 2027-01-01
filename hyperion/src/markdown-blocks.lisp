@@ -162,6 +162,13 @@ trusted document, :HTML for a tag or a comment."
                    (t (incf i))))))
     spans))
 
+(defun %forward (from to)
+  "TO, the position to read on at after FROM. An error when it is not further on, because the loop that
+asks would read the same text again until the heap is full, which ends the process."
+  (if (> to from)
+      to
+      (error "hyperion/markdown: reading stopped moving forward at position ~D." from)))
+
 (defun %pieces (text)
   "TEXT, which is too much for 3bmd, in pieces. Each is a string no larger than the limits allow, for
 3bmd to parse, or a list of nodes: white space between two others, or a code span, tag or comment
@@ -186,7 +193,7 @@ larger than the limits. Emphasis and links larger than the limits are shown as t
     (setf text (%hide-at text hidden))
     (flet ((space-p (i) (find (char text i) '(#\Space #\Newline))))
       (loop while (< p n)
-            do (let ((limit (if whole (second (first whole)) n)))
+            do (let ((limit (if whole (second (first whole)) n)) (from p))
                  (cond
                    ((= p limit)
                     (destructuring-bind (kind start end) (pop whole)
@@ -217,7 +224,8 @@ larger than the limits. Emphasis and links larger than the limits are shown as t
                                              when (zerop (aref inside e)) return e))
                                       (t last))))
                       (push (subseq text p end) pieces)
-                      (setf p end)))))))
+                      (setf p end))))
+                 (setf p (%forward from p)))))
     (nreverse pieces)))
 
 ;;; --- lines ----------------------------------------------------------------------------
@@ -404,7 +412,8 @@ the item's text, and the item's number."
 
 (defun %definition (lines i)
   "When a link definition, such as [name]: address \"title\", starts at line I: its node, and the
-position after its last line, which is at most the third."
+position after its last line, which is at most the third. With other text after it on its line, it is
+no definition."
   (let* ((line (aref lines i)) (indent (%shallow-indent line)))
     (when (and indent (char= #\[ (char line indent)) (search "]:" line))
       (loop with after = (or (position-if-not #'%indent lines :start i :end (min (length lines) (+ i 3)))
@@ -414,7 +423,10 @@ position after its last line, which is at most the third."
             do (when (%fits-p text)
                  (multiple-value-bind (node stop)
                      (esrap:parse '3bmd-grammar::reference text :junk-allowed t)
-                   (when node
+                   ;; 3bmd also accepts one with a label after it, as in `[a]: /x [b]', and stops
+                   ;; before the label, in the middle of the line.
+                   (when (and node (or (null stop)
+                                       (and (plusp stop) (char= #\Newline (char text (1- stop))))))
                      (return (values (%restore node)
                                      (+ i (count #\Newline text :end (or stop (length text)))))))))))))
 
@@ -695,7 +707,8 @@ of them."
             (list (list :paragraph (format nil "~{~A~^~%~}" (coerce lines 'list)))))))
       (loop while (< i n)
             do (let* ((line (aref lines i))
-                      (indent (%indent line)))
+                      (indent (%indent line))
+                      (from i))
                  (cond
                    ((null indent) (end-text) (setf blank t) (incf i))
                    ((let ((tag (and *trusted* (null text) (%html-tag line))))
@@ -745,7 +758,8 @@ of them."
                    ((%table-p lines i)
                     (multiple-value-bind (node end) (%parse-table lines i)
                       (add-block node end)))
-                   (t (push line text) (incf i)))))
+                   (t (push line text) (incf i)))
+                 (setf i (%forward from i))))
       (end-text)
       (values (nreverse nodes) spaced))))
 
