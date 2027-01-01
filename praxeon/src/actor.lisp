@@ -1426,10 +1426,15 @@ alternate for every provider."
 (defun %observe-after-turn (agent)
   "Give AGENT's observer its history after a turn. A failure is logged, never raised: the turn
 has already happened."
-  (let ((memory (agent-thread-memory agent)))
-    (when memory
+  (let ((memory (agent-thread-memory agent))
+        (check (%held-back agent)))
+    (when check
+      ;; Its own stages have still to check the reply: %THROUGH-STAGES calls this again (#1667).
+      (setf (reply-check-observe check) t))
+    (when (and memory (not check))
       (handler-case (obs:observe-turn (thread-memory-observer memory)
-                                      (%without-labelled agent (agent-history agent)))
+                                      (%without-written
+                                       (%without-labelled agent (agent-history agent))))
         (error (e)
           (log:warn "praxeon/actor: the thread's observer could not be given the turn"
                     :agent (agent-name agent)
@@ -1645,7 +1650,7 @@ the call."
              (forbid (and wrap-up specs (llm:honours-tool-choice-none-p provider))))
         (let ((completion
                 (apply #'llm:complete provider
-                       messages
+                       (%without-written messages)
                        :system (if wrap-up
                                    (%with-wrap-up (agent-system-parts agent))
                                    (agent-system-parts agent))
@@ -1867,27 +1872,191 @@ the events of an agent without any do not carry those of the one that called it.
 (defun %append-history (agent &rest messages)
   (setf (agent-history agent) (append (agent-history agent) messages)))
 
+;;; AN AGENT'S OWN CHECK OF ITS REPLIES (#1667). A leave stage sees the turn's final reply, and nothing
+;;; the model wrote before it. So for an agent that has one, what the model wrote is held back until the
+;;; stages have run: no :TEXT-DELTA event is emitted, and :ANSWER waits. When the turn is over, however
+;;; it ended, the text in the history is the checked one, and the model's own message content is kept
+;;; beside it under :WRITTEN. No provider is sent :WRITTEN, and no route, event or observer is given it.
+;;; When a stage fails there is no checked text, and the history has +WITHHELD-REPLY+ instead.
+
+(defparameter +withheld-reply+ "(This reply was withheld.)"
+  "What stands in the history for a reply that the agent's own stages did not finish checking, or left
+blank. A provider refuses an empty text.")
+
+(defun %leave-stage-p (stage)
+  "Whether STAGE, an interceptor, may act after the model: false only for one whose leave side is the
+identity ENTER-STAGE and GUARD-STAGE give it."
+  (not (eq (aion/interceptor:leave-of stage)
+           (load-time-value (aion/interceptor:leave-of (turn:enter-stage "" #'identity))))))
+
+(defun agent-checks-replies-p (agent)
+  "Whether AGENT has a stage of its own that may change a reply (MAKE-AGENT's :STAGES). Such an agent's
+text is shown to nobody before its stages have run (#1667). Stages that act only before the model, those
+of TURN:ENTER-STAGE and TURN:GUARD-STAGE, do not count."
+  (and (some #'%leave-stage-p
+             (boundary:check-elements (agent-stages agent) 'aion/interceptor:interceptor
+                                      :function 'agent-checks-replies-p :argument 'agent-stages))
+       t))
+
+(defstruct (reply-check (:constructor %make-reply-check (agent)))
+  "What a turn of AGENT put off until its stages have run: the :ANSWER event, as its payload after :TEXT
+in a list, and giving the thread's observer the history."
+  agent (answer nil) (observe nil))
+
+(defvar *reply-check* nil
+  "The REPLY-CHECK of the turn running on this thread, or NIL. It is not inheritable: what a turn puts off
+is set by that turn's own thread only. A thread it starts learns from *REPLY-HELD-BACK*.")
+
+(defvar *reply-held-back* nil
+  "True during a turn of an agent that checks its replies, on its thread and on each thread started for it
+with the conveyed bindings, such as a parallel workflow step's.")
+(aion/dynamic:register-inheritable '*reply-held-back*)
+
+(defun reply-held-back-p ()
+  "Whether what runs on this thread is part of a turn of an agent that checks its replies, which
+includes the agents and the workflows that its tools run. An observer that shows its events to the reader leaves out what the model wrote, such as a tool
+call's arguments, while this is true (#1667)."
+  *reply-held-back*)
+
+(defun %held-back (agent)
+  "The REPLY-CHECK that AGENT's own turn is running under, or NIL. An agent it calls has its own."
+  (and *reply-check* (eq agent (reply-check-agent *reply-check*)) *reply-check*))
+
+(defun %emit-answer (agent text &rest payload)
+  (let ((check (%held-back agent)))
+    (if check
+        (setf (reply-check-answer check) (list payload))
+        (apply #'evt:emit :answer :text text payload))))
+
+(defun %without-unchecked-text (observer)
+  "OBSERVER without the :TEXT-DELTA events, and with :WITHHELD as the text of each :ANSWER. The checking
+agent's own :ANSWER is emitted after its stages, to OBSERVER itself, so these are the answers of agents
+that it calls, which its stages have not seen. It wraps the observer, rather than setting a flag, so that
+it holds on every thread the observer is passed to."
+  (and observer
+       (lambda (event)
+         (case (evt:event-type event)
+           (:text-delta nil)
+           (:answer (funcall observer (loop for (k v) on event by #'cddr
+                                            append (list k (if (eq k :text) :withheld v)))))
+           (t (funcall observer event))))))
+
+(defun %set-checked (message content)
+  "Make CONTENT what MESSAGE says, keeping what the model wrote under :WRITTEN. MESSAGE itself is changed,
+because a turn guard and AGENT-TRIM-FROM refer to messages by identity."
+  (let ((written (llm:content message)))
+    (setf (getf message :content) content)
+    (nconc message (list :written written))))
+
+(defun %settle-replies (agent before reply)
+  "Leave no unchecked text in the messages AGENT's history gained after its first BEFORE. The turn's reply
+becomes REPLY, the checked text, or +WITHHELD-REPLY+ when that is NIL or blank. Text beside a tool call
+goes, with the provider's raw items, which repeat it. The calls stay, and so does their extra content,
+which is opaque and which a server may require."
+  (dolist (message (nthcdr before (agent-history agent)))
+    (when (equal "assistant" (llm:role message))
+      (let ((parts (%parts-of (llm:content message))))
+        (cond ((notany (lambda (p) (eq :tool-use (getf p :type))) parts)
+               (unless (and reply (string= reply (%message-text message)))
+                 (%set-checked message
+                               (list (llm:text-part
+                                      (if (and reply (string/= "" (string-trim '(#\Space #\Tab #\Newline #\Return) reply)))
+                                          reply
+                                          +withheld-reply+))))))
+              ((some (lambda (p) (or (eq :text (getf p :type)) (getf p :provider-items))) parts)
+               (%set-checked message
+                             (loop for p in parts
+                                   unless (eq :text (getf p :type))
+                                     collect (loop for (k v) on p by #'cddr
+                                                   unless (eq k :provider-items) append (list k v))))))))))
+
+(defun %without-written (messages)
+  "MESSAGES for a reader other than the app: without what a message keeps beside its content, the
+model's own text (:WRITTEN) and a reply as a page showed it (:SHOWN)."
+  (flet ((extra-p (key) (member key '(:written :shown))))
+    (mapcar (lambda (message)
+              (if (loop for (k) on message by #'cddr thereis (extra-p k))
+                  (loop for (k v) on message by #'cddr unless (extra-p k) append (list k v))
+                  message))
+            messages)))
+
+(defun note-shown-reply (agent before text)
+  "Record that the reader was shown TEXT for the turn that began when AGENT's history had BEFORE
+messages, when that differs from the reply in the history, so that a transcript made from the history
+later shows the same (#1667). TEXT is NIL when the reader was shown no reply. The model is still sent
+the message's content. `praxeon/web' calls this after each turn, for a responder that returns something
+other than what the agent said."
+  (let ((replies (remove-if-not (lambda (m)
+                                  ;; A custom responder may keep something else in the history.
+                                  (and (consp m) (equal "assistant" (llm:role m))
+                                       (notany (lambda (p) (eq :tool-use (getf p :type)))
+                                               (%parts-of (llm:content m)))))
+                                (nthcdr before (agent-history agent)))))
+    ;; A responder may have run several turns of AGENT for one reply. TEXT goes with the last one.
+    (loop for (message . later) on replies
+          for shown = (or (and (null later) text) "")
+          unless (string= shown (%message-text message))
+            do (nconc message (list :shown shown)))
+    nil))
+
+(defun %halt-reason (tn)
+  (let ((note (turn:turn-note tn)))
+    (if (plusp (length note)) note +withheld-reply+)))
+
 (defun %through-stages (agent stages input locale function)
   "Run FUNCTION, which takes the turn's input and returns RUN-TURN's values, inside AGENT's own stages and
-then STAGES. Returns the final TURN and FUNCTION's second and third values."
-  (let ((outcome nil) (more nil))
-    (values (turn:run-chain
-             (let ((chain stages))
-               ;; Coalton checks that CHAIN is a list, not what is in it (#110).
-               (boundary:check-elements chain 'aion/interceptor:interceptor
-                                        :function 'turn:run-chain :argument 'chain)
+then STAGES. Returns the final TURN and FUNCTION's second and third values. When AGENT checks its
+replies, the history and the :ANSWER event get the text as all of them left it."
+  ;; Coalton checks that a chain is a list, not what is in it (#110). The caller's stages are checked
+  ;; before the agent is looked at.
+  (boundary:check-elements stages 'aion/interceptor:interceptor :function 'turn:run-chain :argument 'chain)
+  (if (not (agent-checks-replies-p agent))
+      (%run-stages agent stages input locale function)
+      (let ((check (%make-reply-check agent))
+            (before (length (agent-history agent)))
+            (reply nil)
+            (halted nil))
+        (multiple-value-prog1
+            (unwind-protect
+                 (multiple-value-bind (tn outcome more)
+                     (let ((*reply-check* check)
+                           (*reply-held-back* t)
+                           (evt:*observer* (%without-unchecked-text evt:*observer*)))
+                       (%run-stages agent stages input locale function))
+                   (setf halted (turn:turn-halted tn)
+                         reply (if halted (%halt-reason tn) (turn:turn-reply tn)))
+                   (values tn outcome more))
+              (%settle-replies agent before reply))
+          ;; The bindings of the turn itself, which ended inside the stages: a private agent's reply
+          ;; stays private, and the event has the agent's fields.
+          (%with-agent-privacy (agent)
+            (let ((answer (reply-check-answer check)))
+              (cond ((null answer))
+                    (halted (evt:emit :turn-ended :reason :halted :message reply))
+                    (t (apply #'evt:emit :answer :text reply (first answer)))))
+            (when (reply-check-observe check) (%observe-after-turn agent)))))))
+
+(defun %run-stages (agent stages input locale function)
+  "%THROUGH-STAGES's values. When AGENT checks its replies, an error of a stage that acts after the model
+is signalled as CND:REPLY-CHECK-FAILED, because its own report may quote the reply. Praxeon's own
+conditions are not changed: their reports have no model text, and some of them carry restarts."
+  (let ((outcome nil) (more nil) (answered nil))
+    (handler-bind ((error (lambda (c)
+                            (when (and answered (%held-back agent) (not (typep c 'cnd:praxeon-error)))
+                              (error 'cnd:reply-check-failed :cause c)))))
+      (values (turn:run-chain
                (append (boundary:check-elements (agent-stages agent) 'aion/interceptor:interceptor
                                                 :function 'turn:run-chain :argument 'agent-stages)
-                       chain))
-             (lambda (tn)
-               ;; It reads the turn's INPUT rather than the argument, so an enter stage that rewrote
-               ;; the input (translation, redaction) is what the model sees.
-               (multiple-value-bind (reply ended value) (funcall function (turn:turn-input tn))
-                 (setf outcome ended more value)
-                 ;; TURN-REPLY is a String, and an abandoned or held turn has no text.
-                 (turn:with-reply tn (or reply ""))))
-             (turn:make-turn input (or locale (agent-locale agent))))
-            outcome more)))
+                       stages)
+               (lambda (tn)
+                 ;; It reads the turn's INPUT rather than the argument, so an enter stage that rewrote
+                 ;; the input (translation, redaction) is what the model sees.
+                 (multiple-value-bind (reply ended value) (funcall function (turn:turn-input tn))
+                   (setf outcome ended more value answered t)
+                   ;; TURN-REPLY is a String, and an abandoned or held turn has no text.
+                   (turn:with-reply tn (or reply ""))))
+               (turn:make-turn input (or locale (agent-locale agent))))
+              outcome more))))
 
 (defun %through-own-stages (agent input function)
   "FUNCTION's values, as %THROUGH-STAGES takes it, with AGENT's own stages around it: the reply is what
@@ -1900,6 +2069,28 @@ they made of it, and a turn they halted gives NIL, :HALTED and the turn's note."
                 ((null outcome) reply)
                 ;; A turn that ended without an answer has one only when a stage gave it one.
                 (t (values (and (plusp (length reply)) reply) outcome more)))))))
+
+(defun run-with-stages (agent input function)
+  "FUNCTION's values with AGENT's own stages around it, for a turn that something other than RUN-TURN
+runs, such as a CLI backend's session (#1667). FUNCTION takes the turn's input and returns the reply.
+The values are RUN-TURN's: a turn a stage halted gives NIL, :HALTED and the reason. While FUNCTION runs for
+an agent that checks its replies, the observer gets no :TEXT-DELTA event. An :ANSWER event that FUNCTION
+causes, as a local backend's session does by running an agent of its own, is emitted after the stages with
+the reply they left."
+  (%through-own-stages
+   agent input
+   (lambda (input)
+     (let ((check (%held-back agent))
+           (observer evt:*observer*))
+       (if (and check observer)
+           (evt:with-observer ((lambda (event)
+                                 (if (eq :answer (evt:event-type event))
+                                     (setf (reply-check-answer check)
+                                           (list (loop for (k v) on event by #'cddr
+                                                       unless (member k '(:type :text)) append (list k v))))
+                                     (funcall observer event))))
+             (funcall function input))
+           (funcall function input))))))
 
 (defun run-turn (agent user-input &rest options &key max-steps permit max-tokens principal on-hold
                                                   held claim cancel on-step-limit)
@@ -1994,8 +2185,14 @@ DELIBERATION-FAILURE, and its calls are not run or recorded.
 
 AN AGENT'S OWN RULES (MAKE-AGENT's :STAGES, :PERMIT, :DATA-POLICY, :BEFORE-MODEL-CALL and
 :AFTER-MODEL-CALL) apply here and on every other path that runs the agent. A turn one of its own stages
-halted returns NIL, :HALTED and the stage's reason. Its own stages change the reply that is returned, and
-not the history or the :ANSWER and :TEXT-DELTA events, which have what the model wrote."
+halted returns NIL, :HALTED and the stage's reason.
+
+When one of its own stages may change a reply (AGENT-CHECKS-REPLIES-P), nobody is given the model's text
+before the stages have run (#1667). There are no :TEXT-DELTA events, :ANSWER has the checked reply, and a
+reply that a stage halted gives :TURN-ENDED with :REASON :HALTED instead. The history has the checked reply
+too, so the next request sends it, and each message that was changed keeps what the model wrote under
+:WRITTEN. When a stage signals an error, or the turn fails or is cancelled, the text stays under :WRITTEN. An
+error a stage signals after the model replied arrives as REPLY-CHECK-FAILED."
   (declare (ignore max-steps permit max-tokens principal on-hold held claim cancel on-step-limit))
   (%through-own-stages agent user-input
                        (lambda (input) (apply #'%run-turn-inside agent input options))))
@@ -2169,7 +2366,7 @@ steps use (praxeon/trace, #1225). A held turn that CONTINUE-TURN resumes emits i
                  :report "End the turn with the cut-off text, marked as truncated."
                  (when (plusp (length text))
                    (%append-history agent (llm:msg "assistant" (list (llm:text-part text)))))
-                 (evt:emit :answer :text text :truncated t)
+                 (%emit-answer agent text :truncated t)
                  (return (values text :truncated)))
                (cnd:abandon-turn ()
                  :report "End the turn with no answer."
@@ -2186,7 +2383,7 @@ steps use (praxeon/trace, #1225). A held turn that CONTINUE-TURN resumes emits i
              (%append-history agent (%assistant-message completion))
              (if (null calls)
                  (progn
-                   (evt:emit :answer :text text)
+                   (%emit-answer agent text)
                    (return (if (and (eq on-step-limit :wrap-up) (= step (1- max-steps)))
                                (values text :wrapped-up)
                                text)))

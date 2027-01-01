@@ -281,7 +281,8 @@ is not a transcript item, and a page loaded later shows only finished replies.
 is shown only when the app gives no `:responder`. A responder can change the reply after the model
 wrote it, as a crisis guardrail or a translator does, and then the draft would show text the
 reader was never meant to see. Pass `t` to show it with a responder whose reply is the model's
-text, or `nil` to never show it.
+text, or `nil` to never show it. An agent that checks its replies with a stage of its own shows no draft,
+whatever this is ("Checks on replies", section 17).
 
 While a turn runs, the composer shows a Stop button. It posts to `/api/cancel`, which cancels the
 turn through `praxeon/actor:*turn-cancel*`: the provider's connection is closed, no reply is
@@ -330,7 +331,7 @@ item's HTML as a string, or `nil` to keep the default bubble:
 ```
 
 The items are plists: `(:kind :user :turn n :text text)`, `(:kind :assistant :turn n :text text)`
-and `(:kind :turn-ended :turn n :outcome outcome)`, with `:message` when the outcome is `:error`.
+and `(:kind :turn-ended :turn n :outcome outcome)`, with `:message` when the outcome is `:error` or `:halted`.
 The page, the poll and the event stream all draw items through the renderer. The reply shown
 while the model writes it is not an item and keeps the default bubble.
 
@@ -355,7 +356,8 @@ page, and these routes on the same conversations, turn runner and authentication
 - `GET /api/conversations/ID/events?after=N` answers the items from index `N` on:
   `{"items": [...], "cursor": N, "running": true|false, "draft": "..."|null}`. Each item has the
   keys of a transcript item: `kind` (`"user"`, `"assistant"` or `"turn-ended"`), `turn`, `text`,
-  and on a `turn-ended` item `outcome` (`"ok"`, `"error"`, ...) and, for an error, `message`.
+  and on a `turn-ended` item `outcome` (`"ok"`, `"error"`, `"cancelled"` or `"halted"`) and, for an
+  error or a halted turn, `message`.
   `draft` is the reply the model is writing, while it writes it. Poll again from the `cursor`
   the answer gave.
 - `GET /api/conversations/ID/events` without `after`, on a server started with
@@ -2569,7 +2571,7 @@ Each turn is one span tree:
 
 | Span | Kind | What it records |
 |---|---|---|
-| `invoke_agent <agent>` | internal | the agent's name, the model and provider, the conversation id, how the turn ended (`praxeon.turn.outcome`: answered, cancelled, held, abandoned, failed or incomplete), and the `aion/log` correlation id |
+| `invoke_agent <agent>` | internal | the agent's name, the model and provider, the conversation id, how the turn ended (`praxeon.turn.outcome`: answered, halted, cancelled, held, abandoned, failed or incomplete), and the `aion/log` correlation id |
 | `chat <model>` | client | one per model call: the step, the input, output and cache token counts the provider reported, and the finish reason |
 | `execute_tool <means>` | internal | one per tool call: the means' name, the call id, the outcome and the duration in milliseconds; status ERROR when the means reported an error |
 
@@ -3046,10 +3048,52 @@ each user's session, and do not share it: the ledger, the permit and the consent
   forwards requests elsewhere cannot be told apart. With `:hosted`, `:consent` is asked about each label of a
   tool result, before each request.
 - **Checks on replies.** `:stages` takes `praxeon/turn` stages that run around every turn. A leave stage can
-  change the reply that `run-turn` returns. The `:answer` and `:text-delta` events and the history have the
-  text as the model wrote it, so an app that shows those shows a reply the stage has not checked.
+  change or halt the reply, and nobody is given what the model wrote before the stage has run. See below.
 - **What to record.** Every event of its turns has `:persona`, `:persona-version`, `:model` and `:provider`,
   and `:team` and `:team-version` with a team.
+
+### Checks on replies
+
+An agent's own stages (`:stages`, here or in `make-agent`) see the turn's reply before anyone else does. When
+one of them may act after the model, which is so for every stage except those made by `enter-stage` and
+`guard-stage`:
+
+- No `:text-delta` event is emitted, by it or by an agent it calls, so a chat page shows no draft, whatever
+  its `:stream-text`. The page's status line names a tool without its arguments. A question that asks the
+  user before a tool runs still shows them, because the user has to see what they allow.
+- `:answer` is emitted after the stages and has the checked reply. A halted turn emits `:turn-ended` with
+  `:reason :halted` and the stage's reason instead. `run-turn` returns `nil`, `:halted` and the reason, and a
+  chat page shows the reason as the turn's reply. Its item is a `:turn-ended` with the outcome `:halted`.
+- The history has the checked reply, or the reason, so the next request sends that, and a conversation
+  reopened from the history shows it. Text the model wrote beside a tool call is taken out. Each message that
+  was changed keeps the model's own content under `:written`. Praxeon sends `:written` to no provider and
+  shows it nowhere. It is the only place the original is kept. An app that stores the history decides whether
+  to store it, and it is as private as the reply.
+- When a stage signals an error, or the turn fails or is cancelled, the text stays under `:written` and the
+  history has `praxeon/actor:+withheld-reply+`. An error that is not one of praxeon's own arrives as
+  `praxeon/conditions:reply-check-failed`, whose report does not quote the original error. Its
+  `reply-check-failed-cause` is that error.
+
+An agent that it calls, as a tool or in a workflow a tool runs, may have answered with text these stages have
+not seen. The `:answer` event of that agent has `:withheld` as its `:text`, here and in a trace.
+
+Tool results, and the arguments in `:tool-call` events, are not replies, and no stage sees them. An observer
+an app writes should leave the arguments out while `(praxeon/actor:reply-held-back-p)` is true if it shows
+events to the reader.
+
+A `:chain` passed to `run-turn-through` runs inside the agent's own stages, and the history has the text after
+both. For an agent with no such stage of its own, a chain changes only what `run-turn-through` returns: the
+history and the events have the model's text. So put a check that must always hold on the agent.
+
+A `:responder` can also change what the reader is shown. `praxeon/web` then keeps what it showed under
+`:shown` on the message, for a conversation reopened from that history, and the model is still sent its own
+text. An app that runs something else as the agent's turn puts the stages around it with
+`praxeon/actor:run-with-stages`.
+
+`praxeon/assistant` does that for a persona's turn on an agent backend, such as the Claude Code CLI. The
+stages see the message before the backend does and the reply before the page does, and no draft is shown. The
+backend keeps its own conversation, though, and a stage cannot change that: in the next turn the model still
+has the reply as it wrote it.
 
 ### Labelled tool results
 

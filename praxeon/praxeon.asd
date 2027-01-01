@@ -810,6 +810,7 @@
                 :components ((:file "web-tests")
                              (:file "web-stream-tests")
                              (:file "web-service-tests")
+                             (:file "web-checked-reply-tests")   ; after both, whose helpers it uses
                              (:file "web-approval-tests")
                              (:file "web-prefix-tests")
                              (:file "chat-fragment-tests")

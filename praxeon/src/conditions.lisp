@@ -181,6 +181,15 @@ at the output limit (#338). TEXT is the cut-off translation. Signalled with ERRO
 restarts RETRY-WITH-MAX-TOKENS and ACCEPT-TRUNCATED; with ACCEPT-TRUNCATED, TRANSLATE returns
 TEXT with a second value, :TRUNCATED."))
 
+(define-condition reply-check-failed (praxeon-error)
+  ((cause :initarg :cause :initform nil :reader reply-check-failed-cause))
+  (:report (lambda (c s)
+             (format s "The check of the reply failed (~(~A~)), so the reply is not shown."
+                     (type-of (reply-check-failed-cause c)))))
+  (:documentation "A stage of an agent or of a turn's chain signalled an error after the model had replied
+(#1667). CAUSE is that error. The report gives only its type, because a check's own message may quote the
+reply it was checking, and `praxeon/web' shows the report to the reader."))
+
 (define-condition missing-provenance (praxeon-error)
   ((operation :initarg :operation :initform nil :reader missing-provenance-operation)
    (subject :initarg :subject :initform nil :reader missing-provenance-subject))

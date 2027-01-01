@@ -17,6 +17,7 @@
                     (#:th #:aion/test-http)
                     (#:actor #:praxeon/actor)
                     (#:evt #:praxeon/event)
+                    (#:turn #:praxeon/turn)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
 

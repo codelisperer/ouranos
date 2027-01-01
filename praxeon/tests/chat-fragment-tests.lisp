@@ -106,6 +106,8 @@ For \"wait\" it writes +FRAGMENT-LONG-DRAFT+ as the reply so far, and runs until
 cancelled, or for 20 seconds, as a turn blocked on a model call would."
   (declare (ignore agent locale))
   (cond ((string= message "fail") (error "secret detail 42"))
+        ;; What RUN-TURN returns when a stage of the agent's halts the turn (#1667).
+        ((string= message "halt") (values nil :halted "closed <i>today</i>"))
         ((string= message "wait")
          (praxeon/event:emit :text-delta :text +fragment-long-draft+)
          (let ((deadline (+ (get-internal-real-time) (* 20 internal-time-units-per-second))))
@@ -304,6 +306,10 @@ waiting for them."
                           "the failed turn was not shown: ~S" (aion/cdp:text-of page "#themed .px-chat-log"))
                  (is (null (search "secret detail" (%js-in page "document.querySelector('#themed').textContent")))
                      "the error's text reached the page")
+                 ;; A halted turn shows the stage's reason where the reply would be.
+                 (%send-in page "#themed" "halt")
+                 (is-true (%shows page "#themed" "reply" "closed <i>today</i>")
+                          "the reason was not shown: ~S" (aion/cdp:text-of page "#themed .px-chat-log"))
                  ;; Stop and the reply so far: both shown while the turn runs, the long reply
                  ;; scrolls inside the transcript, and the composer and Stop stay in the box.
                  (%send-in page "#themed" "wait")
