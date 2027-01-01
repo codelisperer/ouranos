@@ -1031,8 +1031,6 @@ detail, with null for one that follows the system."
 
 ;;; --- form fields (#1547) ----------------------------------------------------------
 
-(defun %by-id (dom id) (plump:get-element-by-id dom id))
-
 (defun %post (&rest pairs)
   "A urlencoded body of PAIRS, a plist of names and values."
   (format nil "~{~A=~A~^&~}" (mapcar (lambda (s) (quri:url-encode s)) pairs)))
