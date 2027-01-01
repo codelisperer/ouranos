@@ -12,6 +12,37 @@ its tag.
 
 ## Unreleased
 
+### Fixed
+
+- **`hyperion/markdown:render` reads lists, tables and headings as GitHub does** (#1611). This also
+  changes what `praxeon/chat-ui`'s bubbles and klio's pages show, which use it.
+  - A list right after a sentence, with no blank line between them, is a list.
+  - A list nested by 2 or 3 spaces stays nested.
+  - A table is a `<table>`, with `align` on the cells of a column whose dashes have colons. An app that
+    drew tables itself before calling `render` can stop. Its CSS may need rules for `table`, `th` and
+    `td`.
+  - `#145 is done` is text. A heading needs a space after its `#`.
+  - Text over a line of `---` or `===` is one heading, also when it has several lines. To draw a rule,
+    put a blank line before the `---`.
+  - A link definition, such as `[name]: address`, does not need a blank line after it.
+  - No text exhausts the control stack. `*a _b ` repeated 300 times did, which signalled a
+    `storage-condition`; an app that caught that around `render` can stop. Lists and quotes may be 24
+    deep inside each other, and one emphasis, link text or link address may be 2000 characters long with
+    100 marks in it. Past either limit the text is shown as typed.
+  - Long paragraphs, and with `:allow-html t` many tags that nothing closes, no longer take time that
+    grows with the square of their length.
+  - **klio publishes some HTML comments that it used to hide.** It keeps a comment that its page shows as
+    code and removes the others, and code is found differently now. Before upgrading, look in your
+    content for a note in `<!-- -->` in one of these places, and move it:
+    - after a list marker and five or more spaces;
+    - indented by four or more spaces, on the line after a rule, a table, a closed fence, a link
+      definition, an indented heading, or a quote whose fence is not closed;
+    - after a fence whose closing fence is longer or indented differently, or inside a fence that is in
+      a list item.
+
+    A comment after a closing fence that is longer than the opening one used to be shown and is now
+    removed.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act

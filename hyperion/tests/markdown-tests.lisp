@@ -184,7 +184,7 @@ renderer; it does not run pygments or chroma."
   (flet ((content (renderer lang)
            (let ((3bmd-code-blocks:*renderer* renderer)
                  (3bmd-code-blocks:*code-blocks-default-colorize* nil))
-             (getf (md::%restore-code-block (list :lang lang :content "a & b")) :content))))
+             (getf (md::%safe-code-block (list :lang lang :content "a & b")) :content))))
     (is (equal "a &amp; b" (content :nohighlight "python")))
     (is (equal "a &amp; b" (content :colorize nil)) "colorize leaves an unlabelled block plain")
     (is (equal "a & b" (content :colorize "python")) "colorize escapes a block it colours")
@@ -620,3 +620,298 @@ the reader see the spelling the author typed."
           "entities reach the alt as themselves with ~S" options)
       (is (equal "a &amp;copy; b" (apply #'alt "![a `&copy;` b](o.png)" options))
           "an entity spelling inside a code span stays literal with ~S" options))))
+
+;;; --- blocks (#1611) ----------------------------------------------------------------------
+
+(defun %blocks-of (&rest lines)
+  "LINES rendered, on one line and with no space around the tags, so that a test reads the
+structure."
+  (flet ((squeeze (html)
+           (with-output-to-string (out)
+             (loop with gap = nil
+                   with last = #\>
+                   for c across html
+                   do (if (member c '(#\Space #\Newline))
+                          (setf gap t)
+                          (progn (when (and gap (char/= last #\>) (char/= c #\<))
+                                   (write-char #\Space out))
+                                 (write-char c out)
+                                 (setf gap nil last c)))))))
+    (squeeze (hyperion/markdown:render (format nil "~{~A~^~%~}" lines)))))
+
+(test a-list-right-after-a-sentence-is-a-list
+  (let ((list "<p>Clients:</p><ul><li>a</li><li>b</li></ul>"))
+    (is (equal list (%blocks-of "Clients:" "- a" "- b")))
+    (is (equal list (%blocks-of "Clients:" "* a" "* b")))
+    (is (equal list (%blocks-of "Clients:" "" "- a" "- b")) "the control: after a blank line"))
+  (is (equal "<p>Steps:</p><ol><li>a</li><li>b</li></ol>" (%blocks-of "Steps:" "1. a" "2. b")))
+  (is (equal "<p>It shipped in 2026. Then</p>" (%blocks-of "It shipped in" "2026. Then"))
+      "a number other than 1 does not start a list inside a paragraph")
+  (is (equal "<p>5 - 3 -2</p>" (%blocks-of "5 - 3" "-2")) "a dash with no space is text"))
+
+(test a-nested-list-stays-nested-at-any-indent
+  (let ((nested "<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ul>"))
+    (dolist (step '(2 3 4))
+      (flet ((in (depth) (make-string (* depth step) :initial-element #\Space)))
+        (is (equal nested (%blocks-of "- a"
+                                      (format nil "~A- b" (in 1))
+                                      (format nil "~A- c" (in 2))
+                                      "- d"))
+            "~D spaces" step))))
+  (dolist (indent '("  " "   " "    "))
+    (is (equal "<ol><li>a<ul><li>b</li></ul></li><li>c</li></ol>"
+               (%blocks-of "1. a" (format nil "~A- b" indent) "2. c"))
+        "under a number, ~D spaces" (length indent)))
+  (is (equal "<ul><li>a</li><li>b</li></ul>" (%blocks-of "- a" " - b"))
+      "one space does not nest"))
+
+(test a-list-item-holds-more-than-one-line-and-block
+  (is (equal "<ul><li>a more</li><li>b</li></ul>" (%blocks-of "- a" "more" "- b")))
+  (is (equal "<ul><li><p>a</p><p>more</p></li><li><p>b</p></li></ul>"
+             (%blocks-of "- a" "" "  more" "- b")))
+  (is (equal "<ul><li>a<pre><code>- x</code></pre></li><li>b</li></ul>"
+             (%blocks-of "- a" "  ```" "  - x" "  ```" "- b")))
+  (is (equal "<ul><li>a<pre><code>x</code></pre></li><li>b</li></ul>"
+             (%blocks-of "- a" "  ```" "x" "  ```" "- b"))
+      "code that is indented less than its fence stays in the item")
+  (is (equal "<ul><li><p>a</p></li><li><p>b</p></li></ul>" (%blocks-of "- a" "" "- b")))
+  (is (equal "<ul><li>a</li></ul><p>after</p>" (%blocks-of "- a" "" "after"))))
+
+(test indented-code-with-a-blank-line-in-it-is-one-block
+  (is (= 1 (%count-of "<pre>" (hyperion/markdown:render (format nil "    a~%~%    b"))))))
+
+(test a-table-is-a-table
+  (is (equal (concatenate 'string
+                          "<table><thead><tr><th>a</th><th align=\"right\">b</th></tr></thead>"
+                          "<tbody><tr><td>1</td><td align=\"right\"><strong>2</strong></td></tr>"
+                          "</tbody></table><p>after</p>")
+             (%blocks-of "| a | b |" "|---|--:|" "| 1 | **2** |" "" "after")))
+  (is (equal (concatenate 'string
+                          "<p>Totals:</p><table><thead><tr><th align=\"left\">a</th>"
+                          "<th align=\"center\">b</th></tr></thead><tbody>"
+                          "<tr><td align=\"left\">1</td><td align=\"center\"></td></tr>"
+                          "<tr><td align=\"left\">1</td><td align=\"center\">2</td></tr>"
+                          "</tbody></table>")
+             (%blocks-of "Totals:" "a | b" ":-- | :-:" "1 |" "1 | 2 | 3"))
+      "with no outer bars, and rows with too few and too many cells")
+  (is (search "<td><code>x|y</code></td>" (%blocks-of "|a|" "|-|" "|`x\\|y`|"))
+      "an escaped bar is part of its cell")
+  (is (equal "<p>a | b no</p>" (%blocks-of "a | b" "no")) "bars with no line of dashes")
+  (is (not (search "<table" (%blocks-of "| a | b |" "|---|" "| 1 | 2 |")))
+      "dashes for another number of columns"))
+
+(test a-table-cell-is-as-safe-as-other-text
+  (let ((html (hyperion/markdown:render
+               (format nil "| <b> |~%|---|~%| <script>x</script> [y](javascript:1) ![i](u) |")
+               :images nil :links :text)))
+    (is (search "<table>" html))
+    (is (search "&lt;b&gt;" html))
+    (is (search "&lt;script&gt;x&lt;/script&gt; y i" html))
+    (dolist (bad '("<b>" "<script" "href" "<img"))
+      (is (not (search bad html)) "~A" bad))))
+
+(test a-heading-needs-a-space-after-its-marks
+  (is (equal "<p>#145 is done</p>" (%blocks-of "#145 is done")))
+  (is (equal "<p>See #145 and #146</p>" (%blocks-of "See" "#145 and" "#146")))
+  (is (equal "<ul><li>#145 is done</li></ul>" (%blocks-of "- #145 is done")))
+  (is (equal "<h1>One</h1><h2>Two</h2><p>text</p>" (%blocks-of "# One" "## Two ##" "text")))
+  (is (equal "<p>text</p><h3>C#</h3>" (%blocks-of "text" "### C#"))))
+
+(test only-a-closed-fence-of-backticks-is-a-code-block
+  (is (equal "<p>text</p><pre><code>- a</code></pre><p>more</p>"
+             (%blocks-of "text" "```" "- a" "```" "more")))
+  (dolist (lines '(("```" "a") ("````" "a" "```") ("~~~" "a" "~~~")))
+    (is (not (search "<pre>" (apply #'%blocks-of lines))) "~S" lines))
+  (is (search "<pre><code>a</code></pre>" (%blocks-of "``````" "x" "" "```" "a" "```"))
+      "a longer fence that nothing closes does not hide a shorter one"))
+
+(defun %render-in-a-small-stack (markdown)
+  "The length of MARKDOWN's HTML, rendered in a new thread, or the condition that stopped it. A new
+thread, because a server renders in one and its stack is smaller than some main threads'."
+  (sb-thread:join-thread
+   ;; INTERRUPTS: nothing interrupts this thread; the test joins it at once.
+   (sb-thread:make-thread
+    (lambda ()
+      (handler-case (length (hyperion/markdown:render markdown))
+        (serious-condition (c) c))))))
+
+(test text-with-hundreds-of-open-marks-renders
+  "#1611: `*a _b ' 300 times exhausted the control stack. That is a STORAGE-CONDITION, which a
+caller's HANDLER-CASE on ERROR does not catch."
+  (dolist (unit (list "*a _b " "**a __b " "[a " "![*a " "[x](" "(" "> " "- " "1. " "`a " "*a* "
+                      (format nil "- a~%  ") (format nil "```~%") "| a "))
+    (let* ((count 2000)
+           (text (with-output-to-string (o) (loop repeat count do (write-string unit o))))
+           (result (%render-in-a-small-stack text)))
+      (is (integerp result) "~S ~D times gave ~A" unit count result)))
+  (let ((nested (with-output-to-string (o)
+                  (dotimes (i 200) (format o "~vA- x~D~%" (* 2 i) "" i)))))
+    (is (integerp (%render-in-a-small-stack nested)))
+    (is (search "x199" (hyperion/markdown:render nested)) "text past the limit is kept"))
+  (flet ((times (count string)
+           (with-output-to-string (o) (loop repeat count do (write-string string o)))))
+    (is (= 24 (%count-of "<blockquote>"
+                         (hyperion/markdown:render (concatenate 'string (times 40 ">") " a"))))
+        "quotes stop at the limit")
+    (loop for (open close) in '(("[" "]") ("*a " " b*") ("[*" "*]"))
+          for text = (concatenate 'string (times 2000 open) "x" (times 2000 close))
+          for result = (%render-in-a-small-stack text)
+          do (is (integerp result) "2000 ~S, each closed, gave ~A" open result))))
+
+(test long-text-is-rendered-in-pieces
+  "3bmd gets at most 2000 characters and 100 marks at a time. Nothing is lost at a cut, and what fits
+is still read."
+  (flet ((times (count string)
+           (with-output-to-string (o) (loop repeat count do (write-string string o)))))
+    (let ((html (hyperion/markdown:render (format nil "~A~%~%*emphasis*" (times 300 "*a _b ")))))
+      (is (= 300 (count #\* html)))
+      (is (= 300 (count #\_ html)))
+      (is (search "<em>emphasis</em>" html) "the next paragraph is read"))
+    (is (= 300 (%count-of "<em>a</em>" (hyperion/markdown:render (times 300 "*a* ")))))
+    (let ((html (hyperion/markdown:render (times 300 "[two words](http://x.example/a_b) "))))
+      (is (= 300 (%count-of "<a href=\"http://x.example/a_b\"" html)) "no link is cut in two"))
+    (let ((html (hyperion/markdown:render (times 300 "**bold text** and `a *b* c` or "))))
+      (is (= 300 (%count-of "<strong>bold text</strong>" html)))
+      (is (= 300 (%count-of "<code>a *b* c</code>" html)) "no code span is cut in two"))
+    (let* ((code (times 1000 "*a _b "))
+           (html (hyperion/markdown:render (format nil "before `~Aend` after" code))))
+      (is (= 1 (%count-of "<code>" html)) "a code span over the limit is still one")
+      (is (search (concatenate 'string "<code>" code "end</code>") html)))
+    (let ((html (hyperion/markdown:render (format nil "*~A*" (times 1000 "word ")))))
+      (is (= 1000 (%count-of "word" html)))
+      (is (= 2 (count #\* html)) "emphasis over the limit is shown as typed"))
+    (let ((html (hyperion/markdown:render (format nil "*~Aword*a*" (times 1000 "word ")))))
+      (is (not (search "<em>" html)) "its marks do not pair with others"))
+    (let* ((long (times 1000 "a *b "))
+           (html (hyperion/markdown:render (format nil "`1 ~A` then `2 ~A`" long long))))
+      (is (< (or (search "<code>1" html) 1e9) (or (search "then" html) 0)
+             (or (search "<code>2" html) 0))
+          "two long code spans stay in order"))
+    (is (not (search "<code>" (hyperion/markdown:render
+                               (format nil "x ``````~A``````" (times 300 "*a _b ")))))
+        "six backticks are not code, as in short text")
+    (is (search "<em>a" (hyperion/markdown:render (format nil "*a~%#b*")))
+        "emphasis goes on over a line that starts with #")
+    (let ((html (hyperion/markdown:render (times 1000 "<b> ") :allow-html t)))
+      (is (= 1000 (%count-of "<b>" html)) "a trusted tag is not cut in two"))))
+
+(defun %cost (markdown &rest options)
+  "How many bytes rendering MARKDOWN in a new thread allocates, or the condition that stopped it."
+  (let ((start (sb-ext:get-bytes-consed)))
+    (let ((result (sb-thread:join-thread
+                   ;; INTERRUPTS: nothing interrupts this thread; the test joins it at once.
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (handler-case (length (apply #'hyperion/markdown:render markdown options))
+                        (serious-condition (c) c)))))))
+      (if (integerp result) (- (sb-ext:get-bytes-consed) start) result))))
+
+(test no-input-takes-much-more-memory-than-its-size
+  "#1611, the review of #1646. Each of these exhausted the stack or the heap, or took time and memory
+that grew with the square of its size. What is measured is memory, which does not depend on how busy
+the machine is; each bound is well above what the input takes now."
+  (flet ((times (count string)
+           (with-output-to-string (o) (loop repeat count do (write-string string o))))
+         (lines (&rest lines) (format nil "~{~A~%~}" lines)))
+    (loop
+      for (name megabytes text . options) in
+      (list
+       (list "a wide table with short rows" 400
+             (concatenate 'string (lines (times 2000 "|a") (times 2000 "|-")) (times 1000 (lines "|"))))
+       (list "_**a" 400 (times 300 "_**a"))
+       (list "_a**" 400 (times 300 "_a**"))
+       (list "x**_y" 400 (times 300 "x**_y "))
+       (list "marks between six backticks" 400
+             (format nil "x ``````~A``````" (times 300 "*a _b ")))
+       (list "a definition, then list markers" 400
+             (format nil "[a]: b \"t\"~%~Ax" (times 1000 "2. ")))
+       (list "ten-digit list markers" 400 (times 1000 "1234567890. "))
+       (list "fences that nothing closes in an item" 400
+             (format nil "- a~%~A" (times 14000 (lines "  ```x"))))
+       (list "items that open a fence" 1500 (times 7000 (lines "- ```x")))
+       (list "link titles that nothing closes" 400 (times 1000 "[a](b \"c) "))
+       (list "trusted tags that nothing closes" 400 (times 9000 (lines "<div>" "")) :allow-html t)
+       (list "a long line of exclamation marks" 2500 (times 100000 "!"))
+       (list "trusted comments in a line that nothing closes" 2500 (times 14000 "<!--") :allow-html t)
+       (list "trusted comments that nothing closes" 800 (times 9000 (lines "<!--" "")) :allow-html t))
+      for cost = (apply #'%cost text options)
+      do (is (and (integerp cost) (< cost (* megabytes 1000000)))
+             "~A: ~A characters took ~A bytes" name (length text) cost))))
+
+(test a-short-table-row-is-filled-until-the-document-has-many-empty-cells
+  (flet ((table (columns rows)
+           (with-output-to-string (o)
+             (loop for cell in '("|a" "|-")
+                   do (loop repeat columns do (write-string cell o)) (terpri o))
+             (loop repeat rows do (format o "|x~%")))))
+    (is (= 30 (%count-of "<td>" (hyperion/markdown:render (table 10 3)))))
+    (let ((cells (%count-of "<td>" (hyperion/markdown:render (table 1000 1000)))))
+      (is (= 6000 cells) "1000 typed cells and 5000 added ones, not ~D" cells))
+    (let ((cells (%count-of "<td>" (hyperion/markdown:render
+                                    (format nil "~A~%~A" (table 100 40) (table 100 40))))))
+      (is (= 5080 cells) "the limit is the document's, not each table's: ~D" cells))))
+
+(test text-over-a-line-of-dashes-is-one-heading
+  (is (equal (format nil "<h2>one~%two</h2>~%")
+             (hyperion/markdown:render (format nil "one~%two~%---"))))
+  (is (equal (format nil "<h1>one</h1>~%") (hyperion/markdown:render (format nil "one~%==="))))
+  (is (search "<hr" (hyperion/markdown:render (format nil "one~%~%---")))))
+
+(test a-link-definition-does-not-need-a-blank-line-after-it
+  (let ((html (hyperion/markdown:render
+               (format nil "[a]: http://x.example/a~%[b]: http://x.example/b~%  \"title\"~%text [a], [b]"))))
+    (is (not (search "a:" html)))
+    (is (search "href=\"http://x.example/a\"" html))
+    (is (search "title=\"title\"" html))))
+
+(test a-trusted-block-of-html-ends-where-its-tag-is-closed
+  (flet ((html (&rest lines)
+           (hyperion/markdown:render (format nil "~{~A~%~}" lines) :allow-html t)))
+    (let ((html (html "<!-- note -->" "# Title")))
+      (is (search "<!-- note -->" html))
+      (is (search "<h1>Title</h1>" html) "a heading right after a comment"))
+    (is (search (format nil "<div>~%<div>~%~%# a~%</div>~%</div>")
+                (html "<div>" "<div>" "" "# a" "</div>" "</div>"))
+        "it goes on over a blank line, to its own closing tag")
+    (is (search "<h2><b>a</b></h2>" (html "<b>a</b>" "---")) "other tags are part of the text")
+    (is (search "<li>" (html "<div>" "" "- a")) "one that nothing closes is text")
+    (is (search "<p><!-- note --> <em>text</em></p>" (html "<!-- note --> *text*"))
+        "text after a comment on its line is read")
+    (is (search "<em>text</em>" (html "<div>a</div> *text*")) "and after a tag")))
+
+;;; --- every input is read to its end ---------------------------------------------------------
+
+(defun %render-in-every-mode (markdown)
+  "MARKDOWN's HTML in the default mode, with no images or links, and trusted. An error when one takes
+more than 5 seconds, so that a loop with no end fails the test before it fills the heap."
+  (loop for options in '(() (:images nil :links :text) (:allow-html t))
+        collect (ports:with-deadline (5 (format nil "rendering ~S with ~S" markdown options))
+                  (apply #'hyperion/markdown:render markdown options))))
+
+(test a-link-definition-with-a-label-after-it-is-text
+  ;; 3bmd reads the definition and stops before the label. The same line was then read for ever.
+  (dolist (line '("[a]: /x [b]" "[a]: https://example.com/b [b]" "[x]: a []()" "- [ ]: a []"))
+    (finishes (%render-in-every-mode line)))
+  (is (search "/x b" (hyperion/markdown:render "[a]: /x [b]")) "its text is shown")
+  (let ((html (hyperion/markdown:render (format nil "[a]: /x~%[b]: /y~%~%[a] [c]~%~%[b]"))))
+    (is (search "href=\"/y\"" html) "a label on the next line is not after it: ~S" html)
+    (is (not (search "/x" (%untrusted (format nil "[a]: /x~%[b]: /y~%~%text")))))))
+
+(test random-marks-are-read-to-the-end
+  ;; Hostile inputs written by hand did not find the loop above; short random ones do. The seed is
+  ;; fixed, so a failure names an input that fails again.
+  (let ((marks (vector "[" "]" "]:" "](" "[]" "[]()" "[a]: " "[a]: /x" ")" "(" "<" ">" "<!--" "-->"
+                       "<div>" "</div>" "&#106;" "&" "\"" "'" " " "    " (string #\Newline)
+                       (format nil "~%~%") (format nil "~%  ") (string #\Tab) "*" "_" "**" "`" "```"
+                       "- " "1. " "> " "# " "|" "|-" "---" "===" "![" "\\" ":" "a" "/x"
+                       "http://x.example"))
+        (random (sb-ext:seed-random-state 1611)))
+    (is (null (loop repeat 3000
+                    for text = (with-output-to-string (o)
+                                 (loop repeat (+ 3 (random 40 random))
+                                       do (write-string (aref marks (random (length marks) random)) o)))
+                    for problem = (handler-case
+                                      (notevery #'%no-script-url-p
+                                                (butlast (%render-in-every-mode text)))
+                                    (error (c) (princ-to-string c)))
+                    when problem return (list text problem))))))

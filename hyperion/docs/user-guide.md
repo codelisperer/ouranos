@@ -70,7 +70,7 @@ Package-per-module:
 | `hyperion/js` | Parenscript helpers (no Node): the hot-reload poller + generic, selector-parametrized interaction helpers. |
 | `hyperion/i18n` | locale dictionaries (per-locale JSON), flat `:section/key` lookup, `{named}` interpolation, `resolve-locale` + a cookie language switch, and **per-locale text direction** (RTL) for the page shell and switcher. |
 | `hyperion/static` | static file serving (content-type by extension, `..`-traversal-guarded, cross-platform) with **HTTP caching** — `ETag`/`Last-Modified`/`Cache-Control` and `304` on conditional requests. |
-| `hyperion/markdown` | Markdown → HTML, **safe by default** (raw HTML in the source is escaped). |
+| `hyperion/markdown` | Markdown → HTML, **safe by default** (raw HTML in the source is escaped). Tables and nested lists work as on GitHub. |
 
 **Planned** (see the [board](https://github.com/orgs/codelisperer/projects/1),
 `label:pkg:hyperion`): a routing helper, the CSS DSL, a generic
