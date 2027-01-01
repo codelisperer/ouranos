@@ -236,6 +236,11 @@ its tag.
 
 ### Fixed
 
+- **`hyperion/kit/form`: `select-field`'s dropdown is styled, and `checkbox-group` with a `:help` text shows its
+  options in the normal text size** (part of #1547). In v0.1.11, the first release with these fields, the
+  dropdown has the browser's own style, which is white on a dark page, and the options have the help text's
+  small size. The `select` class is now on a `<div>` around the `<select>`, and the help text of every field is
+  a `<div>` and not a `<p>`, for an app whose stylesheet or tests name them.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`
