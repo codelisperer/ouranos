@@ -1066,6 +1066,16 @@ changes that check. The control sends octets of another type, whose header is un
                 (aion/test-http:request-head got))
         "the control: another type is sent exactly, with no added space")))
 
+(test a-short-content-type-arrives-as-given
+  "On Windows a type under ten characters was an error inside dexador before anything was sent (#1669)."
+  (let ((body (coerce '(1 2 3 4) '(vector (unsigned-byte 8)))))
+    (dolist (type '("image/png" "text/css" "a/b" "text/plain"))
+      (let ((got (%send-and-capture body type)))
+        (is (string= type (string-trim " " (aion/test-http:request-header got "Content-Type"))) "~A" type)
+        (is (equalp body (aion/test-http:request-body got)) "the body sent as ~A" type)))
+    (is (equalp "<p>x</p>" (aion/test-http:request-body-string (%send-and-capture "<p>x</p>" "text/html")))
+        "a body given as a string")))
+
 (test the-multipart-workaround-applies-only-where-dexador-needs-it
   (flet ((sent-type (content type)
            (let ((req (http:make-request :url "https://x.example" :content content

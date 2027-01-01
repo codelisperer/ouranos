@@ -635,6 +635,17 @@ Signals RESPONSE-TOO-LARGE when there is more than LIMIT."
        (>= (length (cdr header)) 10)
        (string-equal "multipart/" (cdr header) :end2 10)))
 
+(defun %padded-content-type (value)
+  "VALUE, a Content-Type, with spaces after it up to ten characters.
+
+Dexador's WinHTTP backend compares the value's first ten characters with \"multipart/\" and does not
+check its length, so a shorter one, such as image/png, was an error before anything was sent (#1669;
+dexador-20260101, src/backend/winhttp.lisp, line 122). HTTP does not count whitespace after a field
+value as part of the value (RFC 9110, section 5.5)."
+  (if (and (stringp value) (< (length value) 10))
+      (concatenate 'string value (make-string (- 10 (length value)) :initial-element #\Space))
+      value))
+
 (defun %dex-headers (req)
   "REQ's headers as dexador is given them.
 
@@ -651,7 +662,7 @@ octets as given. HTTP does not count whitespace before a field value as part of 
 is lost: dexador's multipart branch needs an alist, so it could never send these octets.
 
 WinHTTP, dexador's Windows backend, sends the octets and the header as given, so this applies
-only off Windows. The test MULTIPART-OCTETS-ARRIVE-AS-SENT sends such a body through the real
+only off Windows. There, a short type is padded instead: see %PADDED-CONTENT-TYPE. The test MULTIPART-OCTETS-ARRIVE-AS-SENT sends such a body through the real
 client to a local server and compares what arrives, so a dexador that checks the prefix another
 way fails CI, not a provider call; upstream.sexp's Quicklisp entry points here too."
   ;; A VALUE GIVEN AS OCTETS IS HANDED OVER AS TEXT, one character for each octet. The usocket backend
@@ -664,7 +675,12 @@ way fails CI, not a provider call; upstream.sexp's Quicklisp entry points here t
     ;; Named here and not left to dexador, which looks for a pathname: %PART-NAMES may have replaced it.
     (when (and (null (%content-type-of headers)) (%multipart-p (request-content req) nil))
       (push (cons "Content-Type" "multipart/form-data") headers))
-    #+os-windows headers
+    #+os-windows
+    (mapcar (lambda (h)
+              (if (and (consp h) (string-equal (string (car h)) "content-type"))
+                  (cons (car h) (%padded-content-type (cdr h)))
+                  h))
+            headers)
     #-os-windows
     (if (typep (request-content req) '(array (unsigned-byte 8) (*)))
         (mapcar (lambda (h)

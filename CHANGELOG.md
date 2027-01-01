@@ -12,6 +12,13 @@ its tag.
 
 ## Unreleased
 
+### Fixed
+
+- **On Windows, `aion/http-client` can send a request whose `Content-Type` is shorter than ten
+  characters** (#1669), such as `image/png`, `text/html` or `text/css`. Before, it failed with a
+  transport error, "The bounding indices 0 and 10 are bad", before anything was sent. An app that gave
+  such a type a parameter, or sent another type, to avoid this can stop.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act
