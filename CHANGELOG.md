@@ -12,6 +12,18 @@ its tag.
 
 ## Unreleased
 
+### Fixed
+
+- **`cons sbom` covers every system you name** (#1576). `cons sbom A B` used to write the bill of
+  materials for `A` alone and say nothing about `B`. Now the document has both graphs: `A` is the
+  subject, `B` is a component, and `metadata.properties` has a `cons:system` entry for each. A
+  document for one system is unchanged by this. `cons/sbom:sbom` and `cons/sbom:write-sbom` also
+  take a list of systems. Make again any bill you made with more than one name.
+- **`cons sbom` describes an SBCL contrib, such as `sb-posix`, one way** (#1577): group
+  `sbcl-contrib`, SBCL's version, and `bom-ref` `sbcl-contrib:sb-posix`. The `bin/cons` executable
+  used to give `asdf:sb-posix`, with no group and no version. If you match components by name, group
+  or version, for example in the table for `scripts/check-licences.lisp`, change those entries.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act

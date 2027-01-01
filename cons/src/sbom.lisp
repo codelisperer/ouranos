@@ -41,20 +41,22 @@ NIL for a (:feature …) clause that does not hold here."
         (t nil)))
 
 (defun %required (name)
-  "What (:require NAME) names. On SBCL, REQUIRE can hand a name to ASDF, so a name ASDF finds
-outside SBCL's own directory is an ordinary system: (:system NAME). A name SBCL supplies, from its
-own directory, is (:require NAME). Signals UNKNOWN-SYSTEM for a name neither provides."
+  "What (:require NAME) names. On SBCL, REQUIRE can hand a name to ASDF, so a name ASDF finds that
+is not one of SBCL's contribs is an ordinary system: (:system NAME). A name SBCL supplies is
+(:require NAME). Signals UNKNOWN-SYSTEM for a name neither provides."
   (let ((system (asdf:find-system name nil)))
-    (cond ((and system (not (%in-sbcl-home-p (asdf:system-source-directory system))))
-           (list :system name))
+    (cond ((and system (not (%contrib-system-p system))) (list :system name))
           ((or system (%sbcl-module-p name)) (list :require name))
           (t (error 'unknown-system :name name)))))
 
-(defun %in-sbcl-home-p (directory)
-  "True when DIRECTORY is inside the directory of the SBCL that runs this, where SBCL keeps its
-contribs, such as sb-posix."
-  (let ((home (sb-int:sbcl-homedir-pathname)))
-    (and directory home (uiop:subpathp directory home) t)))
+(defun %contrib-system-p (system)
+  "True when SYSTEM is one of SBCL's contribs, such as sb-posix. The .asd SBCL ships for each one
+gives it the class ASDF:REQUIRE-SYSTEM, which says that REQUIRE loads it.
+
+SBCL's home directory cannot decide this (#1577). In a saved executable such as bin/cons it is
+NIL, and on Linux it can be written with a .. in it, as in bin/../lib/sbcl/, which is not a prefix
+of the directory ASDF gives."
+  (typep system 'asdf:require-system))
 
 (defun %sbcl-module-p (name)
   "True when SBCL's own directory has a contrib called NAME, as REQUIRE looks for it."
@@ -76,11 +78,11 @@ contribs, such as sb-posix."
 (defun %find (name)
   (or (asdf:find-system name nil) (error 'unknown-system :name name)))
 
-(defun %walk (root)
-  "Every system ROOT depends on, ROOT included, as a hash table from system name to the list of
-dependencies %DEPENDENCY returned for it."
+(defun %walk (roots)
+  "Every system that one of ROOTS, a list of system names, depends on, ROOTS included, as a hash
+table from system name to the list of dependencies %DEPENDENCY returned for it."
   (let ((seen (make-hash-table :test #'equal))
-        (queue (list (asdf:coerce-name root))))
+        (queue (copy-list roots)))
     (loop while queue
           do (let ((name (pop queue)))
                (unless (gethash name seen)
@@ -302,9 +304,8 @@ percent-encoded; QUALIFIERS is an alist of key and value, with keys in lower cas
 (defun %primary (name) (asdf:primary-system-name name))
 
 (defun %contrib-p (primary)
-  "True when ASDF found PRIMARY in the directory of the SBCL that runs this, where SBCL keeps its
-contribs, such as sb-posix."
-  (%in-sbcl-home-p (asdf:system-source-directory (%find primary))))
+  "True when the primary system named PRIMARY is one of SBCL's contribs, such as sb-posix."
+  (%contrib-system-p (%find primary)))
 
 (defun %ref (dependency)
   (destructuring-bind (kind name) dependency
@@ -325,15 +326,20 @@ directory, which ASDF provides itself or which the implementation does."
             (%quicklisp-component primary system release)
             (%tree-component primary system directory systems))))))
 
-(defun sbom (root &key models)
-  "A CycloneDX 1.5 bill of materials for the ASDF system ROOT, as a hash table ready for jzon.
-Its components are the primary systems ROOT depends on, directly or not, each with its version,
-licence, source and a SHA-256; the SBCL contribs it requires; and MODELS, a list of plists for
-machine-learning-model components (#1458), each with :NAME, :VERSION, :SHA256, :URL and :LICENSE.
-ROOT's own primary system is the document's subject, in metadata.component. Signals
-UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
-  (let* ((graph (%walk root))
-         (root-primary (%primary (asdf:coerce-name root)))
+(defun sbom (systems &key models)
+  "A CycloneDX 1.5 bill of materials for SYSTEMS, an ASDF system or a list of them, as a hash table
+ready for jzon. Its components are the primary systems that SYSTEMS depend on, directly or not,
+each with its version, licence, source and a SHA-256; the SBCL contribs they require; and MODELS,
+a list of plists for machine-learning-model components (#1458), each with :NAME, :VERSION,
+:SHA256, :URL and :LICENSE.
+
+The first system's own primary system is the document's subject, in metadata.component. The
+primary system of every other one is a component (#1576). When there is more than one system,
+metadata.properties has a cons:system property for each, in the order given. Signals
+UNKNOWN-SYSTEM when one of SYSTEMS, or a system one depends on, cannot be found."
+  (let* ((roots (mapcar #'asdf:coerce-name (if (listp systems) systems (list systems))))
+         (graph (%walk (or roots (error "SBOM needs at least one system."))))
+         (root-primary (%primary (first roots)))
          (by-primary (make-hash-table :test #'equal))
          (edges (make-hash-table :test #'equal))
          (requires '()))
@@ -347,7 +353,10 @@ UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
                    (let ((to (%ref d)))
                      (unless (string= to from) (pushnew to (gethash from edges) :test #'string=))))))
              graph)
-    ;; A contrib as ROOT is the subject, so it is not also a component.
+    ;; A contrib named after the first system is a component, whether or not another requires it.
+    (dolist (root (rest roots))
+      (when (%contrib-p (%primary root)) (pushnew (%primary root) requires :test #'string=)))
+    ;; A contrib as the first system is the subject, so it is not also a component.
     (when (%contrib-p root-primary)
       (setf requires (remove root-primary requires :test #'string=)))
     (let ((subject (and (%contrib-p root-primary) (%require-component root-primary)))
@@ -368,7 +377,10 @@ UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
          "metadata" (%object "component" subject
                              "tools" (%object "components"
                                               (vector (%object "type" "application"
-                                                               "name" "cons sbom"))))
+                                                               "name" "cons sbom")))
+                             "properties" (when (rest roots)
+                                            (map 'vector (lambda (r) (%property "cons:system" r))
+                                                 roots)))
          "components" (coerce (sort components #'string< :key (lambda (c) (gethash "bom-ref" c)))
                               'vector)
          "dependencies"
@@ -386,7 +398,8 @@ UNKNOWN-SYSTEM when ROOT, or a system it depends on, cannot be found."
   "The bom-ref of each component of DOCUMENT, a hash table SBOM returned, in order."
   (map 'list (lambda (c) (gethash "bom-ref" c)) (gethash "components" document)))
 
-(defun write-sbom (root stream &key models)
-  "Write SBOM's document for ROOT to STREAM as indented JSON, ending with a newline."
-  (jzon:stringify (sbom root :models models) :stream stream :pretty t)
+(defun write-sbom (systems stream &key models)
+  "Write SBOM's document for SYSTEMS, a system or a list of them, to STREAM as indented JSON,
+ending with a newline."
+  (jzon:stringify (sbom systems :models models) :stream stream :pretty t)
   (terpri stream))

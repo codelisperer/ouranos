@@ -257,14 +257,6 @@ the 54 is under the LLGPL, so none needs notices yet. Every system that
 `deploy/praxeon-service/build.lisp` loads is covered: a component is a whole `.asd` file, so `aion/random/openssl` is part of the `aion`
 component, and the systems it depends on (`ironclad`, `bordeaux-threads`, `cffi`) are in the graph.
 
-Two things about `cons sbom` were found while writing the table. They are recorded here because they
-affect what the table must hold:
-- It names only the first system it is given; `cons sbom A B` ignores `B` and says nothing.
-- It describes an SBCL contrib such as `sb-posix` in two ways. Found under the running SBCL's own
-  directory, it gets the group `sbcl-contrib` and SBCL's version. Found by ASDF elsewhere, it is a
-  directory system with no group and no version, which is how both the Windows and the Linux (WSL)
-  runs here described all four contribs. The table lists each contrib both ways.
-
 **Not done yet:**
 
 1. **Shipping the notices.** No component of today's graph is under the LLGPL. When one enters it,
