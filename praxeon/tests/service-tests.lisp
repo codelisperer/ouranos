@@ -298,6 +298,8 @@ and have tests of their own."
         (is (search "first business day" (%get first "text")))
         (is (equal '(t nil nil) (map 'list (lambda (c) (%get c "cited")) chunks))
             "only the passage the answer cites is marked")
+        (is (every (lambda (c) (eq t (%get c "untrusted"))) chunks)
+            "a document anyone can send is untrusted (#1663)")
         ;; The id is the chunk's own in the store, not a number made for this reply.
         (multiple-value-bind (status again) (%ask base "Tell me about a refund and a payout")
           (is (= 200 status))
@@ -349,6 +351,7 @@ and have tests of their own."
       (let ((first (elt (%get reply "chunks") 0)))
         (is (string= "handbook" (%get first "document")))
         (is (string= "Payouts" (%get first "sub_locator")))
+        (is (eq t (%get first "untrusted")))
         (is (search "first business day" (%get first "text")))
         (is (every (lambda (name) (realp (%get first "scores" name)))
                    '("vector_distance" "bm25" "fused" "reranker")))

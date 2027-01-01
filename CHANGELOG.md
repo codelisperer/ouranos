@@ -185,6 +185,10 @@ its tag.
   answer `POST /api/retrieve`. It needs `:grant-verifier` or `:conversation-key`, and the app chooses
   which corpora each caller may search. `praxeon/service` answers the same request at
   `POST /retrieve`. The praxeon user guide has the request and the reply, "Search over HTTP".
+- **Each chunk in a reply over HTTP says whether its corpus is untrusted** (#1663). `untrusted` is
+  `true` or `false` in `POST /api/retrieve`, and in `praxeon/service`'s `POST /retrieve` and
+  `POST /ask`. It is the corpus's `corpus-untrusted`. A client that puts the chunks in a model's
+  prompt should treat an untrusted one as data.
 - **`praxeon/retrieval:passage-scores`** is a plist of what each step of a search gave a passage:
   `:vector`, `:keyword`, `:fused` and `:reranked` (#1506). Before, a passage from `retrieve-hybrid`
   had only its last score. `passage-score`, `passage-distance` and `passage-stage` are unchanged.

@@ -543,6 +543,7 @@ not a citation, and a number outside the range is left out."
              "document" (rt:provenance-document-id from)
              "locator" (or (rt:provenance-sub-locator from) 'null)
              "text" (rt:passage-text passage)
+             "untrusted" (and (rt:passage-untrusted passage) t)   ; (#1663)
              "cited" (and cited t))))
 
 (defun %ask (service env)
