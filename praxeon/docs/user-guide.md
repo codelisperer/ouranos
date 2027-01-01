@@ -1187,6 +1187,21 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
   503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
   document whose text is more than 16 MiB once Tika has read it is 422 `document_unreadable`.
 
+**Scanned documents need `PRAXEON_TIKA_OCR_PRESET`** (#1668). A scanned page is an image, and Tika reads
+its text only when its image has Tesseract. The setting names a preset in Tika's configuration that
+asks for it; [`deploy/tika`](../../deploy/tika/README.md) has a configuration with one named
+`praxeon-ocr`.
+
+- With it set, a PDF or an image file whose pages were not all read is refused, and nothing is stored.
+  The error is 502 `text_recognition_unavailable` when Tesseract did not run or Tika has no such
+  preset, and 422 `document_partly_read` when some pages were left out, for example past a page limit.
+- Without it, a PDF or an image file that has no text at all is 422 `document_has_no_text`. **A PDF with
+  some typed pages and some scanned ones is stored without the scanned ones, and nothing says so.**
+- Text in a picture inside another kind of document, such as a Word file, is read too. When it was not
+  read, Tika's reply does not say so, and neither does the service.
+- Tesseract reads text only. Pages with several columns or sidebars can come back in the wrong order,
+  and a table in a scan comes back as lines of text.
+
 **There is one shared set of documents.** Any caller who can reach the service can read and cite text
 from every document in it, and can replace any document by sending another under the same id. It keeps
 no record of who sent what. Do not put documents in it that some of its callers may not see.
@@ -1208,6 +1223,7 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_LLM_*`, `PRAXEON_EMBED_*` | required | The chat and embedding providers. |
 | `PRAXEON_RERANK_*` | none | A reranker, used when set. |
 | `PRAXEON_TIKA_BASE_URL` | required | |
+| `PRAXEON_TIKA_OCR_PRESET` | none | The preset in Tika's configuration that reads scanned pages with Tesseract. See above. |
 | `PRAXEON_TOKENIZER_BASE_URL` | the embedding server's | The llama-server whose tokenizer measures chunks. |
 | `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
 | `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |

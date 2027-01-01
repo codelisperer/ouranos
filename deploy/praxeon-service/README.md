@@ -24,7 +24,8 @@ and settings are in the user guide,
 
 It needs these, each reached over plain HTTP or the Postgres protocol inside the deployment:
 - a llama-server for the chat model and one for the embedding model;
-- Apache Tika, to read documents;
+- Apache Tika, to read documents; [`deploy/tika`](../tika/README.md) has the configuration and the
+  image requirements for reading scanned ones;
 - Postgres with the `vector` extension, for the chunks;
 - a reranker, which is optional.
 

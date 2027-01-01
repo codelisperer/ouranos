@@ -9,15 +9,23 @@
 ;;;; Tika's reply lists the container document first and then each embedded document, such as
 ;;;; an attachment in an email or an image in a Word file. Only the first is used; an app that
 ;;;; wants the embedded ones parses them as documents of their own.
+;;;;
+;;;; A scanned page has no text of its own. Tika reads one with Tesseract when its image has
+;;;; Tesseract (#1668), and otherwise leaves it out and still answers 200. So a parser is given the
+;;;; name of a preset in the server's configuration that asks for OCR, and the reply is checked:
+;;;; a page that needed OCR and did not get it is TEXT-RECOGNITION-FAILED, not missing text.
 
 (cl:defpackage #:praxeon/tika
   (:use #:cl)
   (:local-nicknames (#:rc #:praxeon/retrieval/corpus)
                     (#:llm #:praxeon/llm)
                     (#:http #:aion/http-client)
+                    (#:cnd #:praxeon/conditions)
                     (#:jzon #:com.inuoe.jzon))
   (:documentation "Apache Tika server as a PRAXEON/RETRIEVAL document parser (#1457).")
   (:export #:tika-parser #:make-tika-parser #:tika-base-url #:tika-stay-local #:tika-put
+           #:tika-ocr-preset #:ocr-preset-name-p
+           #:text-recognition-failed #:text-recognition-failed-reason
            #:xhtml-text #:*max-reply-octets*))
 
 (in-package #:praxeon/tika)
@@ -31,20 +39,53 @@ that could not be parsed.")
 (defclass tika-parser (rc:document-parser)
   ((base-url :initarg :base-url :reader tika-base-url)
    (stay-local :initarg :stay-local :initform nil :reader tika-stay-local)
+   (ocr-preset :initarg :ocr-preset :initform nil :reader tika-ocr-preset)
    (reading :initform (sb-thread:make-mutex :name "tika reply") :reader %tika-reading))
   (:documentation "The Tika server at BASE-URL. Tika works on as many documents at once as it is sent, but
 only one reply at a time is turned into text, because that takes many times the reply's own size. STAY-LOCAL is passed to each request, as with
-an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
+an embedding provider's PROVIDER-STAY-LOCAL (#1293). OCR-PRESET is the name of the preset each
+document is sent to, or NIL; see MAKE-TIKA-PARSER."))
+
+(define-condition text-recognition-failed (cnd:deliberation-failure)
+  ((reason :initarg :reason :reader text-recognition-failed-reason))
+  (:documentation "A document has pages that are images, and their text was not read (#1668). REASON is
+:NOT-RUN when Tika did not call Tesseract for it, :PAGES-LEFT-OUT when it read some pages and passed
+over others, and :NO-PRESET when the server answered 404 for the parser's OCR preset."))
+
+(defun ocr-preset-name-p (name)
+  "Whether NAME can name a preset in Tika's configuration: 1 to 100 ASCII letters, digits, dots,
+underscores and hyphens, not starting with \"config\". NAME goes into the request's path."
+  (and (stringp name)
+       (<= 1 (length name) 100)
+       (every (lambda (c) (and (< (char-code c) 128) (or (alphanumericp c) (find c "._-")))) name)
+       (not (find name '("." "..") :test #'string=))
+       (not (eql 0 (search "config" name)))))
 
 ;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is: a host that is not
 ;; allowed is refused here instead of at the first document.
 (defmethod initialize-instance :after ((parser tika-parser) &key)
-  (llm:check-provider-url (tika-base-url parser)))
+  (llm:check-provider-url (tika-base-url parser))
+  (let ((preset (tika-ocr-preset parser)))
+    (unless (or (null preset) (ocr-preset-name-p preset))
+      (error 'cnd:praxeon-error
+             :detail "an OCR preset's name is 1 to 100 letters, digits, dots, underscores and hyphens, and does not start with config"))))
 
-(defun make-tika-parser (base-url &key stay-local)
-  "A TIKA-PARSER for the server at BASE-URL, for example \"http://127.0.0.1:9998\"."
+(defun make-tika-parser (base-url &key stay-local ocr-preset)
+  "A TIKA-PARSER for the server at BASE-URL, for example \"http://127.0.0.1:9998\".
+
+OCR-PRESET names a preset in the server's configuration that reads scanned pages with Tesseract, such
+as \"praxeon-ocr\" in deploy/tika/tika-config.json (#1668). Every document is then sent to that preset,
+which needs Tika 4.1 or later, and PARSE-DOCUMENT signals TEXT-RECOGNITION-FAILED when a PDF's page or an
+image file needed OCR and Tesseract was not called, when a page was left out, and when the server has
+no such preset. A picture inside another kind of document, such as a Word file, is read too, but
+Tika's reply does not say when one was not.
+
+Without OCR-PRESET, whether scanned pages are read is up to the server. A PDF or an image file that
+comes back with no text because nothing read its pages is TEXT-RECOGNITION-FAILED. One that has text
+on some pages comes back without the scanned ones."
   (check-type base-url string)
-  (make-instance 'tika-parser :base-url (string-right-trim "/" base-url) :stay-local stay-local))
+  (make-instance 'tika-parser :base-url (string-right-trim "/" base-url) :stay-local stay-local
+                              :ocr-preset ocr-preset))
 
 (defgeneric tika-put (parser path headers octets)
   (:documentation "PUT OCTETS to PATH on PARSER's server with HEADERS, an alist, and return the
@@ -94,6 +135,65 @@ place."))
   "The keys under which Tika's /rmeta reply records that the document itself could not be
 parsed: before Tika 4, and from 4. An exception in an embedded document is not one of these.")
 
+(defparameter +parsed-by-keys+ '("X-TIKA:Parsed-By-Full-Set" "tk:parsed-by-full-set")
+  "The keys under which Tika's /rmeta reply lists every parser it called for the document and what is
+embedded in it: before Tika 4, and from 4.")
+
+(defparameter +ocr-page-count-keys+ '("pdf:ocrPageCount" "pdf:ocr-page-count")
+  "The keys under which Tika's /rmeta reply counts a PDF's pages that needed OCR: before Tika 4, and
+from 4. It counts them whether or not anything read them.")
+
+(defparameter +image-types+
+  '("image/bmp" "image/gif" "image/jp2" "image/jpeg" "image/jpx" "image/png" "image/tiff"
+    "image/x-portable-pixmap")
+  "The types of image file Tika's Tesseract parser reads.")
+
+(defun %values (document keys)
+  "The values DOCUMENT, a hash table, has under the first of KEYS it holds, as a list of strings. Tika
+writes one value as a string and several as an array."
+  (let ((value (some (lambda (key) (gethash key document)) keys)))
+    (typecase value
+      (string (list value))
+      (vector (remove-if-not #'stringp (coerce value 'list)))
+      (integer (list (princ-to-string value)))
+      (t '()))))
+
+(defun %needs-recognition-p (document)
+  "Whether the text of DOCUMENT, or of some of its pages, is only in images, as far as Tika tells."
+  (or (let ((pages (first (%values document +ocr-page-count-keys+))))
+        (plusp (or (and pages (parse-integer pages :junk-allowed t)) 0)))
+      (let ((type (first (%values document '("Content-Type")))))
+        (and type (member (string-trim " " (subseq type 0 (position #\; type))) +image-types+
+                          :test #'string-equal)
+             t))))
+
+(defun %called-p (document parser)
+  "Whether Tika called a parser with PARSER in its class name for DOCUMENT."
+  (some (lambda (name) (search parser name)) (%values document +parsed-by-keys+)))
+
+(defun %pages-left-out-p (document)
+  "Whether Tika passed over a page of DOCUMENT that needed OCR: past the configuration's page limit,
+too large to render, or after the time for the whole document was used up. None of them is recorded as
+an exception in the document."
+  (or (member "skipped:max-pages" (%values document '("tk:ocr-warnings")) :test #'string=)
+      (%values document '("tk:rendering:failed-page"))
+      (let ((reached (gethash "tk:exception:task-deadline-reached" document)))
+        (or (eq t reached) (equal "true" reached)))))
+
+(defun %check-recognition (document text preset)
+  "Signal TEXT-RECOGNITION-FAILED when DOCUMENT, whose text is TEXT, needed OCR and did not get it.
+With no PRESET, that is only when TEXT is blank and no OCR engine was called."
+  (flet ((failed (reason detail) (error 'text-recognition-failed :reason reason :detail detail)))
+    (when (%needs-recognition-p document)
+      (cond ((null preset)
+             (when (and (every (lambda (c) (member c '(#\Space #\Tab #\Newline #\Return))) text)
+                        (notany (lambda (package) (%called-p document package)) '(".ocr." ".vlm.")))
+               (failed :not-run "the document's pages are images, and the Tika server has no OCR")))
+            ((not (%called-p document ".TesseractOCRParser"))
+             (failed :not-run "the document has pages that are images, and Tika did not call Tesseract for them"))
+            ((%pages-left-out-p document)
+             (failed :pages-left-out "Tika left out some of the document's pages, so its text is not whole"))))))
+
 (defun %control-code-p (code) (or (< code 32) (= 127 code)))
 
 (defun %refuse-unsendable (value what &key ascii)
@@ -126,12 +226,24 @@ in filename*, percent-encoded as UTF-8 (RFC 6266), because a header has no encod
                           (when name
                             ;; Tika reads the file name from this header to help tell the type.
                             (list (cons "content-disposition" (%disposition name))))))
-         (reply (tika-put parser "/rmeta/html" headers (%octets content))))
+         (preset (tika-ocr-preset parser))
+         (reply (if preset
+                    (%put-to-preset parser preset headers (%octets content))
+                    (tika-put parser "/rmeta/html" headers (%octets content)))))
     (sb-thread:with-mutex ((%tika-reading parser))
-      (%read-reply reply))))
+      (%read-reply reply preset))))
 
-(defun %read-reply (octets)
-  "The PARSED-DOCUMENT in OCTETS, a /rmeta/html reply."
+(defun %put-to-preset (parser preset headers octets)
+  (handler-case (tika-put parser (format nil "/rmeta/preset/~A/html" preset) headers octets)
+    (cnd:provider-request-failed (c)
+      (if (eql 404 (cnd:provider-request-failed-status c))
+          (error 'text-recognition-failed
+                 :reason :no-preset
+                 :detail (format nil "the Tika server answered 404 for the preset ~A. Its configuration file has to define it, and presets need Tika 4.1 or later" preset))
+          (error c)))))
+
+(defun %read-reply (octets preset)
+  "The PARSED-DOCUMENT in OCTETS, a /rmeta/html reply, PRESET being the OCR preset it was asked of."
   ;; jzon stops at a string of 1,048,576 characters by default, and the whole document's text is
   ;; one string. *MAX-REPLY-OCTETS* is the limit here.
   (let* ((reply (jzon:parse octets :max-string-length nil))
@@ -155,7 +267,9 @@ in filename*, percent-encoded as UTF-8 (RFC 6266), because a header has no encod
       (maphash (lambda (k v)
                  (unless (member k +content-keys+ :test #'string=) (setf (gethash k metadata) v)))
                first)
-      (rc:make-parsed-document :text (xhtml-text xhtml) :metadata metadata))))
+      (let ((text (xhtml-text xhtml)))
+        (%check-recognition first text preset)
+        (rc:make-parsed-document :text text :metadata metadata)))))
 
 ;;; --- XHTML to text ---------------------------------------------------------------
 

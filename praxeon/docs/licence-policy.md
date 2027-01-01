@@ -101,7 +101,10 @@ rejected. That includes a model whose licence is allowed but whose origin is unk
   NVIDIA's licence for the CUDA image when approving #1542. The CPU image,
   `deploy/llama-server/`, has no NVIDIA code and stays the default.
 - **OCR uses Tesseract, not RapidOCR.** RapidOCR's models are derived from Baidu's PaddleOCR, so
-  they fall under the model-origin rule.
+  they fall under the model-origin rule. Tesseract runs in the Tika server's image (#1668;
+  [`deploy/tika`](../../deploy/tika/README.md)). Its `eng` and `osd` data files are Apache-2.0. The
+  Tesseract project publishes no list of the data they were trained on that we could find, and their
+  origin record has to say so.
 
 ## Findings in the service's Lisp graph
 
