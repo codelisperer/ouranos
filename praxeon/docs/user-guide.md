@@ -3024,12 +3024,16 @@ links and forms, and need no script.
   personas and a store that holds only that user's: a table of their own (`:table` of
   `make-db-persona-store`), or the app's own store, over rows that name their user.
 - **Who may change what.** An operator may change everything. A user may change a persona whose owner is
-  `user` and a team written in the app, and may copy any they can see; the copy is theirs. Pass `:may-edit`,
-  a function of the env and the definition, and `:may-create`, a function of the env, for other rules.
+  `user`, and a team written in the app that has no member hidden from them. They may copy any they can see,
+  and the copy is theirs. Pass `:may-edit`, a function of the env and the definition, and `:may-create`, a
+  function of the env, for other rules.
 - **Locked fields.** A user cannot change `:visibility`, `:owner` or `:model`, and the form does not show them.
   `:locked` is the list. The editor ignores a value posted for one.
 - **An operator's persona is hidden from users** in the list, in its own page, which answers 404, and in the
-  findings. A team that has one shows how many members are hidden and keeps them when a user saves it.
+  findings. A team that has one shows how many members are hidden, and a user's copy of it leaves them out.
+  The reason is the team's brief, which is part of each member's instructions: a user who could write it for
+  an operator's persona could direct a persona whose tools the user's own do not have. A `:may-edit` that lets
+  a user change such a team gives them that, and the hidden members stay in it.
 - **What stops a save** is a blocking finding of `check-persona` or `check-team`, shown next to its field;
   the draft stays in the form. Advisories are shown after the save. A tool that the persona has and the app
   no longer offers is a blocking finding, and the form lists it until it is cleared. No tool ticked means no

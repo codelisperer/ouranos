@@ -18,9 +18,13 @@
 ;;;; WHO MAY DO WHAT IS DECIDED HERE, ON THE SERVER, for every request:
 ;;;;   - :CALLER returns :USER or :OPERATOR, or NIL, which is answered 403. There is no default.
 ;;;;   - A user never sees an operator's persona: its page is 404, its name is in no finding, and a
-;;;;     team that has it says how many members are not shown and keeps them.
+;;;;     team that has it says how many members are not shown.
 ;;;;   - :MAY-EDIT decides whether the caller may change a definition. Without it, an operator may
-;;;;     change any, and a user a persona whose owner is :USER and a team written here.
+;;;;     change any, and a user a persona whose owner is :USER and a team written here with no member
+;;;;     the user cannot see.
+;;;;   - A team's brief is part of each member's instructions. So a user's copy of a team leaves out the
+;;;;     members the user cannot see: with them, the user could write instructions for an operator's
+;;;;     persona, which may have tools the user's do not.
 ;;;;   - A user cannot change the fields in :LOCKED. They are not in the form, and a posted value
 ;;;;     for one is ignored.
 ;;;;   - A tool or a corpus the app does not offer, or that its rules exclude, cannot be added.
@@ -71,6 +75,7 @@
     :shipped-changed "The app has a newer version of this than the one you changed."
     :not-shipped "The app no longer has this. Your version keeps working."
     :hidden-members "Members you cannot see, which stay in the team: ~D"
+    :left-out "Members you cannot see, which are not in your copy: ~D"
     :rules "The app's rules, which come before every persona"
     :empty "empty" :not-offered "~A (not available in this app)" :no-colour "Use the app's colour"
     :first-member "The first member"
@@ -209,6 +214,10 @@ take it out."
   (let ((persona (p:resolve-persona (%r-library r) id)))
     (or (null persona) (p:visible-p persona (%r-caller r)))))
 
+(defun %hidden-members (r team)
+  "How many of TEAM's members the caller may not see."
+  (count-if-not (lambda (id) (%visible-member-p r id)) (p:team-members team)))
+
 (defun %visible-p (r definition)
   (if (p:team-p definition)
       (or (eq (%r-caller r) :operator)
@@ -229,7 +238,8 @@ take it out."
   (let ((may-edit (editor-may-edit (%r-editor r))))
     (cond (may-edit (funcall may-edit (%r-env r) definition))
           ((eq (%r-caller r) :operator) t)
-          ((p:team-p definition) (eq (p:team-origin definition) :authored))
+          ((p:team-p definition)
+           (and (eq (p:team-origin definition) :authored) (zerop (%hidden-members r definition))))
           (t (eq (p:persona-owner definition) :user)))))
 
 (defun %may-create-p (r) (funcall (editor-may-create (%r-editor r)) (%r-env r)))
@@ -244,11 +254,14 @@ take it out."
         (p:make-persona :id "new" :locale locale :owner :user :origin :authored))))
 
 (defun %copy (r definition)
-  "A new definition filled from DEFINITION. What a user copies is the user's own."
+  "A new definition filled from DEFINITION. What a user copies is the user's own, so a copy of a team has
+only the members the caller may see: its brief is part of each member's instructions."
   (let ((name (format nil (%label r :copy-name) (%name definition))))
     (if (p:team-p definition)
         (let ((c (p:copy-team definition)))
-          (setf (p:team-id c) "new" (p:team-name c) name (p:team-origin c) :authored)
+          (setf (p:team-id c) "new" (p:team-name c) name (p:team-origin c) :authored
+                (p:team-members c) (remove-if-not (lambda (id) (%visible-member-p r id)) (p:team-members c)))
+          (unless (member (p:team-lead c) (p:team-members c) :test #'string=) (setf (p:team-lead c) ""))
           c)
         (let ((c (p:copy-persona definition)))
           (setf (p:persona-id c) "new" (p:persona-name c) name (p:persona-origin c) :authored
@@ -402,7 +415,7 @@ gives BASE's value."
                    (when options
                      (apply #'form:checkbox-group posted label options :checked value :disabled read-only common))))
                 (:members
-                 (let ((hidden (count-if-not (lambda (id) (%visible-member-p r id)) value)))
+                 (let ((hidden (%hidden-members r d)))
                    (form:checkbox-group posted label (%member-options r value)
                                         :checked value :disabled read-only :problems problems
                                         :help (and (plusp hidden)
@@ -435,10 +448,11 @@ gives BASE's value."
     (:div :class "notification" :role role
       (:p :class (and (string= role "alert") "hy-problem is-error") text))))
 
-(defun %form-page (r d &key (status 200) findings new-p from message version (name (%name d)))
+(defun %form-page (r d &key (status 200) findings new-p from message version (left-out 0)
+                          (name (%name d)))
   "The form of D. NEW-P when saving makes a new definition, and FROM is the id it was filled from. MESSAGE
 is announced. VERSION is the version the form was opened at, and NAME the heading: the saved name, when D is
-a draft in which it may be empty."
+a draft in which it may be empty. LEFT-OUT is how many members of a copied team are not in the copy."
   (let* ((kind (%kind d)) (id (p:definition-id d))
          (read-only (not (or new-p (%may-edit-p r d))))
          (title (if new-p
@@ -449,6 +463,7 @@ a draft in which it may be empty."
       (lambda ()
         (%header title :breadcrumbs (list (cons (%label r :list) (%url r)) (cons title nil)))
         (when message (%note message (if (= status 200) "status" "alert")))
+        (when (plusp left-out) (%note (format nil (%label r :left-out) left-out)))
         (unless new-p
           (when read-only (%note (%label r :read-only)))
           (when (eq (p:definition-origin d) :edited)
@@ -534,12 +549,12 @@ no script."
 (defun %not-found () (%plain 404 "Not found."))
 (defun %forbidden () (%plain 403 "Forbidden."))
 
-(defun %post-form (r base &key new-p from)
+(defun %post-form (r base &key new-p from (left-out 0))
   "Save the posted form of BASE, or answer with the form and what is wrong."
   (let* ((body (or (http:body-string (%r-env r)) "")) (draft (%draft r base body)) (version (%version base)))
     (flet ((again (status message findings)
              (%form-page r draft :status status :message message :findings findings
-                                 :name (%name base)
+                                 :name (%name base) :left-out left-out
                                  :new-p new-p :from from :version (and (not new-p) version))))
       (let ((findings (%findings r draft)))
         (cond
@@ -565,8 +580,10 @@ no script."
              (t (%forbidden))))
       ((string= action "duplicate")
        (cond ((not (%may-create-p r)) (%forbidden))
-             (post-p (%post-form r (%copy r d) :new-p t :from id))
-             (t (%form-page r (%copy r d) :new-p t :from id))))
+             (t (let ((left-out (if team-p (%hidden-members r d) 0)))
+                  (if post-p
+                      (%post-form r (%copy r d) :new-p t :from id :left-out left-out)
+                      (%form-page r (%copy r d) :new-p t :from id :left-out left-out))))))
       ((and (string= action "revert") (eq origin :edited) (%shipped-p r d))
        (cond ((not (%may-edit-p r d)) (%forbidden))
              (post-p (if team-p (p:team-revert library id) (p:persona-revert library id))
