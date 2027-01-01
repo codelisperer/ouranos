@@ -358,6 +358,11 @@ page, and these routes on the same conversations, turn runner and authentication
   and on a `turn-ended` item `outcome` (`"ok"`, `"error"`, ...) and, for an error, `message`.
   `draft` is the reply the model is writing, while it writes it. Poll again from the `cursor`
   the answer gave.
+- With `html=1` as well, such as `?after=N&html=1`, each reply (`kind` `"assistant"`) also has
+  `html`: its Markdown rendered as HTML, as the page renders replies (#1612). Raw HTML in it is
+  escaped, an image is its alt text and a link is its text, unless the app was made with
+  `:trusted-replies t`. The stream takes `?html=1` too. `praxeon/chat-ui:reply-html` is the function
+  that renders it.
 - `GET /api/conversations/ID/events` without `after`, on a server started with
   `:transport :sse`, is a Server-Sent Events stream of the same objects, from index 0 or from the
   `Last-Event-ID` a reconnecting client sends. Each event's id is its cursor. A server that polls
@@ -670,9 +675,9 @@ The routes, all under the prefix:
   request may see, in order, each with `id`, `name`, `title`, `summary`, `accent`, `version` and
   exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
   it, and otherwise the first persona.
-- `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
+- `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS, "models": {...}}`. `STATE` is `"ready"`,
   `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
-  `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
+  `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. `models` is described below. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`,
   `backend-offline-refused` and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
@@ -693,6 +698,14 @@ The routes, all under the prefix:
   which one ran the turn, so a state that names its backend stays until its reset time, until a check
   finds a backend ready (not for a usage limit), or until the idle time. For both reasons, show such
   a state beside the chat and leave the chat usable: turns can be working while it is the answer.
+- `models` in the status answer says what this user's conversations ran on (#1612). It has a key for
+  each persona in the request's list whose conversation has started an agent-backend session, such as
+  `{"lead": {"backend": "claude", "model": "claude-opus-5-6"}}`. `model` is the name the backend
+  reported, or `null` when it reported none. A name that is the path of a model's file is cut to the
+  file's name. The key is there once the backend has reported, which is during a session's first turn,
+  and goes when a new session or a new conversation starts. With a `:responder`, it is what the
+  responder's own `praxeon/agent-backend` session reported. Turns that praxeon's own agent loop runs
+  (`:turns :agent`) are not in it, because the app chose their model in `:agent-for`.
 - With a list in `:backend`, a turn runs on the first backend that is ready. Moving from the first
   one in the list to another vendor's, or to one billed per token, needs that user's consent. The
   app keeps the answers and gives two functions: `:vendor-consent`, called with the user's key and
@@ -777,7 +790,8 @@ Tokens used before the stop are counted against the user's subscription or key a
 - **Requests.** `:api` must be a path on the page's own site: it starts with `/`, not with `//` or `/\`; it is not `/` alone and does not end with `/`, because the script adds `/api/...` after it and `//api/...` names another host; and it has no control character, because a browser's URL parser removes a tab or a newline. Before each request the script checks that the full URL is on the page's own origin, and makes no request when it is not. The script sends its requests from the host's page, so they carry the host's cookies, and the service's `:conversation-key` picks the user's conversation. It creates or finds the conversation and shows it so far. It posts each message, and polls for the turn's items only while a turn runs or a message waits for one. While a turn runs it shows the reply as the model writes it, at the end of the transcript, and a Stop button that posts `api/cancel`.
 - **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
 - **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one after the same waits, counted with the failures, so a service that keeps answering 404 is asked six times at most. A successful poll resets the count, and so does sending a message or pressing Stop.
-- **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
+- **Text.** Messages are shown as text, never as HTML, unless `:markdown` is true. A turn that failed shows the fragment's error label, not the error's text.
+- **Formatted replies.** With `:markdown t`, `chat-fragment` shows each finished reply formatted, as `assistant-bubble` does: lists, tables, headings, code and emphasis (#1612). The service renders the HTML, and the script asks for it with `html=1`. Raw HTML in a reply is shown as text, an image as its alt text and a link as its text. The reply is plain text while it is being written, and the user's own messages stay plain text. A formatted reply has the class `px-chat-md`. A wide table or a long line of code scrolls in its own box.
 - **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true, and in milder words when it is `"unknown"`. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. The script does not see the open list of a `<select>` either, so keep one from opening over the card. The chat can be inside a shadow root when that root is open. In a closed one the choices never become usable, because the script cannot see what is there. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
 - **Keys.** Enter sends, and Shift+Enter starts a new line.
 - **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.

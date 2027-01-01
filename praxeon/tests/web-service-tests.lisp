@@ -90,6 +90,40 @@
             (is (equal "error" (gethash "outcome" ended)))
             (is (stringp (gethash "message" ended)))))))))
 
+(defun %reply-html (app id &optional (query "after=0&html=1"))
+  "The \"html\" of conversation ID's first reply, and as a second value whether the item has one."
+  (gethash "html" (find "assistant"
+                        (gethash "items" (%json-of (nth-value 2 (%call app :get (format nil "/api/conversations/~A/events" id)
+                                                                       :query query))))
+                        :key (lambda (i) (gethash "kind" i)) :test #'equal)))
+
+(test a-service-gives-a-reply-as-html-when-asked
+  "#1612: with html=1 a reply has its Markdown as HTML too, in the mode for untrusted text unless the
+app trusts its replies. Without it, and for any other item, there is no \"html\"."
+  (flet ((conversation (app)
+           (let ((id (nth-value 1 (%create app))))
+             (%send-to app id (format nil "x~%~%- **a** <i>b</i>~%- [c](https://c.example/) ![d](https://d.example/d.png)"))
+             (await (lambda () (%turn-over-p (nth-value 1 (%poll-json app id 0)))))
+             id)))
+    (let* ((app (%echo-app :surface :service :transport :sse))
+           (id (conversation app))
+           (html (%reply-html app id)))
+      (dolist (part '("<p>echo: x</p>" "<li><strong>a</strong> &lt;i&gt;b&lt;/i&gt;</li>" "<li>c d</li>"))
+        (is (search part html) "~S is not in ~S" part html))
+      (is (null (search "example" html)) "an address in an untrusted reply reached the page: ~S" html)
+      (dolist (query '("after=0" "after=0&html=0"))
+        (is (null (nth-value 1 (%reply-html app id query))) "html was sent for ~A" query))
+      (let ((update (%event-data (first (%read-stream (nth-value 2 (%call app :get (format nil "/api/conversations/~A/events" id)
+                                                                          :query "html=1")))))))
+        (is (equalp (list nil html nil)
+                    (map 'list (lambda (i) (gethash "html" i)) (gethash "items" update)))
+            "the stream's items: ~S" (map 'list (lambda (i) (gethash "html" i)) (gethash "items" update)))))
+    (let* ((app (%echo-app :surface :service :trusted-replies t))
+           (html (%reply-html app (conversation app))))
+      (is (search "href=\"https://c.example/\"" html) "~S" html)
+      (is (search "<img" html) "~S" html)
+      (is (search "&lt;i&gt;" html) "raw HTML is escaped in a trusted reply too: ~S" html))))
+
 (test a-service-request-is-refused-when-it-is-wrong
   "Another conversation's id is 404; a bad cursor and an empty message are 400; a server that
 polls answers the stream form with 400 and says to poll."

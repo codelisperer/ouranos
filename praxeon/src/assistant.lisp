@@ -9,10 +9,14 @@
 ;;;;                          "name", "title", "summary", "accent", "version" and exactly one of
 ;;;;                          "icon" or "initials", as `praxeon/persona:persona-choices' gives
 ;;;;                          them (#1547).
-;;;;   GET  PREFIX/status     {"state": STATE, "resets_at": SECONDS or null}: STATE is "ready",
-;;;;                          "not-installed", "logged-out", "offline" (PRAXEON_OFFLINE is on,
-;;;;                          #1459), "usage-limit", a consent state or "unknown", and
-;;;;                          RESETS_AT, for "usage-limit", the Unix time the limit resets.
+;;;;   GET  PREFIX/status     {"state": STATE, "resets_at": SECONDS or null, "models": {...}}:
+;;;;                          STATE is "ready", "not-installed", "logged-out", "offline"
+;;;;                          (PRAXEON_OFFLINE is on, #1459), "usage-limit", a consent state or
+;;;;                          "unknown", and RESETS_AT, for "usage-limit", the Unix time the
+;;;;                          limit resets.
+;;;;                          "models" has a key for each persona whose conversation has run on
+;;;;                          an agent backend, its id, with {"backend": NAME, "model": MODEL or
+;;;;                          null}: what the backend said of the session it started last (#1612).
 ;;;;   PREFIX/p/ID/...        persona ID's conversation: a `praxeon/web' app with :SURFACE
 ;;;;                          :SERVICE under the prefix PREFIX/p/ID (#1338), so
 ;;;;                          POST api/conversations, POST api/conversations/CID/messages,
@@ -31,16 +35,17 @@
 ;;;; persona when the caller is a user, is not in the list, so its conversation cannot be reached.
 ;;;; praxeon/web refuses a write from a page of another site (#1544, PR a).
 ;;;;
-;;;; THE BACKEND'S STATE. The status route answers in fixed words only: never a command's output,
-;;;; a version, an account name or an address. It reports what was recorded for this user, from
-;;;; the conditions that ended their turns (:CLASSIFY-ERROR, by default BACKEND-ERROR-STATE), and
-;;;; with ?check=1 the state `praxeon/agent-backend:backend-status' gives for :BACKEND. A check
-;;;; can start a process, so each backend is checked at most once in *CHECK-SECONDS* and never
-;;;; while a check of it is still running; a request inside that time gets the state the last
-;;;; check found. A request waits for a check at most *CHECK-DEADLINE-SECONDS* and then answers
-;;;; "unknown". A request with no user (:CONVERSATION-KEY returns NIL) gets 403 from the personas
-;;;; and status routes, and starts no check. A signed-out or not-installed state is forgotten
-;;;; after the conversations' idle time, and a usage limit at its reset time.
+;;;; THE BACKEND'S STATE. The status route answers in fixed words only, but for the names of
+;;;; the backend and the model: never a command's other output, a version, an account name or
+;;;; an address. It reports what was recorded for this user, from the conditions that ended
+;;;; their turns (:CLASSIFY-ERROR, by default BACKEND-ERROR-STATE), and with ?check=1 the
+;;;; state `praxeon/agent-backend:backend-status' gives for :BACKEND. A check can start a
+;;;; process, so each backend is checked at most once in *CHECK-SECONDS* and never while a
+;;;; check of it is still running; a request inside that time gets the state the last check
+;;;; found. A request waits for a check at most *CHECK-DEADLINE-SECONDS* and then answers
+;;;; "unknown". A request with no user (:CONVERSATION-KEY returns NIL) gets 403 from the
+;;;; personas and status routes, and starts no check. A signed-out or not-installed state is
+;;;; forgotten after the conversations' idle time, and a usage limit at its reset time.
 ;;;;
 ;;;; WHO RUNS A TURN (#1546). With :BACKEND and no :RESPONDER, each user's conversation with a
 ;;;; persona runs its turns on its own `praxeon/agent-backend' session, such as the Claude Code CLI
@@ -100,6 +105,7 @@
   (:local-nicknames (#:web #:praxeon/web)
                     (#:actor #:praxeon/actor)
                     (#:ab #:praxeon/agent-backend)
+                    (#:evt #:praxeon/event)
                     (#:approvals #:praxeon/approvals)
                     (#:choice #:praxeon/agent-backend/choice)
                     (#:link #:praxeon/approval-link)
@@ -211,6 +217,7 @@ only dots."
   (agents (make-hash-table :test 'eq :weakness :key))    ; agent -> (user key . persona id)
   (states (make-hash-table :test 'equal))                ; user key -> ((state recorded-at persona-id) ...)
   (checks (make-hash-table :test 'eq))                   ; backend -> its %CHECK
+  (models (make-hash-table :test 'eq :weakness :key))    ; agent -> (backend name . model or NIL)
   (asking (make-hash-table :test 'eq))                   ; agent -> its turn's APPROVALS:*CLOSE-TURN*
   (lock (sb-thread:make-mutex :name "praxeon-assistant")))
 
@@ -639,6 +646,45 @@ backends can end it (%STATUS). One recorded in the meantime stays."
 cancel was used. `praxeon/web' calls the same turns cancelled."
   (and (null reply) actor:*turn-cancel* (actor:turn-cancelled-p actor:*turn-cancel*)))
 
+;;; THE MODEL (#1612). praxeon/web binds the turn's observer, so an app cannot bind its own to see
+;;; :BACKEND-SESSION. The responder records that event here and passes every event on.
+
+(defun %model-name (model)
+  "MODEL, as a backend reported it, for the status route: a string, or NIL when it is not one or is
+empty. A local model server can name a model by its file's path, and then only the file's name is
+kept, because the route answers the app's users."
+  (when (and (stringp model) (plusp (length model)))
+    (let ((name (if (or (find (char model 0) "/.~") (find #\\ model))
+                    (subseq model (1+ (or (position-if (lambda (c) (find c "/\\")) model :from-end t) -1)))
+                    model)))
+      (and (plusp (length name)) (subseq name 0 (min 200 (length name)))))))
+
+(defun %model-observer (a agent)
+  "An observer that records what a :BACKEND-SESSION event says of AGENT's conversation, and passes
+every event to the observer bound now. A turn that praxeon's own agent loop runs records nothing,
+because a session started then is one of its tools', not the conversation's."
+  (let ((next evt:*observer*)
+        (record (or (%a-responder a) (eq (%a-turns a) :backend))))
+    (lambda (event)
+      (when (and record (eq (evt:event-type event) :backend-session))
+        (let ((seen (cons (princ-to-string (evt:event-get event :backend))
+                          (%model-name (evt:event-get event :model)))))
+          (sb-thread:with-mutex ((%a-lock a)) (setf (gethash agent (%a-models a)) seen))))
+      (when next (funcall next event)))))
+
+(defun %models (a key personas)
+  "What the user with KEY's conversations with PERSONAS ran on, as an object by persona id."
+  (let ((models (%object)))
+    (sb-thread:with-mutex ((%a-lock a))
+      (maphash (lambda (agent seen)
+                 (multiple-value-bind (owner persona found) (%owner a agent)
+                   (when (and found (equal owner key)
+                              (find persona personas :key (lambda (p) (getf p :id)) :test #'string=))
+                     (setf (gethash persona models)
+                           (%object "backend" (car seen) "model" (or (cdr seen) 'null))))))
+               (%a-models a)))
+    models))
+
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
 condition that ends a turn offered to %RECORD first. A turn that succeeds ends the states
@@ -650,9 +696,10 @@ condition that ends a turn offered to %RECORD first. A turn that succeeds ends t
         (unwind-protect
              (let ((values (multiple-value-list
                             (handler-bind ((error (lambda (c) (%record a agent c))))
-                              (cond (inner (funcall inner agent message locale))
-                                    ((eq (%a-turns a) :backend) (%backend-turn a agent message))
-                                    (t (actor:run-turn agent message)))))))
+                              (evt:with-observer ((%model-observer a agent))
+                                (cond (inner (funcall inner agent message locale))
+                                      ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+                                      (t (actor:run-turn agent message))))))))
                (unless (%stopped-p (first values)) (%forget-states a agent recorded))
                (values-list values))
           (%note-asking a agent nil))))))
@@ -823,7 +870,9 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
       (cond ((%a-closed a) (setf refusal :closed))
             ((not (%make-room a)) (setf refusal :full))
             (t (setf (%session-opening s) t
-                     (%session-backend s) (ab:backend-name backend)))))
+                     (%session-backend s) (ab:backend-name backend))
+               ;; The new session may be another backend's, and says its model later or never.
+               (remhash agent (%a-models a)))))
     (case refusal
       (:closed (error "praxeon/assistant: the assistant's backend sessions have been closed."))
       (:full (error 'too-many-sessions
@@ -1058,6 +1107,11 @@ The new session starts without the conversation's earlier turns."
                        :make-agent (lambda (key)
                                      (let ((agent (funcall (%a-agent-for a) id)))
                                        (sb-thread:with-mutex ((%a-lock a))
+                                         ;; What the conversation this one replaces ran on.
+                                         (loop for old in (loop for old being the hash-keys of (%a-models a)
+                                                                collect old)
+                                               when (equal (gethash old (%a-agents a)) (cons key id))
+                                                 do (remhash old (%a-models a)))
                                          (setf (gethash agent (%a-agents a)) (cons key id)))
                                        agent))
                        :responder (%responder a)
@@ -1104,10 +1158,13 @@ The new session starts without the conversation's earlier turns."
     (and query (member "check=1" (uiop:split-string query :separator "&") :test #'string=))))
 
 (defun %status-response (a env key)
-  (let ((state (%status a key (%check-requested-p env))))
+  (let ((state (%status a key (%check-requested-p env)))
+        (models (%models a key (%personas a env))))
     (%json 200 (if (consp state)
-                   (%object "state" "usage-limit" "resets_at" (- (second state) +unix-epoch+))
-                   (%object "state" (string-downcase (symbol-name state)) "resets_at" 'null)))))
+                   (%object "state" "usage-limit" "resets_at" (- (second state) +unix-epoch+)
+                            "models" models)
+                   (%object "state" (string-downcase (symbol-name state)) "resets_at" 'null
+                            "models" models)))))
 
 (defun %not-found ()
   (%json 404 (%object "error" "not found")))
