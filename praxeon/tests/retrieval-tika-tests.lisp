@@ -441,6 +441,37 @@ signals, and the path it asked for."
       "a document with some text is returned")
   (is (string= "" (%recognition (%scan-reply :pages "0") :ocr-preset nil)) "an empty typed page"))
 
+(test (pages-nothing-read-are-counted-and-logged-without-an-ocr-preset :suite chunkers)
+  (flet ((check (expected reply what &key ocr-preset)
+           (let ((out (make-string-output-stream)) document)
+             (unwind-protect
+                  (progn
+                    (aion/log:setup :env :dev :level :warn :stream out)
+                    (aion/test-http:with-server (s (%tika-server 200 reply))
+                      (setf document (rt:parse-document
+                                      (praxeon/tika:make-tika-parser (aion/test-http:server-url s "")
+                                                                     :ocr-preset ocr-preset)
+                                      (make-array 1 :element-type '(unsigned-byte 8))))))
+               (aion/log:setup :env :dev :level :warn :stream *standard-output*))
+             (let ((logged (get-output-stream-string out)))
+               (is (eql expected (praxeon/tika:pages-not-read document)) "~A" what)
+               (is (eq (plusp expected)
+                       (and (search "needed OCR and were not read" logged)
+                            (search (format nil "pages=~D" expected) logged)
+                            t))
+                   "~A: logged ~S" what logged)
+               (is (null (search "typed" logged)) "~A: no text from the document in the log" what)))))
+    (check 2 (%scan-reply :text "typed" :pages "2") "typed and scanned pages")
+    (check 2 (%scan-reply :text "typed" :pages "2" :old-keys t) "from a server before Tika 4")
+    (check 0 (%scan-reply :text "typed" :pages "0") "control: typed pages only")
+    (check 0 (%scan-reply :text "typed" :pages nil :type "text/html") "control: not a PDF")
+    (check 0 (%scan-reply :text "typed" :pages "2" :parsers (list +called+)) "control: the server read them itself")
+    (check 0 (%scan-reply :text "typed" :pages "2" :parsers (list +called+)) "control: with a preset"
+           :ocr-preset "praxeon-ocr")
+    (check 2 (%scan-reply :text "typed" :pages "2" :parsers (list +called+)
+                          :extra '("tk:ocr-warnings" "skipped:max-pages"))
+           "the server read some of them and left others out")))
+
 (test (an-ocr-preset-s-name-cannot-change-the-request-s-path :suite chunkers)
   (dolist (name (list "" "a/b" "a?b" "a b" ".." "config-x" (format nil "a~Cb" #\Newline)
                       (string (code-char #xE9)) (make-string 101 :initial-element #\a)))

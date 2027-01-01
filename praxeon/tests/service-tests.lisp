@@ -170,7 +170,9 @@ texts, or the text, of an embedding or a tokenizer request before it is answered
            (let ((text (th:request-body-string request)))
              (if (search "encrypted" text)
                  (reply (%json "error" "SECRET") 422)
-                 (reply (vector (%json "X-TIKA:content" text))))))
+                 (reply (vector (if (search "scanned pages" text)
+                                    (%json "X-TIKA:content" text "pdf:ocr-page-count" "2")
+                                    (%json "X-TIKA:content" text)))))))
           ((string= path "/rmeta/preset/praxeon-ocr/html")
            ;; A scan, as Tika 4.3.0 describes it. The document's bytes say what became of it.
            (let ((text (th:request-body-string request)))
@@ -291,7 +293,8 @@ and have tests of their own."
       (is (= 200 status))
       (is (string= "handbook" (%get reply "document")))
       (is (string= "added" (%get reply "result")))
-      (is (= 3 (%get reply "embedded")) "one chunk under each heading"))
+      (is (= 3 (%get reply "embedded")) "one chunk under each heading")
+      (is (eql 0 (%get reply "pages_not_read"))))
     (is (string= "application/pdf" (th:request-header (first (%to "/rmeta/html" requests)) "Content-Type"))
         "Tika is told the type the caller gave")
     (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
@@ -389,9 +392,23 @@ and have tests of their own."
 
 ;;; --- scanned documents (#1668) ----------------------------------------------------------
 
+(def-test the-reply-says-how-many-pages-were-not-read (:suite with-database)
+  "Without an OCR preset. The document is stored, because the number counts blank pages too."
+  (with-service (base requests)
+    (flet ((check (pages result text)
+             (multiple-value-bind (status reply) (%ingest base "mixed" text)
+               (is (= 200 status))
+               (is (string= result (%get reply "result")))
+               (is (eql pages (%get reply "pages_not_read"))))))
+      (check 2 "added" "<p>Payouts are monthly. Two scanned pages follow.</p>")
+      (check 2 "unchanged" "<p>Payouts are monthly. Two scanned pages follow.</p>")
+      (check 0 "replaced" "<p>Payouts are monthly.</p>"))))
+
 (def-test a-scanned-document-is-read-or-refused (:suite with-database)
   (with-service (base requests :changes '("PRAXEON_TIKA_OCR_PRESET" "praxeon-ocr"))
-    (is (= 200 (%ingest base "scan" "Payouts are sent monthly.")))
+    (multiple-value-bind (status reply) (%ingest base "scan" "Payouts are sent monthly.")
+      (is (= 200 status))
+      (is (eql 0 (%get reply "pages_not_read")) "Tesseract read the page that needed it"))
     (is-error (502 "text_recognition_unavailable") (%ingest base "d" "no tesseract"))
     (is-error (422 "document_partly_read") (%ingest base "d" "too many pages"))
     (is-error (422 "document_has_no_text") (%ingest base "d" " "))

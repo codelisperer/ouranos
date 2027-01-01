@@ -67,7 +67,9 @@ its tag.
   (`:pages-left-out`), and when the server has no such preset (`:no-preset`). `praxeon/service` takes the
   name from `PRAXEON_TIKA_OCR_PRESET`, and answers `text_recognition_unavailable` or
   `document_partly_read`. `deploy/tika` has the configuration, and says what the Tika image needs. It
-  needs Tika 4.1 or later.
+  needs Tika 4.1 or later. Without a preset, a PDF with typed and scanned pages is still taken without
+  the scanned ones: `praxeon/tika:pages-not-read` says at most how many there are, a warning is logged,
+  and the service's `POST /ingest` reply has the number in the new field `pages_not_read`.
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
   minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
   with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
