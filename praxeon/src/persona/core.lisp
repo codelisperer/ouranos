@@ -236,12 +236,18 @@ left out. See the file's commentary for the rules."
   (define (%when bad f)
     (if bad (make-list f) Nil))
 
+  (declare %blank? (String -> Boolean))
+  (define (%blank? s)
+    "Whether the file would hold nothing for S: it is empty, or only white space."
+    (== (normalize-text s) ""))
+
   (declare check-structure (String * String * String * String * String * String * String
                             * String * String * String -> (List Finding)))
   (define (check-structure format id locale name title summary accent role visibility owner)
     "The findings that stop a definition from loading: an unsupported format, an id outside
 [A-Za-z0-9_-], no default locale, no name, title, summary or role in the default locale, an accent
-that is not #rrggbb, and a visibility or owner that is not one of its values. Empty means absent."
+that is not #rrggbb, and a visibility or owner that is not one of its values. Empty means absent, and so
+does only white space in the name, title, summary or role."
     (list:concat
      (make-list
       (%when (not (== format "1"))
@@ -250,13 +256,13 @@ that is not #rrggbb, and a visibility or owner that is not one of its values. Em
              (%blocking "bad-id" "id" "The id must be letters, digits, '_' or '-', and not empty."))
       (%when (== locale "")
              (%blocking "missing-locale" "locale" "The definition must name its default locale."))
-      (%when (== name "")
+      (%when (%blank? name)
              (%blocking "missing-display" "name" "The persona needs a name."))
-      (%when (== title "")
+      (%when (%blank? title)
              (%blocking "missing-display" "title" "The persona needs a title in its default locale."))
-      (%when (== summary "")
+      (%when (%blank? summary)
              (%blocking "missing-display" "summary" "The persona needs a summary in its default locale."))
-      (%when (== role "")
+      (%when (%blank? role)
              (%blocking "missing-role" "role" "The persona needs a role: what it is for, in its default locale."))
       (%when (and (not (== accent "")) (not (accent-ok? accent)))
              (%blocking "bad-accent" "accent" "The accent must be a colour written as #rrggbb."))
