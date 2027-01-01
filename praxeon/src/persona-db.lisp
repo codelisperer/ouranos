@@ -22,11 +22,14 @@
   (:documentation
    "A PRAXEON/PERSONA:PERSONA-STORE in a database through mnemosyne (#1547).
 MAKE-DB-PERSONA-STORE over a connection or a pool; :ENSURE creates the table.")
-  (:export #:db-persona-store #:make-db-persona-store #:ensure-schema #:personas-ddl #:*table*))
+  (:export #:db-persona-store #:make-db-persona-store #:ensure-schema #:personas-ddl #:*table*
+           #:db-team-store #:make-db-team-store #:*team-table*))
 
 (in-package #:praxeon/persona-db)
 
 (defvar *table* "praxeon_personas" "Default table name for local persona definitions.")
+
+(defvar *team-table* "praxeon_persona_teams" "Default table name for local team definitions.")
 
 (defclass db-persona-store (p:persona-store)
   ((source :initarg :source :reader store-source)
@@ -34,6 +37,9 @@ MAKE-DB-PERSONA-STORE over a connection or a pool; :ENSURE creates the table.")
    (lock :initform (bt:make-recursive-lock "praxeon-persona-db") :reader store-lock))
   (:documentation "Local persona definitions in TABLE, over a mnemosyne connection or pool
 (SOURCE)."))
+
+(defclass db-team-store (db-persona-store) ()
+  (:documentation "Local team definitions in TABLE, a table of the same form as a DB-PERSONA-STORE's."))
 
 (defun call-with-connection (store function)
   "Call FUNCTION with a connection for one operation of STORE: the store's connection under its
@@ -72,46 +78,64 @@ the table."
     (when ensure (ensure-schema store))
     store))
 
+(defun make-db-team-store (source &key (table *team-table*) ensure)
+  "A store of teams in TABLE over SOURCE, for MAKE-LIBRARY's :TEAM-STORE. With ENSURE, creates the table."
+  (let ((store (make-instance 'db-team-store :source source :table (%check-table-name table))))
+    (when ensure (ensure-schema store))
+    store))
+
+(defgeneric read-definition (store text source)
+  (:documentation "The definition whose canonical text is TEXT, a row of STORE that SOURCE names.")
+  (:method ((store db-persona-store) text source) (p:parse-persona text :source source))
+  (:method ((store db-team-store) text source) (p:parse-team text :source source)))
+
+(defgeneric set-provenance (definition origin base-version)
+  (:documentation "Give DEFINITION the ORIGIN and the BASE-VERSION its row holds; return it.")
+  (:method ((d p:persona) origin base-version)
+    (setf (p:persona-origin d) origin (p:persona-base-version d) base-version)
+    d)
+  (:method ((d p:team) origin base-version)
+    (setf (p:team-origin d) origin (p:team-base-version d) base-version)
+    d))
+
 (defparameter +origins+ '(:shipped :edited :authored))
 
 (defun %origin-text (origin)
   (unless (member origin +origins+)
-    (error "praxeon/persona-db: a persona's origin is one of ~S, not ~S" +origins+ origin))
+    (error "praxeon/persona-db: a definition's origin is one of ~S, not ~S" +origins+ origin))
   (string-downcase (symbol-name origin)))
 
-(defun %row-persona (store row)
+(defun %row-definition (store row)
   (let* ((id (param:row-value row :id))
-         (persona (p:parse-persona (param:row-value row :definition)
-                                   :source (format nil "~A row ~A" (store-table store) id)))
+         (definition (read-definition store (param:row-value row :definition)
+                                      (format nil "~A row ~A" (store-table store) id)))
          (origin (find (param:row-value row :origin) +origins+
                        :key (lambda (o) (string-downcase (symbol-name o))) :test #'equal))
          (base (param:row-value row :base_version)))
     (unless origin
       (error "praxeon/persona-db: the row ~S in ~A has the origin ~S" id (store-table store)
              (param:row-value row :origin)))
-    (setf (p:persona-origin persona) origin
-          (p:persona-base-version persona) (and (stringp base) base))
-    persona))
+    (set-provenance definition origin (and (stringp base) base))))
 
 (defmethod p:persona-get ((store db-persona-store) id)
   (let ((row (first (with-connection (c store)
                       (conn:query c (format nil "SELECT id, definition, origin, base_version FROM ~A WHERE id = ?"
                                             (store-table store))
                                   id)))))
-    (and row (%row-persona store row))))
+    (and row (%row-definition store row))))
 
 (defmethod p:persona-put ((store db-persona-store) persona)
-  (let ((id (p:persona-id persona))
-        (text (p:persona-text persona))
-        (origin (%origin-text (p:persona-origin persona))))
+  (let ((id (p:definition-id persona))
+        (text (p:definition-text persona))
+        (origin (%origin-text (p:definition-origin persona))))
     (with-connection (c store)
       (conn:exec c (format nil "INSERT INTO ~A (id, definition, origin, base_version, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET definition = excluded.definition, origin = excluded.origin, base_version = excluded.base_version, updated_at = excluded.updated_at"
                            (store-table store))
-                 id text origin (p:persona-base-version persona) (get-universal-time))))
+                 id text origin (p:definition-base-version persona) (get-universal-time))))
   persona)
 
 (defmethod p:persona-list ((store db-persona-store))
-  (mapcar (lambda (row) (%row-persona store row))
+  (mapcar (lambda (row) (%row-definition store row))
           (with-connection (c store)
             (conn:query c (format nil "SELECT id, definition, origin, base_version FROM ~A ORDER BY id"
                                   (store-table store))))))

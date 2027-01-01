@@ -187,7 +187,11 @@ its tag.
 - **`praxeon/persona` has teams of personas** (part of #1547): files `teams/*.team`, which
   `load-persona-directory` returns as its second value, `make-library`'s `:teams`, and `persona-choices`'
   `:team`, which gives a picker that team's members, the lead first. A team's `brief` is added to each
-  member's instructions with `persona-instructions`' `:team`. No persona's version changes.
+  member's instructions with `persona-instructions`' `:team`. No persona's version changes. Users can edit
+  teams and write their own (`edit-team`, `author-team`, `team-diff`, `team-revert`, `delete-team`), kept in
+  `make-library`'s `:team-store`: in memory, or in the table `praxeon_persona_teams` with
+  `praxeon/persona-db:make-db-team-store`. A persona store an app wrote itself can hold teams too, in a second
+  instance, if it reads a definition with `definition-id` and `definition-text`.
 
 ### Changed
 

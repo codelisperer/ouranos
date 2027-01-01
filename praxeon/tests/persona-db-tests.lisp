@@ -125,6 +125,32 @@ Invent quotations.
     (p:persona-revert lib "editor")
     (is (eq :shipped (p:persona-origin (p:resolve-persona lib "editor"))))))
 
+(defun desk (&key (name "The Desk"))
+  (p:parse-team (format nil "format: 1~%id: desk~%locale: en~%name: ~A~%title: Editors~%summary: They edit.~%members: editor~%lead: editor~%~%--- brief~%Работайте вместе.~%" name)))
+
+(defun call-with-team-store (personas function)
+  "Call FUNCTION with a store of teams in the database of PERSONAS, a store of personas."
+  (let ((table (%table)))
+    (unwind-protect (funcall function (pdb:make-db-team-store (pdb::store-source personas) :table table :ensure t))
+      (ignore-errors (conn:exec (pdb::store-source personas) (format nil "DROP TABLE IF EXISTS ~A" table))))))
+
+(backend-test a-library-keeps-its-teams-in-the-database (store)
+  (call-with-team-store store
+    (lambda (teams)
+      (let ((lib (p:make-library :shipped (list (editor)) :store store :teams (list (desk)) :team-store teams)))
+        (p:edit-team lib (desk :name "Ours"))
+        (let ((back (p:resolve-team lib "desk")))
+          (is (equal (p:team-text (desk :name "Ours")) (p:team-text back)))
+          (is (eq :edited (p:team-origin back)))
+          (is (equal (p:team-version (desk)) (p:team-base-version back))))
+        (is (eq :unchanged (nth-value 1 (p:team-diff lib "desk"))))
+        (let ((id (p:team-id (p:author-team lib (desk :name "Mine")))))
+          (is (equal (list "desk" id) (mapcar #'p:team-id (p:list-teams lib))))
+          (is-true (p:delete-team lib id)))
+        (is (null (p:persona-list store)) "no team is among the personas")
+        (p:team-revert lib "desk")
+        (is (null (p:persona-list teams)))))))
+
 (test a-store-over-a-pool-borrows-a-connection-for-each-operation
   (let* ((file (namestring (uiop:tmpize-pathname
                             (merge-pathnames (format nil "personas-~36R.db" (random (expt 2 40) (make-random-state t)))

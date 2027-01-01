@@ -106,7 +106,7 @@ loaded or saved."))
 (defstruct (team (:copier copy-team))
   "A team of personas. TITLE, SUMMARY and BRIEF are per locale, as a persona's are. MEMBERS is a list of
 persona ids, and LEAD the id of the member a conversation starts with, or \"\" for the first. BRIEF is what
-every member is told besides its own instructions."
+every member is told besides its own instructions. ORIGIN and BASE-VERSION are as a persona's."
   (id "" :type string)
   (format "1" :type string)
   (locale "en" :type string)
@@ -117,7 +117,9 @@ every member is told besides its own instructions."
   (icon "" :type string)
   (members '() :type list)
   (lead "" :type string)
-  (brief '() :type list))
+  (brief '() :type list)
+  (origin :shipped)
+  (base-version nil))
 
 (defun validate-persona (persona)
   "PERSONA's findings, as a list of FINDING, empty when there are none."
@@ -564,20 +566,41 @@ when a team names a persona the directory does not define."
                         #'team-id "team"))))
 
 ;;; --- stores ----------------------------------------------------------------------------
+;;;
+;;; A store holds one kind of definition, personas or teams, and an app that has both has two. The
+;;; functions below read either kind, so one store class serves both.
+
+(defgeneric definition-id (definition)
+  (:documentation "The id of DEFINITION, a persona or a team.")
+  (:method ((d persona)) (persona-id d))
+  (:method ((d team)) (team-id d)))
+(defgeneric definition-text (definition)
+  (:documentation "The canonical text of DEFINITION: PERSONA-TEXT's or TEAM-TEXT's.")
+  (:method ((d persona)) (persona-text d))
+  (:method ((d team)) (team-text d)))
+(defgeneric definition-origin (definition)
+  (:documentation "Where DEFINITION came from: :SHIPPED, :EDITED or :AUTHORED.")
+  (:method ((d persona)) (persona-origin d))
+  (:method ((d team)) (team-origin d)))
+(defgeneric definition-base-version (definition)
+  (:documentation "For an edited DEFINITION, the version of the shipped one it was copied from, or NIL.")
+  (:method ((d persona)) (persona-base-version d))
+  (:method ((d team)) (team-base-version d)))
 
 (defgeneric persona-get (store id)
   (:documentation "The local definition stored under ID in STORE, or NIL."))
 (defgeneric persona-put (store persona)
-  (:documentation "Store PERSONA under its id, replacing any definition stored there; return it."))
+  (:documentation "Store PERSONA, or a team in a store of teams, under its id, replacing any definition
+stored there; return it."))
 (defgeneric persona-list (store)
   (:documentation "Every local definition in STORE, sorted by id."))
 (defgeneric persona-delete (store id)
   (:documentation "Remove the definition stored under ID; return T if there was one."))
 
 (defclass persona-store () ()
-  (:documentation "Where an app keeps its local persona definitions, edited and authored. An app
-implements the four generic functions for its own storage, or uses the memory store here or a
-database store from praxeon/persona-db."))
+  (:documentation "Where an app keeps its local definitions, edited and authored: of personas, or, in a
+second store, of teams. An app implements the four generic functions for its own storage, or uses the
+memory store here or a database store from praxeon/persona-db."))
 
 (defclass memory-persona-store (persona-store)
   ((table :initform (make-hash-table :test #'equal) :reader %table)
@@ -590,17 +613,17 @@ so changing a persona after storing it does not change what is stored."))
 
 (defmethod persona-get ((store memory-persona-store) id)
   (bt:with-lock-held ((%lock store))
-    (let ((p (gethash id (%table store)))) (and p (copy-persona p)))))
+    (let ((d (gethash id (%table store)))) (and d (copy-structure d)))))
 
 (defmethod persona-put ((store memory-persona-store) persona)
   (bt:with-lock-held ((%lock store))
-    (setf (gethash (persona-id persona) (%table store)) (copy-persona persona)))
+    (setf (gethash (definition-id persona) (%table store)) (copy-structure persona)))
   persona)
 
 (defmethod persona-list ((store memory-persona-store))
   (bt:with-lock-held ((%lock store))
-    (sort (loop for p being the hash-values of (%table store) collect (copy-persona p))
-          #'string< :key #'persona-id)))
+    (sort (loop for d being the hash-values of (%table store) collect (copy-structure d))
+          #'string< :key #'definition-id)))
 
 (defmethod persona-delete ((store memory-persona-store) id)
   (bt:with-lock-held ((%lock store))
@@ -611,18 +634,24 @@ so changing a persona after storing it does not change what is stored."))
 and can never be the id of a definition an app ships."
   (concatenate 'string "p-" (string-downcase (rnd:random-hex 128))))
 
+(defun new-team-id ()
+  "An id for an authored team: \"t-\" and 128 random bits as hex, as NEW-PERSONA-ID's."
+  (concatenate 'string "t-" (string-downcase (rnd:random-hex 128))))
+
 ;;; --- the library -----------------------------------------------------------------------
 
-(defstruct (library (:constructor %make-library (shipped store teams)))
-  "An app's personas: SHIPPED, its shipped definitions, STORE, where local ones are kept, and TEAMS, its
-teams."
+(defstruct (library (:constructor %make-library (shipped store teams team-store)))
+  "An app's personas: SHIPPED, its shipped definitions, STORE, where local ones are kept, TEAMS, its
+shipped teams, and TEAM-STORE, where local teams are kept."
   (shipped '() :type list)
   store
-  (teams '() :type list))
+  (teams '() :type list)
+  team-store)
 
-(defun make-library (&key shipped (store (make-memory-persona-store)) teams)
-  "A library of SHIPPED, a list of shipped personas such as LOAD-PERSONA-DIRECTORY returns, STORE, and
-TEAMS, its second value. Each definition is validated, and a team's members must be among SHIPPED. The ids
+(defun make-library (&key shipped (store (make-memory-persona-store)) teams
+                       (team-store (make-memory-persona-store)))
+  "A library of SHIPPED, a list of shipped personas such as LOAD-PERSONA-DIRECTORY returns, STORE,
+TEAMS, its second value, and TEAM-STORE, a store of its own for local teams. Each definition is validated, and a team's members must be among SHIPPED. The ids
 of the personas must be distinct, and those of the teams."
   (let ((ids (make-hash-table :test #'equal)))
     (dolist (p shipped)
@@ -636,47 +665,55 @@ of the personas must be distinct, and those of the teams."
                  (loop for (team . rest) on teams
                        when (find (team-id team) rest :key #'team-id :test #'string=)
                          do (error "praxeon/persona: two teams have the id ~S" (team-id team))
-                       collect (copy-team (%check-team team shipped)))))
-
-(defun %shipped (library id)
-  (find id (library-shipped library) :key #'persona-id :test #'string=))
+                       collect (let ((c (copy-team (%check-team team shipped))))
+                                 (setf (team-origin c) :shipped)
+                                 c))
+                 team-store))
 
 (define-condition no-shipped-definition (error)
   ((id :initarg :id :reader no-shipped-definition-id)
    (reason :initarg :reason :reader %reason))
   (:report (lambda (c stream)
              (format stream "praxeon/persona: ~S ~A" (no-shipped-definition-id c) (%reason c))))
-  (:documentation "Signalled by an operation that needs a shipped definition behind a persona,
-such as PERSONA-DIFF and PERSONA-REVERT, when there is none."))
+  (:documentation "Signalled by an operation that needs a shipped definition behind a persona
+or a team, such as PERSONA-DIFF and TEAM-REVERT, when there is none."))
+
+(defun %find (id definitions)
+  (find id definitions :key #'definition-id :test #'string=))
+
+(defun %resolve (id shipped store)
+  "The definition that applies for ID: the one in STORE, or else the one in SHIPPED, or NIL."
+  (or (persona-get store id)
+      (let ((d (%find id shipped))) (and d (copy-structure d)))))
+
+(defun %list (shipped store)
+  "Every definition as it resolves: the SHIPPED ones in their order, then STORE's others by id."
+  (let ((local (persona-list store)))
+    (append (mapcar (lambda (d) (or (%find (definition-id d) local) (copy-structure d))) shipped)
+            (remove-if (lambda (d) (%find (definition-id d) shipped)) local))))
 
 (defun resolve-persona (library id)
   "The definition that applies for ID: its local definition when the store has one, edited or
 authored, otherwise the shipped one, or NIL."
-  (or (persona-get (library-store library) id)
-      (let ((p (%shipped library id))) (and p (copy-persona p)))))
+  (%resolve id (library-shipped library) (library-store library)))
 
 (defun list-personas (library)
   "Every persona in LIBRARY as it resolves: the shipped ones, each replaced by its local edit
 when there is one, in shipped order, then the store's other definitions by id. An edit whose
 shipped definition is no longer shipped is among the latter, and keeps working."
-  (let ((local (persona-list (library-store library))))
-    (append (mapcar (lambda (p)
-                      (or (find (persona-id p) local :key #'persona-id :test #'string=)
-                          (copy-persona p)))
-                    (library-shipped library))
-            (remove-if (lambda (p) (%shipped library (persona-id p))) local))))
-
-(defun list-teams (library)
-  "LIBRARY's teams, in the order they were given."
-  (library-teams library))
+  (%list (library-shipped library) (library-store library)))
 
 (defun resolve-team (library id)
-  "LIBRARY's team ID, or NIL."
-  (find id (library-teams library) :key #'team-id :test #'string=))
+  "The team that applies for ID, as RESOLVE-PERSONA gives a persona, or NIL."
+  (%resolve id (library-teams library) (library-team-store library)))
+
+(defun list-teams (library)
+  "Every team in LIBRARY as it resolves, in LIST-PERSONAS's order."
+  (%list (library-teams library) (library-team-store library)))
 
 (defun %team-personas (library id)
   "The definitions that apply for the members of LIBRARY's team ID, the lead first and the others in the
-team's order."
+team's order. A member that has been deleted is left out."
   (let* ((team (or (resolve-team library id) (error "praxeon/persona: there is no team ~S" id)))
          (lead (team-lead team)))
     (loop for member in (if (string= lead "")
@@ -685,18 +722,19 @@ team's order."
           for persona = (resolve-persona library member)
           when persona collect persona)))
 
+(defun %shipped-or-lose (id shipped)
+  (or (%find id shipped)
+      (error 'no-shipped-definition :id id :reason "is not shipped, so it cannot be edited; author a new one instead")))
+
 (defun edit-persona (library persona)
   "Store PERSONA as the local edit of the shipped definition with its id, recording the shipped
 version it was copied from. Signals NO-SHIPPED-DEFINITION when nothing is shipped under that id,
 and PERSONA-INVALID when PERSONA has a blocking finding. Returns the stored persona."
-  (let ((shipped (%shipped library (persona-id persona))))
-    (unless shipped
-      (error 'no-shipped-definition :id (persona-id persona)
-                                    :reason "is not shipped, so it cannot be edited; author a persona instead"))
-    (let ((p (copy-persona (%check persona))))
-      (setf (persona-origin p) :edited
-            (persona-base-version p) (persona-version shipped))
-      (persona-put (library-store library) p))))
+  (let ((shipped (%shipped-or-lose (persona-id persona) (library-shipped library)))
+        (p (copy-persona (%check persona))))
+    (setf (persona-origin p) :edited
+          (persona-base-version p) (persona-version shipped))
+    (persona-put (library-store library) p)))
 
 (defun author-persona (library persona)
   "Store PERSONA as a new authored definition, under an id the library generates, whatever id
@@ -707,6 +745,24 @@ PERSONA has. Signals PERSONA-INVALID when it has a blocking finding. Returns the
           (persona-base-version p) nil)
     (persona-put (library-store library) (%check p))))
 
+(defun edit-team (library team)
+  "Store TEAM as the local edit of the shipped team with its id, as EDIT-PERSONA does a persona. Its
+members may be any of LIBRARY's personas, authored ones too: PERSONA-INVALID when one does not exist."
+  (let ((shipped (%shipped-or-lose (team-id team) (library-teams library)))
+        (c (copy-team (%check-team team (list-personas library)))))
+    (setf (team-origin c) :edited
+          (team-base-version c) (team-version shipped))
+    (persona-put (library-team-store library) c)))
+
+(defun author-team (library team)
+  "Store TEAM as a new authored team, under an id the library generates, as AUTHOR-PERSONA does a
+persona. Its members may be any of LIBRARY's personas."
+  (let ((c (copy-team team)))
+    (setf (team-id c) (new-team-id)
+          (team-origin c) :authored
+          (team-base-version c) nil)
+    (persona-put (library-team-store library) (%check-team c (list-personas library)))))
+
 (defparameter +compared-fields+
   `((:name . ,#'persona-name) (:title . ,#'persona-title) (:summary . ,#'persona-summary)
     (:accent . ,#'persona-accent) (:icon . ,#'persona-icon) (:visibility . ,#'persona-visibility)
@@ -715,47 +771,78 @@ PERSONA has. Signals PERSONA-INVALID when it has a blocking finding. Returns the
     (:tone . ,#'persona-tone) (:must-not . ,#'persona-must-not) (:brief . ,#'persona-brief)
     (:samples . ,#'persona-samples) (:locale . ,#'persona-locale)))
 
+(defparameter +compared-team-fields+
+  `((:name . ,#'team-name) (:title . ,#'team-title) (:summary . ,#'team-summary)
+    (:accent . ,#'team-accent) (:icon . ,#'team-icon) (:members . ,#'team-members)
+    (:lead . ,#'team-lead) (:brief . ,#'team-brief) (:locale . ,#'team-locale)))
+
+(defun %authored-p (definition)
+  (and definition (eq (definition-origin definition) :authored)))
+
+(defun %diff (id shipped store fields)
+  (let ((local (persona-get store id))
+        (shipped (%find id shipped)))
+    (cond
+      ((%authored-p local)
+       (error 'no-shipped-definition :id id :reason "was authored locally, so there is no shipped definition to compare it with"))
+      ((null local) (values '() :not-edited))
+      ((null shipped) (values '() :not-shipped))
+      (t (values (loop for (field . reader) in fields
+                       for a = (funcall reader local)
+                       for b = (funcall reader shipped)
+                       unless (equal a b) collect (list field a b))
+                 (if (string= (%digest (definition-text shipped)) (or (definition-base-version local) ""))
+                     :unchanged
+                     :changed))))))
+
+(defun %revert (id shipped store)
+  (let ((local (persona-get store id))
+        (shipped (%find id shipped)))
+    (cond
+      ((%authored-p local)
+       (error 'no-shipped-definition :id id :reason "was authored locally, so there is nothing to revert to; delete it instead"))
+      ((null shipped)
+       (error 'no-shipped-definition :id id :reason "is no longer shipped, so there is nothing to revert to"))
+      (t (when local (persona-delete store id))
+         (copy-structure shipped)))))
+
 (defun persona-diff (library id)
   "Compare ID's local edit with the definition shipped now. Returns (values DIFFERENCES STATUS):
 DIFFERENCES is a list of (FIELD EDITED SHIPPED) for each field that differs, and STATUS is
 :UNCHANGED when the shipped definition is still the one the edit was copied from, :CHANGED when
 it has changed since, :NOT-SHIPPED when it is no longer shipped, and :NOT-EDITED when ID has no
 local edit. Signals NO-SHIPPED-DEFINITION for an authored persona."
-  (let ((local (persona-get (library-store library) id))
-        (shipped (%shipped library id)))
-    (cond
-      ((and local (eq (persona-origin local) :authored))
-       (error 'no-shipped-definition :id id :reason "was authored locally, so there is no shipped definition to compare it with"))
-      ((null local) (values '() :not-edited))
-      ((null shipped) (values '() :not-shipped))
-      (t (values (loop for (field . reader) in +compared-fields+
-                       for a = (funcall reader local)
-                       for b = (funcall reader shipped)
-                       unless (equal a b) collect (list field a b))
-                 (if (string= (persona-version shipped) (or (persona-base-version local) ""))
-                     :unchanged
-                     :changed))))))
+  (%diff id (library-shipped library) (library-store library) +compared-fields+))
+
+(defun team-diff (library id)
+  "Compare the local edit of the team ID with the team shipped now, as PERSONA-DIFF does a persona's."
+  (%diff id (library-teams library) (library-team-store library) +compared-team-fields+))
 
 (defun persona-revert (library id)
   "Delete ID's local edit, so the shipped definition applies again, and return that definition.
 Signals NO-SHIPPED-DEFINITION when ID is authored or is no longer shipped."
-  (let ((local (persona-get (library-store library) id))
-        (shipped (%shipped library id)))
-    (cond
-      ((and local (eq (persona-origin local) :authored))
-       (error 'no-shipped-definition :id id :reason "was authored locally, so there is nothing to revert to; delete it instead"))
-      ((null shipped)
-       (error 'no-shipped-definition :id id :reason "is no longer shipped, so there is nothing to revert to"))
-      (t (when local (persona-delete (library-store library) id))
-         (copy-persona shipped)))))
+  (%revert id (library-shipped library) (library-store library)))
+
+(defun team-revert (library id)
+  "Delete the local edit of the team ID, as PERSONA-REVERT does a persona's, and return the shipped team."
+  (%revert id (library-teams library) (library-team-store library)))
 
 (defun delete-persona (library id)
   "Delete the authored persona ID. Signals an error for a shipped or edited one, which is
-reverted rather than deleted. Returns T."
-  (let ((local (persona-get (library-store library) id)))
-    (unless (and local (eq (persona-origin local) :authored))
+reverted rather than deleted. A team that has it as a member keeps its id, which CHECK-TEAM then reports.
+Returns T."
+  (let ((store (library-store library)))
+    (unless (%authored-p (persona-get store id))
       (error "praxeon/persona: ~S is not an authored persona; a shipped one is reverted with PERSONA-REVERT" id))
-    (persona-delete (library-store library) id)))
+    (persona-delete store id)))
+
+(defun delete-team (library id)
+  "Delete the authored team ID, and not its members. Signals an error for a shipped or edited one, which
+is reverted with TEAM-REVERT. Returns T."
+  (let ((store (library-team-store library)))
+    (unless (%authored-p (persona-get store id))
+      (error "praxeon/persona: ~S is not an authored team; a shipped one is reverted with TEAM-REVERT" id))
+    (persona-delete store id)))
 
 ;;; --- choosing one ----------------------------------------------------------------------
 

@@ -44,16 +44,19 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    ;; teams
    #:team #:team-p #:make-team #:copy-team #:team-id #:team-format #:team-locale #:team-name
    #:team-title #:team-summary #:team-accent #:team-icon #:team-members #:team-lead #:team-brief
+   #:team-origin #:team-base-version
    #:parse-team #:team-text #:team-version #:load-team-file #:validate-team #:check-team
    ;; findings
    #:validate-persona #:check-persona #:persona-instructions #:finding #:finding-severity #:finding-code #:finding-field
    #:finding-message #:persona-invalid #:persona-invalid-id #:persona-invalid-findings
    ;; stores
    #:persona-store #:persona-get #:persona-put #:persona-list #:persona-delete
-   #:memory-persona-store #:make-memory-persona-store #:new-persona-id
+   #:memory-persona-store #:make-memory-persona-store #:new-persona-id #:new-team-id
+   #:definition-id #:definition-text #:definition-origin #:definition-base-version
    ;; the library
    #:library #:make-library #:library-store #:library-shipped
-   #:library-teams #:resolve-team #:list-teams
+   #:library-teams #:library-team-store #:resolve-team #:list-teams #:edit-team #:author-team
+   #:team-diff #:team-revert #:delete-team
    #:resolve-persona #:list-personas #:edit-persona #:author-persona #:persona-diff
    #:persona-revert #:delete-persona #:no-shipped-definition #:no-shipped-definition-id
    ;; choosing one

@@ -2971,8 +2971,13 @@ Work from the same draft.
   example for a user when every member is an operator's persona. An app shows no picker then.
 - A team gives its members no tool they do not have, and cannot change the app's rules.
 - `validate-team` and `check-team` return findings as `validate-persona` and `check-persona` do.
-- Teams come from an app's files. They cannot be edited or stored locally yet, and no work passes from one
-  member to another by itself.
+- `edit-team`, `author-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
+  counterparts do for personas. A local team may have authored personas as members. When one of them is
+  deleted, the team keeps its id, `persona-choices` leaves it out and `check-team` reports it.
+- Local teams are kept in `make-library`'s `:team-store`, a store apart from the personas'. It is in memory
+  unless the app passes one, such as `(praxeon/persona-db:make-db-team-store pool :ensure t)`, whose table is
+  `praxeon_persona_teams`. `(personas-ddl :table "praxeon_persona_teams")` returns its `CREATE TABLE`.
+- No work passes from one member to another by itself.
 
 ### Choosing one
 
