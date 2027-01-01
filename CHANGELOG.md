@@ -12,8 +12,29 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`praxeon/chat-ui:chat-fragment` can show finished replies formatted** (#1612). Pass `:markdown t`,
+  and lists, tables, headings, code and emphasis in a reply are shown as `assistant-bubble` shows them,
+  with images as their alt text and links as their text. Without it, replies stay plain text, as before.
+  An app that formats the fragment's replies with a script of its own can drop it. The formatted reply
+  has the class `px-chat-md`, and `chat-fragment-css` has the rules for it, so serve the new stylesheet
+  and script with it.
+- **`praxeon/web`'s service gives a reply as HTML**: with `html=1`, `GET
+  /api/conversations/ID/events` adds `html` to each `assistant` item (#1612). It is rendered as
+  untrusted text unless the app has `:trusted-replies t`. `praxeon/chat-ui:reply-html` is the function
+  that renders it.
+- **`praxeon/assistant`'s status route says which model a conversation ran on** (#1612). `GET
+  PREFIX/status` has a new key, `models`: for each persona whose conversation has started an
+  agent-backend session, `{"backend": NAME, "model": MODEL or null}`. An app that wrapped its backend
+  only to read `:model` from the `:backend-session` event can stop. A client that expects only `state`
+  and `resets_at` in the body has to accept the new key.
+
 ### Fixed
 
+- **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
+  (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
+  panel, the chat could come back above that reply.
 - **`hyperion/markdown:render` reads lists, tables and headings as GitHub does** (#1611). This also
   changes what `praxeon/chat-ui`'s bubbles and klio's pages show, which use it.
   - A list right after a sentence, with no blank line between them, is a list.
@@ -190,21 +211,6 @@ its tag.
   reply being written. Ten new `:labels` keys, all starting with `:approval-`,
   replace its words. While a turn runs, the fragment scrolls to the end only when the reply's text
   has changed, where before it did so at every poll, so a user can scroll up and read.
-- **`praxeon/chat-ui:chat-fragment` can show finished replies formatted** (#1612). Pass `:markdown t`,
-  and lists, tables, headings, code and emphasis in a reply are shown as `assistant-bubble` shows them,
-  with images as their alt text and links as their text. Without it, replies stay plain text, as before.
-  An app that formats the fragment's replies with a script of its own can drop it. The formatted reply
-  has the class `px-chat-md`, and `chat-fragment-css` has the rules for it, so serve the new stylesheet
-  and script with it.
-- **`praxeon/web`'s service gives a reply as HTML**: with `html=1`, `GET
-  /api/conversations/ID/events` adds `html` to each `assistant` item (#1612). It is rendered as
-  untrusted text unless the app has `:trusted-replies t`. `praxeon/chat-ui:reply-html` is the function
-  that renders it.
-- **`praxeon/assistant`'s status route says which model a conversation ran on** (#1612). `GET
-  PREFIX/status` has a new key, `models`: for each persona whose conversation has started an
-  agent-backend session, `{"backend": NAME, "model": MODEL or null}`. An app that wrapped its backend
-  only to read `:model` from the `:backend-session` event can stop. A client that expects only `state`
-  and `resets_at` in the body has to accept the new key.
 - **`praxeon/actor:agent-delegates`** returns the agents an agent can delegate to, at any depth: those
   given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
@@ -280,9 +286,6 @@ its tag.
 
 ### Fixed
 
-- **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
-  (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
-  panel, the chat could come back above that reply.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`
