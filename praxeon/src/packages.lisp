@@ -43,7 +43,7 @@
   (:use #:cl)
   (:export #:*observer* #:emit #:with-observer
            #:event-type #:event-get #:event-plist
-           #:*withhold-content* #:+content-keys+ #:unless-withheld
+           #:*withhold-content* #:*fields* #:+content-keys+ #:unless-withheld
            #:*withhold-from-logs* #:unless-withheld-from-logs))
 
 (defpackage #:praxeon/conditions
@@ -91,7 +91,8 @@
    #:budget-exceeded #:budget-exceeded-requested #:budget-exceeded-available
    ;; restarts (as function-style invokers)
    #:retry-action #:substitute-result #:abandon-action
-   #:retry-with-max-tokens #:accept-truncated #:abandon-turn))
+   #:retry-with-max-tokens #:accept-truncated #:abandon-turn
+   #:decision-required #:continue-over-budget #:refuse-turn))
 
 (defpackage #:praxeon/source
   (:use #:cl)
@@ -163,7 +164,7 @@
    #:*on-text* #:*cancel* #:supports-streaming-p
    ;; where a provider sends its requests (#1034)
    #:endpoint #:endpoint-p #:endpoint-scheme #:endpoint-host #:endpoint-port
-   #:parse-endpoint #:provider-endpoint #:endpoint-loopback-p #:local-request-arguments
+   #:parse-endpoint #:provider-endpoint #:endpoint-loopback-p #:provider-on-this-machine-p #:ollama-provider-p #:local-request-arguments
    #:stay-local-redirect-interceptor
    ;; a provider whose requests must stay on this machine (#1293)
    #:provider-stay-local
@@ -342,13 +343,14 @@
     model call rather than being appended to an answer already paid for.")
   (:export #:grant #:grant-p #:grant-principal #:grant-group #:grant-capabilities
            #:grant-token-cap #:grant-call-cap #:grant-expires-at #:grant-audience
-           #:grant-permits-p #:grant-permit-fn
+           #:grant-permits-p #:grant-permit-fn #:local-grant
            #:verify-grant #:ed25519-verifier #:make-ed25519-verifier #:ed25519-verifier-public-key
            #:*clock*
            #:encode-grant-token #:decode-grant-token
            #:grant-invalid #:grant-invalid-reason
            #:budget-exhausted #:budget-exhausted-principal
            #:budget-exhausted-requested #:budget-exhausted-remaining
+           #:budget-exhausted-limit #:check-budget
            #:ledger #:make-ledger #:ledger-grant #:ledger-tokens #:ledger-calls
            #:remaining-tokens #:remaining-calls #:affordable-p
            #:record-usage #:record-usage-event #:usage-report
@@ -375,7 +377,7 @@
                     (#:a #:alexandria))
   (:export
    ;; tool results outside the prompt (#319)
-   #:offload-tool-results #:forget-agent-results #:*read-result-max-characters*
+   #:*read-result-means* #:offload-tool-results #:forget-agent-results #:*read-result-max-characters*
    #:agent-result-store #:agent-conversation #:agent-offload-threshold #:agent-clear-budget
    #:agent-clear-target #:agent-keep-recent #:agent-never-clear
    #:agent #:make-agent #:agent-name #:agent-provider #:agent-means
@@ -383,8 +385,13 @@
    #:move-conversation
    #:agent-cache-system #:agent-cache-messages #:agent-trim-from
    #:agent-system-parts #:agent-max-tokens #:agent-private
+   ;; rules an agent carries on every path that runs it (ADR-0004)
+   #:agent-stages #:agent-permit #:agent-data-policy #:agent-before-model-call
+   #:agent-after-model-call #:agent-event-fields #:agent-locale
+   #:labelled-result #:labelled-result-p #:labelled-result-text #:labelled-result-labels
    #:request-messages #:prompt-breakdown
-   #:means-entry #:means-entry-source #:register-means #:means-permitted-p #:agent-means-for
+   #:means-entry #:means-entry-source #:means-entry-fn #:make-means-entry
+   #:register-means #:means-permitted-p #:agent-means-for
    ;; untrusted content in a turn (#827)
    #:means-entry-untrusted #:means-entry-requires-user-intent #:means-entry-allow
    #:means-entry-max-per-turn
@@ -405,7 +412,7 @@
    #:deliberate #:act #:run-turn #:converse-repl
    #:run-turn-through #:*principal* #:*on-hold*
    ;; cancelling a turn (#984)
-   #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
+   #:turn-cancel #:make-turn-cancel #:turn-cancel-request #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
    #:on-cancel #:remove-on-cancel   ; for work a closed connection does not stop (#1562)
    ;; work that finishes after the call that started it (#532)
    #:started-result #:started-result-p #:started-result-text #:*tool-call-id*

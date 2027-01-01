@@ -82,7 +82,7 @@ fails validation signals an error naming the field.
 ### The rules layer
 
 An app supplies one rules brief for all of its personas. An agent built from a persona has a system
-prompt made of parts: the rules brief first, then the persona's brief. A persona has no field that
+prompt with the rules brief first, then a blank line, then the persona's instructions. A persona has no field that
 could remove, reorder or override the rules part. Rules are also enforced structurally where that is
 possible: the app can name means that no persona may be granted, for example any that write into the
 user's document, and can attach a check that runs on every persona's replies, as a leave stage of
@@ -110,11 +110,26 @@ and the consent function is missing (see "How the rules in ADR-0003 apply" below
   order the app sets, normally the user's key first. On this path praxeon never reads a key from the
   environment.
 - It carries the caller's permit, so capability-bearing means can run (ADR-0003, Consequences).
-- It has stages of its own, which `run-turn` and `run-turn-through` apply outside any stages a
-  caller passes, so they run on every path that runs the agent. They are the ceiling's stages
-  (below) and the app's check on replies from the rules layer.
+- It has stages of its own, which `run-turn`, `run-turn-through` and `continue-turn` apply outside any
+  stages a caller passes, so they run on every path that runs the agent. They are the app's check on
+  replies from the rules layer.
 - It belongs to one caller, because the permit, the ledger and the consent answers are that
   caller's. An app builds one for each user session and does not share it between users.
+
+### Who may reach which member of a team
+
+`persona-agent` is given the caller, `:user` or `:operator`, and checks it where the agent is made, because
+an app often gets the persona's and the team's ids from a request.
+
+- The caller must be one who may see the persona itself. A hidden persona and one that does not exist give
+  the same error.
+- Being in a team gives no access. With a team, the persona must be a member, and the first rule still
+  applies to it. A user can work in a team that has an operator's persona, with the members the user can see.
+- A team's brief is part of each member's instructions. So a user may not write the brief of a team that has
+  a member hidden from them: the editor (`praxeon/persona-ui`) refuses it by default, and a user's copy of a
+  team leaves those members out. An operator who adds an operator's persona to a team a user wrote takes on
+  that brief, and should read it.
+- When members can pass work to each other (ADR-0006), the same check applies to each member that is built.
 
 ### How the rules in ADR-0003 apply
 
@@ -131,22 +146,22 @@ it.
      loopback address, and `anthropic` never does. Every result goes to that provider.
    - Under `:hosted`, the app also supplies a consent function, which answers whether the user has
      consented to a given provider seeing results with a given label. Unlabelled results are sent.
-   - A means labels its result by returning the label as a second value. A means that returns one
-     value, as every means does today, gives an unlabelled result.
+   - A means labels its result by returning a `labelled-result`, which has the text and its labels. Any
+     other value gives an unlabelled result.
    - Each time the agent sends the conversation to its provider, it checks every labelled result in
      it against the policy for that provider. A result the policy does not allow is replaced, in
      that request only, by a note that the tool ran and its output was withheld under the app's
      data policy, and the agent emits an event naming the means, the label and the provider. The
      history keeps the result itself.
-   - A result kept outside the conversation (#319) keeps its label when the model reads it back.
+   - A result kept outside the conversation (#319) keeps its label when the model reads it back, and the
+     answer of an agent called as a means has the labels of the results it was made from.
    - The app asks the user for consent and records it, per run and per provider, as ADR-0003
      requires. Praxeon only calls the consent function.
-3. **Metering.** The agent's own stages include the ceiling's `budget-guard` on the way in and
-   `meter` on the way out, both for the caller's ledger, so a turn of this agent cannot run without
-   them. `meter` charges the tokens of every model call in the turn, with the four counts the
-   `:usage` event carries (#179). Reaching the cap signals a condition with restarts, as ADR-0003's
-   metering rule requires. Today `budget-guard` halts the turn instead, so implementing this
-   protocol includes changing it. An app that wants no cap passes a ledger whose grant has a cap it
+3. **Metering.** The agent carries two functions that praxeon calls around every model call: one checks
+   the caller's ledger before it, and one charges the ledger after it, with the four counts the
+   `:usage` event carries (#179), or an estimate for a count the provider did not report. Reaching the
+   cap signals a condition with restarts, as ADR-0003's metering rule requires, and the ceiling's
+   `budget-guard` stage now does the same instead of halting the turn. An app that wants no cap passes a ledger whose grant has a cap it
    will not reach, so usage is still recorded. For persona turns this answers the question #161
    leaves open: the framework wires the ceiling, not an example.
 4. **Local first.** This protocol adds one store, `persona-store`. Its in-memory and SQLite
@@ -158,13 +173,11 @@ it.
 ## Consequences
 
 - Two new systems, `praxeon/persona` and `praxeon/persona-db`, with no new external dependency.
-- An agent's system prompt can be a list of parts. A string still works and counts as one part.
-- The OpenAI-compatible backend separates system parts with a blank line.
-- `agent` gains a list of stages of its own, applied on every path that runs it, and a means can
-  label its result with a second value. Code that builds agents directly, and means that return one
-  value, are unaffected.
-- The ceiling's stages get their first caller outside their own tests (#161), and `budget-guard`
-  signals with restarts at the cap instead of halting the turn.
+- `agent` gains rules of its own, applied on every path that runs it: stages, a permit, a data policy, and
+  the two functions around each model call. A means can label its result. Code that builds agents
+  directly, and means that return text, are unaffected.
+- The ceiling gets its first caller outside its own tests (#161), and `budget-guard` signals with restarts
+  at the cap instead of halting the turn.
 - A persona agent belongs to one user session.
 - Apps move over in steps: wrap their current definitions as personas, move storage to a
   `persona-store`, then build agents with `persona-agent`.
@@ -204,3 +217,23 @@ scratch had no representation, because every local definition needed a shipped b
 adds the `:edited` and `:authored` origins. `persona-agent` left metering and the data rules to
 whoever ran the agent; the section on ADR-0003's rules now sets them on the agent. The Context said
 an app could not supply a key, when it can pass a provider with one; it now says what is missing.
+
+Revised on 2027-01-01 with the implementation of `persona-agent` (#1547). Four things differ from the text
+before, for these reasons.
+
+- Metering was to be two stages. A stage sees a turn as one step, so a turn of eight model calls would be
+  checked once, and a turn that failed after its third call would be charged nothing. The functions around
+  each model call have neither gap.
+- A label was to be a means's second value. Praxeon's own `read-web-page` means already returns the page as a
+  second value, and an app's means can return one by accident, which would then count as a label. A
+  `labelled-result` is always meant.
+- The system prompt was to be a list of parts. One string in the same order sends the same text, and
+  nothing needed the parts.
+- The section on who may reach which member of a team is new. It follows the hub's review of the editor
+  (#1655), which found that a user could write instructions for an operator's persona through a team's brief.
+
+Revised again on 2027-01-01, for trying a persona before it is saved (#1547). `plan-trial` and `run-trial` build
+the draft's agent with `persona-agent`, so the rules, the caller and the provider policy hold in a trial as they
+do in use. What a trial adds: a ledger of its own with a cap, and tools that do nothing unless the app names
+them as safe. Whether a persona contradicts the app's rules is asked of the model in a trial, and is shown as
+its opinion. No fixed check can decide it, and it stops no save.

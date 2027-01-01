@@ -1090,6 +1090,13 @@ not be broken."
                                      (remove-if-not (lambda (o) (%attr o "selected")) (%all dom "option"))))))
   (signals error (%dom (lambda () (form:select-field "v" "V" '(("user" "User")) :selected "other")))))
 
+(test a-field-s-markup-is-what-the-stylesheets-expect
+  (let ((dom (%dom (lambda () (form:checkbox-group "means" "Tools" '(("search" "Search")) :help "Choose.")))))
+    ;; Inside the help text, a checkbox's text took its small size.
+    (is (equal "fieldset" (plump:tag-name (plump:parent (%one dom "label"))))))
+  (let ((dom (%dom (lambda () (form:select-field "lead" "Lead" '(("a" "A")))))))
+    (is (equal "select" (%attr (plump:parent (%one dom "select")) "class")) "Bulma styles the element around it")))
+
 (test checkboxes-share-a-name-in-a-named-group
   (let* ((dom (%dom (lambda () (form:checkbox-group "means" "Tools" '(("search" "Search") ("read" "Read"))
                                                     :checked '("read") :problems '((:error "No."))))))

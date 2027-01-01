@@ -236,8 +236,8 @@ read these: a call gets its decided text when it has one, and only the events no
   ;; Noted after the :TOOL-CALL event and just before the means is applied, so that a cleanup
   ;; tells a call whose means may have run from one whose event failed first (#553).
   (%record! id :applying t)
-  (multiple-value-bind (result error-p outcome ms) (%apply-call agent name args permit :id id)
-    (%record! id :text result :error (and error-p t) :outcome outcome :ms ms)
+  (multiple-value-bind (result error-p outcome ms labels) (%apply-call agent name args permit :id id)
+    (%record! id :text result :error (and error-p t) :outcome outcome :ms ms :labels labels)
     ;; Stored before its event, so that when the observer fails on the event, the index already
     ;; has the result and the cleanup writes its stand-in.
     (%record! id :store-tried t)
@@ -247,7 +247,7 @@ read these: a call gets its decided text when it has one, and only the events no
              :source (%means-source agent name) :principal *principal*
              :agent (agent-name agent) :conversation (agent-conversation agent)
              :outcome outcome :ms ms (when error-p (list :is-error t)))
-      (llm:tool-result-part id kept error-p))))
+      (llm:tool-result-part id kept error-p labels))))
 
 (defun %not-run-part (agent id name args text &key (outcome :not-run) (announce t))
   "A tool-result part for a call that was not run, telling the model TEXT. TEXT is noted in
@@ -267,7 +267,7 @@ read these: a call gets its decided text when it has one, and only the events no
 (defun %callable-p (agent name permit)
   "Whether ACT would call the means NAME rather than refuse it before it runs."
   (let ((entry (gethash name (agent-means agent))))
-    (and entry (means-permitted-p entry permit))))
+    (and entry (means-permitted-p entry (%permit-for agent permit)))))
 
 (defun %cleanup-entry (agent id name args text &key (outcome :not-run) (ms 0) (error t) decided (store t))
   "What a cleanup of #546 writes for a call: a tool-result part made from TEXT alone, and a
@@ -284,7 +284,8 @@ store's error goes on after it. A result the call already had is written with ST
 when its store was never tried, because an event before it failed: *CALL-RECORDS* notes
 :STORE-TRIED just before every store. Returns (PART . FUNCTION)."
   (let ((index (gethash id (agent-result-index agent))))
-    (cons (llm:tool-result-part id (if (getf index :offloaded) (%stand-in index :offloaded) text) error)
+    (cons (llm:tool-result-part id (if (getf index :offloaded) (%stand-in index :offloaded) text) error
+                                (%record id :labels))
           (lambda ()
             (when decided
               (destructuring-bind (held-id call decision) decided
@@ -559,7 +560,8 @@ principal must be a string or an integer."
                    (held-turn-calls held))
       "results" (map 'vector (lambda (p) (%held-object "id" (getf p :tool-use-id)
                                                        "content" (getf p :content)
-                                                       "is_error" (and (getf p :is-error) t)))
+                                                       "is_error" (and (getf p :is-error) t)
+                                                       "labels" (coerce (getf p :labels) 'vector)))
                      (held-turn-results held))
       "order" (coerce (held-turn-order held) 'vector)
       "steps" (%or-null (held-turn-steps held))
@@ -584,7 +586,8 @@ object."
                                  :untrusted (%untrusted-in (gethash "untrusted" c))))
                    (field "calls"))
        :results (map 'list (lambda (r) (llm:tool-result-part (gethash "id" r) (gethash "content" r)
-                                                             (gethash "is_error" r)))
+                                                             (gethash "is_error" r)
+                                                             (coerce (gethash "labels" r) 'list)))
                      (field "results"))
        :order (coerce (field "order") 'list) :steps (field "steps")
        :max-tokens (field "max_tokens") :created-at (field "created_at")
@@ -758,8 +761,9 @@ recorded by an earlier attempt: an approval then may have run, and nothing runs 
               ;; is applied, as the step's RUN does, so a cleanup knows whether it reached its
               ;; means whatever the registry says by then.
               (%record! id :phase (if (%callable-p agent name permit) :running :refused))
-              (multiple-value-bind (result error-p outcome ms) (%apply-call agent name args permit :id id)
-                (%record! id :text result :error (and error-p t) :outcome outcome :ms ms)
+              (multiple-value-bind (result error-p outcome ms labels)
+                  (%apply-call agent name args permit :id id)
+                (%record! id :text result :error (and error-p t) :outcome outcome :ms ms :labels labels)
                 ;; Stored before its event, as in %RUN-PART.
                 (%record! id :store-tried t)
                 (let ((kept (%store-result agent id name args result)))
@@ -768,7 +772,7 @@ recorded by an earlier attempt: an approval then may have run, and nothing runs 
                          :source (%means-source agent name) :principal *principal*
                          :agent (agent-name agent) :conversation (agent-conversation agent)
                          :outcome outcome :ms ms (when error-p (list :is-error t)))
-                  (llm:tool-result-part id kept error-p))))
+                  (llm:tool-result-part id kept error-p labels))))
              (t (%not-run-part agent id name args +unavailable+ :announce nil))))
       (:decline (%not-run-part agent id name args (%decline-text decision) :announce nil))
       (:expired (%not-run-part agent id name args +expired+ :announce nil))
@@ -857,8 +861,8 @@ held call after it is written under its decision, with its own :TOOL-DECIDED eve
 
 ;;; --- continuing, and moving on ---------------------------------------------------------
 
-(defun continue-turn (agent held decision &key principal permit (on-hold nil on-hold-p) claim
-                                                on-step-limit)
+(defun continue-turn (agent held decision &rest options
+                      &key principal permit on-hold claim on-step-limit)
   "Continue the turn HELD ended, with the user's DECISION: :APPROVE or :DECLINE for every held
 call, or an alist of (tool-call-id . decision) with one entry per held call. A decline may carry
 the app's own reason, (:DECLINE text), as the whole decision or as one call's (#1191): the call
@@ -886,7 +890,19 @@ A held turn past its EXPIRES-AT is declined, as \"not run: the user did not conf
 approved call whose means is no longer registered with the same :SOURCE is not run.
 
 ON-STEP-LIMIT is RUN-TURN's, given again (#1182): with :WRAP-UP, the last of the steps the held
-turn had left is the wrap-up."
+turn had left is the wrap-up.
+
+The agent's own stages run around the rest of the turn too, with the user's last message as its input."
+  (declare (ignore principal permit on-hold claim on-step-limit))
+  (let ((asked (find-if #'%user-message-p (agent-history agent) :from-end t)))
+    (%through-own-stages agent (if asked (%message-text asked) "")
+                         (lambda (input)
+                           (declare (ignore input))
+                           (apply #'%continue-turn-inside agent held decision options)))))
+
+(defun %continue-turn-inside (agent held decision &key principal permit (on-hold nil on-hold-p) claim
+                                                       on-step-limit)
+  "CONTINUE-TURN without the agent's own stages."
   (unless (member on-step-limit '(nil :wrap-up))
     (error "praxeon/actor: :on-step-limit must be NIL or :wrap-up, not ~S" on-step-limit))
   ;; The agent's privacy, as RUN-TURN has it (#983).
@@ -899,7 +915,7 @@ turn had left is the wrap-up."
         (error 'held-turn-mismatch :reason "the decision does not cover every held call"))
       (when (eq state :answered)
         (multiple-value-bind (first recorded) (%claim claim (held-turn-id held) decision)
-          (return-from continue-turn (values nil :already-decided (if first decision recorded)))))
+          (return-from %continue-turn-inside (values nil :already-decided (if first decision recorded)))))
       (let ((decision (if (and (held-turn-expires-at held)
                                (> (get-universal-time) (held-turn-expires-at held)))
                           :expired
@@ -907,7 +923,7 @@ turn had left is the wrap-up."
         (multiple-value-bind (first recorded) (%claim claim (held-turn-id held) decision)
           (unless first
             (%write-held-results agent held recorded permit :recorded t)
-            (return-from continue-turn (values nil :already-decided recorded)))
+            (return-from %continue-turn-inside (values nil :already-decided recorded)))
           (%write-held-results agent held decision permit)
           ;; The steps left after the step that held. With none left the turn ends as an ordinary
           ;; turn does after its last step's calls, rather than asking the model once more.
@@ -1042,8 +1058,13 @@ restarts in place, as in a turn."
                  (let ((*current-guard* guard)
                        (*decided-after-untrusted* after-untrusted)
                        (*call-taint* (list nil)))
-                   (multiple-value-bind (text error-p outcome ms)
+                   (multiple-value-bind (text error-p outcome ms labels)
                        (%apply-call agent name arguments permit :id id)
+                     ;; Which model gets the text is not known here, so the data policy is asked about
+                     ;; no provider, and a policy allows that only for what any may see.
+                     (unless (%labels-allowed-p agent labels nil)
+                       (evt:emit :result-withheld :id id :name name :labels labels :provider nil)
+                       (setf text +withheld-result+))
                      (apply #'evt:emit :tool-result :id id :name name :content text
                             :source (%means-source agent name) :principal *principal*
                             :agent (agent-name agent) :outcome outcome :ms ms

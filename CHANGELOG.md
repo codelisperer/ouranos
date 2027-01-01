@@ -12,6 +12,56 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **`praxeon/ceiling:budget-guard` signals when the budget does not allow a turn** (part of #1547): the error
+  `budget-exhausted`, with the restarts `praxeon/conditions:refuse-turn` and `continue-over-budget`. Before, it
+  halted the turn, with the reason in `turn-note`. To keep that, run the turn inside
+  `(handler-bind ((praxeon/ceiling:budget-exhausted #'praxeon/conditions:refuse-turn)) ...)`.
+  `budget-exhausted-limit` says which cap was reached, `:tokens` or `:calls`.
+
+### Added
+
+- **New system `praxeon/persona-ui`: pages to create and edit personas and teams** (part of #1547).
+  `make-persona-editor` takes the app's library, a function that says who the caller is, and the app's page
+  layout, and `wrap-editor` serves the pages under a prefix. They show what `check-persona` and `check-team`
+  find next to the field it is about, need no script, and answer 409 when somebody else has saved since the
+  form was opened. A user does not see an operator's persona and cannot change a locked field.
+- **`praxeon/persona:update-persona` and `update-team`** (part of #1547) store a changed version of an
+  authored definition, or of an edit whose definition is no longer shipped. Before, an app had to call
+  `persona-put`, which checks nothing.
+- **`praxeon/persona:persona-agent` builds an agent from a persona** (part of #1547): the app's rules, the
+  persona's instructions and tools, a provider from the app, and the caller's ledger, permit and data policy.
+  They hold on every path that runs the agent. It refuses a persona the caller may not see
+  (`persona-unavailable`) and, with `:policy :local-only`, a model not known to run on this machine
+  (`provider-not-local`). An app that joined its rules and `persona-instructions` itself can use it instead.
+- **A persona can be tried before it is saved** (part of #1547). `make-persona-editor` takes `:trial` and
+  `:person`, and a persona's form then has a "Try it" button that runs the draft's sample prompts.
+  `praxeon/persona:plan-trial` says what that can cost and `run-trial` runs it, for an app without the editor. A
+  tool runs only when `:safe-means` names it, and a model that may cost something needs the person's agreement.
+- **`praxeon/ceiling:local-grant`** (part of #1547) makes a grant inside the app's own process, for `make-ledger`.
+  Before, a ledger needed a signed grant.
+- **`praxeon/examples/persona-editor` ships a team of three personas in files** (part of #1547), which
+  `load-persona-directory` reads, and `ask` talks to one of them.
+- **An agent can carry its own rules** (part of #1547). `praxeon/actor:make-agent` takes `:stages`, `:permit`,
+  `:data-policy`, `:before-model-call`, `:after-model-call`, `:event-fields` and `:locale`. They apply in
+  `run-turn`, `run-turn-through`, `continue-turn` and when another agent calls it. A turn that one of its own
+  stages halts returns NIL, `:halted` and the reason. `ceiling:check-budget` is a check for
+  `:before-model-call`.
+- **A tool can label its result** (part of #1547): `praxeon/actor:labelled-result`. An agent with a
+  `:data-policy` keeps a result from a provider the policy refuses, and emits `:result-withheld`. An app that
+  stores `agent-history` itself must keep each tool result's `:labels`.
+- **`praxeon/llm:provider-on-this-machine-p`** (part of #1547) says whether a provider's model is known to run
+  on this machine. A provider class an app wrote answers NIL until it has a method.
+
+### Fixed
+
+- **`hyperion/kit/form`: `select-field`'s dropdown is styled, and `checkbox-group` with a `:help` text shows its
+  options in the normal text size** (part of #1547). In v0.1.11, the first release with these fields, the
+  dropdown has the browser's own style, which is white on a dark page, and the options have the help text's
+  small size. The `select` class is now on a `<div>` around the `<select>`, and the help text of every field is
+  a `<div>` and not a `<p>`, for an app whose stylesheet or tests name them.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act

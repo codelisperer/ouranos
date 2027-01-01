@@ -1735,9 +1735,30 @@ in the payload is believed, including its expiry.
                 (turn:make-turn user-input "en"))
 ```
 
-The guards are **enter** stages: a refusal halts the chain and the model call never happens.
+The guards are **enter** stages, so a refusal comes before the model call. `budget-guard` signals
+`ceiling:budget-exhausted`, an error, and your handler chooses a restart with a function of
+`praxeon/conditions`: `refuse-turn` halts the turn with the reason in its note, and `continue-over-budget`
+runs it anyway. With no handler the error leaves the chain. `capability-guard` halts the turn.
 The meter is a **leave** stage, so a refused turn is not billed for the budget it was
 refused by.
+
+These stages see a turn as one step: the budget is checked before its first model call only, and a turn
+that fails is not charged. An agent can carry its budget itself, which checks and charges every model call:
+
+```lisp
+(actor:make-agent
+ :provider provider
+ :before-model-call (lambda (estimate) (ceiling:check-budget ledger estimate))
+ :after-model-call  (lambda (usage)
+                      (ceiling:record-usage ledger :input (getf usage :input) :output (getf usage :output)
+                                                   :cache-read (getf usage :cache-read)
+                                                   :cache-write (getf usage :cache-write)
+                                                   :estimated-input (getf usage :estimated-input)
+                                                   :estimated-output (getf usage :estimated-output))))
+```
+
+`praxeon/persona:persona-agent` (section 17) sets both. The restarts are then `continue-over-budget` and
+`abandon-turn`. The last call before the cap can go past it, because its output is known only afterwards.
 
 **Wire all four counts** (pre-publication issue 417). A provider reports base input, output, tokens *read* from a
 cached prefix and tokens *written* to one, and `input_tokens` is the input that was **not**
@@ -2886,8 +2907,8 @@ persona goes in the app's own rules, which come first and which no persona can c
 | `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |
 
 **Build the agent's system prompt from the same text the check counts**, which is your rules, a blank line,
-and `(praxeon/persona:persona-instructions persona :locale locale)`. Nothing in praxeon builds an agent from
-a persona yet, so an app that writes its prompt another way has a length the check did not see.
+and `(praxeon/persona:persona-instructions persona :locale locale)`. `persona-agent` does
+that (see below). An app that writes its prompt another way has a length the check did not see.
 
 **Pass `:count-tokens` when a persona has text in a language not written in Latin letters.** The estimate
 divides the number of characters by `praxeon/prompt:*chars-per-token*`, and in such a language a token is
@@ -2917,6 +2938,7 @@ apart; it is not a signature.
 (praxeon/persona:persona-diff *personas* "editor")          ; => differences, :unchanged or :changed
 (praxeon/persona:persona-revert *personas* "editor")        ; drop the edit
 (praxeon/persona:author-persona *personas* new-persona)     ; a new one, under a generated id
+(praxeon/persona:update-persona *personas* changed)         ; a change to one that is stored already
 ```
 
 An edit records the version of the shipped definition it was copied from, so `persona-diff` can
@@ -2972,7 +2994,7 @@ Work from the same draft.
   example for a user when every member is an operator's persona. An app shows no picker then.
 - A team gives its members no tool they do not have, and cannot change the app's rules.
 - `validate-team` and `check-team` return findings as `validate-persona` and `check-persona` do.
-- `edit-team`, `author-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
+- `edit-team`, `author-team`, `update-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
   counterparts do for personas. A local team may have authored personas as members. When one of them is
   deleted, the team keeps its id, `persona-choices` leaves it out and `check-team` reports it.
 - Local teams are kept in `make-library`'s `:team-store`, a store apart from the personas'. It is in memory
@@ -2989,6 +3011,169 @@ project's, the user's default and a built-in one, and returns the first that exi
 
 Both take `:caller`, which is `:user` (the default) or `:operator`. A persona whose visibility is
 `operator` is never returned to a user, even when it is named first.
+
+### An agent built from a persona (`persona-agent`)
+
+```lisp
+(praxeon/persona:persona-agent *personas* "editor"
+  :caller :user                            ; or :operator
+  :rules *house-rules*                     ; comes before every persona's instructions
+  :resolver (lambda (persona context) (provider-for persona context))   ; the app finds the key here
+  :context env
+  :ledger (praxeon/ceiling:make-ledger grant)
+  :policy :hosted                          ; or :local-only
+  :consent (lambda (provider label) (agreed-p user provider label))
+  :means (lambda (agent persona) (register-tools agent persona))
+  :excluded-means '("write-document")
+  :permit (praxeon/ceiling:grant-permit-fn grant))
+```
+
+It returns an ordinary agent. What it was given is set on the agent, so it holds for `run-turn`,
+`run-turn-through`, `continue-turn`, a workflow step, and another agent that calls it as a means. Make one for
+each user's session, and do not share it: the ledger, the permit and the consent are that user's.
+
+- **Who may have it.** `persona-unavailable` is signalled for a persona the caller may not see, and in the
+  same words for one that does not exist, so an id from a request can be passed in. With `:team`, the persona
+  must be a member, and the team's brief is in its instructions. A team gives nobody access to a member they
+  may not see.
+- **Tools.** `:means` registers the app's tools on the new agent, and those the persona does not name, or
+  `:excluded-means` does, are then taken away. A persona that names none has none. Limit a search tool to
+  `(persona-corpora persona)` in that function.
+- **The budget.** Each model call is checked and charged, as section 10 describes.
+  A call the provider gave no count for is charged by estimate.
+- **Where data goes.** With `:local-only`, the provider's model must be known to run on this machine, or
+  `provider-not-local` is signalled. `praxeon/llm:provider-on-this-machine-p` answers that from the base URL,
+  and an Ollama server is also asked whether the model is one it runs in its cloud. A server here that
+  forwards requests elsewhere cannot be told apart. With `:hosted`, `:consent` is asked about each label of a
+  tool result, before each request.
+- **Checks on replies.** `:stages` takes `praxeon/turn` stages that run around every turn. A leave stage can
+  change the reply that `run-turn` returns. The `:answer` and `:text-delta` events and the history have the
+  text as the model wrote it, so an app that shows those shows a reply the stage has not checked.
+- **What to record.** Every event of its turns has `:persona`, `:persona-version`, `:model` and `:provider`,
+  and `:team` and `:team-version` with a team.
+
+### Labelled tool results
+
+A tool whose result may not go to every provider says what kind of data it is:
+
+```lisp
+(actor:register-means agent "records" "Look up a record."
+                      (lambda (args) (actor:labelled-result (find-record args) :records)))
+```
+
+An agent with a data policy (`make-agent`'s `:data-policy`, which `persona-agent` sets) replaces a result the
+policy refuses by a note, in the request only, and emits `:result-withheld`. The label stays with the result:
+in the history, in a held turn, when `read-result` or `read-observed-messages` reads it back, and in the
+answer of an agent that was called as a means. A thread's observer is never given a labelled result of such an
+agent. An app that writes the history to its own storage must keep each tool result's `:labels`.
+
+The policy covers tool results. What a model wrote after reading one is ordinary text, so after a user changes
+provider, the new one is sent the earlier answers. Start a new conversation when that matters.
+
+### Pages to edit them
+
+`praxeon/persona-ui` is an editor an app puts in its own pages: a list of the personas and teams, and for
+each a form, a copy, and a way back to the shipped definition. The app writes the page around it:
+
+```lisp
+(asdf:load-system "praxeon/persona-ui")
+
+(defparameter *editor*
+  (praxeon/persona-ui:make-persona-editor
+   :prefix "/settings/personas"
+   :library (lambda (env) (library-of (signed-in-user env)))      ; or one library for everyone
+   :caller (lambda (env)                                          ; NIL is answered 403
+             (let ((user (signed-in-user env)))
+               (cond ((null user) nil) ((operator-p user) :operator) (t :user))))
+   :layout (lambda (env title contents)                           ; the whole page, as a string
+             (my-page env title contents))                        ; CONTENTS writes into spinneret:*html*
+   :locales '(("en" "English") ("ru" "Русский"))                  ; the default one first
+   :means '(("search" "Search the web") ("read-document" "Read a document"))
+   :corpora '(("style-guide" "The style guide"))
+   :rules *house-rules* :budget 2000))
+
+(praxeon/persona-ui:wrap-editor *editor* my-app)                  ; or EDITOR-APP, to route it yourself
+```
+
+The page needs the stylesheets `(hyperion/assets:url :bulma)` and `(hyperion/assets:url :kit)`. The pages are
+links and forms, and need no script.
+
+- **Give each user a library of their own when the app has accounts.** With one library for everyone, each
+  user sees the personas the others wrote and can change them. A user's library has the shipped
+  personas and a store that holds only that user's: a table of their own (`:table` of
+  `make-db-persona-store`), or the app's own store, over rows that name their user.
+- **Who may change what.** An operator may change everything. A user may change a persona whose owner is
+  `user`, and a team written in the app that has no member hidden from them. They may copy any they can see,
+  and the copy is theirs. Pass `:may-edit`, a function of the env and the definition, and `:may-create`, a
+  function of the env, for other rules.
+- **Locked fields.** A user cannot change `:visibility`, `:owner` or `:model`, and the form does not show them.
+  `:locked` is the list. The editor ignores a value posted for one.
+- **An operator's persona is hidden from users** in the list, in its own page, which answers 404, and in the
+  findings. A team that has one shows how many members are hidden, and a user's copy of it leaves them out.
+  The reason is the team's brief, which is part of each member's instructions: a user who could write it for
+  an operator's persona could direct a persona whose tools the user's own do not have. A `:may-edit` that lets
+  a user change such a team gives them that, and the hidden members stay in it.
+- **What stops a save** is a blocking finding of `check-persona` or `check-team`, shown next to its field;
+  the draft stays in the form. Advisories are shown after the save. A tool that the persona has and the app
+  no longer offers is a blocking finding, and the form lists it until it is cleared. No tool ticked means no
+  tools.
+- **Two people at once.** When somebody else has saved since the form was opened, the answer is 409 with the
+  draft and a message, and saving again replaces their change. This holds within one process: two processes
+  that save at the same moment are not compared.
+- **Other languages.** `:labels` is a plist of the page's text, with the keys of
+  `praxeon/persona-ui:*default-labels*`, and `:finding-text` a function from a finding to its text. `:locale`, a
+  function of the env, chooses the language of the titles in the list.
+- **Posts from another site** are refused by their `Sec-Fetch-Site` or `Origin` header, and each form carries the
+  token of `hyperion/csrf:wrap-csrf` when the app uses it. A proxy in front must pass the `Host` header on.
+
+`praxeon/examples/persona-editor` is an app with the editor in it, and with a team of three personas in files.
+
+### Try a persona before it is saved
+
+A persona's `samples` are prompts a user would write. With `:trial`, the editor's form has a button that runs
+them against the draft:
+
+```lisp
+(praxeon/persona-ui:make-persona-editor
+ ;; ... as above, and:
+ :person (lambda (env) (user-id (signed-in-user env)))     ; whose trial it is; required when LIBRARY is a function
+ :trial (lambda (env draft)                                ; plan-trial's arguments, or NIL for no model
+          (declare (ignore draft))
+          (list :resolver (lambda (persona context) (provider-for (signed-in-user env)))
+                :policy :hosted :consent #'consented-p
+                :means #'register-app-tools
+                :safe-means '("search" "read-document"))))
+```
+
+- **Nothing runs until the person starts it.** The button opens a page that says which model it is, whether it
+  runs on this computer, and the most calls and tokens the trial can use. When the model may cost something,
+  they must also tick a box that says they agree, and the server refuses to start without it. Every model
+  not known to run on this machine counts as one that may cost something; pass `:charges nil` for a server of
+  your own.
+- **The trial runs on the provider of the plan.** The resolver is called once, when the plan is made, so a
+  setting that changes afterwards does not send the draft to a model the person was not shown.
+- **A tool runs only when `:safe-means` names it.** The model is offered the others too, and a call of one is
+  recorded and answered with "not run". Name only tools that read. A tool that calls a model itself spends tokens
+  that the trial does not count.
+- **Each sample is a conversation of its own, and nothing is stored.** The agent is built with `persona-agent`,
+  so the app's rules come first and a caller cannot try a persona they may not see.
+- **Limits.** By default, five samples, four model calls for each, and `praxeon/llm:*default-max-tokens*` for each
+  reply; `:max-samples`, `:max-steps` and `:max-tokens` change them. A model that reasons before it answers uses
+  part of that limit for it, so a small one can leave no reply. The trial has a ledger of its own, so
+  an app that limits what its users spend does two things: it returns NIL from `:trial` when the user has nothing
+  left, and it passes `:on-end`, a function of the result, to add `trial-result-tokens` to what the user has used.
+- **The app's rules.** One more call asks the model whether the persona contradicts them, and the page shows what
+  it says as an opinion. It does not stop a save. A small model may not finish, and the page then says that the
+  persona was not compared. `:check-rules nil` leaves it out.
+- **In one process.** The drafts and the results are kept in memory for an hour, up to 100 of them, and four
+  trials run at once in one editor, two of them for one `:person`. Behind several processes, a person's requests must reach the same one.
+- **Personas only.** A team's form has no such button, and a persona is tried without a team's brief.
+
+Without the editor, `(praxeon/persona:plan-trial persona ...)` gives the plan and `run-trial` runs it. The app
+shows the plan and asks; `run-trial` does not.
+
+The ledger that `persona-agent` needs can come from a grant the app makes in its own process:
+`(praxeon/ceiling:make-ledger (praxeon/ceiling:local-grant "ann" :tokens 50000 :calls 20))`.
 
 ## 18. Run the tests
 

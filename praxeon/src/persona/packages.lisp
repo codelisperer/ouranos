@@ -21,6 +21,12 @@ and the canonical text of a definition. Pure.")
   (:local-nicknames (#:core #:praxeon/persona/core)
                     (#:boundary #:aion/boundary)
                     (#:prompt #:praxeon/prompt)
+                    (#:actor #:praxeon/actor)
+                    (#:ceiling #:praxeon/ceiling)
+                    (#:llm #:praxeon/llm)
+                    (#:cnd #:praxeon/conditions)
+                    (#:jzon #:com.inuoe.jzon)
+                    (#:log #:aion/log)
                     (#:rnd #:aion/random)
                     (#:bt #:bordeaux-threads))
   (:documentation "Personas as versioned definitions an agent is built from (#1547, ADR-0004).
@@ -55,10 +61,20 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:memory-persona-store #:make-memory-persona-store #:new-persona-id #:new-team-id
    #:definition-id #:definition-text #:definition-origin #:definition-base-version
    ;; the library
-   #:library #:make-library #:library-store #:library-shipped
-   #:library-teams #:library-team-store #:resolve-team #:list-teams #:edit-team #:author-team
+   #:library #:library-p #:make-library #:library-store #:library-shipped
+   #:library-teams #:library-team-store #:resolve-team #:list-teams #:edit-team #:author-team #:update-team
    #:team-diff #:team-revert #:delete-team
-   #:resolve-persona #:list-personas #:edit-persona #:author-persona #:persona-diff
+   #:resolve-persona #:list-personas #:edit-persona #:author-persona #:update-persona #:persona-diff
    #:persona-revert #:delete-persona #:no-shipped-definition #:no-shipped-definition-id
    ;; choosing one
-   #:select-persona #:persona-choices #:visible-p))
+   #:select-persona #:persona-choices #:visible-p
+   ;; an agent from one
+   #:persona-agent #:persona-unavailable #:persona-unavailable-id #:persona-unavailable-team
+   #:provider-not-local #:provider-not-local-id #:provider-not-local-reason
+   ;; trying one
+   #:plan-trial #:run-trial #:trial #:trial-p #:trial-persona #:trial-samples #:trial-skipped #:trial-calls
+   #:trial-token-cap #:trial-charges #:trial-checks-rules-p #:trial-model #:trial-local-p #:*trial-not-run-text*
+   #:trial-reply #:trial-reply-sample #:trial-reply-text #:trial-reply-outcome #:trial-reply-tools
+   #:trial-reply-tokens
+   #:trial-result #:trial-result-replies #:trial-result-conflicts #:trial-result-rules-check
+   #:trial-result-tokens))

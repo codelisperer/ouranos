@@ -44,7 +44,8 @@ binds its own plist, such as a translation.")
 (defun %notes (id help problems)
   "Write the help text and the problems of the field whose control is ID."
   (spin:with-html
-    (when help (:p :id (format nil "~A-help" id) :class "hy-field-help" help))
+    ;; Not a <p>: Spinneret leaves out </p>, and a browser would put a checkbox that follows inside it.
+    (when help (:div :id (format nil "~A-help" id) :class "hy-field-help" help))
     (when problems
       (:ul :id (format nil "~A-problems" id) :class "hy-field-problems"
         (loop for (severity text) in problems
@@ -129,10 +130,12 @@ then show and post the first one instead."
   (%field id label help problems
           (lambda (attributes)
             (spin:with-html
-              (:select :id id :name name :class "select" :disabled disabled :attrs attributes
-                (loop for (value text) in options
-                      do (spin:with-html
-                           (:option :value value :selected (equal value selected) text))))))))
+              ;; Bulma styles a <select> by the element around it.
+              (:div :class "select"
+                (:select :id id :name name :disabled disabled :attrs attributes
+                  (loop for (value text) in options
+                        do (spin:with-html
+                             (:option :value value :selected (equal value selected) text)))))))))
 
 (defun checkbox-group (name label options &key checked (id (%id name)) help problems disabled)
   "Write a group of checkboxes that all post as NAME, one for each of OPTIONS, a list of (VALUE TEXT).

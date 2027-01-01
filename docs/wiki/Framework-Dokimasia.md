@@ -80,6 +80,7 @@ as long as the system-level graph stays acyclic:
 | `dokimasia/hyperion` | right, to `hyperion` and `mnemosyne` | `hyperion-target`: starts a hyperion app on a free port with a scratch SQLite database, waits for htmx in its settle check, and can sign a user in with a session in the app's store. |
 | `dokimasia/elenchon` | right, to `elenchon` | **Not built.** It will turn an elenchon decision table into rows, each keeping its requirement id. It waits until `elenchon/cases` exists (#28), which comes after elenchon's reasoning engine (#26) and its report (#29). |
 | `dokimasia/examples/active-search` | right, to `hyperion/examples/active-search` | The worked example. |
+| `dokimasia/examples/persona-editor` | right, to `praxeon/examples/persona-editor` | The acceptance suite of praxeon's persona editor. |
 
 **Why the browser driver is in aion, not here.** Nothing in the line may depend on a satellite,
 and praxeon needs a browser too: `praxeon/web-page` reads pages over HTTP and cannot read a page
