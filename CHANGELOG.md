@@ -14,6 +14,11 @@ its tag.
 
 ### An app may have to act
 
+- **`praxeon/tika` signals a condition for a scanned PDF or an image file that nothing read**
+  (part of #1668): `praxeon/retrieval:text-recognition-failed`, a `praxeon/conditions:deliberation-failure`.
+  Before, `parse-document` returned a document whose text was empty. An app that checked for empty text
+  to find scans now handles the condition. A page that is blank in a scan signals it too, unless the
+  server has Tesseract.
 - **`hyperion/server-uv` limits the octets of requests it holds over all connections**
   (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
   and it is never less than one largest request needs. A connection that would pass it is answered 503
@@ -48,6 +53,16 @@ its tag.
 
 ### Added
 
+- **Scanned PDFs and image files can be read, with Tesseract through Apache Tika** (part of #1668).
+  `praxeon/tika:make-tika-parser` takes `:ocr-preset`, the name of a preset in the Tika server's
+  configuration, and asks for it with every document. `text-recognition-failed` is signalled, with its
+  `text-recognition-failed-reason`, when Tesseract did not run (`:not-run`), when pages were left out
+  (`:pages-left-out`), and when the server has no such preset (`:no-preset`). `praxeon/service` takes the
+  name from `PRAXEON_TIKA_OCR_PRESET`, and answers `text_recognition_unavailable` or
+  `document_partly_read`. `deploy/tika` has the configuration, and says what the Tika image needs. It
+  needs Tika 4.1 or later. Without a preset, a PDF with typed and scanned pages is still taken without
+  the scanned ones: `praxeon/tika:pages-not-read` says at most how many there are, a warning is logged,
+  and the service's `POST /ingest` reply has the number in the new field `pages_not_read`.
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
   minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
   with a picker in the header, the backend's state above the chat, and a mark on the launcher when a

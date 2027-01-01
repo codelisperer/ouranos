@@ -189,7 +189,10 @@ made (#1459), so a host that is not allowed is refused here, before any request.
   (let ((base-url (uiop:getenvp "PRAXEON_TIKA_BASE_URL")))
     (unless base-url
       (%refuse 8 "PRAXEON_TIKA_BASE_URL is not set. Set it to the Apache Tika server that parses documents, for example http://127.0.0.1:9998."))
-    (%make "Tika parser" (lambda () (tika:make-tika-parser base-url)))))
+    (let ((preset (uiop:getenvp "PRAXEON_TIKA_OCR_PRESET")))
+      (unless (or (null preset) (tika:ocr-preset-name-p preset))
+        (%refuse 8 "PRAXEON_TIKA_OCR_PRESET is not a name a Tika preset can have: 1 to 100 letters, digits, dots, underscores and hyphens, not starting with config."))
+      (%make "Tika parser" (lambda () (tika:make-tika-parser base-url :ocr-preset preset))))))
 
 (defun %without-v1 (base-url)
   "BASE-URL without a final /v1. llama-server serves its embeddings under /v1 and /tokenize beside
@@ -417,24 +420,37 @@ the client declared, is refused with CODE and MESSAGE."
 
 ;;; --- POST /ingest -----------------------------------------------------------------------
 
+(defun %refuse-unrecognized (service c)
+  "Answer C, a TEXT-RECOGNITION-FAILED. Without an OCR preset the document is one this service does not
+take. With one, a page left out is about the document, and anything else is the deployment's to fix."
+  (cond ((null (tika:tika-ocr-preset (service-parser service)))
+         (%refuse-request 422 "document_has_no_text" "The document's pages are images, and this service is not set up to read text from images."))
+        ((eq :pages-left-out (rt:text-recognition-failed-reason c))
+         (%refuse-request 422 "document_partly_read" "Some of the document's pages could not be read, so it was not stored. It may have more scanned pages than the service reads, or a page that is too large."))
+        (t
+         ;; The detail is the parser's own sentence and holds nothing from the document.
+         (log:warn "praxeon-service: text recognition is not working"
+                   :reason (rt:text-recognition-failed-reason c))
+         (%refuse-request 502 "text_recognition_unavailable" "The document has pages that are images, and the text recognition this service is set up with did not run. The service's log names the reason."))))
+
 (defun %parse (service octets content-type name)
-  "The text of the document in OCTETS. A document Tika answered about but could not read is the
-caller's to fix; Tika not answering is not."
-  (let ((text (handler-case
-                  ;; A NUL that a character reference stood for: Postgres stores none.
-                  (remove (code-char 0)
-                          (rt:parsed-document-text
-                           (rt:parse-document (service-parser service) octets
-                                              :content-type content-type :name name)))
+  "The text of the document in OCTETS, and at most how many of its pages needed OCR and were not read. A
+document Tika answered about but could not read is the caller's to fix; Tika not answering is not."
+  (let* ((parsed (handler-case
+                  (rt:parse-document (service-parser service) octets
+                                     :content-type content-type :name name)
+                (rt:text-recognition-failed (c) (%refuse-unrecognized service c))
                 (cnd:provider-request-failed (c)
                   ;; 200 is a reply that records an exception in the document itself; Tika answers
                   ;; 422 for one it cannot parse and 415 for a type it does not take.
                   (if (member (cnd:provider-request-failed-status c) '(200 415 422))
                       (%refuse-request 422 "document_unreadable" "The document could not be parsed. It may be encrypted, damaged, of a type Tika does not read, or hold more text than the service takes.")
-                      (error c))))))
+                      (error c)))))
+         ;; A NUL that a character reference stood for: Postgres stores none.
+         (text (remove (code-char 0) (rt:parsed-document-text parsed))))
     (when (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
-      (%refuse-request 422 "document_has_no_text" "No text was found in the document. A scanned document needs optical character recognition first."))
-    text))
+      (%refuse-request 422 "document_has_no_text" "No text was found in the document."))
+    (values text (tika:pages-not-read parsed))))
 
 (defun %outcome (report)
   "What a sync did to the document. REPORT counts sections, and a document is one."
@@ -459,7 +475,7 @@ upload holds the corpus's lock while its text is cut into chunks, which asks the
 (defun %ingest (service env)
   "Store the document in the request's body under the id in the query parameter `document',
 replacing what that id held before. The reply's `embedded' is how many chunks were embedded: 0 for a
-document that has not changed."
+document that has not changed. `pages_not_read' is at most how many pages were stored without their text."
   (let* ((start (get-internal-real-time))
          (document (or (%parameter env "document")
                        (%refuse-request 400 "document_missing" "Name the document in the query parameter document, for example /ingest?document=handbook.")))
@@ -467,23 +483,27 @@ document that has not changed."
                                "The document is larger than PRAXEON_SERVICE_MAX_DOCUMENT_BYTES allows.")))
     (when (zerop (length octets))
       (%refuse-request 400 "body_missing" "Send the document's bytes as the request's body."))
-    (let* ((name (%parameter env "name"))
-           (locale (or (%parameter env "locale") "en"))
-           (text (%parse service octets (%header env "content-type") name))
-           (section (rt:make-section :id "document" :document-id document :locale locale :text text)))
-      (conn:with-connection (c (service-pool service))
-        ;; The pool resets it when it takes the connection back.
-        (conn:exec c (format nil "SET lock_timeout = '~Ds'" *lock-wait-seconds*))
-        (let* ((corpus (%corpus service c))
-               (report (rt:sync-document corpus document (list section)))
-               (embedded (progn (rt:index-pending corpus)
-                                (%embed service corpus document))))
-          (log:info "praxeon-service: document ingested"
-                    :document document :octets (length octets) :embedded embedded
-                    :ms (%milliseconds-since start))
-          (%reply 200 (%object "document" document
-                               "result" (%outcome report)
-                               "embedded" embedded)))))))
+    ;; Every parameter is checked before the document goes anywhere.
+    (let ((name (%parameter env "name"))
+          (locale (or (%parameter env "locale") "en")))
+      (multiple-value-bind (text pages-not-read)
+          (%parse service octets (%header env "content-type") name)
+        (conn:with-connection (c (service-pool service))
+          ;; The pool resets it when it takes the connection back.
+          (conn:exec c (format nil "SET lock_timeout = '~Ds'" *lock-wait-seconds*))
+          (let* ((corpus (%corpus service c))
+                 (section (rt:make-section :id "document" :document-id document :locale locale :text text))
+                 (report (rt:sync-document corpus document (list section)))
+                 (embedded (progn (rt:index-pending corpus)
+                                  (%embed service corpus document))))
+            (log:info "praxeon-service: document ingested"
+                      :document document :octets (length octets) :embedded embedded
+                      :pages-not-read pages-not-read
+                      :ms (%milliseconds-since start))
+            (%reply 200 (%object "document" document
+                                 "result" (%outcome report)
+                                 "embedded" embedded
+                                 "pages_not_read" pages-not-read))))))))
 
 ;;; --- POST /ask --------------------------------------------------------------------------
 

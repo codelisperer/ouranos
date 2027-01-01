@@ -206,7 +206,7 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
-  :depends-on ("praxeon" "praxeon/retrieval" "aion/http-client" "com.inuoe.jzon"
+  :depends-on ("praxeon" "praxeon/retrieval" "aion/http-client" "aion/log" "com.inuoe.jzon"
                "plump")                       ; Tika's XHTML, as praxeon/web-page parses HTML
   :components ((:file "src/tika")))
 

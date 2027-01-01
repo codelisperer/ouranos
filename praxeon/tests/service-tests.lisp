@@ -47,6 +47,7 @@
     "PRAXEON_EMBED_IMPL" "PRAXEON_EMBED_BASE_URL" "PRAXEON_EMBED_API_KEY" "PRAXEON_EMBED_MODEL"
     "PRAXEON_LLAMA_CPP_EMBED_MODEL" "PRAXEON_EMBED_DIMENSIONS" "PRAXEON_RERANK_IMPL"
     "PRAXEON_RERANK_BASE_URL" "PRAXEON_TEI_BASE_URL" "PRAXEON_TIKA_BASE_URL"
+    "PRAXEON_TIKA_OCR_PRESET"
     "PRAXEON_TOKENIZER_BASE_URL" "PRAXEON_CHUNK_TOKENS" "PRAXEON_SERVICE_CONCURRENCY"
     "PRAXEON_SERVICE_INGEST_CONCURRENCY"
     "PRAXEON_SERVICE_HOST" "PRAXEON_SERVICE_PORT" "PRAXEON_SERVICE_PASSAGES" "PRAXEON_SERVICE_RERANK_CANDIDATES"
@@ -169,7 +170,20 @@ texts, or the text, of an embedding or a tokenizer request before it is answered
            (let ((text (th:request-body-string request)))
              (if (search "encrypted" text)
                  (reply (%json "error" "SECRET") 422)
-                 (reply (vector (%json "X-TIKA:content" text))))))
+                 (reply (vector (if (search "scanned pages" text)
+                                    (%json "X-TIKA:content" text "pdf:ocr-page-count" "2")
+                                    (%json "X-TIKA:content" text)))))))
+          ((string= path "/rmeta/preset/praxeon-ocr/html")
+           ;; A scan, as Tika 4.3.0 describes it. The document's bytes say what became of it.
+           (let ((text (th:request-body-string request)))
+             (reply (vector (%json "tk:content" (format nil "<html><body>~A</body></html>" text)
+                                   "Content-Type" "application/pdf" "pdf:ocr-page-count" "1"
+                                   "tk:parsed-by-full-set"
+                                   (if (search "no tesseract" text)
+                                       (vector "org.apache.tika.parser.pdf.PDFParser")
+                                       (vector "org.apache.tika.parser.pdf.PDFParser"
+                                               "org.apache.tika.parser.ocr.TesseractOCRParser"))
+                                   "tk:ocr-warnings" (if (search "too many" text) "skipped:max-pages" ""))))))
           (t (reply (%json "error" "no such path") 404))))))))
 
 (defparameter +handbook+
@@ -279,7 +293,8 @@ and have tests of their own."
       (is (= 200 status))
       (is (string= "handbook" (%get reply "document")))
       (is (string= "added" (%get reply "result")))
-      (is (= 3 (%get reply "embedded")) "one chunk under each heading"))
+      (is (= 3 (%get reply "embedded")) "one chunk under each heading")
+      (is (eql 0 (%get reply "pages_not_read"))))
     (is (string= "application/pdf" (th:request-header (first (%to "/rmeta/html" requests)) "Content-Type"))
         "Tika is told the type the caller gave")
     (multiple-value-bind (status reply) (%ask base "When is my payout sent?")
@@ -374,6 +389,33 @@ and have tests of their own."
 (def-test a-search-says-which-server-failed (:suite with-database)
   (with-service (base requests :stand-in '(:embed-fails-on "payout"))
     (is-error (502 "model_server_failed") (%retrieve base "query" "payout" "corpus" "documents"))))
+
+;;; --- scanned documents (#1668) ----------------------------------------------------------
+
+(def-test the-reply-says-how-many-pages-were-not-read (:suite with-database)
+  "Without an OCR preset. The document is stored, because the number counts blank pages too."
+  (with-service (base requests)
+    (flet ((check (pages result text)
+             (multiple-value-bind (status reply) (%ingest base "mixed" text)
+               (is (= 200 status))
+               (is (string= result (%get reply "result")))
+               (is (eql pages (%get reply "pages_not_read"))))))
+      (check 2 "added" "<p>Payouts are monthly. Two scanned pages follow.</p>")
+      (check 2 "unchanged" "<p>Payouts are monthly. Two scanned pages follow.</p>")
+      (check 0 "replaced" "<p>Payouts are monthly.</p>"))))
+
+(def-test a-scanned-document-is-read-or-refused (:suite with-database)
+  (with-service (base requests :changes '("PRAXEON_TIKA_OCR_PRESET" "praxeon-ocr"))
+    (multiple-value-bind (status reply) (%ingest base "scan" "Payouts are sent monthly.")
+      (is (= 200 status))
+      (is (eql 0 (%get reply "pages_not_read")) "Tesseract read the page that needed it"))
+    (is-error (502 "text_recognition_unavailable") (%ingest base "d" "no tesseract"))
+    (is-error (422 "document_partly_read") (%ingest base "d" "too many pages"))
+    (is-error (422 "document_has_no_text") (%ingest base "d" " "))
+    (is (some (lambda (request) (string= "/rmeta/preset/praxeon-ocr/html" (th:request-path request)))
+              (car requests))))
+  (with-service (base requests :changes '("PRAXEON_TIKA_OCR_PRESET" "another"))
+    (is-error (502 "text_recognition_unavailable") (%ingest base "d" "x"))))
 
 ;;; --- requests it refuses ----------------------------------------------------------------
 
@@ -732,6 +774,7 @@ manifest's, so they are called past it."
       (is (eql 5 (first (refusal "PRAXEON_LLAMA_CPP_MODEL" nil))) "no chat model is named")
       (is (eql 5 (first (refusal "PRAXEON_EMBED_IMPL" nil))) "no embedding provider is named")
       (loop for (name value) in '(("PRAXEON_TIKA_BASE_URL" nil) ("PRAXEON_SERVICE_PORT" "eighty")
+                                  ("PRAXEON_TIKA_OCR_PRESET" "a/b")
                                   ("PRAXEON_SERVICE_CONCURRENCY" "0"))
             do (destructuring-bind (code reason) (refusal name value)
                  (is (eql 8 code) "~A as ~S" name value)

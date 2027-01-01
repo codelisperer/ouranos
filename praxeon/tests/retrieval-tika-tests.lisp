@@ -360,3 +360,121 @@ review). The host is under .invalid, so nothing is connected to."
                  (lambda () (rt:parse-document parser (make-array 1 :element-type '(unsigned-byte 8)))))))
         (is (eq :not-allowed
                 (%offline-refusal-reason (lambda () (rt:token-starts tokenizer "Hi")))))))))
+
+;;; --- text recognition (#1668) ---------------------------------------------------------------
+;;;
+;;; The keys and values are those of apache/tika:4.3.0's replies for a one-page scan, for a PDF of
+;;; one typed and one scanned page, and for a PNG, with and without Tesseract in its image.
+
+(defparameter +called+ "org.apache.tika.parser.ocr.TesseractOCRParser")
+
+(defun %scan-reply (&key (text "") (type "application/pdf") (pages "1") parsers extra old-keys)
+  "A reply for a document of TYPE with TEXT, of which PAGES pages needed OCR, for which Tika called
+PARSERS beside its own. OLD-KEYS writes the keys Tika used before version 4."
+  (%tika-reply (format nil "<html><body><div class=\"page\"><div class=\"ocr\">~A</div></div></body></html>" text)
+               :content-key (if old-keys "X-TIKA:content" "tk:content")
+               :extra (append (list "Content-Type" type
+                                    (if old-keys "X-TIKA:Parsed-By-Full-Set" "tk:parsed-by-full-set")
+                                    (coerce (list* "org.apache.tika.parser.DefaultParser"
+                                                   "org.apache.tika.parser.pdf.PDFParser" parsers)
+                                            'vector))
+                              (when pages
+                                (list (if old-keys "pdf:ocrPageCount" "pdf:ocr-page-count") pages))
+                              extra)))
+
+(defun %recognition (reply &key (ocr-preset "praxeon-ocr") (status 200))
+  "The text a parser with OCR-PRESET makes of REPLY, or the reason of the TEXT-RECOGNITION-FAILED it
+signals, and the path it asked for."
+  (multiple-value-bind (handler seen) (%tika-server status reply)
+    (aion/test-http:with-server (s handler)
+      (let ((parser (praxeon/tika:make-tika-parser (aion/test-http:server-url s "") :ocr-preset ocr-preset)))
+        (values (handler-case (rt:parsed-document-text
+                               (rt:parse-document parser (make-array 1 :element-type '(unsigned-byte 8))))
+                  (rt:text-recognition-failed (c)
+                    (rt:text-recognition-failed-reason c)))
+                (aion/test-http:request-path (first (car seen))))))))
+
+(test (a-parser-with-an-ocr-preset-asks-for-it-by-name :suite chunkers)
+  (multiple-value-bind (text path) (%recognition (%scan-reply :text "Payouts" :parsers (list +called+)))
+    (is (string= "Payouts" text))
+    (is (string= "/rmeta/preset/praxeon-ocr/html" path)))
+  (is (string= "/rmeta/html" (nth-value 1 (%recognition (%scan-reply :text "x") :ocr-preset nil)))
+      "control: without a preset the request is the plain one"))
+
+(test (a-scan-tesseract-did-not-read-is-an-error-with-an-ocr-preset :suite chunkers)
+  (is (eq :not-run (%recognition (%scan-reply))) "no text, and Tesseract was not called")
+  (is (eq :not-run (%recognition (%scan-reply :text "the typed page")))
+      "text from a typed page does not hide a scanned page that was not read")
+  (is (eq :not-run (%recognition (%scan-reply :text "x" :parsers '("org.apache.tika.parser.vlm.OpenAIVLMParser"))))
+      "another engine is not Tesseract")
+  (is (eq :not-run (%recognition (%scan-reply :type "image/png" :pages nil))) "an image file")
+  (is (eq :not-run (%recognition (%scan-reply :type "image/png; x=y" :pages nil))) "a type with a parameter")
+  (is (string= "" (%recognition (%scan-reply :parsers (list +called+))))
+      "control: a blank page Tesseract was called for is an empty document")
+  (is (string= "typed" (%recognition (%scan-reply :text "typed" :pages "0"))) "control: no page needed it")
+  (is (string= "typed" (%recognition (%scan-reply :text "typed" :pages nil :type "text/html")))
+      "control: a document without pages"))
+
+(test (a-page-that-was-left-out-is-an-error-with-an-ocr-preset :suite chunkers)
+  "Tika answers 200 for each of these, and records no exception in the document."
+  (flet ((result (&rest extra)
+           (%recognition (%scan-reply :text "page one" :pages "2" :parsers (list +called+) :extra extra))))
+    (is (eq :pages-left-out (result "tk:ocr-warnings" "skipped:max-pages")))
+    (is (eq :pages-left-out (result "tk:ocr-warnings" (vector "empty" "skipped:max-pages"))))
+    (is (eq :pages-left-out (result "tk:rendering:failed-page" "2")))
+    (is (eq :pages-left-out (result "tk:exception:task-deadline-reached" "true")))
+    (is (string= "page one" (result "tk:ocr-warnings" "skipped:blank" "tk:exception:task-deadline-reached" "false"))
+        "control: a page skipped because it is blank holds no text")))
+
+(test (a-server-without-the-preset-is-named-as-the-cause :suite chunkers)
+  (is (eq :no-preset (%recognition "" :status 404)))
+  (signals cnd:provider-request-failed (%recognition "" :status 500)
+    "another status is a failed request"))
+
+(test (without-an-ocr-preset-a-scan-with-no-text-is-an-error :suite chunkers)
+  (is (eq :not-run (%recognition (%scan-reply) :ocr-preset nil)))
+  (is (eq :not-run (%recognition (%scan-reply :old-keys t) :ocr-preset nil)) "from a server before Tika 4")
+  (is (string= "" (%recognition (%scan-reply :parsers (list +called+)) :ocr-preset nil))
+      "the server read the page itself and found nothing")
+  (is (string= "" (%recognition (%scan-reply :parsers (list +called+) :old-keys t) :ocr-preset nil)))
+  (is (string= "typed" (%recognition (%scan-reply :text "typed") :ocr-preset nil))
+      "a document with some text is returned")
+  (is (string= "" (%recognition (%scan-reply :pages "0") :ocr-preset nil)) "an empty typed page"))
+
+(test (pages-nothing-read-are-counted-and-logged-without-an-ocr-preset :suite chunkers)
+  (flet ((check (expected reply what &key ocr-preset)
+           (let ((out (make-string-output-stream)) document)
+             (unwind-protect
+                  (progn
+                    (aion/log:setup :env :dev :level :warn :stream out)
+                    (aion/test-http:with-server (s (%tika-server 200 reply))
+                      (setf document (rt:parse-document
+                                      (praxeon/tika:make-tika-parser (aion/test-http:server-url s "")
+                                                                     :ocr-preset ocr-preset)
+                                      (make-array 1 :element-type '(unsigned-byte 8))))))
+               (aion/log:setup :env :dev :level :warn :stream *standard-output*))
+             (let ((logged (get-output-stream-string out)))
+               (is (eql expected (praxeon/tika:pages-not-read document)) "~A" what)
+               (is (eq (plusp expected)
+                       (and (search "needed OCR and were not read" logged)
+                            (search (format nil "pages=~D" expected) logged)
+                            t))
+                   "~A: logged ~S" what logged)
+               (is (null (search "typed" logged)) "~A: no text from the document in the log" what)))))
+    (check 2 (%scan-reply :text "typed" :pages "2") "typed and scanned pages")
+    (check 2 (%scan-reply :text "typed" :pages "2" :old-keys t) "from a server before Tika 4")
+    (check 0 (%scan-reply :text "typed" :pages "0") "control: typed pages only")
+    (check 0 (%scan-reply :text "typed" :pages nil :type "text/html") "control: not a PDF")
+    (check 0 (%scan-reply :text "typed" :pages "2" :parsers (list +called+)) "control: the server read them itself")
+    (check 0 (%scan-reply :text "typed" :pages "2" :parsers (list +called+)) "control: with a preset"
+           :ocr-preset "praxeon-ocr")
+    (check 2 (%scan-reply :text "typed" :pages "2" :parsers (list +called+)
+                          :extra '("tk:ocr-warnings" "skipped:max-pages"))
+           "the server read some of them and left others out")))
+
+(test (an-ocr-preset-s-name-cannot-change-the-request-s-path :suite chunkers)
+  (dolist (name (list "" "a/b" "a?b" "a b" ".." "config-x" (format nil "a~Cb" #\Newline)
+                      (string (code-char #xE9)) (make-string 101 :initial-element #\a)))
+    (signals cnd:praxeon-error (praxeon/tika:make-tika-parser "http://127.0.0.1:9998" :ocr-preset name)))
+  (is (string= "praxeon-ocr" (praxeon/tika:tika-ocr-preset
+                              (praxeon/tika:make-tika-parser "http://127.0.0.1:9998" :ocr-preset "praxeon-ocr")))))

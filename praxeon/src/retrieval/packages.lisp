@@ -31,6 +31,7 @@
    #:structure-chunker #:chunker-tokenizer #:chunker-budget #:chunker-overlap
    #:model-tokenizer #:token-starts #:model-tokenizer-id
    #:bad-token-starts #:bad-token-starts-tokenizer #:bad-token-starts-problem
+   #:text-recognition-failed #:text-recognition-failed-reason
    #:document-parser #:parse-document #:parsed-document #:make-parsed-document
    #:parsed-document-p #:parsed-document-text #:parsed-document-metadata
    ;; the store and its corpora
@@ -96,6 +97,7 @@
    #:structure-chunker #:chunker-tokenizer #:chunker-budget #:chunker-overlap
    #:model-tokenizer #:token-starts #:model-tokenizer-id
    #:bad-token-starts #:bad-token-starts-tokenizer #:bad-token-starts-problem
+   #:text-recognition-failed #:text-recognition-failed-reason
    #:document-parser #:parse-document #:parsed-document #:make-parsed-document
    #:parsed-document-p #:parsed-document-text #:parsed-document-metadata
    #:chunk-store #:make-chunk-store #:store-connection #:store-table #:store-dimensions
@@ -174,6 +176,7 @@ argument.")
    #:structure-chunker #:chunker-tokenizer #:chunker-budget #:chunker-overlap
    #:model-tokenizer #:token-starts #:model-tokenizer-id
    #:bad-token-starts #:bad-token-starts-tokenizer #:bad-token-starts-problem
+   #:text-recognition-failed #:text-recognition-failed-reason
    #:document-parser #:parse-document #:parsed-document #:make-parsed-document
    #:parsed-document-p #:parsed-document-text #:parsed-document-metadata
    #:chunk-store #:make-chunk-store #:store-connection #:store-table #:store-dimensions

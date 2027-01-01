@@ -1,0 +1,11 @@
+{
+  "engines": {
+    "tesseract": { "tesseract-ocr-parser": { "language": "eng" } }
+  },
+  "text-recognizers": [
+    { "engine": "tesseract" }
+  ],
+  "presets": {
+    "praxeon-ocr": { "pages": { "text": "AUTO" } }
+  }
+}
