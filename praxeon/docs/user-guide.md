@@ -678,7 +678,7 @@ The routes, all under the prefix:
 - `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS, "models": {...}}`. `STATE` is `"ready"`,
   `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
   `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. `models` is described below. The body holds nothing else: no
-  other command output, version, account name or address. The state comes from the conditions that
+  command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`,
   `backend-offline-refused` and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
   is forgotten at its reset time, a sign-out after the conversations' idle time
