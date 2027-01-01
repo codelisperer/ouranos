@@ -617,9 +617,13 @@ body that cannot be read becomes a DETAIL saying so (#796)."
             ;; without this a plaintext store at a Compose service name such as "minio:9000" was
             ;; approved for plaintext at configuration time and then still sent its signed
             ;; requests, and any session token, to HTTP_PROXY in the clear (#1091).
+            ;;
+            ;; THE HEADERS ARE CHECKED HERE for the same reason: SEND-REQUEST would refuse a value
+            ;; with a line break in it, and dexador writes it as it is.
             (call-with-approved-local-host
              (s3-endpoint-approved-local store)
              (lambda ()
+               (check-headers headers)
                (apply #'dex:request url :method method :headers headers :content content
                                         :want-stream want-stream :force-binary t
                                         :keep-alive nil

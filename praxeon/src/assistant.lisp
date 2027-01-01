@@ -87,9 +87,12 @@
 ;;;;   - :TURN-SECONDS covers the turn, not the opening of its session: a backend that does not
 ;;;;     return from OPEN-SESSION holds that request until it does.
 ;;;;
-;;;; STOP. POST PREFIX/p/ID/api/cancel stops a turn that praxeon's own agent loop runs. It does
-;;;; not yet interrupt a turn run by an agent-backend session, such as the Claude Code CLI's
-;;;; (#1562): the turn is shown as stopped, and the backend runs it to its end.
+;;;; STOP. POST PREFIX/p/ID/api/cancel stops the running turn, whether praxeon's own agent loop runs
+;;;; it or an agent-backend session does, such as the Claude Code CLI's (#1562). For a session,
+;;;; AB:SEND-TURN stops it, because PRAXEON/WEB binds PRAXEON/ACTOR:*TURN-CANCEL* around the turn. The
+;;;; session is kept when it can take another turn, so the conversation goes on from there. Otherwise
+;;;; it is closed, and the next message opens a new one. A Stop while the session is still being opened takes effect once it is open, and no message
+;;;; is sent.
 
 (cl:defpackage #:praxeon/assistant
   (:use #:cl)
@@ -99,6 +102,8 @@
                     (#:ab #:praxeon/agent-backend)
                     (#:approvals #:praxeon/approvals)
                     (#:choice #:praxeon/agent-backend/choice)
+                    (#:link #:praxeon/approval-link)
+                    (#:log #:aion/log)
                     (#:jzon #:com.inuoe.jzon))
   (:documentation
    "An assistant with personas, each its own praxeon/web conversation, served as a JSON API
@@ -197,6 +202,8 @@ only dots."
   (sessions (make-hash-table :test 'eq))                 ; agent -> its %SESSION
   max-sessions turn-seconds
   approval-options                                       ; the :APPROVALS arguments, for MAKE-APP
+  (link (link:make-link))                                ; how the sessions' tool servers ask
+  (doors (make-hash-table :test 'eq))                    ; open session -> its LINK:DOOR
   (to-close '())                                         ; sessions the reaper is to close
   (reaper nil)                                           ; the reaper's thread, while it runs
   (closed nil)                                           ; set by CLOSE-BACKEND-SESSIONS
@@ -267,9 +274,14 @@ the request until it does.
 
 APPROVALS, ON-APPROVAL and APPROVAL-SECONDS are `praxeon/web:make-app's (#1618). With APPROVALS, T
 or a function of the user's key and the call, a call of a means registered with :CONFIRM waits
-while that user is asked in the chat; without it, such a call is not run. They apply to turns that
-praxeon's own agent loop runs. A backend's CLI starts its tool servers itself, and a server cannot
-ask here yet: it answers for :CONFIRM with its own :ON-HOLD, and with none the call is not run.
+while that user is asked in the chat; without it, such a call is not run. For a turn on a backend
+session, a server in :SESSION-OPTIONS's :MCP-SERVERS asks here when it was made with
+`praxeon/mcp-server:ask-the-app' as its :ON-HOLD: the assistant sets PRAXEON_APPROVALS in each
+server's environment to the name of a file that only this user of the machine can read. The call
+given to APPROVALS and ON-APPROVAL then has :VENDOR, the session's
+`praxeon/agent-backend:backend-vendor', and its :UNTRUSTED is :UNKNOWN when the server itself has
+read nothing untrusted, because praxeon does not know what else the CLI has read. The card closes
+when the turn does, at :TURN-SECONDS too. Any other :ON-HOLD a server has still decides for it.
 
 CLASSIFY-ERROR is a function of a condition that ended a turn, returning :LOGGED-OUT, :NOT-INSTALLED,
 :VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, (:USAGE-LIMIT RESET) with RESET a universal
@@ -395,11 +407,11 @@ sign in again."
   (getf (%a-web-options a) :conversation-idle-seconds 1800))
 
 (defun %expired-p (a entry now)
-  "True when ENTRY, a recorded (STATE RECORDED-AT PERSONA-ID), no longer holds at NOW: a usage limit whose
-reset time has passed, or a signed-out or not-installed state recorded more than the
-conversations' idle time ago."
-  (destructuring-bind (state at persona) entry
-    (declare (ignore persona))
+  "True when ENTRY, a recorded (STATE RECORDED-AT PERSONA-ID BACKEND-NAME), whose BACKEND-NAME can be
+NIL (%RECORD), no longer holds at NOW: a usage limit whose reset time has passed, or a signed-out or
+not-installed state recorded more than the conversations' idle time ago."
+  (destructuring-bind (state at &rest more) entry
+    (declare (ignore more))
     (if (consp state)
         (<= (second state) now)
         (> (- now at) (%idle-seconds a)))))
@@ -416,15 +428,26 @@ conversations' idle time ago."
       (remhash key (%a-states a)))
   entries)
 
+(defun %backend-of (condition)
+  "The name of the backend CONDITION is about, or NIL. NO-BACKEND-READY is about all of them, so a
+turn that succeeds on any of them ends the state it leaves."
+  (and (typep condition 'ab:backend-error)
+       (not (typep condition 'ab:no-backend-ready))
+       (ab:backend-error-backend condition)))
+
 (defun %record (a agent condition)
-  "Record for AGENT's user, with the time, what :CLASSIFY-ERROR says CONDITION means, if anything.
-The new state goes first. It replaces what this persona's turns recorded, and whatever a turn with
-any persona recorded about the backend, which the personas share. A consent state that another
-persona recorded stays, because each persona may need its own. Expired states of every user are
-removed at the same time, so the table holds only users whose turns failed recently."
+  "Record for AGENT's user what :CLASSIFY-ERROR says CONDITION means, if anything, with the time, the
+persona and the name of the backend it is about, or NIL when that is not known. The new state goes
+first. It replaces what was recorded about the same backend, which the personas share, or about
+none, and this persona's consent state. What was recorded about another backend stays, because it is
+still true, and so does another persona's consent state, because each persona may need its own.
+Expired states of every user are removed at the same time, so the table holds only users whose turns
+failed recently."
   (let ((state (ignore-errors (funcall (%a-classify-error a) condition))))
     (when (%state-p state)
-      (let ((now (funcall (%a-clock a))))
+      (let ((now (funcall (%a-clock a)))
+            (any (typep condition 'ab:no-backend-ready))
+            (named (%backend-of condition)))
         (sb-thread:with-mutex ((%a-lock a))
           (multiple-value-bind (key persona found) (%owner a agent)
             (when found
@@ -432,12 +455,15 @@ removed at the same time, so the table holds only users whose turns failed recen
                 (maphash (lambda (k entries) (push (cons k entries) all)) (%a-states a))
                 (loop for (k . entries) in all
                       do (%set-states a k (remove-if (lambda (e) (%expired-p a e now)) entries))))
-              (%set-states a key
-                           (cons (list state now persona)
-                                 (remove-if (lambda (e)
-                                              (or (equal persona (third e))
-                                                  (not (member (first e) +consent-states+))))
-                                            (gethash key (%a-states a))))))))))))
+              (let ((backend (or named (and (not any) (%turn-backend a agent)))))
+                (%set-states a key
+                             (cons (list state now persona backend)
+                                   (remove-if (lambda (e)
+                                                (if (member (first e) +consent-states+)
+                                                    (equal persona (third e))
+                                                    (or (null (fourth e))
+                                                        (equal backend (fourth e)))))
+                                              (gethash key (%a-states a)))))))))))))
 
 ;;; A backend's last check: when it started, what it found, and the thread of a check still
 ;;; running, or NIL.
@@ -579,37 +605,56 @@ comparison and the removal are made under one hold of the lock."
 ;;; --- the personas' apps ----------------------------------------------------------------
 
 (defun %recorded (a agent)
-  "What a turn of AGENT's user with AGENT's persona recorded, or NIL."
+  "What is recorded for AGENT's user that a turn with AGENT's persona can end: every state of a
+backend, which the personas share, and the consent state this persona's turn recorded. A consent
+state that another persona's turn recorded is not among them, because that persona may need another
+consent."
   (sb-thread:with-mutex ((%a-lock a))
     (multiple-value-bind (key persona found) (%owner a agent)
-      (and found (find persona (gethash key (%a-states a)) :key #'third :test #'equal)))))
+      (and found (remove-if (lambda (e) (and (member (first e) +consent-states+)
+                                             (not (equal persona (third e)))))
+                            (gethash key (%a-states a)))))))
 
-(defun %forget-consent-state (a agent entry)
-  "Remove ENTRY, what %RECORDED returned before a turn that has now succeeded, when it is a consent
-state: the user has agreed since. One that a turn with another persona recorded stays, because that
-persona may need another consent, and so does one recorded in the meantime."
-  (when (member (first entry) +consent-states+)
+(defun %forget-states (a agent entries)
+  "Remove ENTRIES, what %RECORDED returned before a turn that has now succeeded, except a state of a
+backend other than the one the turn ran on, which is still true. When A has several backends and
+which one ran the turn is not known, a state that names its backend stays; a later check of the
+backends can end it (%STATUS). One recorded in the meantime stays."
+  (when entries
     (sb-thread:with-mutex ((%a-lock a))
       (multiple-value-bind (key persona found) (%owner a agent)
         (declare (ignore persona))
         (when found
-          (%set-states a key (remove entry (gethash key (%a-states a)) :test #'eq)))))))
+          (let ((ran-on (%turn-backend a agent)))
+            (flet ((over-p (e)
+                     (and (member e entries :test #'eq)
+                          (or (member (first e) +consent-states+)
+                              (null (%a-backends a))
+                              (null (fourth e))
+                              (equal ran-on (fourth e))))))
+              (%set-states a key (remove-if #'over-p (gethash key (%a-states a)))))))))))
+
+(defun %stopped-p (reply)
+  "True when REPLY, a responder's value, is that of a turn the user stopped: no reply, and the turn's
+cancel was used. `praxeon/web' calls the same turns cancelled."
+  (and (null reply) actor:*turn-cancel* (actor:turn-cancelled-p actor:*turn-cancel*)))
 
 (defun %responder (a)
   "The responder every persona's app runs turns with: the app's, or the agent loop, with each
-condition that ends a turn offered to %RECORD first. A turn that succeeds ends a consent state
-that persona's turn recorded before it."
+condition that ends a turn offered to %RECORD first. A turn that succeeds ends the states
+%FORGET-STATES says; one the user stopped ends none, because it shows nothing about the backend."
   (let ((inner (%a-responder a)))
     (lambda (agent message locale)
       (let ((recorded (%recorded a agent)))
         (%note-asking a agent approvals:*close-turn*)
         (unwind-protect
-             (multiple-value-prog1
-                 (handler-bind ((error (lambda (c) (%record a agent c))))
-                   (cond (inner (funcall inner agent message locale))
-                         ((eq (%a-turns a) :backend) (%backend-turn a agent message))
-                         (t (actor:run-turn agent message))))
-               (%forget-consent-state a agent recorded))
+             (let ((values (multiple-value-list
+                            (handler-bind ((error (lambda (c) (%record a agent c))))
+                              (cond (inner (funcall inner agent message locale))
+                                    ((eq (%a-turns a) :backend) (%backend-turn a agent message))
+                                    (t (actor:run-turn agent message)))))))
+               (unless (%stopped-p (first values)) (%forget-states a agent recorded))
+               (values-list values))
           (%note-asking a agent nil))))))
 
 (defun %note-asking (a agent close-turn)
@@ -624,13 +669,25 @@ it when NIL. A turn that starts after CLOSE-BACKEND-SESSIONS may ask nothing."
 ;;; --- turns on an agent backend (#1546) ---------------------------------------------------
 
 ;;; One user's conversation with one persona. SESSION is its open session or NIL; OPENING is
-;;; true while one is being opened, so the cap counts it. USED-AT is the clock's time the last
+;;; true while one is being opened, so the cap counts it. BACKEND is the name of the backend it was
+;;; last opened on. USED-AT is the clock's time the last
 ;;; turn ended. TURN-STARTED is the real time the running turn started, or NIL when none runs, and
 ;;; TIMED-OUT is set when the reaper ended that turn at :TURN-SECONDS. ENDED is set when
 ;;; CLOSE-USER-SESSIONS ran during the turn: a session the turn is still opening is then not kept, no
 ;;; turn is sent to a session that is open, and a reply that arrives all the same is not returned.
+;;; ASKING is what decides the running turn's questions, a list of the turn's :ON-HOLD function, its
+;;; principal and its agent's name, or NIL when no turn runs or the app has no :APPROVALS.
 (defstruct (%session (:constructor %make-session ()))
-  (session nil) (opening nil) (used-at 0) (turn-started nil) (timed-out nil) (ended nil))
+  (session nil) (opening nil) (backend nil) (used-at 0) (turn-started nil) (timed-out nil) (ended nil)
+  (asking nil))
+
+(defun %turn-backend (a agent)
+  "The name of the backend AGENT's last turn ran on, or NIL when it is not known: A's only backend,
+or the one its session was opened on. Caller holds A's lock."
+  (let ((backends (%a-backends a))
+        (s (gethash agent (%a-sessions a))))
+    (cond ((and backends (null (rest backends))) (ab:backend-name (first backends)))
+          ((and s (eq (%a-turns a) :backend)) (%session-backend s)))))
 
 (define-condition backend-turn-timed-out (ab:backend-error) ()
   (:documentation "A turn on an agent-backend session ran longer than the assistant's
@@ -682,6 +739,78 @@ signals TOO-MANY-SESSIONS after leaving the lock, because a handler, such as the
         (setf (%session-session oldest) nil)))
     t))
 
+;;; HOW A SESSION'S TOOL SERVERS ASK (#1618). While the app has :APPROVALS, each session that has
+;;; :MCP-SERVERS gets a door of A's link before it is opened, because the servers are started with it.
+;;; The door is ended wherever the session is.
+
+(defun %open-door (a s backend)
+  "A door for the session S is about to open on BACKEND, or NIL when its servers cannot ask."
+  (when (and (getf (%a-approval-options a) :approvals)
+             (getf (%a-session-options a) :mcp-servers))
+    (handler-case (link:open-door (%a-link a)
+                                  (let ((vendor (ab:backend-vendor backend)))
+                                    (lambda (call gone-p) (%decide-asked a s vendor call gone-p))))
+      (error (e)
+        (log:warn "assistant: a session's tools cannot ask the user, so their :confirm calls are declined"
+                  :condition (type-of e))
+        nil))))
+
+(defun %decide-asked (a s vendor call gone-p)
+  "Decide CALL, which a tool server of S's session asks about, as the turn that S is running decides
+its own (`praxeon/approvals:policy'). The user is that turn's, whatever the server says. No turn, no
+yes."
+  (multiple-value-bind (asking left)
+      (sb-thread:with-mutex ((%a-lock a))
+        (values (%session-asking s)
+                (and (%a-turn-seconds a) (%session-turn-started s)
+                     (- (%a-turn-seconds a)
+                        (/ (- (get-internal-real-time) (%session-turn-started s))
+                           internal-time-units-per-second)))))
+    (if (or (null asking) (funcall gone-p))
+        :decline
+        (destructuring-bind (on-hold principal agent) asking
+          ;; ON-HOLD says no once its turn has ended, so a later turn of S changes nothing here.
+          (let ((approvals:*asker* (approvals:make-asker :gone-p gone-p :seconds-left left)))
+            (funcall on-hold
+                     (list* :principal principal :agent agent :vendor vendor
+                            :untrusted (or (getf call :untrusted) :unknown)
+                            (loop for (k v) on call by #'cddr
+                                  unless (eq k :untrusted) append (list k v)))))))))
+
+(defun %with-door (a door options)
+  "OPTIONS, a session's, with DOOR's file named in the environment of each of its :MCP-SERVERS. When A
+has :APPROVALS and there is no door, the name is empty, so that no server asks the app that an
+inherited or an older value names. Without :APPROVALS, OPTIONS as they are."
+  (if (not (getf (%a-approval-options a) :approvals))
+      options
+      (loop for (k v) on options by #'cddr
+            append (list k (if (eq k :mcp-servers)
+                               (mapcar (lambda (server) (%server-with-door door server)) v)
+                               v)))))
+
+(defun %server-with-door (door server)
+  (let ((name "PRAXEON_APPROVALS"))
+    (list* :environment (acons name (if door (uiop:native-namestring (link:door-path door)) "")
+                               (remove name (getf server :environment) :key #'car :test #'equal))
+           (loop for (k v) on server by #'cddr
+                 unless (eq k :environment) append (list k v)))))
+
+(defun %end-door (a session)
+  "End SESSION's door, so its servers can ask nothing more."
+  (let ((door (sb-thread:with-mutex ((%a-lock a))
+                (prog1 (gethash session (%a-doors a)) (remhash session (%a-doors a))))))
+    (when door (link:close-door (%a-link a) door))))
+
+(defun %close-session (a session)
+  "End SESSION's door and then SESSION. The door first, because a backend may let a turn finish."
+  (ignore-errors (%end-door a session))
+  (ignore-errors (ab:close-session session)))
+
+(defun %cancel-session (a session)
+  "Stop SESSION's turn, which ends the session (%BACKEND-TURN), so its door ends here too."
+  (ignore-errors (%end-door a session))
+  (ignore-errors (ab:cancel-session-turn session)))
+
 (defun %open-session (a agent s)
   "Open a new session for AGENT on the first ready backend, with the persona agent's system
 prompt. It starts without the conversation's earlier turns: the CLI keeps no transcript
@@ -693,20 +822,23 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
     (sb-thread:with-mutex ((%a-lock a))
       (cond ((%a-closed a) (setf refusal :closed))
             ((not (%make-room a)) (setf refusal :full))
-            (t (setf (%session-opening s) t))))
+            (t (setf (%session-opening s) t
+                     (%session-backend s) (ab:backend-name backend)))))
     (case refusal
       (:closed (error "praxeon/assistant: the assistant's backend sessions have been closed."))
       (:full (error 'too-many-sessions
                     :detail (format nil "~D agent-backend sessions are running turns"
                                     (%a-max-sessions a)))))
     (%ensure-reaper a)
-    (let ((session nil) (keep nil) (ended nil))
+    (let ((session nil) (door nil) (keep nil) (ended nil))
       (unwind-protect
            (let ((prompt (actor:agent-system-prompt agent)))
-             (setf session (apply #'ab:open-session backend
+             (setf door (%open-door a s backend)
+                   session (apply #'ab:open-session backend
                                   (append (and (plusp (length prompt)) (list :system-prompt prompt))
-                                          (%a-session-options a))))
+                                          (%with-door a door (%a-session-options a)))))
              (sb-thread:with-mutex ((%a-lock a))
+               (when door (setf (gethash session (%a-doors a)) door))
                (setf (%session-opening s) nil)
                ;; CLOSE-BACKEND-SESSIONS or CLOSE-USER-SESSIONS may have run while this one was
                ;; opening.
@@ -718,7 +850,8 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
              session)
         (unless keep
           (sb-thread:with-mutex ((%a-lock a)) (setf (%session-opening s) nil))
-          (when session (ignore-errors (ab:close-session session))))))))
+          (cond (session (%close-session a session))
+                (door (link:close-door (%a-link a) door))))))))
 
 (defun %check-not-ended (a s)
   "Signal an error when CLOSE-USER-SESSIONS ran during S's turn."
@@ -727,15 +860,20 @@ prompt. It starts without the conversation's earlier turns: the CLI keeps no tra
 
 (defun %backend-turn (a agent message)
   "Run one turn of AGENT's conversation on its backend session, opening one first if it has
-none, and return the reply. When the turn does not finish, for any reason, the session is closed,
-and the next turn opens a new one."
-  (let (s (completed nil))
+none, and return the reply. When the turn does not finish, the session is closed, and the next turn
+opens a new one, which has none of the conversation so far (%OPEN-SESSION). A turn the user stopped is
+the exception: its session is kept when it can take another turn (AB:SESSION-OPEN-P, #1562)."
+  (let (s (completed nil) (stopped nil))
     (sb-thread:with-mutex ((%a-lock a))
       (setf s (or (gethash agent (%a-sessions a))
                   (setf (gethash agent (%a-sessions a)) (%make-session)))
             (%session-turn-started s) (get-internal-real-time)
+            (%session-backend s) (and (%session-session s) (%session-backend s))
             (%session-timed-out s) nil
-            (%session-ended s) nil))
+            (%session-ended s) nil
+            (%session-asking s) (and (getf (%a-approval-options a) :approvals) actor:*on-hold*
+                                     (list (aion/dynamic:inheriting actor:*on-hold*)
+                                           actor:*principal* (actor:agent-name agent)))))
     (unwind-protect
          (handler-bind ((error (lambda (c)
                                  (when (and (%session-timed-out s)
@@ -747,18 +885,27 @@ and the next turn opens a new one."
              ;; Before the turn, because an app's own backend may take a turn on a closed session;
              ;; and after it, because the reply may have been finished just before the close.
              (%check-not-ended a s)
-             (let ((result (ab:send-turn session message)))
+             (let ((result (handler-bind ((ab:backend-turn-failed
+                                            (lambda (c)
+                                              (when (eq (ab:backend-turn-failed-reason c) :cancelled)
+                                                (setf stopped (ignore-errors
+                                                               (ab:session-open-p session)))))))
+                             (ab:send-turn session message))))
                (%check-not-ended a s)
                (setf completed t)
                (ab:turn-result-text result))))
       (let ((stale nil))
         (sb-thread:with-mutex ((%a-lock a))
-          (unless completed
+          (unless (or completed
+                      ;; The reaper and CLOSE-USER-SESSIONS cancel a turn to end its session.
+                      (and stopped (not (%session-timed-out s)) (not (%session-ended s))
+                           (not (%a-closed a))))
             (setf stale (%session-session s) (%session-session s) nil))
           (setf (%session-turn-started s) nil
+                (%session-asking s) nil
                 (%session-used-at s) (funcall (%a-clock a))))
         ;; This conversation's own session, which this turn left mid-turn.
-        (when stale (ignore-errors (ab:close-session stale)))))))
+        (when stale (%close-session a stale))))))
 
 ;;; THE REAPER. One thread per assistant, running while it holds any conversation's session. Once
 ;;; a second it closes the sessions queued by %MAKE-ROOM, the sessions of conversations that have
@@ -800,14 +947,14 @@ holds A's lock."
     (dolist (agent forget) (remhash agent (%a-sessions a)))
     (values close cancel (zerop (hash-table-count (%a-sessions a))))))
 
-(defun %off-reaper (function session)
-  "Call FUNCTION on SESSION on a new thread, so that a backend that does not return cannot stop
+(defun %off-reaper (a function session)
+  "Call FUNCTION on A and SESSION on a new thread, so that a backend that does not return cannot stop
 the reaper."
   ;; THREAD-LIFETIME: independent. It ends when FUNCTION returns; a backend that never returns
   ;; keeps only this thread.
   (sb-thread:make-thread (lambda ()
                            (aion/dynamic:unblock-interrupts)
-                           (ignore-errors (funcall function session)))
+                           (ignore-errors (funcall function a session)))
                          :name "praxeon-assistant session closer"))
 
 (defun %ensure-reaper (a)
@@ -829,14 +976,15 @@ the reaper."
                            (multiple-value-bind (close cancel done) (%reap a)
                              (when done (setf (%a-reaper a) nil))
                              (values close cancel done))))
-                   (dolist (session cancel) (%off-reaper #'ab:cancel-session-turn session))
-                   (dolist (session close) (%off-reaper #'ab:close-session session))
+                   (dolist (session cancel) (%off-reaper a #'%cancel-session session))
+                   (dolist (session close) (%off-reaper a #'%close-session session))
                    (when done (return)))))
              :name "praxeon-assistant session reaper")))))
 
 (defun close-backend-sessions (assistant)
   "End every agent-backend session ASSISTANT holds open, for an app that is stopping, on the
-calling thread, and stop the reaper and wait for it to end. From then on a turn that needs a new
+calling thread, and stop the reaper and wait for it to end. A session on a local model waits for a tool
+call in progress first (see PRAXEON/AGENT-BACKEND:CLOSE-SESSION). From then on a turn that needs a new
 session fails, rather than opening one. A question that waits for a user's answer (:APPROVALS) is
 declined, and no more are asked. Returns how many sessions were open."
   (let ((open '()) (reaper nil) (asking '()))
@@ -854,7 +1002,9 @@ declined, and no more are asked. Returns how many sessions were open."
                    (setf (%session-session s) nil)))
                (%a-sessions assistant)))
     (mapc #'funcall asking)
-    (dolist (session open) (ignore-errors (ab:close-session session)))
+    (dolist (session open) (%close-session assistant session))
+    ;; A session that is still opening has a door too.
+    (ignore-errors (link:close-link (%a-link assistant)))
     ;; The reaper sees the flag at its next look, within *REAP-SECONDS*.
     (when (and reaper (not (eq reaper sb-thread:*current-thread*)))
       (sb-thread:join-thread reaper :default nil :timeout (+ 5 *reap-seconds*)))
@@ -862,7 +1012,9 @@ declined, and no more are asked. Returns how many sessions were open."
 
 (defun close-user-sessions (assistant key)
   "End the agent-backend sessions ASSISTANT holds for the user with KEY, which is what
-:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. For an app
+:CONVERSATION-KEY returned for them, on the calling thread. Returns how many were open. A session on a
+local model waits for a tool call in progress first, for as long as the call may take, so a request
+handler calls this on a thread of its own. For an app
 whose user withdraws a consent: call it after recording the answer, because the next turn opens a
 new session and asks for the consents again. A turn that is running is stopped and fails, and so
 does one that is still opening its session. A question that waits for the user's answer
@@ -888,8 +1040,8 @@ The new session starts without the conversation's earlier turns."
     ;; The questions first, so no answer that arrives during the rest runs a call.
     (mapc #'funcall asking)
     ;; Stopped first, because a backend may let a running turn finish before it closes.
-    (dolist (session running) (ignore-errors (ab:cancel-session-turn session)))
-    (dolist (session open) (ignore-errors (ab:close-session session)))
+    (dolist (session running) (%cancel-session assistant session))
+    (dolist (session open) (%close-session assistant session))
     (length open)))
 
 (defun %persona-app (a persona)

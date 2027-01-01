@@ -288,7 +288,9 @@ turn through `praxeon/actor:*turn-cancel*`: the provider's connection is closed,
 published, and the transcript records the turn as ended with the outcome `:cancelled`, shown as
 "Stopped.". A custom responder that calls `run-turn` is stopped the same way, because the app
 binds `*turn-cancel*` around it. A responder that does its own model calls without `run-turn`
-stops only when its code checks `praxeon/actor:turn-cancelled-p`. A message sent while another
+stops only when its code checks `praxeon/actor:turn-cancelled-p`, or gives
+`praxeon/actor:on-cancel` the handle and a function that stops the work. A responder that calls
+`praxeon/agent-backend:send-turn` is stopped as well. A message sent while another
 turn runs waits for that turn and cannot be stopped until it starts. A JSON client posts to
 `/api/cancel` with `Accept: application/json` and gets `{"cancelled": true}`, or `false` when no
 turn was running. An app that renders its own page adds the button with
@@ -398,7 +400,7 @@ call waits while the user whose conversation it is gets asked:
 
 - **The question** is an item in the conversation's events, so it is there again after a reload:
   `{"kind": "approval", "id": AID, "turn": N, "name": "publish", "title": ..., "text": ...,
-  "arguments": {...}, "arguments_text": "...", "estimate": {...}|null, "untrusted": true|false,
+  "arguments": {...}, "arguments_text": "...", "estimate": {...}|null, "untrusted": true|false|"unknown",
   "choices": [{"id": "allow", "label": null, "allow": true}, ...], "expires_at": 1798560000}`.
   `title`, `text` and the labels are `null` when the app gave none, and the front end uses its own.
 - **The answer** is `POST .../conversations/CID/approvals/AID` with `{"answer": CHOICE-ID}`.
@@ -437,6 +439,7 @@ What a front end of your own must do:
   for about a second. Two questions can follow each other, and the second click of a double click would
   answer the second one. So would the second click on the Close button of a dialog.
 - When `untrusted` is true, warn that the assistant has read content from outside the conversation.
+  When it is `"unknown"`, warn that it may have. Only a call from a CLI backend has `"unknown"`.
 
 `untrusted` covers the whole conversation: it is true when a tool has returned such content in any turn
 so far, because the model still sees it. When `:make-agent` gives the agent an earlier history, of any
@@ -458,8 +461,63 @@ that spend money or change something outside the app.
 
 The arguments stay in the transcript, so an app that stores transcripts stores them as well.
 
-This covers turns that praxeon's own agent loop runs. A `praxeon/agent-backend` CLI, such as Claude
-Code, starts its tool servers itself, and they cannot ask in the chat yet.
+#### On a CLI backend (Claude Code, Codex)
+
+Claude Code starts the tool servers in `:session-options`'s `:mcp-servers` itself; for Codex, praxeon
+starts them. A server made with `praxeon/mcp-server` asks in the chat when its `:on-hold` is
+`(praxeon/mcp-server:ask-the-app)`:
+
+```lisp
+(praxeon/mcp-server:make-server
+ agent :only '("publish")                      ; the agent whose means are the server's tools
+ :on-hold (praxeon/mcp-server:ask-the-app)
+ :principal "chat")                            ; any name: the app that asks uses its own user
+```
+
+The app gives the assistant `:approvals`, and nothing else is needed. The user sees the same card, and
+the same rules decide. What is particular to these turns:
+
+- **Register the tool with `:requires-user-intent nil`** as well as `:confirm` when the server also has
+  tools that read content from outside. Otherwise the server refuses the call once such a tool has
+  run in the session, and the user is not asked (`docs/confirm.md`).
+- **Name the tool in `:allowed-tools`** of `:session-options`, as for any tool on a CLI backend. The CLI
+  then calls it without a question of its own, and the card is the only one.
+- **`untrusted` is `true` or `"unknown"`, never `false`.** praxeon does not see what else the CLI has
+  read, for example with its own web search.
+- **The call has `:vendor`**, for `:approvals` and `:on-approval`:
+  `praxeon/agent-backend:backend-vendor` of the session's backend. In a turn of praxeon's own loop there
+  is no `:vendor`, so `(getf call :vendor)` is `NIL`.
+- **Time limits.** `expires_at` is the earlier of `:approval-seconds` and what is left of the turn's
+  `:turn-seconds`, and the card closes when the turn ends. On Codex, praxeon also stops waiting for a
+  tool after `praxeon/agent-backend/codex:*tool-seconds*`, 600 by default. Claude Code's documentation says that it
+  stops waiting for a stdio server after 30 minutes without an answer, unless
+  `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `MCP_TOOL_TIMEOUT` or the server's `timeout` says otherwise; we
+  have not measured it. Keep `:approval-seconds` below these. The server does not see that the CLI has
+  stopped waiting. A yes that comes later in the same turn runs a call that the model was told had failed.
+- **`:on-approval` records the answer, not that the tool ran.** If the server ends just before the user
+  answers, `:on-approval` can be told of a yes, and the chat shows it, while nothing runs. Record what a
+  tool did in the tool.
+
+How the server finds the app: for each session, the assistant writes a small file that only this user
+of the machine can open, and sets `PRAXEON_APPROVALS` in the environment of every server in
+`:mcp-servers` to its path. The file holds a port of 127.0.0.1 and two secrets for that session. Closing
+the session deletes the file and ends its secrets. If the file cannot be made so that only this user can
+open it, the app logs a warning, the variable is set to the empty string, and the server's `:confirm`
+calls are declined. `ask-the-app` reads the file once, when it is called, so call it when the server
+starts and not when its image is built. A server that starts
+another server, or that passes calls on to the app by a way of its own, gives the path to `ask-the-app`
+as its argument.
+
+What this does not protect against:
+
+- **Every server in `:mcp-servers` must be one you trust.** Each gets the path. It can show the user a
+  question, and it can change the file so that another server that starts later asks it instead of the
+  app, and gets a yes that the user never gave.
+- **Any other program that runs as the same user of the machine can do the same.** So do not give the CLI
+  a tool that writes files outside its project, or one that runs any command.
+- **On a machine that several people use, another user can keep the questions from being asked,** by
+  opening many connections to the port. Those calls are declined. That user cannot see or answer a
+  question.
 
 ### Several chats on one origin, each under its own path (`:prefix`)
 
@@ -488,6 +546,101 @@ With a prefix or without, a request that writes (not GET, HEAD or OPTIONS) from 
 origin is refused with 403, unless it carries an `Authorization: Grant` or `Authorization: Session`
 credential, as the embed surface sends. The browser sends the app's cookies with a form any site
 posts, so without this another site could start or stop a turn in the user's conversation.
+
+### One setting for the agent backend (`praxeon/agent-backend/choice`)
+
+An app can run its agent on the user's own Claude Code or Codex subscription, on an API key, or on a
+model on the user's machine, and change between them with one setting. The code that opens a session
+and sends a turn is the same for all of them.
+
+```lisp
+(let* ((backend (praxeon/agent-backend/choice:choose-backend))   ; reads PRAXEON_AGENT_BACKEND
+       (session (praxeon/agent-backend:open-session backend :append-system-prompt "Be brief.")))
+  (unwind-protect
+       (praxeon/agent-backend:turn-result-text
+        (praxeon/agent-backend:send-turn session "What is a fasl?"))
+    (praxeon/agent-backend:close-session session)))
+```
+
+| `PRAXEON_AGENT_BACKEND` | The agent runs on |
+|---|---|
+| `subscription:claude` | the Claude Code CLI, on the user's own sign-in |
+| `subscription:codex` | the Codex CLI, on the user's own ChatGPT sign-in |
+| `api-key:claude` | the Claude Code CLI, on the key the app passes in `:api-keys` |
+| `local:llama-cpp` | a model `llama-server` runs on this machine |
+| `auto`, or not set | the first subscription that is signed in, then an API key |
+
+`choose-backend` signals a condition instead of deciding for the user when the backend the setting
+names is not set up (`backend-setup-required`), when it would change to another vendor
+(`vendor-change-consent-required`), and when it would start per-token billing
+(`billing-consent-required`). `detection-summary` says the same in a sentence an app can show.
+
+`praxeon/examples/any-backend` is a terminal chat written this way. It asks the user before an API
+key is billed and before another vendor is used:
+
+```lisp
+(asdf:load-system "praxeon/examples/any-backend")
+(praxeon/examples/any-backend:chat)   ; an empty line ends it
+```
+
+**To let the user choose a model from a list**, call `praxeon/llm:list-models` with the backend, or
+with a provider. `praxeon/agent-backend` exports it too. It runs no model and costs nothing.
+
+```lisp
+(let ((models (praxeon/llm:list-models backend)))
+  (if (eq models :unknown)
+      nil                                  ; this backend cannot say, so show no list
+      (loop for m in models
+            collect (list (praxeon/llm:model-choice-id m)          ; what to pass as :model
+                          (praxeon/llm:model-choice-label m)       ; what to show
+                          (praxeon/llm:model-choice-default-p m)))))
+```
+
+- **The list is what is offered, not what this user may use.** A plan can refuse a model that is in it.
+  The turn then fails with `backend-turn-failed` and the reason `:model-refused`, so show that and let
+  the user choose another. A provider signals `provider-request-failed`, whose status is usually 404.
+- **Asking a CLI starts it, which can take a few seconds.** The backend object keeps the answer for
+  `praxeon/agent-backend:*model-list-seconds*` (300), so keep the object too, and do not ask on a
+  thread the user is waiting on. Claude Code and Codex answer with a different list when the user is
+  signed out. After a sign-in, pass `:refresh t`.
+- **A provider can be asked before a model is chosen:** make it with `:model nil`. The local backend
+  lists what `llama-server` has without `PRAXEON_LLAMA_CPP_MODEL`.
+- **What each one asks:** Anthropic's `/v1/models`, an OpenAI-compatible server's `/models`, and
+  Ollama's `/api/tags`, the models on its disk. A model the service marks as unable to answer in text is
+  left out. OpenAI's own list does not say, so it includes embedding and speech models.
+- **The empty list** means that the service has no model, such as an Ollama with nothing pulled.
+- **A failure is signalled**, such as `backend-not-installed` or `provider-request-failed`. While
+  `PRAXEON_OFFLINE` is on, no CLI is started and `backend-offline-refused` is signalled.
+
+**A local model** uses the `llama-cpp` provider's settings: `PRAXEON_LLAMA_CPP_MODEL`,
+`PRAXEON_LLAMA_CPP_BASE_URL` and `PRAXEON_LLAMA_CPP_API_KEY` (see "A local llama.cpp server" in §8).
+
+- Its address must be on this machine. Any other address is refused. Praxeon cannot tell when a
+  program that listens on this machine passes the requests on to another one, as a tunnel does.
+- `auto` never chooses it, and `choose-backend` never falls back to it. In a list of backends given
+  to `praxeon/assistant`, moving to it or from it needs the user's consent to a change of vendor, with
+  one exception: the list's first backend needs none, because the app chose it. So when the first one
+  is a vendor's and is ready again, the user's next session runs on it, and nothing is asked. The
+  local model is not billed, so moving to it needs no consent to billing.
+- Praxeon runs the agent's loop itself, for at most `praxeon/agent-backend/local:*max-turns*` model
+  calls a turn (20) unless `open-session` is given `:max-turns`.
+- `open-session` refuses `:json-schema`, `:resume` and a name in `:allowed-tools` that is no tool of
+  the session's MCP servers, with `backend-option-unsupported`.
+- After a turn that failed or was cancelled, the conversation keeps the user's message and any tool
+  results, with a note that the turn had no answer.
+- A turn that does not fit the model's context fails with `backend-turn-failed` and the reason
+  `:too-long`. The message that did not fit is dropped from the conversation. When it was a tool's
+  results that did not fit, they are dropped and the calls stay. The session can take another turn;
+  when every turn ends this way, open a new session.
+- Set `praxeon/agent-backend/local:*history-budget*` to less than the context llama-server was
+  started with (`--ctx-size`), leaving room for the system prompt, the tools and the answer. The
+  oldest exchanges beyond it are not sent. It is counted in estimated tokens, its default is 120000,
+  which is more than many local models have, and it is read when a session opens.
+- `close-session` waits for a tool call that is running, for up to 120 seconds, so that a tool is not
+  stopped halfway. `praxeon/assistant:close-user-sessions` and `close-backend-sessions` wait too, on
+  the thread that calls them.
+- The app's MCP servers get a short list of ordinary environment variables and the ones the app
+  names in `:environment`, not the whole environment of the app's process.
 
 ### An assistant with personas, for an app's own chat panel (`praxeon/assistant`)
 
@@ -532,6 +685,14 @@ The routes, all under the prefix:
   between gets the state the last check found. A request waits for a check at most 10 seconds
   (`*check-deadline-seconds*`) and then answers `"unknown"`. A check that started after a
   sign-out was recorded and finds the backend ready forgets the sign-out.
+
+  A turn that succeeds ends the state at once. Each state is kept with the backend it is about, and
+  only a turn on that backend ends it: with several in `:backend`, the first one's usage limit is
+  still the answer while turns run on the second. A turn the user stopped ends no state. In an app
+  that runs turns with its own `:responder` and gives several backends, the assistant does not know
+  which one ran the turn, so a state that names its backend stays until its reset time, until a check
+  finds a backend ready (not for a usage limit), or until the idle time. For both reasons, show such
+  a state beside the chat and leave the chat usable: turns can be working while it is the answer.
 - With a list in `:backend`, a turn runs on the first backend that is ready. Moving from the first
   one in the list to another vendor's, or to one billed per token, needs that user's consent. The
   app keeps the answers and gives two functions: `:vendor-consent`, called with the user's key and
@@ -557,22 +718,26 @@ The routes, all under the prefix:
   only, and the mark is not read. A backend passed by itself in first place is not asked about.
 - An agent on a CLI backend calls the app's own tools through an MCP server the app gives
   `open-session` in `:mcp-servers`, and only the tools `:allowed-tools` names. On Codex:
-  - naming a tool there is the app's consent, so Codex runs it without asking again;
-  - `:allowed-tools` limits tools only: the agent can list and read every MCP resource of the app's
-    servers, so give a server only the resources the agent may see;
-  - `open-session` waits for the app's servers to start, and signals
-    `backend-mcp-servers-not-started`, with their names, when one did not. Codex tries each twice, for
-    `praxeon/agent-backend/codex:*server-start-seconds*` (25) each time, so a server that hangs is
-    reported after about 50 seconds;
-  - Codex starts a server with only a few of the app's own environment variables: `HOME`, `PATH` and
-    `LC_CTYPE` on Linux, and on Windows `PATH`, `TEMP`, `USERPROFILE`, `APPDATA` and the other standard
-    system ones (measured with codex-cli 0.179.0; macOS was not measured). Pass anything else the server
-    needs, such as `CL_SOURCE_REGISTRY` or a database address, in the server's `:environment`. A server
-    that stops without it is reported as not started;
+  - the model gets the session's prompt and the app's tools and nothing else. The user's personal
+    `AGENTS.md`, their MCP servers and Codex's own tools are left out. When Codex does not report that,
+    as a version without the setting would not, `open-session` signals `codex-not-isolated`. The version
+    measured is codex-cli 0.179.0;
+  - Codex's own prompt, which is written for a coding agent, is not sent either. Give a `:system-prompt`;
+    without one the session has a two-sentence general one;
+  - praxeon starts the app's MCP servers and runs the calls, so naming a tool in `:allowed-tools` is the
+    app's consent and nothing asks again. A name no server has is refused with
+    `backend-option-unsupported`. The model gets a tool's result as text, and does not see a server's
+    resources or prompts;
+  - `open-session` waits for the servers to start, and signals `backend-mcp-servers-not-started`, with
+    their names, when one did not. It waits `praxeon/agent-backend/codex:*server-start-seconds*` (25)
+    for each answer and asks a silent server twice, so one that hangs is reported after about 50 seconds;
+  - a server gets a few of the app's own environment variables: `HOME`, `LOGNAME`, `PATH`, `SHELL`,
+    `TERM`, `USER`, `LANG` and `TMPDIR` on Unix, and the standard system ones on Windows, with
+    `ALLUSERSPROFILE`, which ASDF needs. Pass anything else it needs, such as `CL_SOURCE_REGISTRY` or a
+    database address, in the server's `:environment`;
+  - a tool that is running when the user stops the turn runs to its end, and its result is not used;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
-    access to files is off. That check cannot see a Codex version that reports it off and still reads
-    files, so the file checks recorded on #1617 are repeated by hand whenever the supported Codex
-    version changes. The version measured is codex-cli 0.179.0.
+    access to files is off.
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
@@ -589,9 +754,14 @@ The routes, all under the prefix:
   `ID` the request may not see answers 404, and nothing is made for it. The first request for a
   persona makes its app; each user's first conversation with it calls `:agent-for`.
 
-Stop interrupts a turn that praxeon's own agent loop runs. It does not yet interrupt a turn run by
-a `praxeon/agent-backend` session, such as the Claude Code CLI's: the turn is shown as stopped,
-and the backend runs it to its end (#1562).
+Stop also ends a turn run by a `praxeon/agent-backend` session (#1562). Claude Code and Codex are
+asked to interrupt the turn, and the session stays open, so the persona still has the conversation
+when the user writes again. A CLI that has not ended the turn after
+`praxeon/agent-backend:*kill-seconds*` is stopped, and the next message opens a new session, which
+has none of the conversation so far. That is also what happens with a backend of the app's own,
+unless it has a method on `praxeon/agent-backend:session-open-p` that returns true for a session that
+can take another turn. No reply is shown for a stopped turn, even when the backend finished it.
+Tokens used before the stop are counted against the user's subscription or key as usual.
 
 ### A chat in the app's own page, themed by the app (`chat-fragment`)
 
@@ -608,7 +778,7 @@ and the backend runs it to its end (#1562).
 - **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
 - **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one after the same waits, counted with the failures, so a service that keeps answering 404 is asked six times at most. A successful poll resets the count, and so does sending a message or pressing Stop.
 - **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
-- **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
+- **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true, and in milder words when it is `"unknown"`. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. The script does not see the open list of a `<select>` either, so keep one from opening over the card. The chat can be inside a shadow root when that root is open. In a closed one the choices never become usable, because the script cannot see what is there. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
 - **Keys.** Enter sends, and Shift+Enter starts a new line.
 - **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.
 
@@ -623,7 +793,33 @@ and the backend runs it to its end (#1562).
 | `--px-chat-border` | the composer's borders | `--bulma-border` |
 | `--px-chat-radius` | the corners | `--bulma-radius` |
 
-The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language. The card's words are `:approval-title`, `:approval-allow`, `:approval-decline`, `:approval-untrusted`, `:approval-hidden` (which must have `{n}` where the number of characters goes), `:approval-show-all`, `:approval-allowed`, `:approval-declined`, `:approval-timeout` and `:approval-stopped`. A title, text or choice label that the app gives for one question comes before them.
+The rules are not in a cascade layer, because an unlayered rule, such as each of Bulma's, wins over a layered one whatever its specificity. An element of the fragment with the `hidden` attribute is always hidden, even when a host rule sets `display` on buttons. `:labels` replaces any of the fragment's words (`:send`, `:stop`, `:placeholder`, `:input`, `:error`, `:stopped`, `:unavailable`), for the app's own wording or language. The card's words are `:approval-title`, `:approval-allow`, `:approval-decline`, `:approval-untrusted`, `:approval-untrusted-unknown`, `:approval-hidden` (which must have `{n}` where the number of characters goes), `:approval-show-all`, `:approval-allowed`, `:approval-declined`, `:approval-timeout` and `:approval-stopped`. A title, text or choice label that the app gives for one question comes before them.
+
+### The assistant in a pane, with a persona picker (`praxeon/assistant-pane`)
+
+The opt-in system `praxeon/assistant-pane` puts one chat per persona in `hyperion/kit/pane`, which the user docks, floats, drags, resizes and minimizes (#1544). It uses the routes of `praxeon/assistant` above:
+
+```lisp
+(:link :rel "stylesheet" :href (hyperion/assets:url :kit))
+(:style (:raw (praxeon/assistant-pane:assistant-pane-css)))
+...
+;; at the end of <body>
+(praxeon/assistant-pane:assistant-pane "assistant" "Assistant"
+  :prefix "/assistant" :personas *personas*   ; as make-assistant takes them
+  :persona saved-persona-id :saved saved-pane ; what the app kept from the two events below
+  :dock-id "side")                            ; the page's element for a docked pane
+(:script (:raw (praxeon/assistant-pane:assistant-pane-js)))
+```
+
+- **One script and one stylesheet.** `assistant-pane-js` has `pane-js` and `chat-fragment-js` in it, and `assistant-pane-css` has `chat-fragment-css`.
+- **Personas.** Each keeps its own conversation. The picker is in the pane's header, and there is none for one persona. A persona's chat makes no request until it is first shown, and then stays in the page, so a turn goes on and a half-written message is kept while the user looks at another persona. Its `:accent` colours its chat, with black or white text on it, whichever is easier to read. Its name is on each of its replies.
+- **What the app keeps.** `pane:change` says where the pane is, and `assistant:persona` which persona the user chose, in `event.detail.id`. Both bubble. Pass them back as `:saved` and `:persona`.
+- **A question that waits.** When a persona that is not shown asks before a tool runs, a line above the chat names it. When the pane is minimized, the launcher shows that something waits, whichever persona asked. A persona whose chat has not been shown since the page was loaded is not known to wait. A chat that comes into sight is scrolled to its open question.
+- **The backend's state.** The pane shows a line such as "The assistant's program is not signed in." with a "Check again" button, from the status route. It asks when the pane is first open, after a turn that did not finish, and after a reply while the line shows. The assistant checks a backend at most once in 30 seconds. `:status nil` turns this off.
+- **On a phone.** In a window narrower than `:breakpoint`, the pane starts minimized while the side panel is out of sight, and the launcher opens it over the page. `pane:change` is not dispatched for that, so what the app saved for a wide window stays.
+- **Words and style.** `:labels` replaces the chat's words, `:texts` the pane's, and `:assistant-texts` those in `+assistant-pane-texts+`, such as `:logged-out`; an empty string shows nothing for that state. `:icon` is a function that draws a persona's `:icon`, and `:header` and `:footer` write the app's own parts. The `--px-chat-*` and `--hy-pane-*` properties are the theme.
+
+`praxeon/examples/assistant-pane` is a page with all three states and two personas. It needs no model: `(praxeon/examples/assistant-pane:start)`, then open `http://127.0.0.1:8080/`.
 
 ### Talk to Elise in your language
 
@@ -842,7 +1038,8 @@ run on the machine this was written on, so check them against your llama.cpp rel
 - `--api-key-file <path>`, so a request needs one of the keys in that file. Without it,
   llama-server answers any request that reaches it. Use the file rather than `--api-key`, which
   puts the key on the command line, where other users of the machine can read it in the process
-  list;
+  list. llama-server's `/tokenize` needs the key too: give it to
+  `praxeon/retrieval:make-llama-server-tokenizer` as `:api-key`;
 - `-m <path>`, a fixed path to a model file you have checked;
 - a build without `GGML_RPC`.
 
@@ -874,7 +1071,8 @@ host and the setting. Its `offline-host-refused-reason` says why:
   it, or a provider that sends over HTTP was made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
-environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
+environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a
+missing or mistyped base URL fails at startup, not on
 the first request. It runs again for each request, which catches a provider made before
 `PRAXEON_OFFLINE` was turned on. While offline, a request to an allowed host follows no redirect,
 so it reaches only the host that was checked. The refusal is not a `provider-request-failed`, so
@@ -907,6 +1105,9 @@ a backend the app opens itself as well as one `choose-backend` picks:
 - `praxeon/claude-code`'s hook does not start the `claude` CLI to summarise a tool's output, and
   passes the output through unchanged.
 
+The local model backend (`PRAXEON_AGENT_BACKEND=local:llama-cpp`) runs while offline mode is on. It
+refuses an address that is not on this machine, also one `PRAXEON_OFFLINE_HOSTS` lists.
+
 A backend an app writes is refused too, unless it defines a method on `backend-works-offline-p` that
 returns true. Its session then answers `session-backend` with the backend, so that a turn can be
 checked. Do this only for a backend that sends nothing to a host that is not allowed.
@@ -936,6 +1137,95 @@ The setting covers what praxeon sends. An offline deployment pairs it with:
   as an embedding or rerank server built on Hugging Face libraries;
 - `RAGAS_DO_NOT_TRACK=true` for an evaluation job that runs Ragas, which otherwise sends usage
   data.
+
+### An offline question-answering service (`praxeon/service`)
+
+`praxeon/service` is a program that answers questions from a deployment's own documents with local
+components only (#1517). [`deploy/praxeon-service`](../../deploy/praxeon-service/README.md) builds it
+into a container image. It runs only with `PRAXEON_OFFLINE` on. To run it from a REPL, set the
+settings below, load the system and call `(praxeon/service:serve (praxeon/service:start-service))`.
+
+| Request | What it does |
+|---|---|
+| `POST /ingest?document=ID` | Takes the body's bytes as one document. Tika reads it, and it is cut into chunks by its headings, embedded and indexed. `&name=` gives Tika the file's name, and `&locale=` the document's language (`en` by default). Sending the same id again replaces the document. |
+| `POST /ask` | Takes `{"question": "...", "locale": "en"}`; `locale` is optional. |
+| `GET /healthz` | 200 when the process answers. |
+| `GET /readyz` | 200 when the database answers too; 503 when it does not, or when the service is stopping. |
+
+```sh
+curl -H 'Content-Type: application/pdf' --data-binary @handbook.pdf \
+  'http://127.0.0.1:8080/ingest?document=handbook'
+# {"document":"handbook","result":"added","embedded":2}
+
+curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
+# {"answer":"It is sent on the first business day [1].","truncated":false,"searched_everything":true,
+#  "chunks":[{"id":"e23a95...","document":"handbook","locator":"Payouts","text":"...","cited":true}, ...]}
+```
+
+- `result` is `added`, `replaced` or `unchanged`. `embedded` is how many of the document's chunks were
+  embedded. If the embedding server fails on the document, it is stored and the reply is 502
+  `embedding_failed` with its id in `document`; sending it again embeds what is missing. Other
+  documents are not affected.
+- After the embedding model changes, each document is embedded again when it is next sent. Until then
+  `searched_everything` is false.
+- `chunks` lists every passage the model was given, and `cited` marks those the answer names. When
+  nothing is found the model is not asked, `answer` is null and `chunks` is empty.
+- `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
+  is false while some chunk is not indexed yet.
+- When the model gives no text, the reply is 502 `answer_empty`. A model that reasons before it
+  answers can use every token it is allowed on the reasoning. Raise `PRAXEON_SERVICE_ANSWER_TOKENS`, and
+  give llama-server a context (`-c`) that holds the passages and that many tokens. Test before you
+  limit the reasoning instead: with granite-4.2-3b, both `PRAXEON_LLAMA_CPP_REASONING_EFFORT=none`
+  and llama-server's `--reasoning-budget 512` made it write its reasoning into some answers, which
+  then cited passages they did not use.
+- An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
+  503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
+  document whose text is more than 16 MiB once Tika has read it is 422 `document_unreadable`.
+
+**There is one shared set of documents.** Any caller who can reach the service can read and cite text
+from every document in it, and can replace any document by sending another under the same id. It keeps
+no record of who sent what. Do not put documents in it that some of its callers may not see.
+
+**A document can mislead the citations.** The passages are given to the model as numbered text. A
+document can hold text that looks like another numbered passage, and the model may then cite the wrong
+number, or follow an instruction in the document although it is told not to. Take documents only from
+sources the deployment trusts, and read the cited passage's `text` before relying on an answer.
+
+**The service does not authenticate its callers.** It listens on loopback until told otherwise, and
+an authenticating proxy belongs in front of it. It answers only requests addressed to one of its
+names, and refuses any request a web page sends (one with an `Origin` or `Sec-Fetch-Site` header), so
+a page open on a machine that can reach it cannot use it. The two health paths answer anyone.
+
+| Setting | Default | |
+|---|---|---|
+| `DATABASE_URL` | required | A Postgres URL. The database needs the `vector` extension. The tables are made when absent. This host is not checked against `PRAXEON_OFFLINE_HOSTS`. |
+| `PRAXEON_MODEL_MANIFEST` | required | See "Model files checked at startup" below. |
+| `PRAXEON_LLM_*`, `PRAXEON_EMBED_*` | required | The chat and embedding providers. |
+| `PRAXEON_RERANK_*` | none | A reranker, used when set. |
+| `PRAXEON_TIKA_BASE_URL` | required | |
+| `PRAXEON_TOKENIZER_BASE_URL` | the embedding server's | The llama-server whose tokenizer measures chunks. |
+| `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
+| `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |
+| `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
+| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions worked on at once. Each has its own database connection. One more gets a 503. |
+| `PRAXEON_SERVICE_INGEST_CONCURRENCY` | 2 | Documents taken in at once, beside the questions. Each has its own database connection. One more gets a 503, and so does one that waits 30 seconds for another to be stored. |
+| `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
+| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
+| `PRAXEON_SERVICE_ANSWER_TOKENS` | 4096 | The most tokens the model may write for one answer, its reasoning included. |
+| `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
+| `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
+| `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` | 20 | How long SIGTERM waits for requests in progress, after 5 seconds in which it still accepts. |
+
+**On a CPU the reranker takes most of the time an answer takes.** The time grows with the number of
+passages it orders. With granite-embedding-reranker-english-r2 in Text Embeddings Inference 1.10.1 on
+one laptop CPU, passages of up to 120 tokens took about a quarter of a second each: some 26 seconds
+for the default 150, against 3 to 9 seconds for the chat model on a GPU. Lower
+`PRAXEON_SERVICE_RERANK_CANDIDATES`, or run the reranker on a GPU. That server also took nearly two
+minutes to start answering there. Give the reranker's files a directory of their own: the service
+refuses to start when the model directory holds a file its manifest does not list.
+
+A setting that is missing or wrong stops the program before it listens, with an exit code the image's
+README lists.
 
 ### Model files checked at startup (`praxeon/models`)
 
@@ -1650,7 +1940,8 @@ naming the database, when it is absent.
 
 A sync makes the corpus hold exactly the sections it was given, and removes the rest in its
 scope. Unchanged sections are not touched, so running it at every boot is cheap. It needs no
-embedder. `embed-pending` embeds whatever has no embedding from the current model, which
+embedder. `embed-pending` embeds whatever has no embedding from the current model (`:document` limits
+it to one document), which
 includes everything after a model change. Syncs on one corpus run one at a time, across processes
 as well (a Postgres advisory lock; on SQLite, SQLite's own write lock). `embed-pending` and
 `contextualize-pending` take that lock only to read a batch and to write it, and call the

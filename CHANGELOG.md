@@ -12,21 +12,137 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **`hyperion/server-uv` limits the octets of requests it holds over all connections**
+  (part of #1517). The limit is `*max-buffered-octets*`; NIL, the default, is an eighth of the heap,
+  and it is never less than one largest request needs. A connection that would pass it is answered 503
+  and closed; one that holds no more than `*max-head-octets*` may pass it by up to an eighth, so a
+  health check is still answered. Before, only one body was limited (`*max-body-octets*`), so enough
+  clients that sent most of a large body and stopped filled the heap and ended the process. An app that
+  takes many large uploads at once may need a larger heap or a larger limit. `server-buffered-octets`
+  reads the count.
+- **`aion/http-client` refuses a request it cannot write into a request's head as it is given**
+  (part of #1517). It signals `request-malformed`, an `http-error`, before anything connects, when the
+  URL or a header's value holds a CR, an LF or a NUL; when a header's value holds a character above
+  U+00FF; when a header's name is empty or holds anything but letters, digits and the punctuation RFC
+  9110 allows; and when the URL's host is not printable ASCII. Before, a line break in a value wrote
+  another header, or another request, and so did some other characters, because only the low eight bits
+  of each were written: U+010A went out as an LF. An app that put a user's text in a header had this
+  problem. It now gets the condition, and has to encode text beyond Latin-1 itself.
+- **`praxeon/tika` refuses a document name or a content type with a control character in it, and a
+  content type beyond ASCII** (part of #1517), with `praxeon/conditions:deliberation-failure`. Before,
+  the name went into a header sent to Tika with only the double quote removed.
+- **`praxeon/tika` reads a reply of at most 16 MiB** (part of #1517), and signals
+  `provider-request-failed` for a larger one. `praxeon/tika:*max-reply-octets*` is the limit. Before,
+  a reply had no limit of its own, and one with more than 1,048,576 characters of text failed with a
+  JSON limit error.
+- **`hyperion/oauth:sign-in-return-handler` passes every error of a sign-in to `:on-failure`** (#1604),
+  not only an `aion/oauth:oauth-error`. One example is `praxeon/conditions:offline-host-refused`, which a
+  broker's `:url-checks` can signal; the user got the server's generic error page. Before an `:on-failure`
+  function shows a condition's report, or calls a reader such as `oauth-error-detail`, it must check the
+  condition's type. Without `:on-failure`, such an error gives a 500 with a fixed sentence. Its type is
+  logged as a warning, and the server no longer sees it.
+- **An `oauth-error` that the app's own `:on-success` or `:principal-of` signals no longer goes to
+  `:on-failure`** (#1604). It leaves the handler, like any other error of those functions.
+
 ### Added
 
+- **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
+  minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
+  with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
+  persona asks before a tool runs. `assistant-pane-css` and `assistant-pane-js` are all it needs
+  besides `hyperion/assets`' `:kit` stylesheet. The page gets the event `assistant:persona` when the
+  user picks a persona. The example is `praxeon/examples/assistant-pane`.
+- **`hyperion/kit/pane`, a panel the user docks, floats, drags, resizes and minimizes** (part of
+  #1544). `pane` writes the panel around whatever the app's `:body` writes, and its launcher;
+  `pane-js` is the script, once per page; the styles are in `kit.css`, themed with `--hy-pane-*`.
+  - Changing posture moves the one element and never writes its contents again. When the page swaps
+    the side panel (`:dock-id`) the pane is docked in, the same pane goes into the new one.
+  - The app keeps the state: it passes `:saved`, and the pane dispatches `pane:change`, with
+    `posture`, `reopen`, `x`, `y`, `w` and `h`, once per change. Nothing is kept in `localStorage`.
+  - `:attention` names what in the pane waits for the user; the launcher then shows it.
+  - On a window narrower than `:breakpoint`, a pane that would cover the page, because its side panel
+    is out of sight or there is none, starts minimized. Opening and minimizing it there does not
+    dispatch `pane:change`.
+  - `data-hy-pane-off` on `<html>` hides every pane.
+- **`praxeon/llm:list-models` lists the models an agent backend or a provider offers**, so an app can
+  show its user a list to choose from (part of #1546). Each one is a `model-choice` with an id to pass as
+  `:model`, a label and whether it is the default. The answer is `:unknown` for a backend or a provider
+  that cannot say. It works for the Claude Code, Codex and local backends, and for the `anthropic`,
+  `openai-compatible` (Ollama and `llama-server` included) and `openai-responses` providers. It runs no
+  model. The list is what is offered: a plan can still refuse a model in it. See the user guide.
+  - The two CLI backends keep the answer for `praxeon/agent-backend:*model-list-seconds*` (300).
+    `:refresh t` asks again.
+  - A provider or a backend of the app's own answers `:unknown` until it defines a method.
+- **An agent can run on a model on the user's own machine**: `PRAXEON_AGENT_BACKEND=local:llama-cpp`
+  runs it on the model llama.cpp's `llama-server` is serving (part of #1546). It is the same
+  protocol as the Claude Code and Codex backends, so an app that calls
+  `praxeon/agent-backend/choice:choose-backend` needs no other change.
+  - The new package `praxeon/agent-backend/local` exports `make-local-backend`. The model and its
+    address come from `PRAXEON_LLAMA_CPP_MODEL`, `PRAXEON_LLAMA_CPP_BASE_URL` and
+    `PRAXEON_LLAMA_CPP_API_KEY`. An address that is not on this machine is refused.
+  - `choose-backend` uses it only when the setting names it, never under `auto` and never as a
+    fallback. Its vendor is `:llama-cpp` and it is not billed, so moving between it and another
+    backend asks for the user's consent to a change of vendor
+    (`vendor-change-consent-required`), and moving to it asks for none to billing. The first backend
+    in an app's list needs no consent, so going back to it from the local model asks nothing.
+  - `detect-backends` reports it when `:vendors` includes `:llama-cpp`. The default is still the
+    two CLIs.
+  - `open-session` refuses `:json-schema`, `:resume` and an unknown name in `:allowed-tools` with
+    `backend-option-unsupported`. A turn makes at most 20 model calls
+    (`praxeon/agent-backend/local:*max-turns*`, or `:max-turns`).
+  - A turn that does not fit the model's context signals `backend-turn-failed` with the new reason
+    `:too-long`, and what did not fit is dropped, so the next turn can run.
+    `praxeon/agent-backend/local:*history-budget*` (120000 estimated tokens) limits how much of the
+    conversation is sent; set it to less than llama-server's `--ctx-size`.
+  - `close-session` waits for a running tool call, for up to 120 seconds, and so do
+    `praxeon/assistant:close-user-sessions` and `close-backend-sessions`.
+  - A turn runs in the app's process and emits the events of praxeon's own agent loop, beside
+    `:backend-session`.
+  - It runs while `PRAXEON_OFFLINE` is on, unlike the two CLIs.
+- `praxeon/examples/any-backend` is a terminal chat that runs on any of the backends by its
+  setting alone (part of #1546).
 - **The chat can ask the user before a tool runs** (part of #1618). Pass `:approvals`, and if wanted
   `:on-approval` and `:approval-seconds`, to `praxeon/web:make-app` (with `:conversation-key` and
   `:surface :service`) or to `praxeon/assistant:make-assistant`. A call of a means registered with
   `:confirm` then waits, and the events carry a new item kind, `approval`. The front end answers with
   `POST .../conversations/ID/approvals/AID`, and an `approval-answered` item says how it was decided.
   Without `:approvals` such a call is not run, as before. An app that set `:on-hold` in a responder of
-  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop,
-  not yet those of a CLI backend. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
+  its own to ask in the chat can use this instead. It covers turns run by praxeon's own agent loop, and
+  those of a CLI backend as the next entry says. `praxeon/chat-ui:chat-fragment` shows the question as a card, below.
   Three things change for an app that turns it on. `praxeon/actor:*principal*` is bound to the conversation's key
   while a turn runs, so every tool that reads it, not only one with `:confirm`, sees that key instead
   of NIL. `POST /api/message` as JSON, which waits for the reply, gets 400, because a waiting question
   would hold a server thread: use `POST .../conversations/ID/messages`. And
   `praxeon/assistant:close-user-sessions` and `close-backend-sessions` decline an open question.
+- **Stop ends a turn that Claude Code or Codex runs** (part of #1562). `POST .../api/cancel` in an app
+  made with `praxeon/assistant:make-assistant` and `:backend` used to show the turn as stopped while
+  the CLI ran it to its end. Now `praxeon/agent-backend:send-turn` stops the turn when the handle in
+  `praxeon/actor:*turn-cancel*` is cancelled, and signals `backend-turn-failed` with reason
+  `:cancelled`. The assistant keeps the session, so the conversation goes on. An app that calls
+  `send-turn` in a responder of its own gets the stop too, and can drop code it had for that.
+  - New in `praxeon/actor`: `on-cancel` gives a `turn-cancel` a function to call when it is cancelled,
+    and `remove-on-cancel` takes it back.
+  - New in `praxeon/agent-backend`: the generic function `session-open-p`. An app's own backend class
+    that can take another turn after a cancel should have a method that returns true; without one, the
+    assistant closes the session after a Stop. Its `cancel-session-turn` can now be called more than
+    once for one turn.
+  - The Claude backend's `cancel-session-turn` interrupts the turn and keeps the process, where it used
+    to end the process and the session. It does nothing when no turn is in progress. A CLI that does
+    not end the turn within `*kill-seconds*` is stopped as before.
+- **A tool server that Claude Code or Codex started can ask the user in the chat** (part of #1618). Make
+  the server with `:on-hold (praxeon/mcp-server:ask-the-app)` and give `praxeon/assistant:make-assistant`
+  its `:approvals`. The assistant sets `PRAXEON_APPROVALS` in the environment of each server in
+  `:session-options`'s `:mcp-servers`, which replaces a value the app set there. Every one of those
+  servers must be trusted: the user guide says what one could do. The new system
+  `praxeon/approval-link` carries the question over 127.0.0.1. The call given to `:approvals` and
+  `:on-approval` has `:vendor`, and its `:untrusted` can be `:unknown`. The item's `untrusted` is then
+  `"unknown"`, for which `chat-fragment` has the label `:approval-untrusted-unknown`. An app with a
+  server that had its own `:on-hold` is not affected.
+- **`aion/private-directory`** makes a directory that only the user running the process can open, on
+  Unix and Windows, and signals `directory-not-private` when that cannot be proven. `hyperion/update`
+  uses it for its staging directory, which had the same code before.
 - **`praxeon/chat-ui:chat-fragment` asks the question in the chat** (part of #1618). The card has the
   tool's name, its arguments, the estimate, a warning when the conversation has content from outside
   it, and a button for each choice. The buttons work once they have been in view, in the same place and
@@ -40,6 +156,57 @@ its tag.
   given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
   `:confirm` calls when `run-turn` is not given `:on-hold`.
+- **`praxeon/service`, an offline question-answering service, and the image that runs it**
+  (part of #1517, part of #1462). It takes documents in at `POST /ingest`, answers at `POST /ask`
+  from the passages it finds with the id of every chunk the model was given, and answers `/healthz`
+  and `/readyz`. It uses only the deployment's own chat, embedding and rerank servers, Apache Tika
+  and Postgres, and runs only with `PRAXEON_OFFLINE` on. `deploy/praxeon-service` now builds this
+  program; before, its image made the startup checks and exited 0. The service does not
+  authenticate its callers, so it listens on loopback until `PRAXEON_SERVICE_HOST` says otherwise.
+  The settings are in the praxeon user guide, "An offline question-answering service".
+- **`praxeon/retrieval:passage-id` is the id of the chunk a passage came from**, on every search
+  function's results (part of #1517), so an answer can name the chunks it was given.
+- **`praxeon/retrieval:make-llama-server-tokenizer` takes `:api-key`** and sends it as a Bearer token
+  (part of #1517). A llama-server started with `--api-key-file` refuses `/tokenize` without one.
+  `tokenizer-api-key` reads it.
+- **`praxeon/service` takes documents in beside the questions, and not in their place** (#1609).
+  `PRAXEON_SERVICE_CONCURRENCY` now counts questions only, and the new
+  `PRAXEON_SERVICE_INGEST_CONCURRENCY`, 2 by default, counts uploads, so slow uploads cannot keep a question
+  from being answered. The service uses that many more database connections. An upload that waits 30 seconds
+  for a lock another upload holds gets a 503 with the error `busy`.
+- **`praxeon/retrieval:embed-pending` with `:document` waits only for another run for the same document**
+  (#1609), and `with-corpus-run-lock` takes `:document` for that. Without it, one run per corpus as before.
+- **`mnemosyne/conn:db-lock-timeout`**, a `db-error`, is what `exec`, `query` and `map-query` signal when
+  Postgres gave up waiting for a lock, after the connection's `lock_timeout` or for `NOWAIT` (#1609). It was a
+  plain `db-error`.
+
+### Changed
+
+- **On Codex, the model no longer gets the user's personal `AGENTS.md`** (part of #1626). A
+  `praxeon/agent-backend/codex` session is now an isolated thread, in which the model sees the
+  session's prompt and the app's tools and nothing else. Before, Codex added the instructions in the
+  user's Codex home directory to every conversation. Claude Code sessions are not changed.
+  - `open-session` signals the new `praxeon/agent-backend/codex:codex-not-isolated` when Codex does not
+    report that it did this. codex-cli 0.179.0 does; a version without the setting is refused.
+  - **Codex's own prompt is no longer sent.** It describes a coding agent. A session without a
+    `:system-prompt` gets a two-sentence general prompt, so give one if the app relied on Codex's.
+  - praxeon now starts the app's `:mcp-servers` and runs the calls; before, Codex did. The agent can no
+    longer list or read a server's resources (#1617). A server may have the same name as one in the
+    user's Codex configuration. The model gets a tool's result as text, so an image is not shown to it.
+    A server gets the environment variables `praxeon/mcp` gives a local server, and its `:environment`;
+    on Windows also `ALLUSERSPROFILE`, without which one that loads its code with ASDF stops. The local
+    backend's servers get it too.
+  - A name in `:allowed-tools` that no server has is refused with `backend-option-unsupported`, as on
+    the local backend. Before, it was ignored.
+  - `+enabled-features+` is gone from `praxeon/agent-backend/codex`, and `code_mode_host` is back in
+    `+disabled-features+`: the app's tools no longer need it.
+  - Events still name a tool `mcp__SERVER__TOOL`.
+- `praxeon/agent-backend/choice:detection-summary` names the vendor whose API key would be used, and
+  says when that vendor's CLI must be installed first (part of #1546).
+- **A turn on a model the vendor refuses fails with its own reason** (part of #1546).
+  `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
+  exist or that the user's account may not use, on the Claude Code and Codex backends. It was
+  `:api-error`, so an app that handles that reason adds this one.
 
 ### Fixed
 
@@ -68,8 +235,45 @@ its tag.
   v0.1.10, which ignored a misspelled one (part of #1459).
 - **`praxeon/assistant`'s status route answers `"offline"` without `?check=1` too**, when offline mode is
   on and none of the backends may be used in it (part of #1459).
+- **`praxeon/assistant`: a turn that succeeds ends a recorded signed-out, not-installed or
+  usage-limit state at once** (part of #1544). Before, the status route went on answering
+  `"logged-out"` until a backend check that started later found the backend ready. With several
+  backends, each state is recorded with the backend it is about, and only a turn on that backend ends
+  it, so a turn on the second backend does not hide the first one's usage limit. A turn the user
+  stops ends no state.
+- **`praxeon/tika` reads a document's markup without building a tree of it, and one reply at a time**
+  (part of #1517), so dense or deeply nested markup no longer fills the heap or exhausts the control
+  stack. One reply of 10 MB of short paragraphs took 2.8 GB of heap, and four at once ended a process
+  with 4 GB; four of 16 MB now take at most 1.4 GB. `make-llama-server-tokenizer` reads its server's
+  reply one token at a time for the same reason.
+- **`praxeon/tika` sends a document name beyond ASCII as `filename*`** (part of #1517), percent-encoded
+  as UTF-8, so Tika sees the name. Before, each character lost all but its low eight bits.
+- **`aion/http-client` percent-encodes the path and query of every request's URL** (part of #1517), as it did
+  for a request with a `:connect-address`. Before, a character beyond ASCII lost all but its low eight
+  bits. A redirect that this client follows itself, for a request with a credential, a body or `:stay-local`
+  and in `fetch-public`, may name its path in raw UTF-8. Redirects that dexador follows are not changed.
+  On Windows this was measured with the Windows-1252 code page only; with another, such a path may still be
+  sent wrongly.
+- **`hyperion/server-uv` starts a request that arrives during a streamed response after that response
+  ends** (part of #1517). Before, its answer was written into the middle of the streamed one. A client
+  that sends a request before it has read the last answer, on one connection, could meet this.
+- **`hyperion/server-uv` stops reading from a connection that has sent more than `*max-head-octets*`
+  ahead of an answer it is owed** (part of #1517), and goes on once the answer is written.
+- **Input nested so deeply that it exhausts the control stack no longer ends the process**
+  (part of #1517). `hyperion/server-uv` answers 500 for the request.
+- **`praxeon/retrieval:embed-pending` takes `:document`**, a document's id, and then embeds only that
+  document's chunks (part of #1517). Without it, one chunk the embedding server fails on makes every
+  later call fail, for any document.
+- **`aion/http-client` refuses a line break in a multipart field's name, file name or content type, and in a
+  request's `:method`** (part of #1517), with `request-malformed`, before it connects. Such a name could write
+  another header into its part, or end the part's headers. A field name is now sent as UTF-8, with a quote as
+  `%22`, as a browser sends it; before, a character beyond ASCII lost all but its low eight bits. A quote in a
+  file's name is sent as `%22` too; before, it ended the name.
+- **`hermes/blob`: `put-blob` checks `:content-type`** as `copy-blob` does (part of #1517), and signals
+  `blob-invalid-metadata` for one that is empty or holds a control character. The S3 store also refuses a
+  character above U+00FF in any header, which went out as its low eight bits and could be a line break.
 
-## v0.1.10 — 2026-12-30
+## v0.1.10 — 2026-12-29
 
 ### An app may have to act
 

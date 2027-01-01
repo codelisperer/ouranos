@@ -619,6 +619,20 @@ space is %20 and never `+', hex is UPPERCASE, and `~' is left alone."
     (is (string= "https://s3.amazonaws.com/media?list-type=2"
                  (b::%s3-url path "media" nil "list-type=2")))))
 
+(test a-content-type-or-cache-control-cannot-write-a-header-of-its-own
+  "PUT-BLOB did not check its content type, and dexador writes U+010A as a line feed."
+  (let ((store (test-s3-store :endpoint "127.0.0.1:1" :secure nil :path-style t))
+        (crlf (format nil "text/plain~C~CX-Evil: 1" #\Return #\Newline)))
+    (flet ((put (&rest args)
+             (apply #'b:put-blob store "media" "a.txt"
+                    (make-instance 'b::%octet-source :octets (bytes "x")) args)))
+      (signals b:blob-invalid-metadata (put :content-type crlf))
+      (dolist (args (list (list :cache-control (format nil "a~CX: 1" (code-char #x10A)))
+                          (list :content-type (format nil "a~CX: 1" (code-char #x10A)))))
+        (let ((e (handler-case (apply #'put args) (b:blob-backend-error (e) e))))
+          (is-true (search "above U+00FF" (princ-to-string (b:blob-backend-error-detail e)))
+                   "refused before it connects: ~S" (b:blob-backend-error-detail e)))))))
+
 (test s3-digests-match-published-vectors
   (is (string= +sha256-empty+ (b::%sha256-hex "")))
   (is (string= +sha256-abc+ (b::%sha256-hex "abc")))

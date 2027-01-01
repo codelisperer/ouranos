@@ -39,6 +39,12 @@ server's own setting, such as ALTER ROLE ... SET statement_timeout (#959). The c
 still usable. A statement cancelled for another reason, such as pg_cancel_backend, is a plain
 DB-ERROR."))
 
+(define-condition db-lock-timeout (db-error) ()
+  (:documentation
+   "Signalled by EXEC, QUERY and MAP-QUERY when Postgres gave up waiting for a lock (SQLSTATE 55P03,
+lock_not_available), because the wait passed the connection's lock_timeout or the statement said
+NOWAIT (#1609). It covers advisory locks too. The connection is still usable."))
+
 ;; #1427. Each backend's code is in a system of its own, mnemosyne/sqlite and mnemosyne/postgres,
 ;; and an app loads the ones it uses. CONNECT signals this when the backend's system is not
 ;; loaded, rather than letting cl-dbi load a driver by name, which it does through ASDF and which
@@ -61,15 +67,21 @@ server's language, so a server whose lc_messages is not English gives a plain DB
        (search "statement timeout" (princ-to-string cause))
        t))
 
+(defun %lock-timeout-cause-p (cause)
+  (and (typep cause 'dbi:dbi-database-error)
+       (equal (dbi:database-error-code cause) "55P03")))
+
 (defmacro %wrapping-db-errors (context &body body)
   "Run BODY, re-signalling any error as a DB-ERROR tagged with CONTEXT (keeping CAUSE);
 an already-DB-ERROR passes through unchanged. A statement timeout is re-signalled as
-DB-STATEMENT-TIMEOUT, a subtype."
+DB-STATEMENT-TIMEOUT and a lock timeout as DB-LOCK-TIMEOUT, both subtypes."
   (let ((e (gensym)))
     `(handler-case (progn ,@body)
        (db-error (,e) (error ,e))
        (error (,e)
-         (error (if (%statement-timeout-cause-p ,e) 'db-statement-timeout 'db-error)
+         (error (cond ((%statement-timeout-cause-p ,e) 'db-statement-timeout)
+                      ((%lock-timeout-cause-p ,e) 'db-lock-timeout)
+                      (t 'db-error))
                 :message (format nil "~A: ~A" ,context ,e) :cause ,e)))))
 
 (defun %blank-sql-p (text)

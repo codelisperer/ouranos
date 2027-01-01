@@ -10,6 +10,7 @@
   (:use #:cl #:fiveam)
   (:local-nicknames (#:srv #:praxeon/mcp-server)
                     (#:mcp #:praxeon/mcp)
+                    (#:link #:praxeon/approval-link)
                     (#:schema #:praxeon/mcp/test-schema)
                     (#:actor #:praxeon/actor)
                     (#:cnd #:praxeon/conditions)
@@ -688,3 +689,64 @@ reports whether the turn has read untrusted content."
                         (search "this turn has already read content"
                                 (cnd:tool-error-result-text refused)))))))
       (mcp:close-client client))))
+
+;;; --- asking the app (#1618) ---------------------------------------------------------------
+
+(test a-child-server-asks-the-app-before-a-confirm-call
+  "As a CLI's server does: another process, with only the environment variable to find the app by."
+  (let* ((asked '()) (answer nil) (link (link:make-link))
+         (door (link:open-door link (lambda (call gone-p)
+                                      (declare (ignore gone-p))
+                                      (push call asked)
+                                      answer)))
+         (client (mcp:make-client
+                  (mcp:make-connection
+                   :name "child" :command (%child-command)
+                   :environment (append
+                                 (loop for entry in (sb-ext:posix-environ)
+                                       for at = (position #\= entry)
+                                       when (and at (plusp at))
+                                         collect (cons (subseq entry 0 at) (subseq entry (1+ at))))
+                                 (list (cons "PRAXEON_APPROVALS"
+                                             (uiop:native-namestring (link:door-path door)))))
+                   :timeout 300 :call-timeout 300))))
+    (unwind-protect
+         (let ((tools (mcp:list-tools client)))
+           (flet ((call (name arguments)
+                    (handler-case
+                        (mcp:call-tool client (find name tools :key #'mcp:tool-name :test #'equal)
+                                       arguments)
+                      (mcp:tool-error (e) (list :error (cnd:tool-error-result-text e))))))
+             ;; The control: a tool that is not :confirm asks nobody.
+             (is (equal "hello" (call "echo" (%object "text" "hello"))))
+             (is (null asked))
+             (setf answer :approve)
+             (is (equal "published über" (call "publish" (%object "text" "über"))))
+             (is (equal "publish" (getf (first asked) :name)))
+             (is (equal "über" (gethash "text" (getf (first asked) :arguments))))
+             (is (null (getf (first asked) :untrusted)))
+             (setf answer '(:decline "The user said no."))
+             (let ((refused (call "publish" (%object "text" "x"))))
+               (is (eq :error (and (consp refused) (first refused))))
+               (is (search "The user said no." (princ-to-string refused))))
+             ;; The server says so itself once it has returned something untrusted.
+             (call "read-page" (%object))
+             (setf answer :approve)
+             (is (equal "published y" (call "publish" (%object "text" "y"))))
+             (is-true (getf (first asked) :untrusted))
+             (is (eql 3 (length asked)))
+             ;; The session has ended, and the server still runs.
+             (link:close-door link door)
+             (is (eq :error (let ((r (call "publish" (%object "text" "z")))) (and (consp r) (first r)))))
+             (is (eql 3 (length asked)))))
+      (link:close-link link)
+      (mcp:close-client client))))
+
+(test ask-the-app-with-no-app-to-ask-says-no
+  (if (uiop:getenvp "PRAXEON_APPROVALS")
+      (skip "PRAXEON_APPROVALS is set here")
+      (is (eq :decline (first (funcall (srv:ask-the-app) (list :name "x" :arguments nil))))))
+  ;; What the assistant sets when it could make no file (assistant-tests.lisp).
+  (is (eq :decline (first (funcall (srv:ask-the-app "") (list :name "x" :arguments nil)))))
+  (is (eq :decline (first (funcall (srv:ask-the-app "/no/such/file")
+                                   (list :name "x" :arguments nil))))))

@@ -41,6 +41,8 @@ To have such a call **held for the user's confirmation** instead, with a warning
 
 The calls of the step being decided are not sources: the model asked for them all before any of them ran. `:sources` can be empty while the turn is untrusted, when the content came from outside this agent's history: the untrusted call that started a delegated turn, or a conversation taint recorded without a history to show it. `held-turn-to-json` writes the description and `held-turn-from-json` reads it back; a held turn stored before #1183 reads back with NIL.
 
+**On a CLI backend** (#1618), a call that `praxeon/mcp-server:ask-the-app` brings to the app has a value for `:untrusted` in every case. It is `:unknown` when the server itself has read nothing untrusted, because praxeon does not know what else the CLI has read. Such a call also has `:vendor`, the vendor of the CLI. A function that reads `:untrusted` as a plist checks for `:unknown` first.
+
 ## What a turn does with a held call
 
 `run-turn :on-hold` is the app's policy. When it is not given, a turn uses the enclosing turn's (see Delegated turns below).

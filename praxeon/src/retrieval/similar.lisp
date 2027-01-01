@@ -61,9 +61,13 @@ floats (PRAXEON/LLM:VECTOR-OCTETS, #425); the error for a wrong width is the sam
              :detail (format nil "embedding rejected by cast: ~S" (cs:changeset-errors changeset))))
     (cs:get-change changeset :embedding)))
 
-(defun embed-pending (corpus embedder &key (batch-size 64))
+(defun embed-pending (corpus embedder &key (batch-size 64) document)
   "Embed every chunk of CORPUS that has no embedding from EMBEDDER's current model, as
 documents, in batches of BATCH-SIZE texts. Returns the number of chunks embedded.
+
+DOCUMENT, a document's id, embeds only that document's chunks. An app that embeds as it takes each
+document in passes it, because a chunk the provider fails on stays pending: without DOCUMENT the next
+call, for any document, meets the same chunk and fails too.
 
 What is embedded is the chunk's context, a blank line and its text, or the text alone when it has
 no context (#316). The embedding's fingerprint covers exactly that input, so a new context makes
@@ -79,7 +83,7 @@ a sync of the same corpus, and searches on the same store, run during the call i
 waiting for the whole rebuild. The guarded write above is what makes that safe: a chunk a sync
 replaced during the call is not written, and is pending next time. One run per corpus at a time
 is kept by WITH-CORPUS-RUN-LOCK, which syncs do not take, so two runs do not pay for the same
-batch."
+batch. A run for one DOCUMENT waits only for another run for that document (#1609)."
   (unless (typep batch-size '(integer 1))
     (error "praxeon/retrieval: :batch-size must be a positive integer, not ~S" batch-size))
   (%check-width corpus embedder)
@@ -88,7 +92,7 @@ batch."
          (deriver (deriver-of embedder))
          (last-id nil)
          (count 0))
-    (with-corpus-run-lock (corpus)
+    (with-corpus-run-lock (corpus :document document)
       (loop
         (let ((rows (with-corpus-lock (corpus)
                       (rc::%fetch store
@@ -96,7 +100,10 @@ batch."
                                         :from (list table)
                                         :where (apply #'corpus-where corpus
                                                       (%stale-clause deriver)
-                                                      (when last-id (list (list :> :id last-id))))
+                                                      (append
+                                                       (when document
+                                                         (list (list := :document_id document)))
+                                                       (when last-id (list (list :> :id last-id)))))
                                         :order-by '(:id)
                                         :limit batch-size)))))
           (when (null rows) (return count))
@@ -206,7 +213,7 @@ chunk written before the re-encode, still in the text form, is read too
            (ids (mapcar #'cdr kept))
            (rows (and ids
                       (rc::%fetch store
-                                  (list :select (append rc::+passage-columns+ '(:id))
+                                  (list :select rc::+passage-columns+
                                         :from (list (store-table store))
                                         :where (corpus-where corpus (list :in :id ids)))))))
       (mapcar (lambda (entry)
@@ -223,8 +230,8 @@ first, with their ID and DISTANCE."
   (let ((q:*warn-unindexed-vector-distance* nil)) ; the exact scan is the design
     (rc::%fetch (corpus-store corpus)
                 (list :select (append rc::+passage-columns+
-                                      (list :id (list :as (list :<=> :embedding vector-text)
-                                                      :distance)))
+                                      (list (list :as (list :<=> :embedding vector-text)
+                                                  :distance)))
                       :from (list (store-table (corpus-store corpus)))
                       :where (corpus-where corpus
                                            (list := :embedding_deriver deriver)

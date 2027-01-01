@@ -20,7 +20,8 @@
                     (#:router #:hyperion/router)
                     (#:http #:hyperion/http)
                     (#:ports #:hyperion/test-ports)
-                    (#:appr #:hyperion/appearance)))
+                    (#:appr #:hyperion/appearance)
+                    (#:pane #:hyperion/kit/pane)))
 
 (in-package #:hyperion/assets/tests)
 
