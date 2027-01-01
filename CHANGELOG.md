@@ -59,10 +59,14 @@ its tag.
   `text-recognition-failed-reason`, when Tesseract did not run (`:not-run`), when pages were left out
   (`:pages-left-out`), and when the server has no such preset (`:no-preset`). `praxeon/service` takes the
   name from `PRAXEON_TIKA_OCR_PRESET`, and answers `text_recognition_unavailable` or
-  `document_partly_read`. `deploy/tika` has the configuration, and says what the Tika image needs. It
-  needs Tika 4.1 or later. Without a preset, a PDF with typed and scanned pages is still taken without
+  `document_partly_read`. `deploy/tika` has the configuration, which needs Tika 4.1 or later, and builds
+  a Tika image with Tesseract on UBI 9. That image gives no text for a RAR archive, a compiled program, a
+  SAS table or a Matlab file. Without a preset, a PDF with typed and scanned pages is still taken without
   the scanned ones: `praxeon/tika:pages-not-read` says at most how many there are, a warning is logged,
   and the service's `POST /ingest` reply has the number in the new field `pages_not_read`.
+- **The licence check reads the models in another program's image** (part of #1668):
+  `scripts/check-licences.lisp --image-models LIST`, and `praxeon/licences:check-image-models`. Each
+  model needs its licence, checksum and origin record. `deploy/tika/models.sexp` is the first such list.
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
   minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
   with a picker in the header, the backend's state above the chat, and a mark on the launcher when a

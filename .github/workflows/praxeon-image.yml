@@ -1,6 +1,7 @@
 # praxeon-image.yml --- build the images of Praxeon's offline deployment and check them (#1462):
-# the Praxeon service image (job `image'), the llama-server image (job `llama-server') and the CUDA
-# llama-server image (job `llama-server-cuda', #1542).
+# the Praxeon service image (job `image'), the llama-server image (job `llama-server'), the CUDA
+# llama-server image (job `llama-server-cuda', #1542) and the Apache Tika image with Tesseract (job
+# `tika', #1668).
 #
 # The maintainer's ruling on #1462: the image build runs on pull requests that touch deploy/, and
 # on manual or scheduled runs, not on every pull request, because building SBCL's libraries and
@@ -30,6 +31,7 @@ on:
     paths:
       - "deploy/**"
       - "praxeon/src/service.lisp"
+      - "praxeon/src/licences/**"
       - "llama-cpp.pin"
       - ".github/workflows/praxeon-image.yml"
   workflow_dispatch:
@@ -351,6 +353,49 @@ jobs:
           content=$(printf '%s' "$answer" | python3 -c 'import json,sys; print(json.load(sys.stdin)["content"])')
           [ -n "$content" ] || { echo "::error::the completion was empty"; exit 1; }
           echo "llama-server answered with a read-only root filesystem and no network"
+
+  # Apache Tika's server with Tesseract (deploy/tika, #1668). Its bases are Red Hat's public UBI 9
+  # images, pinned by digest in tika.pin.
+  tika:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache the Lisp toolchain (downloads)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/quicklisp
+            ~/common-lisp/coalton
+          key: toolchain-linux-x86-64-${{ hashFiles('scripts/versions.env', 'coalton.pin') }}
+          restore-keys: |
+            toolchain-linux-x86-64-
+
+      - name: Provision the Lisp toolchain
+        run: ./scripts/setup.sh --ci
+
+      - name: Fetch the image's sources and check them
+        run: sh deploy/tika/fetch-sources.sh "$RUNNER_TEMP/tika-sources"
+
+      - name: Check the hardening manifest lists them
+        run: sbcl --script scripts/hardening-manifest.lisp "$RUNNER_TEMP/tika-sources" deploy/tika/hardening_manifest.yaml
+
+      - name: Check the models and the Dockerfile against the licence policy (#1464)
+        env:
+          CL_SOURCE_REGISTRY: "${{ github.workspace }}//:"
+        run: |
+          sbcl --dynamic-space-size 4096 --script scripts/check-licences.lisp \
+            --policy deploy/praxeon-service/licence-policy.sexp \
+            --image-models deploy/tika/models.sexp --programs deploy/tika/Dockerfile
+
+      - name: Lay out the build context
+        run: sh deploy/tika/make-context.sh "$RUNNER_TEMP/tika-sources" "$RUNNER_TEMP/tika-context"
+
+      - name: Build the image from Red Hat's public UBI 9 images
+        run: docker build -t tika-ocr:ci $(sh deploy/tika/build-args.sh) "$RUNNER_TEMP/tika-context"
+
+      - name: Have the image read a scanned PDF, a PNG, a JPEG and a TIFF with no network
+        run: sh deploy/tika/check-image.sh tika-ocr:ci
 
   # The CUDA llama-server image (deploy/llama-server-cuda, #1542), built from the same llama.cpp
   # archive plus NVIDIA's RPMs, on NVIDIA's CUDA base image pinned by digest. The runner has no

@@ -1,0 +1,13 @@
+# The jars of Tika's release that the image leaves out, as `PATTERN REASON' lines (#1668). The build
+# fails when a pattern matches no jar, so a new Tika release has this list checked again.
+#
+# For their licence, which praxeon/docs/licence-policy.md does not allow:
+junrar-*.jar UnRAR licence; a RAR archive gives no text without it
+jhighlight-*.jar CDDL-1.0 or LGPL-2.1; it colours source code
+# The parser that calls jhighlight ends its process without it. Without this jar, source code is read as
+# plain text, and a compiled program, a SAS table or a Matlab file gives no text.
+tika-parser-code-module-*.jar needs jhighlight
+#
+# Classifiers the service does not need, so that they need no origin record (models.sexp):
+tika-langdetect-charsoup-*.jar names the language, which the service does not ask Tika for
+tika-ml-junkdetect-*.jar a second check of a text file's character encoding (README.md)

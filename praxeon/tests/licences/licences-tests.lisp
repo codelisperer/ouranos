@@ -267,6 +267,53 @@ lists, plus one model, which the component check leaves to the manifest."
                        "not complete")
           "a usage policy with no digest"))))
 
+;;; --- the models an image carries for other programs (#1668) --------------------------------
+
+(defun %image-model (id &key (licence "Apache-2.0") (sha +sha+) (source "https://example.invalid/m")
+                             (record (format nil "~A.origin" id)))
+  (format nil "(:model :model-id ~S :file ~S :sha256 ~S :licence ~S :source ~S :origin-record ~S)"
+          id (format nil "~A.dat" id) sha licence source record))
+
+(defun %check-image (dir policy &rest entries)
+  (lic:check-image-models (%write dir "models.sexp" (format nil "(:image-models~{~%  ~A~})" entries))
+                          policy))
+
+(test a-model-in-an-image-is-held-to-the-rules-a-model-in-the-manifest-is
+  (with-directory (dir)
+    (let ((policy (%policy dir)))
+      (%write dir "m.origin" (%record "m"))
+      (%write dir "n.origin" (%record "n" :training-data "post-trained on outputs of Qwen3"))
+      (is (null (%check-image dir policy (%image-model "m"))))
+      (is (%mentions-p (%check-image dir policy (%image-model "m") (%image-model "n" :sha +other-sha+))
+                       "training data")
+          "the second model's record is read too")
+      (is (%mentions-p (%check-image dir policy (%image-model "m" :licence "GPL-2.0-only")) "GPL-2.0-only"))
+      (is (%mentions-p (%check-image dir policy (%image-model "m" :source "https://example.invalid/Qwen"))
+                       "\"qwen\""))
+      (is (%mentions-p (%check-image dir policy (%image-model "absent")) "does not exist"))
+      (is (%mentions-p (%check-image dir policy (%image-model "other" :record "m.origin"))
+                       "is for the model")))))
+
+(test a-list-of-an-image-s-models-that-is-not-complete-is-an-error-not-a-pass
+  (with-directory (dir)
+    (let ((policy (%policy dir)))
+      (%write dir "m.origin" (%record "m"))
+      (signals lic:licence-file-invalid (%check-image dir policy))
+      (signals lic:licence-file-invalid (%check-image dir policy "(:model :model-id \"m\")"))
+      (signals lic:licence-file-invalid (%check-image dir policy (%image-model "m" :sha "abc")))
+      (signals lic:licence-file-invalid
+        (%check-image dir policy (%image-model "m") (%image-model "m" :sha +other-sha+)))
+      (signals lic:licence-file-invalid
+        (%check-image dir policy (%image-model "m") (%image-model "n"))))))
+
+(test the-models-in-the-tika-image-pass-the-policy-the-tree-ships
+  (flet ((file (name)
+           (merge-pathnames name (uiop:pathname-parent-directory-pathname
+                                  (asdf:system-source-directory :praxeon)))))
+    (is (null (%rules (lic:check-image-models
+                       (file "deploy/tika/models.sexp")
+                       (lic:read-licence-policy (file "deploy/praxeon-service/licence-policy.sexp"))))))))
+
 ;;; --- programs -----------------------------------------------------------------------------
 
 (test a-file-that-names-an-excluded-program-fails

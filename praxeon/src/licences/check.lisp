@@ -25,7 +25,7 @@
            #:licence-file-invalid #:licence-file-invalid-path #:licence-file-invalid-detail
            #:violation #:violation-subject #:violation-rule
            #:licence-allowed-p #:excluded-name
-           #:check-components #:check-models #:check-programs #:report-violations))
+           #:check-components #:check-models #:check-image-models #:check-programs #:report-violations))
 
 (cl:in-package #:praxeon/licences)
 
@@ -393,26 +393,25 @@ this form."
         (%invalid path ":usage-policy is neither :none nor (:url ... :sha256 <64 lowercase hex digits>)")))
     p))
 
-(defun %model-violations (entry directory policy)
-  (let* ((subject (format nil "model ~A" (models:model-id entry)))
+(defun %model-violations (policy &key id licence named record-path)
+  "The violations by one model: its LICENCE, the strings NAMED, which the list it is in gives about
+it, and the origin record at RECORD-PATH."
+  (let* ((subject (format nil "model ~A" id))
          (out '()))
     (flet ((fail (fmt &rest args) (push (%violation subject (apply #'format nil fmt args)) out))
            (excluded (text) (excluded-name text policy)))
-      (multiple-value-bind (ok why) (licence-allowed-p (models:model-licence entry) policy)
+      (multiple-value-bind (ok why) (licence-allowed-p licence policy)
         (unless ok (fail "~A" why)))
-      (dolist (field (list (models:model-id entry) (models:model-source entry)
-                           (models:model-path entry) (models:model-origin entry)))
+      (dolist (field named)
         (let ((name (excluded field)))
           (when name (fail "the manifest names ~S, which the policy excludes, in ~S" name field))))
-      (let* ((record-path (merge-pathnames (uiop:parse-unix-namestring (models:model-origin-record entry))
-                                           directory))
-             (record (if (probe-file record-path)
-                         (handler-case (read-origin-record record-path)
-                           (licence-file-invalid (c) (fail "its origin record is not complete: ~A" c) nil))
-                         (progn (fail "its origin record ~A does not exist" (uiop:native-namestring record-path))
-                                nil))))
+      (let ((record (if (probe-file record-path)
+                        (handler-case (read-origin-record record-path)
+                          (licence-file-invalid (c) (fail "its origin record is not complete: ~A" c) nil))
+                        (progn (fail "its origin record ~A does not exist" (uiop:native-namestring record-path))
+                               nil))))
         (when record
-          (unless (equal (getf record :model-id) (models:model-id entry))
+          (unless (equal (getf record :model-id) id)
             (fail "its origin record is for the model ~S" (getf record :model-id)))
           (when (member (getf record :country) (licence-policy-excluded-countries policy)
                         :test #'string-equal)
@@ -432,6 +431,11 @@ this form."
                     (getf usage :url)))))))
     (nreverse out)))
 
+(defun %beside (path relative)
+  "RELATIVE, a path with forward slashes, in the directory of the file at PATH."
+  (merge-pathnames (uiop:parse-unix-namestring relative)
+                   (uiop:pathname-directory-pathname (uiop:ensure-pathname path :want-file t))))
+
 (defun check-models (manifest-path policy)
   "The violations of POLICY by the models in the manifest at MANIFEST-PATH. Each model's licence
 must be allowed; no excluded name may appear in its id, source, path or origin; and its origin
@@ -441,9 +445,47 @@ than :NONE must be on the approved list. Nothing is hashed: verifying the files 
 PRAXEON/MODELS's job at startup."
   (let ((manifest (models:read-model-manifest manifest-path)))
     (loop for entry in (models:manifest-models manifest)
-          append (%model-violations entry (uiop:pathname-directory-pathname
-                                           (uiop:ensure-pathname manifest-path :want-file t))
-                                    policy))))
+          append (%model-violations
+                  policy :id (models:model-id entry) :licence (models:model-licence entry)
+                         :named (list (models:model-id entry) (models:model-source entry)
+                                      (models:model-path entry) (models:model-origin entry))
+                         :record-path (%beside manifest-path (models:model-origin-record entry))))))
+
+(defparameter +image-model-fields+ '(:model-id :file :sha256 :licence :source :origin-record))
+
+(defun check-image-models (path policy)
+  "The violations of POLICY by the models an image carries, as the list at PATH gives them:
+  (:image-models
+   (:model :model-id \"...\" :file \"...\" :sha256 \"<64 lowercase hex digits>\" :licence \"...\"
+           :source \"<where the file comes from>\" :origin-record \"<path beside this file>\") ...)
+They are models that other programs in the deployment read, such as Tesseract's data files, so the
+service's model manifest does not name them. Every field is required, and the rules are the ones
+CHECK-MODELS applies. Signals LICENCE-FILE-INVALID when the file is not in this form, when it lists
+no model, and when two entries have the same id or the same checksum. Nothing is hashed: the image's
+build compares the checksums with its files."
+  (let ((entries (%read-file path :image-models))
+        (seen '()))
+    (unless (and (consp entries) (ignore-errors (list-length entries)))
+      (%invalid path "it lists no model"))
+    (loop for entry in entries
+          for i from 1
+          for what = (format nil "model ~D" i)
+          for p = (if (and (consp entry) (eq :model (first entry)))
+                      (%plist path what (rest entry) +image-model-fields+ +image-model-fields+)
+                      (%invalid path "~A is not a (:model ...) list" what))
+          do (dolist (key +image-model-fields+)
+               (unless (%non-empty-string-p (getf p key))
+                 (%invalid path "~A: ~S is not a non-empty string" what key)))
+             (unless (%hex-p (getf p :sha256))
+               (%invalid path "~A: :sha256 is not 64 lowercase hex digits" what))
+             (dolist (key '(:model-id :sha256))
+               (when (member (getf p key) seen :test #'string=)
+                 (%invalid path "~A repeats the ~S ~S" what key (getf p key)))
+               (push (getf p key) seen))
+          append (%model-violations
+                  policy :id (getf p :model-id) :licence (getf p :licence)
+                         :named (list (getf p :model-id) (getf p :source) (getf p :file))
+                         :record-path (%beside path (getf p :origin-record))))))
 
 ;;; --- programs ---------------------------------------------------------------------------------
 

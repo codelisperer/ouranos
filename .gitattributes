@@ -25,6 +25,7 @@
 *.jpg   binary
 *.jpeg  binary
 *.gif   binary
+*.tiff  binary
 *.ico   binary
 *.pdf   binary
 *.exe   binary

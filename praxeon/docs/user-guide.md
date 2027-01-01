@@ -1192,8 +1192,8 @@ curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
 
 **Scanned documents need `PRAXEON_TIKA_OCR_PRESET`** (#1668). A scanned page is an image, and Tika reads
 its text only when its image has Tesseract. The setting names a preset in Tika's configuration that
-asks for it; [`deploy/tika`](../../deploy/tika/README.md) has a configuration with one named
-`praxeon-ocr`.
+asks for it; [`deploy/tika`](../../deploy/tika/README.md) builds a Tika image with Tesseract and a preset
+named `praxeon-ocr`.
 
 - With it set, a PDF or an image file whose pages were not all read is refused, and nothing is stored.
   The error is 502 `text_recognition_unavailable` when Tesseract did not run or Tika has no such
