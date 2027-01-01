@@ -708,6 +708,9 @@ launcher opens it over the page, until the window is wide again. Opening and min
 for that page only: there is no
 pane:change, and the posture the app saved for a wide window stays. An app that does not offer
 :MINIMIZED has no launcher, so there the pane covers the page.
+Give the docking element a width of its own, not one that comes only from what it holds, such as
+max-content. Without the pane such an element is 0 pixels wide, which counts as out of reach, so in a
+narrow window the pane does not go back into it after the page hides it and shows it again.
 
 SAVED is what the app kept from the last pane:change event, a plist with any of :POSTURE, :REOPEN,
 :X, :Y, :W and :H. It may come from a file a person can edit, so what is not usable is ignored and a

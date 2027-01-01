@@ -12,6 +12,27 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **New system `praxeon/persona-ui`: pages to create and edit personas and teams** (part of #1547).
+  `make-persona-editor` takes the app's library, a function that says who the caller is, and the app's page
+  layout, and `wrap-editor` serves the pages under a prefix. They show what `check-persona` and `check-team`
+  find next to the field it is about, need no script, and answer 409 when somebody else has saved since the
+  form was opened. A user does not see an operator's persona and cannot change a locked field.
+- **`praxeon/persona:update-persona` and `update-team`** (part of #1547) store a changed version of an
+  authored definition, or of an edit whose definition is no longer shipped. Before, an app had to call
+  `persona-put`, which checks nothing.
+
+### Fixed
+
+- **`hyperion/kit/form`: `select-field`'s dropdown is styled, and `checkbox-group` with a `:help` text shows its
+  options in the normal text size** (part of #1547). In v0.1.11, the first release with these fields, the
+  dropdown has the browser's own style, which is white on a dark page, and the options have the help text's
+  small size. The `select` class is now on a `<div>` around the `<select>`, and the help text of every field is
+  a `<div>` and not a `<p>`, for an app whose stylesheet or tests name them.
+
+## v0.1.11 — 2027-01-01
+
 ### An app may have to act
 
 - **`hyperion/server-uv` limits the octets of requests it holds over all connections**
@@ -48,14 +69,6 @@ its tag.
 
 ### Added
 
-- **New system `praxeon/persona-ui`: pages to create and edit personas and teams** (part of #1547).
-  `make-persona-editor` takes the app's library, a function that says who the caller is, and the app's page
-  layout, and `wrap-editor` serves the pages under a prefix. They show what `check-persona` and `check-team`
-  find next to the field it is about, need no script, and answer 409 when somebody else has saved since the
-  form was opened. A user does not see an operator's persona and cannot change a locked field.
-- **`praxeon/persona:update-persona` and `update-team`** (part of #1547) store a changed version of an
-  authored definition, or of an edit whose definition is no longer shipped. Before, an app had to call
-  `persona-put`, which checks nothing.
 - **`hyperion/kit/form` has labelled form fields** (part of #1547): `text-field`, `text-area`, `lines-field`
   (a list of items, one on each line), `select-field`, `checkbox-group`, `colour-field`, and `locale-fields`
   for a text in several languages. Each takes a help text and the problems the server found, and ties them to
@@ -233,14 +246,13 @@ its tag.
   `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
   exist or that the user's account may not use, on the Claude Code and Codex backends. It was
   `:api-error`, so an app that handles that reason adds this one.
+- **A build of the offline service image or the CPU llama-server image outside Iron Bank uses Red Hat's
+  UBI 9 images by digest** (part of #1462), read from the new `deploy/ubi9.pin`, so two builds of one
+  commit start from the same images. Pass `$(deploy/ubi9-build-args.sh)` to `docker build` instead of the
+  `BASE_REGISTRY`, `BUILDER_IMAGE` and `BASE_IMAGE` options.
 
 ### Fixed
 
-- **`hyperion/kit/form`: `select-field`'s dropdown is styled, and `checkbox-group` with a `:help` text shows its
-  options in the normal text size** (part of #1547). In v0.1.11, the first release with these fields, the
-  dropdown has the browser's own style, which is white on a dark page, and the options have the help text's
-  small size. The `select` class is now on a `<div>` around the `<select>`, and the help text of every field is
-  a `<div>` and not a `<p>`, for an app whose stylesheet or tests name them.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`
