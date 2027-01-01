@@ -436,6 +436,7 @@ without quitting, for calling from Lisp.
 | `dokimasia/mnemosyne` | `dokimasia`, `mnemosyne` | `define-row-probe` and `define-query-probe`, which read the app's database. |
 | `dokimasia/hyperion` | `dokimasia`, `hyperion`, `mnemosyne` | `hyperion-target`, the settle check that waits for htmx, and sign-in with a session in the app's store. |
 | `dokimasia/examples/active-search` | `dokimasia`, `dokimasia/hyperion`, `hyperion/examples/active-search` | The worked example. |
+| `dokimasia/examples/persona-editor` | `dokimasia`, `dokimasia/hyperion`, `praxeon/examples/persona-editor` | The acceptance suite of praxeon's persona editor. |
 
 dokimasia attaches at `aion`: `dokimasia` itself never loads hyperion, mnemosyne, elenchon or
 praxeon, so an app on another stack loads only it. `dokimasia/mnemosyne` and

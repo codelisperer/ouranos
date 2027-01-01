@@ -153,3 +153,25 @@
                 :components ((:file "tests"))))
   :perform (test-op (o c)
              (uiop:symbol-call :dokimasia/examples/active-search/tests :run-tests)))
+
+;;; The persona editor's acceptance suite (#1547). It reaches right to praxeon's example app, as the
+;;; example above does to hyperion's.
+(defsystem "dokimasia/examples/persona-editor"
+  :description "Acceptance tests, as data, for praxeon's persona editor: its pages at desktop and phone width, in the light and the dark scheme (#1547)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("dokimasia" "dokimasia/hyperion" "praxeon/examples/persona-editor")
+  :components ((:module "examples/persona-editor"
+                :components ((:file "acceptance"))))
+  :in-order-to ((test-op (test-op "dokimasia/examples/persona-editor/tests"))))
+
+(defsystem "dokimasia/examples/persona-editor/tests"
+  :description "The persona editor's acceptance suite, run in a real headless browser."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("dokimasia/examples/persona-editor" "aion/cdp" "aion/fs" "fiveam")
+  :components ((:module "examples/persona-editor"
+                :components ((:file "tests"))))
+  :perform (test-op (o c)
+             (uiop:symbol-call :dokimasia/examples/persona-editor/tests :run-tests)))

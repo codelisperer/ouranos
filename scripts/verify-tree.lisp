@@ -390,6 +390,8 @@ decision someone made, not an accident -- which is the difference that matters."
 
 (defparameter +uv-systems+
   '(:aion/uv :aion/uv/net :aion/uv/process
+    ;; The persona editor in a browser (#1547).
+    :praxeon/examples/persona-editor :dokimasia/examples/persona-editor
     ;; The native HTTP server (pre-publication issue 117). It is a hyperion system, but it is HERE and not in
     ;; +SYSTEMS+ for the same reason as the three above: it opens sockets through libuv and
     ;; cannot load without a built vendor/libuv. Its PARSER is separate and pure precisely
@@ -432,6 +434,7 @@ not evidence of anything.")
     :hyperion/tests :hyperion/assets/tests :hyperion/sidecar/tests
     ;; dokimasia's two suites that start a hyperion app (#1028) serve on :uv for the same reason.
     :dokimasia/hyperion/tests :dokimasia/examples/active-search/tests
+    :dokimasia/examples/persona-editor/tests
     ;; praxeon/web's own suite (pre-publication issue 151) -- THE GAP THIS FILE ALREADY NAMES. Two entries
     ;; in +TEST-SYSTEMS+, `hyperion/update/tests' is justified as "invisible to this checker
     ;; until someone looked, which is the praxeon/web gap exactly", and the praxeon/web gap was

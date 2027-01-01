@@ -3043,7 +3043,7 @@ links and forms, and need no script.
 - **Posts from another site** are refused by their `Sec-Fetch-Site` or `Origin` header, and each form carries the
   token of `hyperion/csrf:wrap-csrf` when the app uses it. A proxy in front must pass the `Host` header on.
 
-The editor cannot try a persona out.
+The editor cannot try a persona out. `praxeon/examples/persona-editor` is an app with the editor in it.
 
 ## 18. Run the tests
 

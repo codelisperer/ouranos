@@ -513,6 +513,18 @@
   :components ((:module "tests" :components ((:file "persona-ui-tests"))))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/persona-ui/tests :run-tests)))
 
+;;; The editor in an app's own page. dokimasia/examples/persona-editor runs it in a browser.
+(defsystem "praxeon/examples/persona-editor"
+  :description "Example: the pages that create and edit personas and teams, in an app's own page (#1547)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/persona-ui" "praxeon/persona" "hyperion"
+               "hyperion/assets"             ; the page's stylesheets
+               "hyperion/server-uv"          ; the app chooses its HTTP server
+               "spinneret")
+  :components ((:module "examples/persona-editor"
+                :components ((:file "persona-editor")))))
+
 ;;; Local persona definitions in a database (#1547 step 1b). An aux system, like
 ;;; praxeon/results-db: praxeon's core keeps no datastore of its own.
 (defsystem "praxeon/persona-db"
