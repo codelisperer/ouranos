@@ -5,10 +5,9 @@
 # exist, gets the llama.cpp archive at its root by file name, as Iron Bank places the manifest's
 # resources, plus llama-cpp.pin, scripts/tree-id.sh and the Dockerfile. Then:
 #
-#   docker build --build-arg BASE_REGISTRY=registry.access.redhat.com \
-#     --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal CONTEXT
+#   docker build $(deploy/ubi9-build-args.sh) CONTEXT
 #
-# builds it from Red Hat's public UBI images instead of Iron Bank's.
+# builds it from Red Hat's public UBI images, pinned by digest, instead of Iron Bank's.
 set -eu
 [ $# -eq 2 ] || { echo "usage: deploy/llama-server/make-context.sh SOURCES-DIR CONTEXT" >&2; exit 2; }
 sources=$1

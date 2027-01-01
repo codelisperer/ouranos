@@ -220,6 +220,10 @@ its tag.
   `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
   exist or that the user's account may not use, on the Claude Code and Codex backends. It was
   `:api-error`, so an app that handles that reason adds this one.
+- **A build of the offline service image or the CPU llama-server image outside Iron Bank uses Red Hat's
+  UBI 9 images by digest** (part of #1462), read from the new `deploy/ubi9.pin`, so two builds of one
+  commit start from the same images. Pass `$(deploy/ubi9-build-args.sh)` to `docker build` instead of the
+  `BASE_REGISTRY`, `BUILDER_IMAGE` and `BASE_IMAGE` options.
 
 ### Fixed
 

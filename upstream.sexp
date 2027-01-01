@@ -525,10 +525,14 @@
  :upstream (:docker "pgvector/pgvector"))
 
 ;; The UBI 9 images the Praxeon service and llama-server images build on and run on (#1462). In
-;; Iron Bank the same tags come from its own registry. 9.9 was the version ubi9-minimal:latest
+;; Iron Bank the same tags come from its own registry; outside it, from Red Hat's, by the digests in
+;; deploy/ubi9.pin. 9.9 was the version ubi9-minimal:latest
 ;; reported on 2026-12-17.
 (:name "UBI 9 base images" :category :container
- :where ((:text "deploy/praxeon-service/Dockerfile" "ARG BUILDER_TAG=" nil)
+ :where ((:field "deploy/ubi9.pin" "version")
+         (:text "deploy/ubi9.pin" "builder    ubi9/ubi:" " ")
+         (:text "deploy/ubi9.pin" "base       ubi9/ubi-minimal:" " ")
+         (:text "deploy/praxeon-service/Dockerfile" "ARG BUILDER_TAG=" nil)
          (:text "deploy/praxeon-service/Dockerfile" "ARG BASE_TAG=" nil)
          (:text "deploy/praxeon-service/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
          (:text "deploy/praxeon-service/hardening_manifest.yaml" "BASE_TAG: \"" "\"")
