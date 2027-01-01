@@ -36,6 +36,9 @@
          (:id "team" :path "/personas/team/desk" :heading "The Desk"))
   :steps ((:visit (:input :path))
           (:expect-text "h1" (:input :heading))
+          ;; A checkbox's text is as large as the page's, and Bulma styles the dropdowns.
+          (:wait-for (:expression "[...document.querySelectorAll('.hy-check')].every(e => getComputedStyle(e).fontSize === getComputedStyle(document.body).fontSize)"))
+          (:wait-for (:expression "[...document.querySelectorAll('select')].every(e => getComputedStyle(e).appearance === 'none')"))
           (:wait-for (:expression "document.documentElement.scrollWidth <= window.innerWidth"))
           (:screenshot "form")
           (:audit)))

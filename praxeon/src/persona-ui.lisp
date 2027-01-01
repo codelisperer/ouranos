@@ -59,7 +59,7 @@
   '(:personas "Personas" :teams "Teams" :new-persona "New persona" :new-team "New team"
     :no-personas "There are no personas yet." :no-teams "There are no teams yet."
     :edited "edited here" :authored "written here" :operator-only "operators only"
-    :save "Save" :cancel "Cancel" :back "All personas"
+    :save "Save" :cancel "Cancel" :list "Personas and teams"
     :duplicate "Duplicate" :revert "Go back to the app's version" :delete "Delete"
     :revert-text "Your changes to this will be lost."
     :delete-text "This cannot be undone."
@@ -425,8 +425,15 @@ gives BASE's value."
 (defun %link (href text &optional (class "button"))
   (spin:with-html (:a :class class :href href text)))
 
+(defun %header (title &rest options)
+  "The page's header, with a space under it."
+  (spin:with-html (:div :class "block" (apply #'page:page-header title options))))
+
 (defun %note (text &optional (role "note"))
-  (spin:with-html (:p :class "notification" :role role text)))
+  "A message above the form. An \"alert\" says that nothing was saved, and looks like a field's error."
+  (spin:with-html
+    (:div :class "notification" :role role
+      (:p :class (and (string= role "alert") "hy-problem is-error") text))))
 
 (defun %form-page (r d &key (status 200) findings new-p from message version (name (%name d)))
   "The form of D. NEW-P when saving makes a new definition, and FROM is the id it was filled from. MESSAGE
@@ -440,7 +447,7 @@ a draft in which it may be empty."
          (action (cond (from (%url r kind from "duplicate")) (new-p (%url r kind "new")) (t (%url r kind id)))))
     (%respond r status title
       (lambda ()
-        (page:page-header title :breadcrumbs (list (cons (%label r :back) (%url r)) (cons title nil)))
+        (%header title :breadcrumbs (list (cons (%label r :list) (%url r)) (cons title nil)))
         (when message (%note message (if (= status 200) "status" "alert")))
         (unless new-p
           (when read-only (%note (%label r :read-only)))
@@ -487,7 +494,7 @@ a draft in which it may be empty."
           (:ul
             (dolist (d definitions)
               (spin:with-html
-                (:li (%link (%url r kind (p:definition-id d)) (%name d) nil)
+                (:li (%link (%url r kind (p:definition-id d)) (%name d) "is-underlined")
                      (:span " " (%shown r d :title))
                      (let ((marks (append (case (p:definition-origin d)
                                             (:edited (list (%label r :edited)))
@@ -499,9 +506,9 @@ a draft in which it may be empty."
       (when (%may-create-p r) (%link (%url r kind "new") new-label)))))
 
 (defun %list-page (r)
-  (%respond r 200 (%label r :personas)
+  (%respond r 200 (%label r :list)
     (lambda ()
-      (page:page-header (%label r :personas))
+      (%header (%label r :list))
       (%list-section r (%label r :personas) (%personas r) "persona" (%label r :new-persona) (%label r :no-personas))
       (%list-section r (%label r :teams) (remove-if-not (lambda (d) (%visible-p r d)) (p:list-teams (%r-library r)))
                      "team" (%label r :new-team) (%label r :no-teams)))))
@@ -512,11 +519,11 @@ no script."
   (let ((kind (%kind d)) (id (p:definition-id d)))
     (%respond r 200 label
       (lambda ()
-        (page:page-header label :breadcrumbs (list (cons (%label r :back) (%url r)) (cons (%name d) (%url r kind id))
+        (%header label :breadcrumbs (list (cons (%label r :list) (%url r)) (cons (%name d) (%url r kind id))
                                                    (cons label nil)))
         (spin:with-html
           (:p (:strong (%name d)))
-          (:p text)
+          (:p :class "block" text)
           (:form :method "post" :action (%url r kind id action)
             (:div :class "buttons"
               (%link (%url r kind id) (%label r :cancel))
