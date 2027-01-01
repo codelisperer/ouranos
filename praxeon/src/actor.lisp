@@ -1904,13 +1904,19 @@ in a list, and giving the thread's observer the history."
   agent (answer nil) (observe nil))
 
 (defvar *reply-check* nil
-  "The REPLY-CHECK of the turn running on this thread, or NIL.")
+  "The REPLY-CHECK of the turn running on this thread, or NIL. It is not inheritable: what a turn puts off
+is set by that turn's own thread only. A thread it starts learns from *REPLY-HELD-BACK*.")
+
+(defvar *reply-held-back* nil
+  "True during a turn of an agent that checks its replies, on its thread and on each thread started for it
+with the conveyed bindings, such as a parallel workflow step's.")
+(aion/dynamic:register-inheritable '*reply-held-back*)
 
 (defun reply-held-back-p ()
-  "Whether the turn running on this thread belongs to an agent that checks its replies, or was called by
-one. An observer that shows its events to the reader leaves out what the model wrote, such as a tool
+  "Whether what runs on this thread is part of a turn of an agent that checks its replies, which
+includes the agents and the workflows that its tools run. An observer that shows its events to the reader leaves out what the model wrote, such as a tool
 call's arguments, while this is true (#1667)."
-  (and *reply-check* t))
+  *reply-held-back*)
 
 (defun %held-back (agent)
   "The REPLY-CHECK that AGENT's own turn is running under, or NIL. An agent it calls has its own."
@@ -1922,13 +1928,18 @@ call's arguments, while this is true (#1667)."
         (setf (reply-check-answer check) (list payload))
         (apply #'evt:emit :answer :text text payload))))
 
-(defun %without-text-deltas (observer)
-  "OBSERVER without the :TEXT-DELTA events, those of an agent called as a means among them. It wraps
-the observer, rather than setting a flag, so that it holds on every thread the observer is passed to."
+(defun %without-unchecked-text (observer)
+  "OBSERVER without the :TEXT-DELTA events, and with :WITHHELD as the text of each :ANSWER. The checking
+agent's own :ANSWER is emitted after its stages, to OBSERVER itself, so these are the answers of agents
+that it calls, which its stages have not seen. It wraps the observer, rather than setting a flag, so that
+it holds on every thread the observer is passed to."
   (and observer
        (lambda (event)
-         (unless (eq :text-delta (evt:event-type event))
-           (funcall observer event)))))
+         (case (evt:event-type event)
+           (:text-delta nil)
+           (:answer (funcall observer (loop for (k v) on event by #'cddr
+                                            append (list k (if (eq k :text) :withheld v)))))
+           (t (funcall observer event))))))
 
 (defun %set-checked (message content)
   "Make CONTENT what MESSAGE says, keeping what the model wrote under :WRITTEN. MESSAGE itself is changed,
@@ -2009,7 +2020,8 @@ replies, the history and the :ANSWER event get the text as all of them left it."
             (unwind-protect
                  (multiple-value-bind (tn outcome more)
                      (let ((*reply-check* check)
-                           (evt:*observer* (%without-text-deltas evt:*observer*)))
+                           (*reply-held-back* t)
+                           (evt:*observer* (%without-unchecked-text evt:*observer*)))
                        (%run-stages agent stages input locale function))
                    (setf halted (turn:turn-halted tn)
                          reply (if halted (%halt-reason tn) (turn:turn-reply tn)))

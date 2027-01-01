@@ -156,3 +156,27 @@ route's name and a string, and the same for a page then opened on the agent's hi
     (multiple-value-bind (replies agent) (reopened #'web::%default-responder)
       (is (equal '("MARK-FINAL") replies) "control")
       (is (notany (lambda (m) (getf m :shown)) (actor:agent-history agent))))))
+
+(test the-status-line-names-no-arguments-of-a-parallel-step-s-tool-call
+  "A tool of the checking agent runs a workflow, whose parallel step emits its events on its own thread."
+  (flet ((status (stages)
+           (let* ((app nil) (seen '()) (step-thread nil)
+                  (inner (%marking-agent '() :look (lambda ()
+                                                     (setf step-thread sb-thread:*current-thread*)
+                                                     (push (%poll-update app) seen))))
+                  (outer (%marking-agent stages :look (let ((ran nil))
+                                                        (lambda ()
+                                                          (unless ran
+                                                            (setf ran t)
+                                                            (wf:run-workflow
+                                                             (wf:make-workflow
+                                                              "w" "e" (wf:parallel (wf:step "s" inner "x"))))))))))
+             (setf app (web:make-app :agent outer :agent-name "A"))
+             (%call app :post "/api/message" :json "{\"message\":\"hi\"}"
+                                             :headers '(("accept" . "application/json")))
+             (is (and step-thread (not (eq step-thread sb-thread:*current-thread*))))
+             (format nil "~{~A~%~}" seen))))
+    (is (search "look: MARK-ARGS" (status '())) "control")
+    (let ((seen (status (%replaces))))
+      (is (search "using look" seen))
+      (is (null (%marks seen)) "~S" (%marks seen)))))

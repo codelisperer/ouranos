@@ -3074,6 +3074,9 @@ one of them may act after the model, which is so for every stage except those ma
   `praxeon/conditions:reply-check-failed`, whose report does not quote the original error. Its
   `reply-check-failed-cause` is that error.
 
+An agent that it calls, as a tool or in a workflow a tool runs, may have answered with text these stages have
+not seen. The `:answer` event of that agent has `:withheld` as its `:text`, here and in a trace.
+
 Tool results, and the arguments in `:tool-call` events, are not replies, and no stage sees them. An observer
 an app writes should leave the arguments out while `(praxeon/actor:reply-held-back-p)` is true if it shows
 events to the reader.

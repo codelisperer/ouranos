@@ -137,7 +137,9 @@
 ;;;;   (:type :answer       :text ..)                      -- the turn's final reply. For an agent
 ;;;;                                                          whose own stages may change a reply, it
 ;;;;                                                          comes after them and has their text, and
-;;;;                                                          there are no :TEXT-DELTA events (#1667)
+;;;;                                                          there are no :TEXT-DELTA events; the
+;;;;                                                          :ANSWER of an agent it calls has
+;;;;                                                          :WITHHELD as its :TEXT (#1667)
 ;;;;   (:type :answer       :text .. :truncated t)         -- cut-off text a handler accepted
 ;;;;                                                          as the answer (ACCEPT-TRUNCATED)
 ;;;; The agent backends in praxeon/agent-backend, whose agent loop runs in another process (#1534),

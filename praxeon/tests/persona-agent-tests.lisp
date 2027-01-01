@@ -10,6 +10,7 @@
                     (#:ceiling #:praxeon/ceiling)
                     (#:cnd #:praxeon/conditions)
                     (#:evt #:praxeon/event)
+                    (#:wf #:praxeon/workflow)
                     (#:res #:praxeon/results)))
 
 (in-package #:praxeon/persona/agent-tests)
@@ -401,6 +402,10 @@
   "An agent whose turn writes both marks, with STAGES its own."
   (build (make-instance 'streaming :script (list (marked-call) (answer "MARK-FINAL"))) :stages stages))
 
+(defun marked-with (stages)
+  "An agent that calls the tool \"fan\" and then answers \"MARK-FINAL\"."
+  (build (fake (call "fan") (answer "MARK-FINAL")) :id "plain" :stages stages))
+
 (defun replacing () (turn:leave-stage "check" (lambda (tn) (turn:with-reply tn "checked"))))
 (defun halting (&optional (reason "REASON"))
   (turn:leave-stage "check" (lambda (tn) (turn:halt-with tn reason))))
@@ -452,6 +457,52 @@
     (is (search "checked" (sent (actor:agent-provider outer))))
     (is (null (marks-in seen)))
     (is (null (marks-in (actor:agent-history outer))))))
+
+(test an-agent-a-checking-agent-calls-emits-its-answer-without-the-text
+  "Its caller's stages have not seen that text. The caller's model still gets it, as a tool result."
+  (flet ((ask (inner &rest stages)
+           (let ((outer (build (fake (call "editor" :arguments (args "task" "x"))) :id "plain" :stages stages)))
+             (actor:register-agent-as-means outer inner)
+             (let ((events (events-of (lambda () (actor:run-turn outer "go")))))
+               (is (search "MARK-FINAL" (sent (actor:agent-provider outer))))
+               (mapcar (lambda (e) (evt:event-get e :text)) (of-type :answer events))))))
+    (is (equal "MARK-FINAL" (first (ask (marked)))) "control")
+    (is (equal '(:withheld "checked") (ask (marked) (replacing))))))
+
+(test a-parallel-workflow-inside-a-tool-is-part-of-the-checked-turn
+  "Its steps run on threads of their own (#1667). A step's agent that checks its replies puts off its own
+answer, and not that of the turn the workflow is part of."
+  (flet ((ask (&rest stages)
+           (let* ((held '()) (threads '()) (lock (sb-thread:make-mutex))
+                  (outer (marked-with stages))
+                  (events (events-of
+                           (lambda ()
+                             (actor:register-means
+                              outer "fan" "Runs two steps."
+                              (lambda (arguments)
+                                (declare (ignore arguments))
+                                (flet ((note (input)
+                                         (declare (ignore input))
+                                         (sb-thread:with-mutex (lock)
+                                           (pushnew sb-thread:*current-thread* threads)
+                                           (push (actor:reply-held-back-p) held))
+                                         "task"))
+                                  (wf:run-workflow
+                                   (wf:make-workflow "w" "e"
+                                                     (wf:parallel (wf:step "a" (marked) #'note)
+                                                                  (wf:step "b" (marked (halting)) #'note)))))
+                                "done"))
+                             (actor:run-turn outer "go")))))
+             (is (= 2 (length (remove sb-thread:*current-thread* threads))) "two threads of their own")
+             (values held events (actor:reply-held-back-p)))))
+    (multiple-value-bind (held events) (ask)
+      (is (equal '(nil nil) held) "control")
+      (is (member "MARK-FINAL" (marks-in events) :test #'equal) "control"))
+    (multiple-value-bind (held events after) (ask (replacing))
+      (is (equal '(t t) held))
+      (is (null after))
+      (is (null (marks-in events)))
+      (is (equal "checked" (evt:event-get (car (last (of-type :answer events))) :text))))))
 
 (test the-history-has-the-checked-reply-and-keeps-what-the-model-wrote-apart
   (let* ((agent (marked (replacing))) (provider (actor:agent-provider agent)))

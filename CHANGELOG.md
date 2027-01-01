@@ -24,7 +24,8 @@ its tag.
   `turn:guard-stage`. Its turns emit no `:text-delta`, so a chat page shows no draft even with `:stream-text t`.
   `:answer` comes after the stages and has their text, and so does the output in a trace. The history has the
   checked reply, and the next request sends it. What the model wrote is kept only under `:written` on the
-  message, so an app that reads the original from `:answer` or the history reads `:written` instead. An error a
+  message, so an app that reads the original from `:answer` or the history reads `:written` instead. The
+  `:answer` of another agent it calls during its turn has `:withheld` as its `:text`. An error a
   stage signals after the model replied arrives as `praxeon/conditions:reply-check-failed`, with the error in
   `reply-check-failed-cause`.
 - **`praxeon/assistant` runs an agent's own stages around a turn on an agent backend** (#1667). Before, with
