@@ -179,6 +179,19 @@ its tag.
 - **`mnemosyne/conn:db-lock-timeout`**, a `db-error`, is what `exec`, `query` and `map-query` signal when
   Postgres gave up waiting for a lock, after the connection's `lock_timeout` or for `NOWAIT` (#1609). It was a
   plain `db-error`.
+- **`praxeon/persona:check-persona` finds what to fix in a persona before it is saved** (part of #1547): no
+  role, an empty "must not", a locale without a role, tools or corpora the app does not offer, tools its rules
+  exclude, a name another persona has, and instructions too long for the app's budget. The user guide's
+  "What a good definition holds" says what to write in each part. `persona-instructions` returns a persona's
+  text for an agent's system prompt.
+- **`praxeon/persona` has teams of personas** (part of #1547): files `teams/*.team`, which
+  `load-persona-directory` returns as its second value, `make-library`'s `:teams`, and `persona-choices`'
+  `:team`, which gives a picker that team's members, the lead first. A team's `brief` is added to each
+  member's instructions with `persona-instructions`' `:team`. No persona's version changes. Users can edit
+  teams and write their own (`edit-team`, `author-team`, `team-diff`, `team-revert`, `delete-team`), kept in
+  `make-library`'s `:team-store`: in memory, or in the table `praxeon_persona_teams` with
+  `praxeon/persona-db:make-db-team-store`. A persona store an app wrote itself can hold teams too, in a second
+  instance, if it reads a definition with `definition-id` and `definition-text`.
 
 ### Changed
 
@@ -207,6 +220,10 @@ its tag.
   `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
   exist or that the user's account may not use, on the Claude Code and Codex backends. It was
   `:api-error`, so an app that handles that reason adds this one.
+- **A build of the offline service image or the CPU llama-server image outside Iron Bank uses Red Hat's
+  UBI 9 images by digest** (part of #1462), read from the new `deploy/ubi9.pin`, so two builds of one
+  commit start from the same images. Pass `$(deploy/ubi9-build-args.sh)` to `docker build` instead of the
+  `BASE_REGISTRY`, `BUILDER_IMAGE` and `BASE_IMAGE` options.
 
 ### Fixed
 
