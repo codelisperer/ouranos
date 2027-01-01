@@ -35,6 +35,14 @@ its tag.
   They hold on every path that runs the agent. It refuses a persona the caller may not see
   (`persona-unavailable`) and, with `:policy :local-only`, a model not known to run on this machine
   (`provider-not-local`). An app that joined its rules and `persona-instructions` itself can use it instead.
+- **A persona can be tried before it is saved** (part of #1547). `make-persona-editor` takes `:trial` and
+  `:person`, and a persona's form then has a "Try it" button that runs the draft's sample prompts.
+  `praxeon/persona:plan-trial` says what that can cost and `run-trial` runs it, for an app without the editor. A
+  tool runs only when `:safe-means` names it, and a model that may cost something needs the person's agreement.
+- **`praxeon/ceiling:local-grant`** (part of #1547) makes a grant inside the app's own process, for `make-ledger`.
+  Before, a ledger needed a signed grant.
+- **`praxeon/examples/persona-editor` ships a team of three personas in files** (part of #1547), which
+  `load-persona-directory` reads, and `ask` talks to one of them.
 - **An agent can carry its own rules** (part of #1547). `praxeon/actor:make-agent` takes `:stages`, `:permit`,
   `:data-policy`, `:before-model-call`, `:after-model-call`, `:event-fields` and `:locale`. They apply in
   `run-turn`, `run-turn-through`, `continue-turn` and when another agent calls it. A turn that one of its own

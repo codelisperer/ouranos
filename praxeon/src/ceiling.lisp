@@ -227,6 +227,13 @@ The billing record is the application's, written from the usage this returns in-
 
 (defun make-ledger (grant) (%make-ledger :grant grant))
 
+(defun local-grant (principal &key (group "") (capabilities '()) (tokens 0) (calls 0))
+  "A grant an app gives inside its own process, for MAKE-LEDGER: PRINCIPAL may use TOKENS tokens in CALLS model
+calls. Nothing signs it, so it says only what this process decided. A limit that another process sets comes
+as a signed grant, through VERIFY-GRANT."
+  (check-type principal string) (check-type tokens (integer 0)) (check-type calls (integer 0))
+  (%make-grant :principal principal :group group :capabilities capabilities :token-cap tokens :call-cap calls))
+
 (defun remaining-tokens (ledger)
   "Tokens left in this session's grant. READABLE BEFORE THE CALL, which is requirement 4:
 a UI renders \"you have N left\" from this rather than discovering the ceiling by hitting it."

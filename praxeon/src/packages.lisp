@@ -343,7 +343,7 @@
     model call rather than being appended to an answer already paid for.")
   (:export #:grant #:grant-p #:grant-principal #:grant-group #:grant-capabilities
            #:grant-token-cap #:grant-call-cap #:grant-expires-at #:grant-audience
-           #:grant-permits-p #:grant-permit-fn
+           #:grant-permits-p #:grant-permit-fn #:local-grant
            #:verify-grant #:ed25519-verifier #:make-ed25519-verifier #:ed25519-verifier-public-key
            #:*clock*
            #:encode-grant-token #:decode-grant-token
@@ -390,7 +390,8 @@
    #:agent-after-model-call #:agent-event-fields #:agent-locale
    #:labelled-result #:labelled-result-p #:labelled-result-text #:labelled-result-labels
    #:request-messages #:prompt-breakdown
-   #:means-entry #:means-entry-source #:register-means #:means-permitted-p #:agent-means-for
+   #:means-entry #:means-entry-source #:means-entry-fn #:make-means-entry
+   #:register-means #:means-permitted-p #:agent-means-for
    ;; untrusted content in a turn (#827)
    #:means-entry-untrusted #:means-entry-requires-user-intent #:means-entry-allow
    #:means-entry-max-per-turn
@@ -411,7 +412,7 @@
    #:deliberate #:act #:run-turn #:converse-repl
    #:run-turn-through #:*principal* #:*on-hold*
    ;; cancelling a turn (#984)
-   #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
+   #:turn-cancel #:make-turn-cancel #:turn-cancel-request #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
    #:on-cancel #:remove-on-cancel   ; for work a closed connection does not stop (#1562)
    ;; work that finishes after the call that started it (#532)
    #:started-result #:started-result-p #:started-result-text #:*tool-call-id*
