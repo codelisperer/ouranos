@@ -188,6 +188,27 @@ sends a byte."
                   "a 0.1 s statement under a 2 s timeout returns")
           (conn:disconnect c))))))
 
+(test a-wait-for-a-postgres-lock-past-lock-timeout-signals-db-lock-timeout
+  (with-each-pool-backend (backend)
+    (when (%postgres-p)
+      (let ((holder (conn:connect backend)) (c (conn:connect backend)) (key 1609001))
+        (unwind-protect
+             (progn
+               (conn:query holder "SELECT pg_advisory_lock(?)" key)
+               (conn:exec c "SET lock_timeout = '200ms'")
+               (is* (typep (handler-case (progn (conn:query c "SELECT pg_advisory_lock(?)" key) nil)
+                             (error (e) e))
+                           'conn:db-lock-timeout)
+                    "the wait was given up")
+               (is* (equal '((:|one| 1)) (conn:query c "SELECT 1 AS one"))
+                    "the connection is still usable afterwards")
+               (conn:query holder "SELECT pg_advisory_unlock(?)" key)
+               (is* (null (handler-case (progn (conn:query c "SELECT pg_advisory_lock(?)" key) nil)
+                            (error (e) e)))
+                    "control: the lock is granted once it is free"))
+          (conn:disconnect holder)
+          (conn:disconnect c))))))
+
 (test a-postgres-statement-cancelled-for-another-reason-is-a-plain-db-error
   ;; SQLSTATE 57014 is any cancellation. pg_cancel_backend from a second connection must not be
   ;; reported as a timeout.

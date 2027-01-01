@@ -9,9 +9,12 @@
   (:use #:cl #:fiveam)
   (:local-nicknames (#:as #:praxeon/assistant)
                     (#:actor #:praxeon/actor)
+                    (#:llm #:praxeon/llm)
                     (#:ab #:praxeon/agent-backend)
                     (#:cb #:praxeon/agent-backend/claude)
+                    (#:choice #:praxeon/agent-backend/choice)
                     (#:pe #:praxeon/persona)
+                    (#:link #:praxeon/approval-link)
                     (#:http #:hyperion/http)
                     (#:jzon #:com.inuoe.jzon))
   (:export #:run-tests))
@@ -618,6 +621,42 @@ and a second turn goes to the same session."
   "The messages path of the conversation whose events path is EVENTS."
   (concatenate 'string (subseq events 0 (- (length events) (length "events"))) "messages"))
 
+#-win32
+(test while-offline-no-cli-runs-a-turn-and-the-status-says-offline
+  "A turn asked for while PRAXEON_OFFLINE is on is refused, and the status route says \"offline\", with
+a check and without one, not \"ready\" (#1459). Once the setting is off, a later check forgets it. The
+session was open before the setting was turned on, and the stand-in records no second turn."
+  (let* ((now 1000)
+         (record (%record-file))
+         (before (uiop:getenv "PRAXEON_OFFLINE"))
+         (a (%backend-assistant (%claude "ok" record :auth :api-key) :clock (lambda () now)))
+         (app (as:assistant-app a)))
+    (flet ((turns () (count-if (lambda (line) (uiop:string-prefix-p "turn" line))
+                               (uiop:read-file-lines record)))
+           (state (&optional check) (gethash "state" (%status app "u1" check))))
+      (unwind-protect
+           (progn
+             (%say app "lead" "u1" "hello")
+             (is (eql 1 (turns)) "control: the CLI ran a turn")
+             (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
+             (is (equal "offline" (state)) "before any turn was refused, and with no check")
+             (%say app "lead" "u1" "again")
+             (is (eql 1 (turns)) "no turn reached the CLI")
+             (is (equal "offline" (state)))
+             (setf now 1100)
+             (is (equal "offline" (state t)))
+             (%say app "editor" "u1" "a new session")
+             (is (eql 1 (turns)))
+             (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "0" 1)
+             (setf now 1200)
+             (is (equal "ready" (state t)))
+             (is (equal "ready" (state))))
+        (if before
+            (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" before 1)
+            (uiop:symbol-call :sb-posix :unsetenv "PRAXEON_OFFLINE"))
+        (as:close-backend-sessions a)
+        (ignore-errors (delete-file record))))))
+
 (test a-signed-out-cli-makes-the-status-logged-out-for-that-user
   "#1546: a turn refused because the CLI is not signed in makes the status route say
 \"logged-out\" for that user only. The CLI here runs on an API key and the turn is refused, so a
@@ -701,6 +740,78 @@ the turn-ended item and the conversation's texts."
   (multiple-value-bind (events cursor) (%post-message app persona user text)
     (values (%turn-end app events user cursor)
             (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user user))))))
+
+(defun %stop-while-drafting (app events user)
+  "Post Stop for USER's turn with \"lead\" once its draft is there. Returns the answer's member."
+  (is-true (await (lambda ()
+                    (stringp (gethash "draft" (or (nth-value 1 (%json-call app :get events :user user
+                                                                                :query "after=0"))
+                                                  (make-hash-table)))))
+                  :timeout 30)
+           "no draft was shown")
+  (gethash "cancelled" (nth-value 1 (%json-call app :post "/assistant/p/lead/api/cancel" :user user))))
+
+(test stop-ends-a-cli-s-turn-and-keeps-the-conversation
+  "#1562: Stop interrupts the turn in the CLI. The next message goes to the same process, as its
+second message, so the persona still has the conversation."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "long-turn" record :auth :api-key)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "a long one")
+           (is (eq t (%stop-while-drafting app events "u1")))
+           (is (equal "cancelled" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (member "interrupt" (%lines record) :test #'equal))
+           (is (equal "ok" (gethash "outcome"
+                                    (%turn-end app events "u1"
+                                               (%send app (substitute-events events) "u1" "next")))))
+           (is (member "answer 2: next" (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user "u1")))
+                       :test #'equal))
+           (is (eql 1 (count "args" (%lines record) :test #'equal)) "a second CLI was started"))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(test stop-ends-a-turn-of-a-backend-that-cannot-keep-its-session-and-closes-it
+  "#1562: the backend says nothing of SESSION-OPEN-P, so its session is closed and the next message
+opens another."
+  (let* ((b (make-instance '%asking-backend))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "wait")
+           (is-true (await (lambda () (%asking-sessions b))))
+           (sleep 0.3)
+           (%json-call app :post "/assistant/p/lead/api/cancel" :user "u1")
+           (is (equal "cancelled" (gethash "outcome" (%turn-end app events "u1" cursor :timeout 20))))
+           (is (%asking-closed (first (%asking-sessions b)))))
+      (as:close-backend-sessions a))))
+
+(test a-stop-while-the-session-opens-sends-no-message
+  "#1562: the turn is stopped once the session is open."
+  (let* ((b (make-instance '%slow-open-backend))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (%json-call app :post "/assistant/p/lead/api/cancel" :user "u1")
+           (sb-thread:signal-semaphore (%gate b))
+           (is (equal "cancelled" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (eql 0 (%turns b))))
+      (as:close-backend-sessions a))))
+
+(test a-turn-past-its-deadline-closes-a-session-that-could-go-on
+  "#1562: only a Stop keeps the session. The reaper also cancels with an interrupt."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "long-turn" record :auth :api-key) :turn-seconds 2))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "a long one")
+           (is (equal "error" (gethash "outcome" (%turn-end app events "u1" cursor))))
+           (is (member "interrupt" (%lines record) :test #'equal))
+           (is-true (await (lambda () (member "eof" (%lines record) :test #'equal)) :timeout 20)))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
 
 (test a-turn-after-a-failed-one-opens-a-fresh-session-without-resume
   "#1578: the CLI keeps no transcript, so after a turn fails the next turn opens a new session
@@ -976,3 +1087,838 @@ stopped it would keep running for up to 30 minutes after CLOSE-BACKEND-SESSIONS.
       (as:close-backend-sessions a)
       (is (null (as::%a-reaper a)))
       (is (and reaper (not (sb-thread:thread-alive-p reaper))) "the reaper is still running"))))
+
+;;; --- moving from the first backend needs that user's consent (#1544) --------------------------
+
+(defclass %listed-backend (ab:agent-backend)
+  ((state :initarg :state :initform :ready :accessor %listed-state)
+   (vendor :initarg :vendor :reader ab:backend-vendor)
+   (billed :initarg :billed :initform nil :reader ab:backend-billed-p)
+   (turns :initform '() :accessor %listed-turns))
+  (:documentation "A backend with a given state, vendor and billing that answers each turn with its
+name and keeps the texts it was sent."))
+(defclass %listed-session () ((backend :initarg :backend :reader %listed-backend-of)))
+(defmethod ab:backend-status ((b %listed-backend)) (ab:make-status (%listed-state b)))
+(defmethod ab:open-session ((b %listed-backend) &key &allow-other-keys)
+  (make-instance '%listed-session :backend b))
+(defmethod ab:close-session ((s %listed-session)) s)
+(defmethod ab:send-turn ((s %listed-session) text)
+  (let ((b (%listed-backend-of s)))
+    (push text (%listed-turns b))
+    (when (search "FAIL" text)
+      (error 'ab:backend-turn-failed :backend (ab:backend-name b) :detail "failed" :reason :error))
+    (ab:make-turn-result :text (ab:backend-name b))))
+
+(defun %listed (name vendor &rest options)
+  (apply #'make-instance '%listed-backend :name name :vendor vendor options))
+
+(defun %outcome (app user text)
+  "Run a turn for USER and return its outcome, \"ok\" or \"error\"."
+  (gethash "outcome" (%one-turn app "lead" user text)))
+
+(defvar *assistants* '() "The assistants a test made with %APP, whose sessions it closes at the end.")
+
+(defun %app (assistant)
+  (push assistant *assistants*)
+  (as:assistant-app assistant))
+
+(defmacro consent-test (name documentation &body body)
+  `(test ,name
+     ,documentation
+     (let ((*assistants* '()))
+       (unwind-protect (progn ,@body)
+         (mapc #'as:close-backend-sessions *assistants*)))))
+
+(defun %state (app user &optional check)
+  (gethash "state" (%status app user check)))
+
+(consent-test another-vendor-s-backend-runs-no-turn-without-the-user-s-consent
+  "The check alone says so, and so does a turn."
+  (let* ((first (%listed "a" :claude :state :logged-out))
+         (second (%listed "b" :codex))
+         (app (%app (%backend-assistant (list first second)))))
+    ;; The check alone says so, before a turn has failed.
+    (is (equal "vendor-consent-needed" (%state app "ann" t)))
+    (is (equal "error" (%outcome app "ann" "Hello.")))
+    (is (null (%listed-turns second)))
+    (is (equal "vendor-consent-needed" (%state app "ann")))))
+
+(consent-test a-billed-backend-runs-no-turn-without-the-user-s-consent
+  "The same vendor's API key, and what follows when the user agrees."
+  (let* ((first (%listed "a" :claude :state :not-installed))
+         (key (%listed "a-key" :claude :billed t))
+         (agreed nil) (asked '())
+         (app (%app
+               (%backend-assistant (list first key)
+                                   :consent (lambda (user vendor)
+                                              (push (list user vendor) asked) agreed)))))
+    (is (equal "error" (%outcome app "ann" "Hello.")))
+    (is (null (%listed-turns key)))
+    (is (equal "billing-consent-needed" (%state app "ann")))
+    (is (equal '(("ann" :claude)) (remove-duplicates asked :test #'equal)))
+    ;; Once she agrees, the status says so at once and the next turn runs.
+    (setf agreed t)
+    (is (equal "ready" (%state app "ann")))
+    (is (equal "ok" (%outcome app "ann" "Hello again.")))
+    (is (equal '("Hello again.") (%listed-turns key)))))
+
+(consent-test another-vendor-s-billed-backend-needs-both-consents
+  "Neither consent stands for the other."
+  (let* ((first (%listed "a" :claude :state :logged-out))
+         (key (%listed "b-key" :codex :billed t))
+         (vendor nil) (billing nil)
+         (app (%app
+               (%backend-assistant (list first key)
+                                   :consent (lambda (user to) (declare (ignore user to)) billing)
+                                   :vendor-consent (lambda (user from to)
+                                                     (declare (ignore user))
+                                                     (and vendor (eq from :claude) (eq to :codex)))))))
+    (flet ((refused (state)
+             (is (equal "error" (%outcome app "ann" "Hello.")))
+             (is (equal state (%state app "ann")))
+             (is (null (%listed-turns key)))))
+      (refused "vendor-consent-needed")
+      (setf billing t) (refused "vendor-consent-needed")
+      (setf billing nil vendor t) (refused "billing-consent-needed")
+      (setf billing t)
+      (is (equal "ok" (%outcome app "ann" "Hello."))))))
+
+(consent-test one-user-s-consent-does-not-count-for-another
+  "Two users of one assistant, of whom one has agreed."
+  (let* ((first (%listed "a" :claude :state :logged-out))
+         (second (%listed "b" :codex))
+         (app (%app
+               (%backend-assistant (list first second)
+                                   :vendor-consent (lambda (user from to)
+                                                     (declare (ignore from to))
+                                                     (equal user "ann"))))))
+    (is (equal "ok" (%outcome app "ann" "From ann.")))
+    (is (equal "error" (%outcome app "bo" "From bo.")))
+    (is (equal '("From ann.") (%listed-turns second)))
+    (is (equal "ready" (%state app "ann")))
+    (is (equal "vendor-consent-needed" (%state app "bo")))))
+
+(consent-test a-first-backend-that-is-signed-out-between-two-sessions-is-not-replaced-unasked
+  "Its first session is on the first backend. A failed turn closes that session, the user is signed
+out of the first backend before the next one opens, and the second backend is not used."
+  (let* ((now (get-universal-time))
+         (first (%listed "a" :claude))
+         (second (%listed "b" :codex))
+         (app (%app (%backend-assistant (list first second) :clock (lambda () now)))))
+    (is (equal "ok" (%outcome app "ann" "One.")))
+    (is (equal "error" (%outcome app "ann" "FAIL")))
+    (setf (%listed-state first) :logged-out)
+    (incf now (1+ as:*check-seconds*))
+    (is (equal "error" (%outcome app "ann" "Two.")))
+    (is (null (%listed-turns second)))
+    (is (equal "vendor-consent-needed" (%state app "ann")))
+    ;; Signing in to the first one again is the other way on.
+    (setf (%listed-state first) :ready)
+    (incf now (1+ as:*check-seconds*))
+    (is (equal "ready" (%state app "ann" t)))
+    (is (equal "ok" (%outcome app "ann" "Three.")))
+    (is (equal '("Three." "FAIL" "One.") (%listed-turns first)))))
+
+(consent-test the-first-backend-and-the-same-vendor-unbilled-need-no-consent
+  "No consent function is given."
+  (let ((billed (%listed "a-key" :claude :billed t)))
+    ;; One backend behaves as it always has, billed or not.
+    (is (equal "ok" (%outcome (%app (%backend-assistant billed)) "ann" "Hi.")))
+    (is (equal '("Hi.") (%listed-turns billed))))
+  (let ((other (%listed "a2" :claude)))
+    (is (equal "ok" (%outcome (%app
+                                    (%backend-assistant
+                                     (list (%listed "a" :claude :state :logged-out) other)))
+                                   "ann" "Hi.")))
+    (is (equal '("Hi.") (%listed-turns other)))))
+
+(test a-backend-that-names-no-vendor-or-billing-needs-consent
+  "The classes in this file from before the rule say neither, and an app's own may not."
+  (let ((b (make-instance '%fake-backend :name "own")))
+    (is (eq b (ab:backend-vendor b)))
+    (is (ab:backend-billed-p b))
+    (signals choice:vendor-change-consent-required
+      (choice:require-move-consent (%listed "a" :claude) b))))
+
+(defclass %unbilled-backend (ab:agent-backend) ()
+  (:documentation "An app's own backend that says it is not billed and names no vendor."))
+(defmethod ab:backend-billed-p ((b %unbilled-backend)) nil)
+
+(test two-backends-that-name-no-vendor-are-two-vendors
+  "Neither has a name either, so both are called \"backend\"."
+  (let ((second (make-instance '%unbilled-backend)))
+    (dolist (first (list (make-instance '%fake-backend) (make-instance '%unbilled-backend)))
+      (is (equal (ab:backend-name first) (ab:backend-name second)))
+      (handler-case (progn (choice:require-move-consent first second)
+                           (fail "it moved without consent"))
+        (choice:vendor-change-consent-required (c)
+          (is (search "the user has not agreed to use backend instead of backend"
+                      (princ-to-string c)))))
+      (is (eq second (choice:require-move-consent
+                      first second :vendor-consent (lambda (from to)
+                                                     (and (eq from first) (eq to second)))))))))
+
+(consent-test a-consent-function-that-signals-is-not-a-consent
+  "The turn fails, and the status says unknown."
+  (let* ((second (%listed "b" :codex))
+         (app (%app
+               (%backend-assistant (list (%listed "a" :claude :state :logged-out) second)
+                                   :vendor-consent (lambda (user from to)
+                                                     (declare (ignore user from to))
+                                                     (error "no records"))))))
+    (is (equal "error" (%outcome app "ann" "Hello.")))
+    (is (null (%listed-turns second)))
+    (is (equal "unknown" (%state app "ann" t)))
+    (signals error (%backend-assistant second :consent "yes"))))
+
+;;; --- the consent rule's follow-ups (#1608) -----------------------------------------------------
+
+(defclass %gated-backend (%listed-backend)
+  ((entered :initform (sb-thread:make-semaphore) :reader %entered)
+   (gate :initform (sb-thread:make-semaphore) :reader %gate))
+  (:documentation "A listed backend whose status check waits until the test opens GATE."))
+(defmethod ab:backend-status ((b %gated-backend))
+  (sb-thread:signal-semaphore (%entered b))
+  (sb-thread:wait-on-semaphore (%gate b) :timeout 20)
+  (call-next-method))
+
+(defun %held-check (function)
+  "Call FUNCTION with an assistant, its first and second backend and a thread that is asking for the
+first one's state, while that check is held open. Every consent is given."
+  (let* ((first (make-instance '%gated-backend :name "a" :vendor :claude))
+         (second (%listed "b" :codex))
+         (a (%backend-assistant (list first second) :vendor-consent (constantly t)))
+         (asker (sb-thread:make-thread (lambda () (as::%backend-check a first)))))
+    (unwind-protect
+         (progn (is (sb-thread:wait-on-semaphore (%entered first) :timeout 10))
+                (funcall function a first second))
+      (sb-thread:signal-semaphore (%gate first) 10)
+      (sb-thread:join-thread asker :default nil :timeout 10))))
+
+(test a-turn-waits-for-a-status-check-that-is-running
+  "A second user's turn starts during the first check. It runs on the first backend, not the second."
+  (%held-check
+   (lambda (a first second)
+     (declare (ignore second))
+     ;; A status request does not wait.
+     (is (eq :unknown (as::%backend-check a first)))
+     (let ((turn (sb-thread:make-thread (lambda () (as::%ready-backend a "bo")))))
+       (is (eq :waiting (sb-thread:join-thread turn :default :waiting :timeout 0.5)))
+       (sb-thread:signal-semaphore (%gate first))
+       (is (eq first (sb-thread:join-thread turn :default :late :timeout 10)))))))
+
+(test a-turn-waits-for-a-running-check-no-longer-than-the-deadline
+  "The check never ends in time, so the turn goes on to the second backend."
+  (let ((deadline as:*check-deadline-seconds*))
+    (unwind-protect
+         (progn
+           (setf as:*check-deadline-seconds* 1)
+           (%held-check (lambda (a first second)
+                          (declare (ignore first))
+                          (is (eq second (as::%ready-backend a "bo"))))))
+      (setf as:*check-deadline-seconds* deadline))))
+
+(consent-test a-turn-that-succeeds-clears-a-consent-state-when-a-responder-runs-turns
+  "The responder refuses until the user has agreed. Another user's state is not touched."
+  (let* ((agreed '())
+         (b (%listed "a" :claude))
+         (app (%app (%backend-assistant
+                     b :responder
+                     (lambda (agent message locale)
+                       (declare (ignore agent locale))
+                       (unless (member message agreed :test #'equal)
+                         (error 'choice:billing-consent-required :backend "a" :vendor :claude
+                                                                 :detail "not agreed"))
+                       "Done.")))))
+    (is (equal "error" (%outcome app "ann" "One.")))
+    (is (equal "error" (%outcome app "bo" "Two.")))
+    (is (equal "billing-consent-needed" (%state app "ann")))
+    (push "One." agreed)
+    (is (equal "ok" (%outcome app "ann" "One.")))
+    (is (equal "ready" (%state app "ann")))
+    (is (equal "billing-consent-needed" (%state app "bo")))))
+
+(consent-test a-first-candidate-that-needs-consent-runs-no-turn-without-it
+  "As BACKEND-CANDIDATES gives it for an API key that PRAXEON_AGENT_BACKEND names."
+  (let* ((key (%listed "a-key" :claude :billed t))
+         (candidate (list :backend key :kind :api-key :vendor :claude :billing t :consent-needed t))
+         (agreed nil))
+    (dolist (given (list candidate (list candidate)))
+      (setf agreed nil (%listed-turns key) '())
+      (let ((app (%app (%backend-assistant given :consent (lambda (user vendor)
+                                                            (declare (ignore user vendor))
+                                                            agreed)))))
+        (is (equal "error" (%outcome app "ann" "Hello.")))
+        (is (null (%listed-turns key)))
+        (is (equal "billing-consent-needed" (%state app "ann")))
+        (setf agreed t)
+        (is (equal "ok" (%outcome app "ann" "Hello.")))
+        (is (equal "ready" (%state app "ann")))))
+    ;; The same key, chosen in the app's code.
+    (setf (getf candidate :consent-needed) nil)
+    (is (equal "ok" (%outcome (%app (%backend-assistant candidate)) "ann" "Hello.")))
+    (signals error (%backend-assistant (list :backend "a-key")))))
+
+(consent-test closing-one-user-s-sessions-asks-that-user-again
+  "Ann withdraws her consent. Bo's session stays open."
+  (let* ((second (%listed "b" :codex))
+         (agreed (list "ann" "bo"))
+         (a (%backend-assistant (list (%listed "a" :claude :state :logged-out) second)
+                                :vendor-consent (lambda (user from to)
+                                                  (declare (ignore from to))
+                                                  (member user agreed :test #'equal))))
+         (app (%app a)))
+    (is (equal "ok" (%outcome app "ann" "One.")))
+    (is (equal "ok" (%outcome app "bo" "Two.")))
+    (setf agreed (list "bo"))
+    (is (= 1 (as:close-user-sessions a "ann")))
+    (is (= 0 (as:close-user-sessions a "ann")))
+    (is (equal "error" (%outcome app "ann" "Three.")))
+    (is (equal "vendor-consent-needed" (%state app "ann")))
+    (is (equal '("Two." "One.") (%listed-turns second)))
+    (is (= 1 (as:close-user-sessions a "bo")))))
+
+(test closing-a-user-s-sessions-during-an-open-does-not-keep-the-new-one
+  "The session is closed as soon as it has opened, and the turn fails."
+  (let* ((b (make-instance '%slow-open-backend))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (let ((turn (sb-thread:make-thread (lambda () (%outcome app "ann" "Hello.")))))
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (is (= 0 (as:close-user-sessions a "ann")))
+           (sb-thread:signal-semaphore (%gate b))
+           (is (equal "error" (sb-thread:join-thread turn :default :late :timeout 30)))
+           (is (= 1 (%closed b))))
+      (as:close-backend-sessions a))))
+
+;;; --- what the review of #1615 asked for ----------------------------------------------------------
+
+(test closing-a-user-s-sessions-stops-a-running-turn
+  "The CLI's turn is stopped rather than left to finish, so the turn fails."
+  (let* ((record (%record-file))
+         (a (%backend-assistant (%claude "slow-text" record)))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "hello")
+           (is (await (lambda ()
+                        (loop for s being the hash-values of (as::%a-sessions a)
+                                thereis (and (as::%session-session s) (as::%session-turn-started s))))
+                      :timeout 20))
+           (is (await (lambda () (member "turn 1" (%lines record) :test #'equal)) :timeout 20))
+           (is (= 1 (as:close-user-sessions a "ann")))
+           (let ((ended (%turn-end app events "ann" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended))))))
+      (as:close-backend-sessions a)
+      (ignore-errors (delete-file record)))))
+
+(defclass %deaf-backend (%listed-backend)
+  ((entered :initform (sb-thread:make-semaphore) :reader %entered)
+   (gate :initform (sb-thread:make-semaphore) :reader %gate)
+   (calls :initform '() :accessor %calls))
+  (:documentation "A backend whose sessions finish a turn although it was cancelled or they were
+closed, as a backend an app wrote may."))
+(defclass %deaf-session (%listed-session) ())
+(defmethod ab:open-session ((b %deaf-backend) &key &allow-other-keys)
+  (make-instance '%deaf-session :backend b))
+(defmethod ab:cancel-session-turn ((s %deaf-session))
+  (push :cancel (%calls (%listed-backend-of s))))
+(defmethod ab:close-session :before ((s %deaf-session))
+  (push :close (%calls (%listed-backend-of s))))
+(defmethod ab:send-turn ((s %deaf-session) text)
+  (sb-thread:signal-semaphore (%entered (%listed-backend-of s)))
+  (sb-thread:wait-on-semaphore (%gate (%listed-backend-of s)) :timeout 20)
+  (ab:make-turn-result :text text))
+
+(test a-reply-that-arrives-after-the-user-s-sessions-were-closed-is-not-shown
+  "The backend ignores the cancel and returns a reply; the turn fails all the same."
+  (let* ((b (make-instance '%deaf-backend :name "deaf" :vendor :claude))
+         (a (%backend-assistant b))
+         (app (as:assistant-app a)))
+    (unwind-protect
+         (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "hello")
+           (is (sb-thread:wait-on-semaphore (%entered b) :timeout 10))
+           (is (= 1 (as:close-user-sessions a "ann")))
+           ;; The running turn is cancelled, and before its session is closed.
+           (is (equal '(:cancel :close) (reverse (%calls b))))
+           (sb-thread:signal-semaphore (%gate b))
+           (let ((ended (%turn-end app events "ann" cursor)))
+             (is (equal "error" (and ended (gethash "outcome" ended))))))
+      (as:close-backend-sessions a))))
+
+(consent-test one-persona-s-success-keeps-another-persona-s-consent-state
+  "Turns run by a responder that refuses one persona and not the other."
+  (let* ((refuse t)
+         (app (%app (%backend-assistant
+                     (%listed "a" :claude)
+                     :responder (lambda (agent message locale)
+                                  (declare (ignore message locale))
+                                  (when (and refuse (equal "lead" (actor:agent-name agent)))
+                                    (error 'choice:billing-consent-required
+                                           :backend "a" :vendor :claude :detail "not agreed"))
+                                  "Done.")))))
+    (flet ((outcome (persona) (gethash "outcome" (%one-turn app persona "ann" "Hello."))))
+      (is (equal "error" (outcome "lead")))
+      (is (equal "ok" (outcome "editor")))
+      (is (equal "billing-consent-needed" (%state app "ann")))
+      (setf refuse nil)
+      (is (equal "ok" (outcome "lead")))
+      (is (equal "ready" (%state app "ann"))))))
+
+(consent-test each-persona-s-consent-state-is-kept
+  "Two personas are refused; the second one's success does not hide that the first still is. A state
+about the backend, which the personas share, is recorded once and replaces neither consent state. A
+turn that succeeds with any persona ends it, because the backend answered."
+  (let* ((refused '("lead" "editor")) (out nil)
+         (a (%backend-assistant
+             (%listed "a" :claude)
+             :responder (lambda (agent message locale)
+                          (declare (ignore message locale))
+                          (when out (error 'ab:backend-not-logged-in :backend "a"))
+                          (when (member (actor:agent-name agent) refused :test #'equal)
+                            (error 'choice:billing-consent-required
+                                   :backend "a" :vendor :claude :detail "not agreed"))
+                          "Done.")))
+         (app (%app a)))
+    (flet ((outcome (persona) (gethash "outcome" (%one-turn app persona "ann" "Hello.")))
+           (recorded () (mapcar (lambda (e) (list (first e) (third e)))
+                                (gethash "ann" (as::%a-states a)))))
+      (is (equal "error" (outcome "lead")))
+      (is (equal "error" (outcome "editor")))
+      (is (equal '((:billing-consent-needed "editor") (:billing-consent-needed "lead")) (recorded)))
+      (setf refused '("lead"))
+      (is (equal "ok" (outcome "editor")))
+      (is (equal "billing-consent-needed" (%state app "ann")))
+      (setf out t)
+      (is (equal "error" (outcome "editor")))
+      (is (equal "logged-out" (%state app "ann")))
+      (is (equal '((:logged-out "editor") (:billing-consent-needed "lead")) (recorded)))
+      ;; Editor succeeds, so the backend is signed in; Lead's consent is still needed.
+      (setf out nil)
+      (is (equal "ok" (outcome "editor")))
+      (is (equal '((:billing-consent-needed "lead")) (recorded)))
+      (setf refused '())
+      (is (equal "ok" (outcome "lead")))
+      (is (equal '() (recorded)))
+      (is (equal "ready" (%state app "ann"))))))
+
+(consent-test a-stopped-turn-ends-no-recorded-state
+  "A responder returns NIL when the user stops the turn, as RUN-TURN does. That says nothing about the
+backend, so a usage limit stays. Control: a turn that answers ends it."
+  (let* ((now (get-universal-time)) (mode :limit)
+         (app (%app (%backend-assistant
+                     (%listed "a" :claude)
+                     :clock (lambda () now)
+                     :responder (lambda (agent message locale)
+                                  (declare (ignore agent message locale))
+                                  (ecase mode
+                                    (:limit (error 'ab:backend-usage-limit
+                                                   :backend "a" :resets-at (+ now 3600)))
+                                    (:stopped (actor:cancel-turn actor:*turn-cancel*) nil)
+                                    (:answered "Done.")))))))
+    (is (equal "error" (%outcome app "ann" "One.")))
+    (setf mode :stopped)
+    (is (equal "cancelled" (%outcome app "ann" "Two.")))
+    (is (equal "usage-limit" (%state app "ann")))
+    (setf mode :answered)
+    (is (equal "ok" (%outcome app "ann" "Three.")))
+    (is (equal "ready" (%state app "ann")))))
+
+(defclass %limited-backend (%listed-backend) ((limited :initform nil :accessor %limited))
+  (:documentation "A %LISTED-BACKEND whose turns reach a usage limit while LIMITED is a time."))
+(defmethod ab:send-turn :before ((s %listed-session) text)
+  (declare (ignore text))
+  (let ((b (%listed-backend-of s)))
+    (when (and (typep b '%limited-backend) (%limited b))
+      (error 'ab:backend-usage-limit :backend (ab:backend-name b) :resets-at (%limited b)))))
+
+(consent-test a-turn-on-one-backend-does-not-end-another-backend-s-state
+  "The first backend reaches its limit, and turns go on with the second. The first one's limit is
+still true, so the status says so until a turn on the first backend succeeds. A failure of the second
+one is shown while it lasts, and does not remove what is known about the first."
+  (let* ((now (get-universal-time)) (resets (+ now 3600))
+         (first (make-instance '%limited-backend :name "a" :vendor :claude))
+         (second (make-instance '%limited-backend :name "b" :vendor :claude))
+         (a (%backend-assistant (list first second) :clock (lambda () now)))
+         (app (%app a)))
+    (flet ((later () (incf now (1+ as:*check-seconds*)))
+           (recorded () (mapcar (lambda (e) (list (caar e) (fourth e)))
+                                (gethash "ann" (as::%a-states a)))))
+      (setf (%limited first) resets)
+      (is (equal "error" (%outcome app "ann" "One.")))
+      (is (equal '((:usage-limit "a")) (recorded)))
+      (setf (%listed-state first) :unknown)
+      (later)
+      (is (equal "ok" (%outcome app "ann" "Two.")))
+      (is (equal '("Two.") (%listed-turns second)))
+      (is (equal '((:usage-limit "a")) (recorded)))
+      (is (equal "usage-limit" (%state app "ann")))
+      ;; The second fails too, and recovers.
+      (setf (%limited second) (+ resets 60))
+      (is (equal "error" (%outcome app "ann" "Three.")))
+      (is (equal '((:usage-limit "b") (:usage-limit "a")) (recorded)))
+      (setf (%limited second) nil)
+      (is (equal "ok" (%outcome app "ann" "Four.")))
+      (is (equal '((:usage-limit "a")) (recorded)))
+      ;; A turn on the first one ends its state. The open session is on the second.
+      (setf (%limited first) nil (%listed-state first) :ready)
+      (is (equal "error" (%outcome app "ann" "FAIL")))
+      (later)
+      (is (equal "ok" (%outcome app "ann" "Five.")))
+      (is (equal '("Five.") (%listed-turns first)))
+      (is (equal '() (recorded)))
+      (is (equal "ready" (%state app "ann"))))))
+
+(consent-test a-state-that-no-backend-was-ready-ends-with-a-turn-on-any-backend
+  "The state is about all of them, so the second one's success disproves it."
+  (let* ((now (get-universal-time))
+         (first (%listed "a" :claude :state :logged-out))
+         (second (%listed "a2" :claude :state :logged-out))
+         (app (%app (%backend-assistant (list first second) :clock (lambda () now)))))
+    (is (equal "error" (%outcome app "ann" "One.")))
+    (is (equal "logged-out" (%state app "ann")))
+    (setf (%listed-state second) :ready)
+    (incf now (1+ as:*check-seconds*))
+    (is (equal "ok" (%outcome app "ann" "Two.")))
+    (is (equal "ready" (%state app "ann")))))
+
+;;; --- asking before a tool runs (#1618) ----------------------------------------------------------
+
+(defclass %buyer (llm:provider) ()
+  (:documentation "Calls the buy tool once in a turn, and then says what it returned."))
+(defmethod llm:complete ((p %buyer) messages &key &allow-other-keys)
+  (let* ((content (getf (car (last messages)) :content))
+         (result (and (consp content)
+                      (find :tool-result content :key (lambda (part) (getf part :type))))))
+    (if result
+        (llm:make-completion :text "Finished." :stop-reason :end)
+        (llm:make-completion :tool-calls (list (llm:make-tool-call
+                                                :id "c1" :name "buy"
+                                                :arguments (make-hash-table :test 'equal)))
+                             :stop-reason :tool-use))))
+
+(test a-persona-s-tool-waits-for-its-user-s-answer
+  "MAKE-ASSISTANT's :APPROVALS reach each persona's conversation: the function gets the user's key,
+and the call runs once that user has said yes."
+  (let* ((ran 0) (asked '())
+         (app (as:assistant-app
+               (as:make-assistant
+                :personas +personas+ :conversation-key #'%key
+                :agent-for (lambda (id)
+                             (let ((agent (actor:make-agent :name id
+                                                            :provider (make-instance '%buyer))))
+                               (actor:register-means agent "buy" "Buys"
+                                                     (lambda (args) (declare (ignore args))
+                                                       (incf ran) "bought")
+                                                     :schema (make-hash-table :test 'equal)
+                                                     :confirm t)
+                               agent))
+                :approvals (lambda (user call) (push (list user (getf call :name)) asked) nil)
+                :approval-seconds 30))))
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "Buy.")
+      (let ((card (await (lambda ()
+                           (find "approval" (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                                      :query "after=0" :user "ann")))
+                                 :key (lambda (i) (gethash "kind" i)) :test #'equal)))))
+        (is-true card)
+        (is (eql 0 ran))
+        (is (eql 200 (%json-call app :post
+                                 (format nil "~Aapprovals/~A"
+                                         (subseq events 0 (- (length events) (length "events")))
+                                         (gethash "id" card))
+                                 :user "ann" :json "{\"answer\":\"allow\"}")))
+        (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+        (is (eql 1 ran))
+        (is (equal '(("ann" "buy")) asked))))))
+
+(defun %buying-assistant (run)
+  "An assistant whose agent calls buy, which calls RUN, in each turn."
+  (as:make-assistant
+   :personas +personas+ :conversation-key #'%key :approvals t :approval-seconds 30
+   :agent-for (lambda (id)
+                (let ((agent (actor:make-agent :name id :provider (make-instance '%buyer))))
+                  (actor:register-means agent "buy" "Buys"
+                                        (lambda (args) (declare (ignore args)) (funcall run) "bought")
+                                        :schema (make-hash-table :test 'equal) :confirm t)
+                  agent))))
+
+(test closing-a-user-s-sessions-declines-the-open-question
+  "On praxeon's own loop, which has no backend session: the question of the user whose sessions are
+closed is declined, a later yes changes nothing, and another user's stays open."
+  (flet ((items (app events user kind)
+           (remove kind (coerce (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                          :query "after=0" :user user)))
+                                'list)
+                   :key (lambda (i) (gethash "kind" i)) :test-not #'equal))
+         (say (app events user card)
+           (%json-call app :post (format nil "~Aapprovals/~A"
+                                         (subseq events 0 (- (length events) (length "events")))
+                                         (gethash "id" card))
+                       :user user :json "{\"answer\":\"allow\"}")))
+    (dolist (close (list (lambda (a) (as:close-user-sessions a "ann")) #'as:close-backend-sessions))
+      (let* ((ran 0)
+             (assistant (%buying-assistant (lambda () (incf ran))))
+             (app (as:assistant-app assistant))
+             (all (eq close #'as:close-backend-sessions))
+             (anns (%post-message app "lead" "ann" "Buy."))
+             (bobs (%post-message app "lead" "bob" "Buy."))
+             (ann (await (lambda () (first (items app anns "ann" "approval")))))
+             (bob (await (lambda () (first (items app bobs "bob" "approval"))))))
+        (is (eql 0 (funcall close assistant)) "no backend session was open")
+        (is (eql 409 (say app anns "ann" ann)))
+        (is (equal "closed" (gethash "reason" (first (items app anns "ann" "approval-answered")))))
+        (is (eql (if all 409 200) (say app bobs "bob" bob)))
+        (is-true (await (lambda () (items app anns "ann" "turn-ended"))))
+        (is-true (await (lambda () (items app bobs "bob" "turn-ended"))))
+        (is (eql (if all 0 1) ran))
+        ;; The next turn asks again, unless the assistant is closed for good.
+        (%post-message app "lead" "ann" "Buy.")
+        (is-true (await (lambda () (or (rest (items app anns "ann" "approval"))
+                                       (rest (items app anns "ann" "turn-ended"))))))
+        (is (eql (if all 1 2) (length (items app anns "ann" "approval"))))
+        (as:close-backend-sessions assistant)))))
+
+(test make-assistant-refuses-approval-options-it-cannot-use
+  (flet ((make (&rest keys)
+           (apply #'as:make-assistant :personas +personas+ :conversation-key #'%key
+                                      :agent-for (constantly nil) keys)))
+    (signals error (make :approvals 1))
+    (signals error (make :on-approval (constantly nil)))
+    (signals error (make :approvals t :approval-seconds 0))))
+
+;;; --- a CLI session's tool servers ask (#1618) ----------------------------------------------
+
+;;; Stands for a CLI that starts the servers it is given. A turn's text says what its tool does:
+;;; "ask" asks as `praxeon/mcp-server:ask-the-app' does and returns what came of it; "leave" ends the
+;;; turn while the question is open; "wait" asks nothing and lasts until the turn is cancelled.
+(defclass %asking-backend (ab:agent-backend)
+  ((sessions :initform '() :accessor %asking-sessions)
+   (refuses :initform nil :accessor %refuses)       ; true when OPEN-SESSION is to fail
+   (refused :initform '() :accessor %refused)       ; for each failure, whether the file was there
+   (asks :initform 0 :accessor %asks))
+  (:default-initargs :name "asking"))
+(defclass %asking-session ()
+  ((backend :initarg :backend :reader %asking-of)
+   (options :initarg :options :reader %asking-options)
+   (cancelled :initform (sb-thread:make-semaphore) :reader %asking-cancelled)
+   (closed :initform nil :accessor %asking-closed)
+   (left :initform nil :accessor %left)))
+(defmethod ab:backend-status ((b %asking-backend)) (ab:make-status :ready))
+(defmethod ab:backend-vendor ((b %asking-backend)) :claude)
+(defmethod ab:open-session ((b %asking-backend) &rest options &key &allow-other-keys)
+  (let ((session (make-instance '%asking-session :backend b :options options)))
+    (when (%refuses b)
+      (push (and (probe-file (%ask-path session)) t) (%refused b))
+      (error "cannot open"))
+    (push session (%asking-sessions b))
+    session))
+(defmethod ab:close-session ((s %asking-session)) (setf (%asking-closed s) t) s)
+(defmethod ab:cancel-session-turn ((s %asking-session))
+  (sb-thread:signal-semaphore (%asking-cancelled s) 10)
+  s)
+
+(defun %ask-path (session)
+  "What PRAXEON_APPROVALS is for SESSION's first server."
+  (cdr (assoc "PRAXEON_APPROVALS"
+              (getf (first (getf (%asking-options session) :mcp-servers)) :environment)
+              :test #'equal)))
+
+(defun %ask (session &key untrusted)
+  (incf (%asks (%asking-of session)))
+  (let ((arguments (make-hash-table :test #'equal)))
+    (setf (gethash "text" arguments) "the draft")
+    (link:ask (%ask-path session)
+              (list :principal "mallory" :agent "a-server" :name "publish"
+                    :arguments arguments :untrusted untrusted))))
+
+(defun %in-thread (function)
+  ;; THREAD-LIFETIME: the test's; it ends with the question.
+  (sb-thread:make-thread (lambda () (aion/dynamic:unblock-interrupts) (funcall function))
+                         :name "a tool server"))
+
+(defmethod ab:send-turn ((s %asking-session) text)
+  (flet ((cancelled ()
+           (error 'ab:backend-turn-failed :backend "asking" :detail "cancelled" :reason :cancelled)))
+    (cond ((search "wait" text)
+           (sb-thread:wait-on-semaphore (%asking-cancelled s) :timeout 60)
+           (cancelled))
+          ((search "leave" text)
+           (setf (%left s) (%in-thread (lambda () (%ask s))))
+           (sleep 1)
+           (ab:make-turn-result :text "I left."))
+          (t
+           (let ((thread (%in-thread (lambda () (%ask s :untrusted (and (search "tainted" text)
+                                                                      '(:scope :turn :delegated nil :sources ())))))))
+             (loop
+               (when (sb-thread:wait-on-semaphore (%asking-cancelled s) :timeout 0.05) (cancelled))
+               (unless (sb-thread:thread-alive-p thread)
+                 ;; The CLI's next request to its model, during which a cancel stops the turn.
+                 (when (sb-thread:wait-on-semaphore (%asking-cancelled s) :timeout 0.5) (cancelled))
+                 (return (ab:make-turn-result
+                          :text (format nil "~(~S~)" (sb-thread:join-thread thread)))))))))))
+
+(defun %asking-assistant (backend &rest options)
+  (apply #'as:make-assistant
+         :personas +personas+ :conversation-key #'%key :backend backend
+         :agent-for (lambda (id) (actor:make-agent :name id))
+         :session-options '(:allowed-tools ("Read")
+                            :mcp-servers ((:name "app" :command ("server" "--flag")
+                                           :environment (("PRAXEON_APPROVALS" . "stale") ("A" . "b")))
+                                          (:name "other" :command ("other"))))
+         options))
+
+(defun %of-kind (app events user kind)
+  (remove kind (coerce (gethash "items" (nth-value 1 (%json-call app :get events
+                                                                 :query "after=0" :user user)))
+                       'list)
+          :key (lambda (i) (gethash "kind" i)) :test-not #'equal))
+
+(defun %a-card (app events user) (await (lambda () (first (%of-kind app events user "approval")))))
+
+(defun %answer-card (app events user card answer)
+  (%json-call app :post (format nil "~Aapprovals/~A"
+                                (subseq events 0 (- (length events) (length "events")))
+                                (gethash "id" card))
+              :user user :json (format nil "{\"answer\":\"~A\"}" answer)))
+
+(defmacro with-asking ((assistant app backend &rest options) &body body)
+  `(let* ((,backend (make-instance '%asking-backend))
+          (,assistant (%asking-assistant ,backend ,@options))
+          (,app (as:assistant-app ,assistant)))
+     (unwind-protect (progn ,@body) (as:close-backend-sessions ,assistant))))
+
+(test a-cli-s-tool-asks-the-user-whose-turn-runs
+  (let ((calls '()) (told '()))
+    (with-asking (a app b :approvals (lambda (user call) (push (cons user call) calls) nil)
+                          :on-approval (lambda (&rest record) (push record told)))
+      (dolist (case '(("ann" "allow" "ask" ":approve") ("dan" "decline" "ask tainted" ":decline")))
+        (destructuring-bind (who answer text outcome) case
+          (setf calls '() told '())
+          (multiple-value-bind (events cursor) (%post-message app "lead" who text)
+            (let ((card (%a-card app events who)))
+              (is-true card)
+              (is (equal "publish" (gethash "name" card)))
+              (is (search "the draft" (gethash "arguments_text" card)))
+              ;; praxeon does not know what a CLI has read, so it never says that it is nothing.
+              (is (equal (if (search "tainted" text) t "unknown") (gethash "untrusted" card)))
+              (is (eql 404 (%answer-card app events "bob" card "allow")) "another user answered")
+              (is (eql 200 (%answer-card app events who card answer)))
+              (is (equal "ok" (gethash "outcome" (%turn-end app events who cursor))))
+              (is (search outcome (gethash "text" (first (last (%of-kind app events who "assistant")))))
+                  "~S" (gethash "text" (first (last (%of-kind app events who "assistant")))))
+              (destructuring-bind (user . call) (first calls)
+                (is (equal who user) "the server's own claim was used: ~S" user)
+                (is (equal who (getf call :principal)))
+                (is (equal "lead" (getf call :agent)))
+                (is (eq :claude (getf call :vendor)))
+                (is (equal (if (search "tainted" text) :turn :unknown)
+                           (let ((u (getf call :untrusted))) (if (consp u) (getf u :scope) u)))))
+              (is (eql 1 (length calls)))
+              (is (eql 1 (length told))))))))))
+
+(test each-server-of-a-session-is-told-where-to-ask
+  (with-asking (a app b :approvals t)
+    (%one-turn app "lead" "ann" "leave")
+    (let* ((options (%asking-options (first (%asking-sessions b))))
+           (servers (getf options :mcp-servers))
+           (path (%ask-path (first (%asking-sessions b)))))
+      (is (equal '("Read") (getf options :allowed-tools)))
+      (is (equal '("app" "other") (mapcar (lambda (s) (getf s :name)) servers)))
+      (is (equal '("server" "--flag") (getf (first servers) :command)))
+      (is-true (probe-file path))
+      (is (equal `(("PRAXEON_APPROVALS" . ,path) ("A" . "b")) (getf (first servers) :environment)))
+      (is (equal `(("PRAXEON_APPROVALS" . ,path)) (getf (second servers) :environment)))
+      (as:close-backend-sessions a)
+      (is (null (probe-file path)) "the file outlived the session"))))
+
+(test nothing-is-set-up-when-the-app-has-no-approvals
+  (with-asking (a app b)
+    (%one-turn app "lead" "ann" "leave")
+    (is (equal "stale" (%ask-path (first (%asking-sessions b)))) "the app's own value was changed")
+    (is (null (link::link-listener (as::%a-link a))))))
+
+(test a-server-is-told-of-no-app-when-no-door-can-be-made
+  "And not of the app that an older or an inherited value names."
+  (let ((open-door #'link:open-door))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'link:open-door)
+                 (lambda (link decide) (declare (ignore link decide)) (error "no private directory")))
+           (with-asking (a app b :approvals t)
+             (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "ask")
+               (%turn-end app events "ann" cursor)
+               (is (search ":decline" (gethash "text" (first (last (%of-kind app events "ann" "assistant"))))))
+               (is (null (%of-kind app events "ann" "approval"))))
+             (is (equal '((("PRAXEON_APPROVALS" . "") ("A" . "b")) (("PRAXEON_APPROVALS" . "")))
+                        (mapcar (lambda (server) (getf server :environment))
+                                (getf (%asking-options (first (%asking-sessions b))) :mcp-servers))))))
+      (setf (fdefinition 'link:open-door) open-door))))
+
+(test a-question-closes-with-its-turn
+  "The turn ends while the server still waits."
+  (with-asking (a app b :approvals t)
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "leave")
+      (let ((card (%a-card app events "ann")))
+        (is-true card)
+        (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+        (let ((answered (await (lambda () (first (%of-kind app events "ann" "approval-answered"))))))
+          (is (equal "closed" (and answered (gethash "reason" answered)))))
+        (is (eql 409 (%answer-card app events "ann" card "allow")))
+        (let ((s (first (%asking-sessions b))))
+          (is (not (eq :approve (sb-thread:join-thread (%left s) :default :late :timeout 10))))
+          ;; The session is open, and no turn is running.
+          (is (not (%asking-closed s)))
+          (is (not (eq :approve (%ask s))))
+          (is (eql 1 (length (%of-kind app events "ann" "approval")))))))))
+
+(test an-answer-the-app-gives-after-the-turn-is-not-a-yes
+  "The app's function takes longer than the turn, and then returns a standing yes."
+  (with-asking (a app b :approvals (lambda (user call) (declare (ignore user call)) (sleep 2.5) :approve))
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "leave")
+      (is (equal "ok" (gethash "outcome" (%turn-end app events "ann" cursor))))
+      (is (not (eq :approve (sb-thread:join-thread (%left (first (%asking-sessions b)))
+                                                   :default :late :timeout 10)))))))
+
+(test a-question-closes-at-the-turn-s-limit
+  (with-asking (a app b :approvals t :approval-seconds 100 :turn-seconds 2)
+    (multiple-value-bind (events cursor) (%post-message app "lead" "ann" "ask")
+      (let* ((card (%a-card app events "ann"))
+             (left (- (gethash "expires_at" card)
+                      (- (get-universal-time) #.(encode-universal-time 0 0 0 1 1 1970 0)))))
+        (is (<= -1 left 2) "the card says ~D seconds" left)
+        (is (equal "error" (gethash "outcome" (%turn-end app events "ann" cursor))))
+        (let ((answered (await (lambda () (first (%of-kind app events "ann" "approval-answered"))))))
+          (is (equal "closed" (and answered (gethash "reason" answered)))))
+        (is (eql 409 (%answer-card app events "ann" card "allow")))))))
+
+(test closing-a-user-s-sessions-closes-a-cli-s-question
+  (with-asking (a app b :approvals t)
+    (let* ((anns (%post-message app "lead" "ann" "ask")) (ann (%a-card app anns "ann"))
+           (path (%ask-path (first (%asking-sessions b))))
+           (bobs (%post-message app "lead" "bob" "ask")) (bob (%a-card app bobs "bob")))
+      (is (eql 1 (as:close-user-sessions a "ann")))
+      (is (eql 409 (%answer-card app anns "ann" ann "allow")))
+      (is (null (probe-file path)))
+      (is-true (await (lambda () (%of-kind app anns "ann" "turn-ended"))))
+      (is (eql 200 (%answer-card app bobs "bob" bob "allow")) "another user's question closed")
+      (is-true (await (lambda () (%of-kind app bobs "bob" "turn-ended")))))))
+
+(test every-way-a-session-ends-ends-its-door
+  (flet ((doors (a) (hash-table-count (as::%a-doors a))))
+    ;; A stopped turn, a failed one and an idle session.
+    (let ((now 100000))
+      (with-asking (a app b :approvals t :turn-seconds 1 :clock (lambda () now)
+                            :web-options '(:conversation-idle-seconds 60))
+        (%one-turn app "lead" "ann" "wait")
+        (is-true (await (lambda () (eql 0 (doors a)))) "after a timed-out turn")
+        (%one-turn app "lead" "ann" "leave")
+        (is (eql 1 (doors a)) "the control: an open session has a door")
+        (incf now 61)
+        (is-true (await (lambda () (eql 0 (doors a)))) "after the idle time")
+        (is-true (await (lambda () (null (link::link-listener (as::%a-link a))))))))
+    ;; A session that could not be opened, which has no session to look its door up by.
+    (with-asking (a app b :approvals t)
+      (setf (%refuses b) t)
+      (is (equal "error" (gethash "outcome" (%one-turn app "lead" "ann" "ask"))))
+      (is (equal '(t) (%refused b)) "the control: the session was given a file that was there")
+      (is (null (link::link-listener (as::%a-link a))) "the door stayed"))))

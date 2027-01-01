@@ -125,7 +125,9 @@ the rest sorted, joined with \", \"."
   (declare field-order (List String))
   (define field-order
     (make-list "format" "id" "locale" "name" "title" "summary" "accent" "icon" "visibility"
-               "owner" "model" "means" "corpora"))
+               "owner" "model" "means" "corpora"
+               ;; A team's own fields. They come last, so that they change no persona's version.
+               "members" "lead"))
 
   (declare section-order (List String))
   (define section-order
@@ -234,12 +236,18 @@ left out. See the file's commentary for the rules."
   (define (%when bad f)
     (if bad (make-list f) Nil))
 
+  (declare %blank? (String -> Boolean))
+  (define (%blank? s)
+    "Whether the file would hold nothing for S: it is empty, or only white space."
+    (== (normalize-text s) ""))
+
   (declare check-structure (String * String * String * String * String * String * String
                             * String * String * String -> (List Finding)))
   (define (check-structure format id locale name title summary accent role visibility owner)
     "The findings that stop a definition from loading: an unsupported format, an id outside
 [A-Za-z0-9_-], no default locale, no name, title, summary or role in the default locale, an accent
-that is not #rrggbb, and a visibility or owner that is not one of its values. Empty means absent."
+that is not #rrggbb, and a visibility or owner that is not one of its values. Empty means absent, and so
+does only white space in the name, title, summary or role."
     (list:concat
      (make-list
       (%when (not (== format "1"))
@@ -248,17 +256,170 @@ that is not #rrggbb, and a visibility or owner that is not one of its values. Em
              (%blocking "bad-id" "id" "The id must be letters, digits, '_' or '-', and not empty."))
       (%when (== locale "")
              (%blocking "missing-locale" "locale" "The definition must name its default locale."))
-      (%when (== name "")
+      (%when (%blank? name)
              (%blocking "missing-display" "name" "The persona needs a name."))
-      (%when (== title "")
+      (%when (%blank? title)
              (%blocking "missing-display" "title" "The persona needs a title in its default locale."))
-      (%when (== summary "")
+      (%when (%blank? summary)
              (%blocking "missing-display" "summary" "The persona needs a summary in its default locale."))
-      (%when (== role "")
+      (%when (%blank? role)
              (%blocking "missing-role" "role" "The persona needs a role: what it is for, in its default locale."))
       (%when (and (not (== accent "")) (not (accent-ok? accent)))
              (%blocking "bad-accent" "accent" "The accent must be a colour written as #rrggbb."))
       (%when (not (or (== visibility "user") (== visibility "operator")))
              (%blocking "bad-visibility" "visibility" "The visibility must be user or operator."))
       (%when (not (or (== owner "system") (== owner "user")))
-             (%blocking "bad-owner" "owner" "The owner must be system or user."))))))
+             (%blocking "bad-owner" "owner" "The owner must be system or user.")))))
+
+  ;; --- what the file format can hold ----------------------------------------------------------
+  ;;
+  ;; A definition is kept as its canonical text, so a value the text cannot hold would read back as
+  ;; something else: a name with a line break in it as a name and another field. These find each such
+  ;; value. The arguments are parallel lists, one element for each value of the definition.
+
+  (declare %each ((String * String -> Boolean) * String * String * (List String) * (List String)
+                  -> (List Finding)))
+  (define (%each bad? code message fields values)
+    "A blocking finding for each of VALUES that BAD? is true of, on the field at its place in FIELDS."
+    (list:concat
+     (list:zipWith (fn (field value) (%when (bad? field value) (%blocking code field message)))
+                   fields values)))
+
+  (declare %line-break? (String -> Boolean))
+  (define (%line-break? s)
+    (lisp (-> Boolean) (s)
+      (cl:and (cl:find-if (cl:lambda (c) (cl:or (cl:char= c #\Newline) (cl:char= c #\Return))) s)
+              cl:t)))
+
+  (declare check-lines ((List String) * (List String) -> (List Finding)))
+  (define (check-lines fields values)
+    "A finding for each value with a line break in it, where the file has one line."
+    (%each (fn (_ v) (%line-break? v)) "line-break"
+           "This must be one line, with no line break in it." fields values))
+
+  (declare check-names ((List String) * (List String) -> (List Finding)))
+  (define (check-names fields names)
+    "A finding for each name with a comma in it, where the file separates names with commas."
+    (%each (fn (_ n) (lisp (-> Boolean) (n) (cl:and (cl:find #\, n) cl:t)))
+           "bad-name" "A name here must not have a comma in it." fields names))
+
+  (declare check-bodies ((List String) * (List String) -> (List Finding)))
+  (define (check-bodies fields bodies)
+    "A finding for each section's text with a line that the file would read as the next section's head."
+    (%each (fn (_ body)
+             (let ((text (normalize-text body)))
+               (lisp (-> Boolean) (text)
+                 (cl:or (cl:eql 0 (cl:search "--- " text))
+                        (cl:and (cl:search (cl:format cl:nil "~%--- ") text) cl:t)))))
+           "section-line" "A line here must not begin with three hyphens and a space, which starts a section."
+           fields bodies))
+
+  (declare check-locales ((List String) * (List String) -> (List Finding)))
+  (define (check-locales fields locales)
+    "A finding for each locale that is not letters, digits, '_' or '-', and for each that a field has
+twice."
+    (<> (%each (fn (_ l) (not (%id-ok? l))) "bad-locale"
+               "A locale must be letters, digits, '_' or '-', and not empty." fields locales)
+        (map (fn (field) (%blocking "repeated-locale" field "This has two texts for one locale."))
+             (map %until-space (%repeated (list:zipWith (fn (f l) (<> f (<> " " l))) fields locales))))))
+
+  (declare %until-space (String -> String))
+  (define (%until-space s)
+    (lisp (-> String) (s) (cl:subseq s 0 (cl:position #\Space s))))
+
+  ;; --- the quality checks -----------------------------------------------------------------
+  ;;
+  ;; What an editor shows before a definition is saved. The app's own facts, such as the means it
+  ;; offers, come in as arguments.
+
+  (declare %advisory (String * String * String -> Finding))
+  (define (%advisory code field message)
+    (Finding Advisory code field message))
+
+  (declare %absent ((List String) * (List String) -> (List String)))
+  (define (%absent wanted present)
+    "The members of WANTED that PRESENT does not hold, in order."
+    (list:filter (fn (w) (not (list:member w present))) wanted))
+
+  (declare check-text (String * String * (List String) * (List String) -> (List Finding)))
+  (define (check-text must-not samples locales role-locales)
+    "Advice on a definition's text: no MUST-NOT, no SAMPLES, both given in the default locale, and
+each of LOCALES, the locales the definition has any text in, that is not in ROLE-LOCALES."
+    (list:concat
+     (make-list
+      (%when (== (item-lines must-not) "")
+             (%advisory "empty-must-not" "must-not" "The persona does not say what it must not do."))
+      (%when (== (item-lines samples) "")
+             (%advisory "no-samples" "samples" "The persona has no sample prompts, so there is nothing to try it with."))
+      (map (fn (l)
+             (%advisory "locale-gap" "role"
+                        (<> "The persona has some text in " (<> l " and no role in it, so an agent answering in that locale gets the role in the default one."))))
+           (%absent locales role-locales)))))
+
+  (declare check-offered (String * String * String * (List String) * (List String) -> (List Finding)))
+  (define (check-offered code field what wanted offered)
+    "A blocking finding with CODE for each name in WANTED, the allowlist in FIELD, that OFFERED does not
+hold. WHAT is what a name stands for."
+    (map (fn (name)
+           (%blocking code field (<> "This app has no " (<> what (<> " named " (<> name "."))))))
+         (%absent wanted offered)))
+
+  (declare check-excluded ((List String) * (List String) -> (List Finding)))
+  (define (check-excluded means excluded)
+    "A blocking finding for each of MEANS that the app's rules exclude for every persona."
+    (map (fn (name)
+           (%blocking "means-excluded-by-rules" "means"
+                      (<> "The app's rules let no persona use " (<> name "."))))
+         (list:filter (fn (m) (list:member m excluded)) means)))
+
+  (declare check-name (String * (List String) -> (List Finding)))
+  (define (check-name name others)
+    "Advice when NAME is one of OTHERS, the other personas' names, whatever the case."
+    (let ((same (fn (other)
+                  (lisp (-> Boolean) (name other)
+                    (cl:string-equal (cl:string-trim " " name) (cl:string-trim " " other))))))
+      (%when (and (not (== (trim-value name) "")) (list:any same others))
+             (%advisory "duplicate-name" "name" "Another persona has this name."))))
+
+  (declare check-length (Integer * Integer * Boolean * String -> (List Finding)))
+  (define (check-length tokens budget estimated locale)
+    "A finding when TOKENS, the length of the instructions an agent gets in LOCALE, is over BUDGET, or
+advice when it is over four fifths of it. ESTIMATED says that no tokenizer counted them."
+    (let ((over (> tokens budget))
+          (message (lisp (-> String) (tokens budget estimated locale)
+                     (cl:format cl:nil "The instructions in ~A are ~:[~;about ~]~D tokens long, with the app's rules, and the budget is ~D."
+                                locale estimated tokens budget))))
+      (%when (or over (> (* 5 tokens) (* 4 budget)))
+             (if over
+                 (%blocking "too-long" "brief" message)
+                 (%advisory "too-long" "brief" message)))))
+
+  ;; --- teams ------------------------------------------------------------------------------
+
+  (declare %repeated ((List String) -> (List String)))
+  (define (%repeated names)
+    "Each of NAMES that is there more than once, once."
+    (list:remove-duplicates
+     (list:filter (fn (n) (> (list:length (list:filter (fn (m) (== m n)) names)) 1)) names)))
+
+  (declare check-team-structure (String * String * String * String * String * String * String
+                                 * (List String) * String -> (List Finding)))
+  (define (check-team-structure format id locale name title summary accent members lead)
+    "The findings that stop a team from loading: those a persona's own header has, no members, a member
+named twice, and a LEAD that is not one of MEMBERS. Empty means absent."
+    (list:concat
+     (make-list
+      ;; A team has no role, visibility or owner, so those are given as good ones.
+      (check-structure format id locale name title summary accent "team" "user" "system")
+      (%when (list:null? members)
+             (%blocking "no-members" "members" "The team has no members."))
+      (map (fn (m) (%blocking "repeated-member" "members" (<> m " is in the team twice.")))
+           (%repeated members))
+      (%when (and (not (== lead "")) (not (list:member lead members)))
+             (%blocking "team-lead-not-member" "lead" (<> lead " leads the team and is not one of its members."))))))
+
+  (declare check-members ((List String) * (List String) -> (List Finding)))
+  (define (check-members members ids)
+    "A blocking finding for each of MEMBERS that is not in IDS, the personas there are."
+    (map (fn (m) (%blocking "team-member-missing" "members" (<> "There is no persona with the id " (<> m "."))))
+         (%absent members ids))))

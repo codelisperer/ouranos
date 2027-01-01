@@ -202,10 +202,29 @@
  :upstream (:manual "https://platform.claude.com/docs/en/models/overview")
  :reviewed "2026-10-17")
 
+;; The revision the client and the server speak, and the schema their tests check it against
+;; (#1616), which must be the same revision.
 (:name "MCP protocol revision" :category :api
- :where ((:text "praxeon/src/mcp/client.lisp" "(defparameter +protocol-version+ \"" "\""))
+ :where ((:text "praxeon/src/mcp/client.lisp" "(defparameter +protocol-version+ \"" "\"")
+         (:text "praxeon/src/mcp-server/server.lisp" "(defparameter +protocol-version+ \"" "\"")
+         (:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2026-07-28"))
  :upstream (:manual "https://modelcontextprotocol.io/specification")
  :reviewed "2026-10-03")
+
+;; The schemas of the legacy revisions praxeon still speaks. Each is named by its revision and
+;; stays at it, so there is no newer release to take.
+(:name "MCP schema, revision 2025-11-25" :category :api
+ :where ((:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2025-11-25"))
+ :upstream (:manual "https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema/2025-11-25")
+ :reviewed "2026-12-29")
+(:name "MCP schema, revision 2025-06-18" :category :api
+ :where ((:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2025-06-18"))
+ :upstream (:manual "https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema/2025-06-18")
+ :reviewed "2026-12-29")
+(:name "MCP schema, revision 2025-03-26" :category :api
+ :where ((:field "praxeon/tests/fixtures/mcp-schema/ASSETS.pin" "mcp-schema-2025-03-26"))
+ :upstream (:manual "https://github.com/modelcontextprotocol/modelcontextprotocol/tree/main/schema/2025-03-26")
+ :reviewed "2026-12-29")
 
 (:name "Voyage default embedding model" :category :api
  :where ((:text "praxeon/src/embedding.lisp" "(%model-or-default \"voyage\" nil \"" "\""))
@@ -506,10 +525,14 @@
  :upstream (:docker "pgvector/pgvector"))
 
 ;; The UBI 9 images the Praxeon service and llama-server images build on and run on (#1462). In
-;; Iron Bank the same tags come from its own registry. 9.9 was the version ubi9-minimal:latest
+;; Iron Bank the same tags come from its own registry; outside it, from Red Hat's, by the digests in
+;; deploy/ubi9.pin. 9.9 was the version ubi9-minimal:latest
 ;; reported on 2026-12-17.
 (:name "UBI 9 base images" :category :container
- :where ((:text "deploy/praxeon-service/Dockerfile" "ARG BUILDER_TAG=" nil)
+ :where ((:field "deploy/ubi9.pin" "version")
+         (:text "deploy/ubi9.pin" "builder    ubi9/ubi:" " ")
+         (:text "deploy/ubi9.pin" "base       ubi9/ubi-minimal:" " ")
+         (:text "deploy/praxeon-service/Dockerfile" "ARG BUILDER_TAG=" nil)
          (:text "deploy/praxeon-service/Dockerfile" "ARG BASE_TAG=" nil)
          (:text "deploy/praxeon-service/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
          (:text "deploy/praxeon-service/hardening_manifest.yaml" "BASE_TAG: \"" "\"")

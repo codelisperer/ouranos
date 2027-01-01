@@ -403,7 +403,7 @@
   :perform (test-op (o c) (uiop:symbol-call :hyperion/desktop-ui/tests :run-tests)))
 
 (defsystem "hyperion/kit"
-  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), and the dock panel (#67)."
+  :description "Generic collection-page components: page header, breadcrumbs, empty state, segmented control, toggle group, dialogs, the destructive confirm, the undo notice, the list toolbar, the properties panel, the appearance picker (#981), the dock panel (#67), the pane that docks, floats and minimizes (#1544), and labelled form fields (#1547)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
@@ -421,7 +421,9 @@
                              (:file "toolbar")
                              (:file "panel")
                              (:file "dock")
-                             (:file "appearance"))))
+                             (:file "pane")
+                             (:file "appearance")
+                             (:file "form"))))
   :in-order-to ((test-op (test-op "hyperion/kit/tests"))))
 
 (defsystem "hyperion/kit/tests"
@@ -569,6 +571,8 @@
                ;; the unsaved-changes guard, driven through aion/cdp (#982)
                (:file "tests/unsaved-browser-tests")
                (:file "tests/kit-browser-tests")    ; uses the smoke page's browser helpers
+               ;; the pane that docks, floats and minimizes, driven through aion/cdp (#1544)
+               (:file "tests/pane-browser-tests")
                ;; htmx's SSE extension against sse-response, driven through aion/cdp (#1479)
                (:file "tests/sse-browser-tests")
                ;; htmx's WebSocket extension against hyperion/htmx-ws; after the SSE file,
@@ -641,6 +645,7 @@
                ;; through the shared client and nothing here names dexador. It still
                ;; arrives transitively, which is the point: declared where it is used.
                "aion/random" "com.inuoe.jzon" "cl-base64"
+               "aion/private-directory"   ; the staging directory's permissions, set and checked (#1618)
                ;; sb-posix for the Linux strategy (#251): chmod, link and rename(2), which the
                ;; AppImage replacement needs and CL does not provide, and for the private
                ;; staging directory. Unix only, as in cons: SBCL's Windows sb-posix is thinner,
@@ -668,6 +673,7 @@
   ;; in for a source can state it (pre-publication issue 332). An SBCL contrib, so nothing new is pulled in.
   :depends-on ("aion/fs" "hyperion/update" "aion/platform"   ; update-client-tests.lisp calls platform:
                "aion/random"   ; ...and aion/random:random-hex, for a fresh ACL test directory (#166)
+               "aion/private-directory"   ; the Windows access lists the staging tests read back
                "fiveam" "aion/signature" "cl-base64"
                (:require "sb-bsd-sockets")
                ;; sb-posix for update-appimage-tests.lisp, which checks file modes and makes a
@@ -729,11 +735,19 @@
 
 ;;; The routes an app mounts for aion/oauth sign-ins (#527): the page the browser returns to, and
 ;;; the app's client ID metadata document.
+(defsystem "hyperion/forwarding"
+  :description "A page that sends the browser on to another site, for the answer to a form POST (#1181)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ()
+  :components ((:file "src/forwarding"))
+  :in-order-to ((test-op (test-op "hyperion/oauth/tests"))))
+
 (defsystem "hyperion/oauth"
   :description "The routes an app mounts for aion/oauth sign-ins: the return page and the client metadata document (#527)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("hyperion" "aion/oauth")
+  :depends-on ("hyperion" "hyperion/forwarding" "aion/oauth" "aion/log")
   :components ((:file "src/oauth"))
   :in-order-to ((test-op (test-op "hyperion/oauth/tests"))))
 
@@ -743,6 +757,20 @@
                "com.inuoe.jzon" "quri")
   :components ((:file "tests/oauth-tests"))
   :perform (test-op (o c) (uiop:symbol-call :hyperion/oauth/tests :run-tests)))
+
+(defsystem "hyperion/oidc"
+  :description "The routes that sign an app's own users in through an OpenID Connect provider, and checks of their roles and groups (#1505)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("hyperion" "hyperion/forwarding" "aion/oidc" "aion/secret" "aion/log")
+  :components ((:file "src/oidc"))
+  :in-order-to ((test-op (test-op "hyperion/oidc/tests"))))
+
+(defsystem "hyperion/oidc/tests"
+  :description "Tests for hyperion/oidc, against aion/oidc's test provider."
+  :depends-on ("hyperion/oidc" "hyperion" "aion/oidc" "aion/oidc/tests" "fiveam" "quri")
+  :components ((:file "tests/oidc-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :hyperion/oidc/tests :run-tests)))
 
 ;;; Lends each request a connection from a mnemosyne pool, bound to the app's own connection
 ;;; variable (#325), so an app written against one global connection can run under

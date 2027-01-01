@@ -18,20 +18,28 @@
                     (#:jzon #:com.inuoe.jzon))
   (:documentation "Apache Tika server as a PRAXEON/RETRIEVAL document parser (#1457).")
   (:export #:tika-parser #:make-tika-parser #:tika-base-url #:tika-stay-local #:tika-put
-           #:xhtml-text))
+           #:xhtml-text #:*max-reply-octets*))
 
 (in-package #:praxeon/tika)
 
+(defparameter *max-reply-octets* (* 16 1024 1024)
+  "The largest reply read from a Tika server. A small compressed document can hold a great deal of
+text, and the text is held several times over while it is read, so without a limit one document could
+fill the heap. 16 MiB is several thousand pages of prose. A document whose reply is larger is refused as one
+that could not be parsed.")
+
 (defclass tika-parser (rc:document-parser)
   ((base-url :initarg :base-url :reader tika-base-url)
-   (stay-local :initarg :stay-local :initform nil :reader tika-stay-local))
-  (:documentation "The Tika server at BASE-URL. STAY-LOCAL is passed to each request, as with
+   (stay-local :initarg :stay-local :initform nil :reader tika-stay-local)
+   (reading :initform (sb-thread:make-mutex :name "tika reply") :reader %tika-reading))
+  (:documentation "The Tika server at BASE-URL. Tika works on as many documents at once as it is sent, but
+only one reply at a time is turned into text, because that takes many times the reply's own size. STAY-LOCAL is passed to each request, as with
 an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
 
 ;; Checked when made, while PRAXEON_OFFLINE is on (#1459), as a provider is: a host that is not
 ;; allowed is refused here instead of at the first document.
 (defmethod initialize-instance :after ((parser tika-parser) &key)
-  (llm:check-offline-url (tika-base-url parser)))
+  (llm:check-provider-url (tika-base-url parser)))
 
 (defun make-tika-parser (base-url &key stay-local)
   "A TIKA-PARSER for the server at BASE-URL, for example \"http://127.0.0.1:9998\"."
@@ -40,7 +48,7 @@ an embedding provider's PROVIDER-STAY-LOCAL (#1293)."))
 
 (defgeneric tika-put (parser path headers octets)
   (:documentation "PUT OCTETS to PATH on PARSER's server with HEADERS, an alist, and return the
-reply's body as a string. The transport, as a generic function so a test can answer in its
+reply's body, as octets or as a string. The transport, as a generic function so a test can answer in its
 place."))
 
 (defmethod tika-put ((parser tika-parser) path headers octets)
@@ -50,17 +58,22 @@ place."))
   (let ((url (concatenate 'string (tika-base-url parser) path))
         (stay-local (tika-stay-local parser)))
     (handler-case
-        (http:response-body
+        (http:response-bytes
          (http:send-request
           (apply #'http:make-request :method :put :url url :headers headers :content octets
                                      :connect-timeout llm:*connect-timeout*
                                      :read-timeout llm:*read-timeout*
+                                     :max-body-bytes *max-reply-octets*
                                      (llm:local-request-arguments url stay-local))
           (list (http:ensure-2xx url) (llm:stay-local-redirect-interceptor url stay-local))))
       ;; Both are signalled as themselves, not as a failed request: the second is the offline
       ;; refusal (#1459), and wrapping it would put the URL it leaves out into the message.
       (http:stay-local-refused (e) (error e))
       (praxeon/conditions:offline-host-refused (e) (error e))
+      (http:response-too-large ()
+        (error 'praxeon/conditions:provider-request-failed
+               :status 200
+               :detail "the document holds more text than *MAX-REPLY-OCTETS* allows"))
       (error (e)
         (error (llm:request-failure (format nil "Tika request to ~A failed" url) e))))))
 
@@ -81,15 +94,47 @@ place."))
   "The keys under which Tika's /rmeta reply records that the document itself could not be
 parsed: before Tika 4, and from 4. An exception in an embedded document is not one of these.")
 
+(defun %control-code-p (code) (or (< code 32) (= 127 code)))
+
+(defun %refuse-unsendable (value what &key ascii)
+  "Signal an error when VALUE holds a control character, or with ASCII anything but ASCII. VALUE goes
+into a request header, where a line break would start another header, or another request."
+  (when (and value (find-if (lambda (c) (or (%control-code-p (char-code c)) (and ascii (> (char-code c) 126))))
+                            value))
+    (error 'praxeon/conditions:deliberation-failure
+           :detail (format nil "the document's ~A holds a character that cannot be sent, so it was not sent to Tika" what))))
+
+(defun %disposition (name)
+  "The Content-Disposition that tells Tika the document's NAME. A name with a character beyond ASCII goes
+in filename*, percent-encoded as UTF-8 (RFC 6266), because a header has no encoding of its own."
+  (if (every (lambda (c) (< (char-code c) 127)) name)
+      ;; Without the two characters that would end or escape the quoted string.
+      (format nil "attachment; filename=\"~A\"" (remove-if (lambda (c) (find c "\"\\")) name))
+      (with-output-to-string (out)
+        (write-string "attachment; filename*=UTF-8''" out)
+        (loop for octet across (sb-ext:string-to-octets name :external-format :utf-8)
+              for c = (code-char octet)
+              do (if (and (< octet 127) (or (alphanumericp c) (find c "-._~")))
+                     (write-char c out)
+                     (format out "%~2,'0X" octet))))))
+
 (defmethod rc:parse-document ((parser tika-parser) content &key content-type name)
+  (%refuse-unsendable name "name")
+  (%refuse-unsendable content-type "content type" :ascii t)
   (let* ((headers (append '(("accept" . "application/json"))
                           (list (cons "content-type" (or content-type "application/octet-stream")))
                           (when name
                             ;; Tika reads the file name from this header to help tell the type.
-                            (list (cons "content-disposition"
-                                        (format nil "attachment; filename=\"~A\""
-                                                (remove #\" name)))))))
-         (reply (jzon:parse (tika-put parser "/rmeta/html" headers (%octets content))))
+                            (list (cons "content-disposition" (%disposition name))))))
+         (reply (tika-put parser "/rmeta/html" headers (%octets content))))
+    (sb-thread:with-mutex ((%tika-reading parser))
+      (%read-reply reply))))
+
+(defun %read-reply (octets)
+  "The PARSED-DOCUMENT in OCTETS, a /rmeta/html reply."
+  ;; jzon stops at a string of 1,048,576 characters by default, and the whole document's text is
+  ;; one string. *MAX-REPLY-OCTETS* is the limit here.
+  (let* ((reply (jzon:parse octets :max-string-length nil))
          (first (and (vectorp reply) (plusp (length reply)) (aref reply 0))))
     (unless (hash-table-p first)
       (error 'praxeon/conditions:deliberation-failure
@@ -176,49 +221,101 @@ that a paragraph which starts with # or ``` stays a paragraph."
           do (if (char= c #\`) (setf longest (max longest (incf run))) (setf run 0)))
     (make-string (max 3 (1+ longest)) :initial-element #\`)))
 
+(defun %tag-end (xhtml start)
+  "The position of the > that ends the tag at START, past any in a quoted attribute, or NIL. An attribute
+holds no <, so a quote that is still open at one was a stray character, and the first > ends the tag."
+  (let ((quote nil))
+    (loop for i from (1+ start) below (length xhtml)
+          for c = (char xhtml i)
+          do (cond ((and quote (char= c #\<)) (loop-finish))
+                   (quote (when (char= c quote) (setf quote nil)))
+                   ((or (char= c #\") (char= c #\')) (setf quote c))
+                   ((char= c #\>) (return-from %tag-end i))))
+    (and quote (position #\> xhtml :start start))))
+
+(defun %name-end (xhtml start end)
+  (or (position-if-not (lambda (c) (or (alphanumericp c) (find c "-_:."))) xhtml :start start :end end) end))
+
+(defun %map-xhtml (xhtml text open close)
+  "Call TEXT with the start and end of each run of text in XHTML, OPEN with the name of each start tag and
+whether it closes itself, and CLOSE with the name of each end tag, in order. Names are in lower case.
+Nothing is built from the markup and nothing recurs, so neither the number of elements nor how deeply they
+are nested costs memory. Comments and declarations are passed over. A < that starts no tag is text."
+  (let ((n (length xhtml)) (i 0))
+    (flet ((past (end-mark from) (let ((at (search end-mark xhtml :start2 from))) (if at (+ at (length end-mark)) n))))
+      (loop while (< i n)
+            do (let* ((lt (or (position #\< xhtml :start i) n))
+                      (next (if (< (1+ lt) n) (char xhtml (1+ lt)) #\Space)))
+                 (when (< i lt) (funcall text i lt))
+                 (setf i (cond
+                           ((= lt n) n)
+                           ((eql (mismatch "<!--" xhtml :start2 lt) 4) (past "-->" (+ lt 4)))
+                           ((eql (mismatch "<![CDATA[" xhtml :start2 lt) 9)
+                            (let ((end (past "]]>" lt)))
+                              (funcall text (+ lt 9) (max (+ lt 9) (- end 3)))
+                              end))
+                           ((find next "!?") (past ">" lt))
+                           ((or (alpha-char-p next) (char= next #\/))
+                            (let* ((end (or (%tag-end xhtml lt) n))
+                                   (from (if (char= next #\/) (+ lt 2) (1+ lt)))
+                                   (name (string-downcase (subseq xhtml from (%name-end xhtml from (max from end))))))
+                              (cond ((char= next #\/) (funcall close name))
+                                    (t (funcall open name (and (< end n) (char= #\/ (char xhtml (1- end)))))))
+                              (min n (1+ end))))
+                           (t (funcall text lt (1+ lt)) (1+ lt)))))))))
+
+(defun %heading-level (tag)
+  (let ((level (and (= 2 (length tag)) (char= #\h (char tag 0)) (digit-char-p (char tag 1)))))
+    (and level (<= 1 level 6) level)))
+
 (defun xhtml-text (xhtml)
   "The text of the XHTML string XHTML, as a PARSED-DOCUMENT holds it: each h1 to h6 a Markdown
 heading line, each other block a paragraph, blocks separated by one blank line, and each <pre>
 a fenced code block whose lines are kept as they are. <head>, <script> and <style> are left out.
 A line of ordinary text that would be read as a heading or a fence, such as one starting with
 \"# \" or \"```\", gets a backslash in front, so the structure chunker does not split on it."
-  (let ((blocks '()) (buffer (make-string-output-stream)))
-    (labels ((flush ()
-               (let ((text (%escape-structure (%squeeze (get-output-stream-string buffer)))))
-                 (when (plusp (length text)) (push text blocks))))
-             (walk (node)
-               (cond ((plump:text-node-p node) (write-string (plump:text node) buffer))
-                     ((plump:element-p node)
-                      (let* ((tag (string-downcase (plump:tag-name node)))
-                             (level (and (= 2 (length tag)) (char= #\h (char tag 0))
-                                         (digit-char-p (char tag 1)))))
-                        (cond ((member tag +dropped+ :test #'string=))
-                              ((string= tag "br") (write-char #\Page buffer))
-                              ((and level (<= 1 level 6))
-                               (flush)
-                               (let ((title (%squeeze (substitute #\Space #\Page
-                                                                  (plump:text node)))))
-                                 (when (plusp (length title))
-                                   (push (format nil "~A ~A"
-                                                 (make-string level :initial-element #\#) title)
-                                         blocks))))
-                              ((string= tag "pre")
-                               (flush)
-                               (let* ((code (string-trim '(#\Newline #\Return) (plump:text node)))
-                                      (fence (%fence-for code)))
-                                 (when (plusp (length code))
-                                   (push (format nil "~A~%~A~%~A" fence code fence) blocks))))
-                              ((member tag '("td" "th") :test #'string=)
-                               (write-char +cell-break+ buffer)
-                               (loop for child across (plump:children node) do (walk child))
-                               (write-char +cell-break+ buffer))
-                              ((member tag +blocks+ :test #'string=)
-                               (flush)
-                               (loop for child across (plump:children node) do (walk child))
-                               (flush))
-                              (t (loop for child across (plump:children node) do (walk child))))))
-                     ((plump:nesting-node-p node)
-                      (loop for child across (plump:children node) do (walk child))))))
-      (walk (plump:parse xhtml))
-      (flush))
-    (format nil "~{~A~^~%~%~}" (nreverse blocks))))
+  (let ((out (make-string-output-stream)) (first t)
+        (buffer (make-string-output-stream))
+        ;; The element whose text is being kept whole or left out, and how many of its name are open.
+        (whole nil) (depth 0))
+    (labels ((block-out (text)
+               (when (plusp (length text))
+                 (unless first (format out "~%~%"))
+                 (setf first nil)
+                 (write-string text out)))
+             (flush () (block-out (%escape-structure (%squeeze (get-output-stream-string buffer)))))
+             (whole-end ()
+               ;; Text before a dropped element inside a paragraph is still in BUFFER, and stays there.
+               (let ((text (if (member whole +dropped+ :test #'string=) "" (get-output-stream-string buffer)))
+                     (level (%heading-level whole)))
+                 (cond (level (let ((title (%squeeze (substitute #\Space #\Page text))))
+                                (when (plusp (length title))
+                                  (block-out (format nil "~A ~A" (make-string level :initial-element #\#)
+                                                     (substitute #\Space #\Newline title))))))
+                       ((string= whole "pre")
+                        (let* ((code (string-trim '(#\Newline #\Return) text)) (fence (%fence-for code)))
+                          (when (plusp (length code))
+                            (block-out (format nil "~A~%~A~%~A" fence code fence)))))))
+               (setf whole nil))
+             (text (start end)
+               (unless (member whole +dropped+ :test #'equal)
+                 (if (find #\& xhtml :start start :end end)
+                     (write-string (plump:decode-entities (subseq xhtml start end)) buffer)
+                     (write-string xhtml buffer :start start :end end))))
+             (open-tag (tag closed)
+               (cond (whole (when (and (string= tag whole) (not closed)) (incf depth)))
+                     ((string= tag "br") (write-char #\Page buffer))
+                     ;; HTML's meta has no end tag, and holds nothing.
+                     ((string= tag "meta"))
+                     ((or (%heading-level tag) (string= tag "pre") (member tag +dropped+ :test #'string=))
+                      (unless (member tag +dropped+ :test #'string=) (flush))
+                      (unless closed (setf whole tag depth 1)))
+                     ((member tag '("td" "th") :test #'string=) (write-char +cell-break+ buffer))
+                     ((member tag +blocks+ :test #'string=) (flush))))
+             (close-tag (tag)
+               (cond (whole (when (and (string= tag whole) (zerop (decf depth))) (whole-end)))
+                     ((member tag '("td" "th") :test #'string=) (write-char +cell-break+ buffer))
+                     ((member tag +blocks+ :test #'string=) (flush)))))
+      (%map-xhtml xhtml #'text #'open-tag #'close-tag)
+      (if whole (whole-end) (flush)))
+    (get-output-stream-string out)))

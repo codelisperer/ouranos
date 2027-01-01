@@ -133,9 +133,10 @@
 ;;;;                                                          as the answer (ACCEPT-TRUNCATED)
 ;;;; The agent backends in praxeon/agent-backend, whose agent loop runs in another process (#1534),
 ;;;; emit :TOOL-CALL, :TOOL-RESULT, :TEXT-DELTA and :USAGE for that process's turn, with SOURCE
-;;;; (:BACKEND backend), and two of their own:
+;;;; (:BACKEND backend); a local model's turn runs in this process and emits a turn's usual events
+;;;; (#1546). The backends also emit two of their own:
 ;;;;   (:type :backend-session :backend .. :session-id .. :model ..)
-;;;;                        -- the backend's process started a session, with the model it
+;;;;                        -- the backend started a session, with the model it
 ;;;;                           reported
 ;;;;   (:type :rate-limit   :backend .. :status .. :window .. :resets-at ..)
 ;;;;                        -- the backend reported its usage limit: STATUS and WINDOW are
@@ -143,8 +144,10 @@
 ;;;;                           NIL. Enough for an app to tell the user when the limit resets
 ;;;; and, for an app's settings and status line (praxeon/agent-backend/choice, #1546):
 ;;;;   (:type :backend-state :backend .. :state .. [:vendor .. :kind .. :resets-at ..])
-;;;;                        -- STATE is :READY, :LOGGED-OUT, :NOT-INSTALLED or :UNKNOWN for a
-;;;;                           backend CHOOSE-BACKEND checked, with its VENDOR and KIND; or
+;;;;                        -- STATE is :READY, :LOGGED-OUT, :NOT-INSTALLED, :OFFLINE or
+;;;;                           :UNKNOWN for a backend CHOOSE-BACKEND checked, with its VENDOR
+;;;;                           and KIND; :OFFLINE when PRAXEON_OFFLINE is on and a session or a
+;;;;                           turn was refused for it (#1459); or
 ;;;;                           :LOGGED-OUT or :USAGE-LIMIT, with RESETS-AT a universal time or
 ;;;;                           NIL, when a turn found the user signed out or at a usage limit
 ;;;;   (:type :backend-fallback :from .. :to .. :billing ..)

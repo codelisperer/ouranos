@@ -222,6 +222,21 @@ that defines only the old protocol methods."
         (is (> (sess:session-accessed (sess:store-ref store id)) stored)
             "past the interval, it is")))))
 
+(test a-rotation-does-not-put-back-a-session-that-was-ended
+  "#1505, on each kind of store: END-SESSIONS revokes a session while one of its requests is running."
+  (%call-with-each-store
+   (lambda (kind store)
+     (let* ((s (sess:ensure-session (%req "/" nil) store)) (id (sess:session-id s)))
+       (sess:session-set s :user-id 42)
+       (sess:store-save store s)
+       (is (= 1 (sess:end-sessions store :user-id 42)) "~A" kind)
+       (is (null (nth-value 1 (sess:rotate-session store s))) "~A" kind)
+       (is (equal id (sess:session-id s)) "~A" kind)
+       (is (= 0 (sess:store-count store)) "~A" kind)
+       ;; Signing in is a new authentication, and stores what it was given without a write-back.
+       (sess:sign-in! store (list sess:+session-key+ s) :user-id 43)
+       (is (= 43 (sess:session-get (sess:store-ref store (sess:session-id s)) :user-id)) "~A" kind)))))
+
 (test a-sign-out-by-changing-the-session-is-kept-after-a-sign-in-that-rotated
   ;; The sign-in here is written by ROTATE-SESSION itself (set, then rotate), so it was kept
   ;; even before #230; the sign-out, a change to the session, was not. This isolates the

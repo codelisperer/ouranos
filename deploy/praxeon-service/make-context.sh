@@ -6,10 +6,9 @@
 # manifest's resources; ouranos-src.tar.gz, this checkout's committed files under one top-level
 # directory (git archive HEAD); and the Dockerfile. Then:
 #
-#   docker build -f CONTEXT/Dockerfile --build-arg BASE_REGISTRY=registry.access.redhat.com \
-#     --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal CONTEXT
+#   docker build $(deploy/ubi9-build-args.sh) CONTEXT
 #
-# builds it from Red Hat's public UBI images instead of Iron Bank's. Only committed files go into
+# builds it from Red Hat's public UBI images, pinned by digest, instead of Iron Bank's. Only committed files go into
 # the tarball, as in a release.
 set -eu
 [ $# -eq 2 ] || { echo "usage: deploy/praxeon-service/make-context.sh SOURCES-DIR CONTEXT" >&2; exit 2; }

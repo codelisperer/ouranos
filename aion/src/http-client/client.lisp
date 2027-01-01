@@ -190,6 +190,106 @@ redirect, in which case FROM is the URL that redirected and is NIL otherwise. AD
 instead when URL's host is loopback and the request's CONNECT-ADDRESS is not. Signalled before
 anything connects, and for a redirect instead of following it or returning the 3xx."))
 
+(define-condition request-malformed (http-error) ()
+  (:documentation "A request's method, its URL, a header's name or value, or the name, file name or content
+type of a multipart field holds something that cannot be written
+into a request's head: a line break or a NUL, after which the rest would be read as another header or
+another request; in a header's value, a character above U+00FF; in a header's name, anything but a letter,
+a digit and the punctuation RFC 9110 allows; in the URL, a host that is not printable ASCII. Signalled before anything connects. The report names the header and never its value."))
+
+(defun %field-codes (value)
+  "The character codes VALUE is written into a request's head with: its octets, or its text's codes."
+  (if (typep value '(vector (unsigned-byte 8)))
+      value
+      (map 'vector #'char-code (princ-to-string value))))
+
+(defun %value-problem (value)
+  "Why VALUE cannot be a header's value, or NIL. A character above U+00FF is refused too: dexador
+writes the low eight bits of each character, so U+010A goes out as an LF, and no other encoding is
+defined for a header (RFC 9110, section 5.5)."
+  (let ((codes (%field-codes value)))
+    (cond ((find-if (lambda (code) (member code '(0 10 13))) codes) "holds a line break or a NUL")
+          ((find-if (lambda (code) (> code 255)) codes) "holds a character above U+00FF"))))
+
+(defun check-headers (headers)
+  "Signal REQUEST-MALFORMED unless each of HEADERS, an alist, can be written on a line of its own. Not
+exported: hermes/blob, which calls dexador itself, uses it too."
+  (dolist (header headers)
+    (when (consp header)
+      (let ((name (car header)) (problem (%value-problem (cdr header))))
+        (unless (and (typep name '(or string symbol))
+                     (plusp (length (string name))) (every #'%token-char-p (string name)))
+          (error 'request-malformed :detail (format nil "a header's name is not usable: ~S" name)))
+        (when problem
+          (error 'request-malformed :detail (format nil "the value of the header ~A ~A" name problem)))))))
+
+(defun %check-parts (content)
+  "Signal REQUEST-MALFORMED unless the name, file name and content type of each field of CONTENT, a
+multipart alist, can be written into its part's header."
+  (flet ((check (text what)
+           (when (find-if (lambda (c) (member (char-code c) '(0 10 13))) text)
+             (error 'request-malformed :detail (format nil "~A of a multipart field holds a line break or a NUL" what)))))
+    (loop for (name . value) in content
+          for file = (if (consp value) (first value) value)
+          for type = (and (consp value) (getf (rest value) :content-type))
+          do (check (princ-to-string name) "the name")
+             (when (pathnamep file) (check (file-namestring file) "the file name"))
+             (let ((problem (and type (%value-problem type))))
+               (when problem
+                 (error 'request-malformed
+                        :detail (format nil "the content type of a multipart field ~A" problem)))))))
+
+(defun %part-text (text)
+  "TEXT as its UTF-8 octets, one character for each, and a quote as %22: how a browser writes a form
+field's name and a file's name. dexador puts them between quotes and writes the low eight bits of each
+character."
+  (with-output-to-string (out)
+    (loop for octet across (sb-ext:string-to-octets text :external-format :utf-8)
+          do (if (= octet 34) (write-string "%22" out) (write-char (code-char octet) out)))))
+
+(defun %part-names (content)
+  "CONTENT, a multipart alist, with each name as %PART-TEXT writes it.
+
+A FILE WHOSE NAME HOLDS A QUOTE is given as its octets, with its file name written after the field's,
+because dexador writes a pathname's name between quotes without escaping it."
+  (loop for (name . value) in content
+        for file = (if (consp value) (first value) value)
+        for field = (%part-text (princ-to-string name))
+        collect (if (and (pathnamep file) (find #\" (file-namestring file)))
+                    (list (format nil "~A\"; filename=\"~A" field (%part-text (file-namestring file)))
+                          (alexandria:read-file-into-byte-vector file)
+                          :content-type (dexador.body:multipart-value-content-type value))
+                    (cons field value))))
+
+(defun %content-type-of (headers)
+  "The Content-Type in HEADERS as text, or NIL. It may be given as octets, as any value may."
+  (let ((value (cdr (find-if (lambda (h) (and (consp h) (string-equal (string (car h)) "content-type"))) headers))))
+    (and value (map 'string #'code-char (%field-codes value)))))
+
+(defun %refuse-malformed (req)
+  "Signal REQUEST-MALFORMED unless REQ's method, URL, headers and multipart fields can each be written on a
+line of their own. The clients that write them, this one's own and dexador, write them as they are given."
+  (let ((method (request-method req)))
+    (unless (and (typep method '(or string symbol)) (plusp (length (string method)))
+                 (every #'%token-char-p (string method)))
+      (error 'request-malformed :detail (format nil "the request's method is not usable: ~S" method))))
+  (when (find-if (lambda (c) (member (char-code c) '(0 10 13))) (request-url req))
+    (error 'request-malformed :detail "the request's URL holds a line break or a NUL"))
+  (check-headers (request-headers req))
+  (when (%multipart-p (request-content req) (%content-type-of (request-headers req)))
+    (%check-parts (request-content req))))
+
+(defun %sendable-url (url)
+  "URL with its path and query as %ENCODE-TARGET writes them for a pinned request, for dexador, which
+writes the low eight bits of each character. The scheme and authority must be printable ASCII already: a
+host name with other characters is sent in its A-label form."
+  (let* ((scheme (search "://" url))
+         (target (or (position-if (lambda (c) (find c "/?#")) url :start (if scheme (+ scheme 3) 0))
+                     (length url))))
+    (unless (every (lambda (c) (<= #x21 (char-code c) #x7E)) (subseq url 0 target))
+      (error 'request-malformed :detail "the request's URL holds a host that is not printable ASCII"))
+    (concatenate 'string (subseq url 0 target) (%encode-target (subseq url target)))))
+
 (defun %refuse-unless-stays-local (req &optional from)
   "Signal STAY-LOCAL-REFUSED when REQ is marked :STAY-LOCAL and would go somewhere that is not
 loopback: its URL's host by LOOPBACK-HOST-P, or its CONNECT-ADDRESS. FROM is the URL that
@@ -554,7 +654,16 @@ WinHTTP, dexador's Windows backend, sends the octets and the header as given, so
 only off Windows. The test MULTIPART-OCTETS-ARRIVE-AS-SENT sends such a body through the real
 client to a local server and compares what arrives, so a dexador that checks the prefix another
 way fails CI, not a provider call; upstream.sexp's Quicklisp entry points here too."
-  (let ((headers (request-headers req)))
+  ;; A VALUE GIVEN AS OCTETS IS HANDED OVER AS TEXT, one character for each octet. The usocket backend
+  ;; writes octets as they are, but the WinHTTP one prints the value, so a server got "#(112 108 ...)".
+  (let ((headers (mapcar (lambda (h)
+                           (if (and (consp h) (typep (cdr h) '(vector (unsigned-byte 8))))
+                               (cons (car h) (map 'string #'code-char (cdr h)))
+                               h))
+                         (request-headers req))))
+    ;; Named here and not left to dexador, which looks for a pathname: %PART-NAMES may have replaced it.
+    (when (and (null (%content-type-of headers)) (%multipart-p (request-content req) nil))
+      (push (cons "Content-Type" "multipart/form-data") headers))
     #+os-windows headers
     #-os-windows
     (if (typep (request-content req) '(array (unsigned-byte 8) (*)))
@@ -593,7 +702,10 @@ every request, so no connection is reused."
                      l))))
    (append (list :method (request-method req)
                 :headers (%dex-headers req)
-                :content (request-content req)
+                :content (let ((content (request-content req)))
+                           (if (%multipart-p content (%content-type-of (request-headers req)))
+                               (%part-names content)
+                               content))
                 ;; ALWAYS binary (pre-publication issue 223). Left to itself dexador decides by
                 ;; content-type and hands back a string for anything it considers text -- at
                 ;; which point the octets are gone and no caller can get them back. Decoding is
@@ -749,6 +861,33 @@ x-goog-api-key came to be forwarded while Authorization was not (the review of #
              headers)
        t))
 
+(defun %header-octet (char)
+  "The octet beyond ASCII that CHAR, a character of a response's header, was read from, or NIL.
+
+A header is read as one character for each octet, except by WinHTTP, which dexador uses on Windows. It
+decodes 80 to 9F as Windows-1252, so the octet 8A arrives as U+0160. Measured on one Windows machine,
+whose own code page may be what decides it; with another, a character that is not in Windows-1252 gives
+NIL here."
+  (let ((code (char-code char)))
+    (cond ((<= #x80 code #xFF) code)
+          ((> code #xFF)
+           (let ((octets (ignore-errors (sb-ext:string-to-octets (string char) :external-format :cp1252))))
+             (and (= 1 (length octets)) (>= (aref octets 0) #x80) (aref octets 0)))))))
+
+(defun %location-url (location)
+  "LOCATION, a Location header's value, with every octet beyond ASCII in its path and query
+percent-encoded as itself. A server that sends /caf<C3><A9> gives a character for each octet here, and
+encoding those as text would encode the name twice."
+  (flet ((path-start (from) (position-if (lambda (c) (find c "/?#")) location :start from)))
+    (let* ((first (path-start 0))
+           ;; After an authority, when there is one: the first / is then the first of two.
+           (target (or (if (and first (eql first (search "//" location))) (path-start (+ first 2)) first)
+                       (length location))))
+      (with-output-to-string (out)
+        (loop for c across location for i from 0
+              do (let ((octet (and (>= i target) (%header-octet c))))
+                   (if octet (format out "%~2,'0X" octet) (write-char c out))))))))
+
 (defun %redirect-target (response url)
   "The absolute URL a 3xx RESPONSE sends this request to, or NIL when it is not a redirect or
 names no Location.
@@ -759,7 +898,7 @@ stands: `/v2/x' from https://api.example.com/v1/x is https://api.example.com/v2/
     (let ((location (header-value (response-headers response) "location")))
       (when (and location (plusp (length location)))
         (ignore-errors
-         (quri:render-uri (quri:merge-uris (quri:uri location) (quri:uri url))))))))
+         (quri:render-uri (quri:merge-uris (quri:uri (%location-url location)) (quri:uri url))))))))
 
 (defun %redirect-method (method status)
   "The method the next hop uses. 301, 302 and 303 turn anything but GET and HEAD into a GET,
@@ -881,6 +1020,11 @@ before the body is read (#1156)."
 (defvar *%deadline-hop* nil
   "Inside a SEND-REQUEST with a deadline, a cons whose car is the URL of the hop in progress.")
 
+(defun proxied-p (url)
+  "Whether a request to URL goes through the proxy this process is configured with. SEND-REQUEST refuses
+a DEADLINE for such a request."
+  (and dexador.util:*default-proxy* (not (member :proxy (proxy-arguments url))) t))
+
 (defun %http-under-deadline (req)
   "Perform REQ, a request SEND-REQUEST is running under a DEADLINE, over connections this client
 opens itself, one hop at a time (#1162).
@@ -901,9 +1045,8 @@ address, so it would not go through the proxy dexador would have used, and sendi
 directly that the machine's configuration routes through a proxy is not this client's decision
 to make. The refusal is an HTTP-ERROR before anything is sent."
   (flet ((pin (hop)
-           (let* ((url (request-url hop))
-                  (local (proxy-arguments url)))
-             (when (and dexador.util:*default-proxy* (not (member :proxy local))
+           (let ((url (request-url hop)))
+             (when (and (proxied-p url)
                         ;; A :STAY-LOCAL request uses no proxy in any case (#1212).
                         (not (request-stay-local hop)))
                (error 'http-error
@@ -947,6 +1090,7 @@ would need an address of its own -- so it is already outside this question."
   ;; BEFORE ANYTHING IS RESOLVED OR CONNECTED: a :STAY-LOCAL request to a host that is not
   ;; loopback goes nowhere (#1212).
   (%refuse-unless-stays-local req)
+  (%refuse-malformed req)
   (when (and *%watch* (not (request-connect-address req)))
     (return-from %http (%http-under-deadline req)))
   (if (and (or (%credential-bearing-p (request-headers req))
@@ -985,6 +1129,7 @@ has no response to hand back, so it signals HTTP-ERROR directly."
   ;; Every hop comes through here, including a pinned one whose address was resolved for it, so
   ;; the :STAY-LOCAL check is repeated on what is actually about to be connected to (#1212).
   (%refuse-unless-stays-local req)
+  (%refuse-malformed req)
   (let ((limit (request-max-body-bytes req))
         (url (request-url req))
         (*%connected* nil))
@@ -1009,7 +1154,7 @@ has no response to hand back, so it signals HTTP-ERROR directly."
           (multiple-value-bind (body status headers)
               (if (request-connect-address req)
                   (%request-pinned req)
-                  (apply #'dex:request url (%dex-args req)))
+                  (apply #'dex:request (%sendable-url url) (%dex-args req)))
             (response status headers body))
         (http-error (e) (error e))
         (dexador.error:http-request-failed (e)

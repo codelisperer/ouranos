@@ -16,10 +16,12 @@
 #      file name, with this checkout as ouranos-src.tar.gz.
 #   4. The image is built from Red Hat's public UBI 9 images. Iron Bank builds the same
 #      Dockerfile from its own copies of them (BASE_REGISTRY).
-#   5. The image is checked: its user is not root, its bill of materials is in it, and with a read-
-#      only root filesystem and no network it starts, makes its startup checks and exits 0, and
-#      refuses to start without its model manifest (exit 3), with a model file that does not
-#      match it (exit 3), or with a provider at a host that is not allowed (exit 4).
+#   5. The image is checked: its user is not root and its bill of materials is in it. With a read-
+#      only root filesystem, on a network that reaches only Postgres and stand-in model servers
+#      (deploy/praxeon-service/stand-in-servers.py), it starts, takes a document in, answers a
+#      question from it with the chunk's id, and exits 0 on SIGTERM. It refuses to start without
+#      its model manifest (exit 3), with a model file that does not match it (exit 3), with a
+#      provider at a host that is not allowed (exit 4), or without a database (exit 7).
 
 name: praxeon image
 
@@ -27,6 +29,7 @@ on:
   pull_request:
     paths:
       - "deploy/**"
+      - "praxeon/src/service.lisp"
       - "llama-cpp.pin"
       - ".github/workflows/praxeon-image.yml"
   workflow_dispatch:
@@ -66,10 +69,9 @@ jobs:
 
       - name: Build the image from Red Hat's public UBI 9 images
         run: |
-          docker build -t praxeon-service:ci \
-            --build-arg BASE_REGISTRY=registry.access.redhat.com \
-            --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
-            "$RUNNER_TEMP/context"
+          args=$(deploy/ubi9-build-args.sh)
+          # shellcheck disable=SC2086 # several options, split on purpose
+          docker build -t praxeon-service:ci $args "$RUNNER_TEMP/context"
 
       - name: Check the image
         shell: bash
@@ -103,36 +105,111 @@ jobs:
           }
           { echo '(:model-manifest'
             entry :chat local-chat chat.gguf ''
-            entry :embed local-embed embed.gguf ' :width 768'
+            entry :embed local-embed embed.gguf ' :width 4'
             echo ')'; } > "$models/manifest.sexp"
 
-          run() {
-            docker run --rm --read-only --tmpfs /tmp --network none \
-              -v "$models:/models:ro" \
-              -e PRAXEON_LLM_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_MODEL=local-chat \
-              -e PRAXEON_EMBED_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_EMBED_MODEL=local-embed \
-              "$@" "$image"
+          # The service's peers, on a network with no way out of it: Postgres with pgvector, and one
+          # stand-in for llama-server, the reranker and Tika.
+          docker network create --internal praxeon >/dev/null
+          docker run -d --name db --network praxeon \
+            -e POSTGRES_USER=praxeon -e POSTGRES_PASSWORD=praxeon -e POSTGRES_DB=praxeon \
+            pgvector/pgvector:0.8.7-pg18 >/dev/null
+          docker run -d --name models --network praxeon \
+            -v "$PWD/deploy/praxeon-service/stand-in-servers.py:/stand-in-servers.py:ro" \
+            registry.access.redhat.com/ubi9/ubi:9.9 python3 -u /stand-in-servers.py >/dev/null
+          # Without set +e, a container that is already gone would end the cleanup and fail the step.
+          cleanup() {
+            code=$?
+            set +e
+            if [ "$code" -ne 0 ]; then
+              for c in service models db; do echo "== $c"; docker logs "$c" 2>&1 | tail -30; done
+            fi
+            docker rm -f service db models >/dev/null 2>&1
+            docker network rm praxeon >/dev/null 2>&1
+            exit "$code"
           }
-          expect() {
+          trap cleanup EXIT
+          for _ in $(seq 1 60); do
+            docker exec db psql -h 127.0.0.1 -U praxeon -c 'CREATE EXTENSION IF NOT EXISTS vector' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec db psql -h 127.0.0.1 -U praxeon -tAc "SELECT extversion FROM pg_extension WHERE extname='vector'" | grep .
+
+          settings=(
+            --network praxeon -v "$models:/models:ro"
+            -e PRAXEON_OFFLINE_HOSTS=models
+            -e PRAXEON_LLM_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_MODEL=local-chat
+            -e PRAXEON_LLAMA_CPP_BASE_URL=http://models:9000/v1
+            -e PRAXEON_EMBED_IMPL=llama-cpp -e PRAXEON_LLAMA_CPP_EMBED_MODEL=local-embed
+            -e PRAXEON_EMBED_DIMENSIONS=4
+            -e PRAXEON_RERANK_IMPL=tei -e PRAXEON_TEI_BASE_URL=http://models:9000
+            -e PRAXEON_TIKA_BASE_URL=http://models:9000
+            -e PRAXEON_CHUNK_TOKENS=20
+            -e PRAXEON_SERVICE_HOST=0.0.0.0 -e PRAXEON_SERVICE_NAMES=service
+            -e "DATABASE_URL=postgres://praxeon:praxeon@db:5432/praxeon?sslmode=disable")
+          ask() { docker exec models curl -sS --max-time 60 "$@"; }
+
+          # refuses CODE OPTION...: the service exits CODE and never listens.
+          refuses() {
             want=$1; shift
-            set +e; run "$@"; got=$?; set -e
+            set +e
+            timeout 120 docker run --rm --read-only --tmpfs /tmp "${settings[@]}" "$@" "$image"; got=$?
+            set -e
             echo "exit $got, expected $want"
             [ "$got" -eq "$want" ] || { echo "::error::the image exited $got, expected $want"; exit 1; }
           }
-          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
+          # starts OPTION...: the service becomes ready, and is left running as `service'.
+          starts() {
+            docker run -d --name service --read-only --tmpfs /tmp "${settings[@]}" "$@" "$image" >/dev/null
+            for _ in $(seq 1 60); do
+              ask -f http://service:8080/readyz >/dev/null 2>&1 && break
+              sleep 1
+            done
+            ask -f http://service:8080/readyz || { echo "::error::the service did not become ready"; exit 1; }
+            echo
+          }
+          # stops: SIGTERM ends it with exit 0, and its output is left in $said.
+          stops() {
+            docker stop -t 40 service >/dev/null
+            got=$(docker inspect service --format '{{.State.ExitCode}}')
+            said=$(docker logs service 2>&1)
+            docker rm service >/dev/null
+            echo "exit $got after SIGTERM, expected 0"
+            [ "$got" -eq 0 ] || { printf '%s\n' "$said"; echo "::error::the service exited $got on SIGTERM"; exit 1; }
+          }
+
+          manifest=(-e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp)
+          starts "${manifest[@]}"
+          printf '%s' '<html><body><h1>Payouts</h1><p>A payout is sent on the first business day of the month.</p><h1>Refunds</h1><p>A refund is issued within thirty days of the request that asked for it.</p></body></html>' > "$RUNNER_TEMP/handbook.html"
+          docker cp "$RUNNER_TEMP/handbook.html" models:/tmp/handbook.html
+          ask -f -X POST -H 'Content-Type: text/html' --data-binary @/tmp/handbook.html \
+            'http://service:8080/ingest?document=handbook'
+          echo
+          answer=$(ask -f -H 'Content-Type: application/json' \
+                     -d '{"question": "When is my payout sent?"}' http://service:8080/ask)
+          echo "$answer"
+          printf '%s' "$answer" | python3 -c '
+          import json, sys
+          reply = json.load(sys.stdin)
+          cited = [c for c in reply["chunks"] if c["cited"]]
+          assert "first business day" in reply["answer"], reply
+          assert len(cited) == 1 and cited[0]["document"] == "handbook" and cited[0]["id"], reply
+          assert "first business day" in cited[0]["text"], reply
+          print("the answer cites chunk", cited[0]["id"])'
+          stops
           # The program was compiled by the SBCL sbcl.pin names, built in the image's builder.
           want="SBCL $(awk '$1 == "version" {print $2; exit}' sbcl.pin)"
-          said=$(run -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp | sed -n 's/^praxeon-service: built with //p')
-          echo "built with: $said"
-          [ "$said" = "$want" ] || { echo "::error::the program was built with '$said', not '$want'"; exit 1; }
-          expect 3
+          built=$(printf '%s\n' "$said" | sed -n 's/^praxeon-service: built with //p')
+          echo "built with: $built"
+          [ "$built" = "$want" ] || { echo "::error::the program was built with '$built', not '$want'"; exit 1; }
+
+          refuses 3
           # A chat provider at a host that is not loopback and not in PRAXEON_OFFLINE_HOSTS is
-          # refused before any request (#1459), and the same host listed is accepted.
-          expect 4 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
-            -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1
-          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp \
-            -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1 \
-            -e PRAXEON_OFFLINE_HOSTS=llm.example.invalid
+          # refused before any request (#1459). The run above is the other direction: `models' is
+          # listed, and is used.
+          refuses 4 "${manifest[@]}" -e PRAXEON_LLAMA_CPP_BASE_URL=http://llm.example.invalid:8080/v1
+          refuses 7 "${manifest[@]}" -e DATABASE_URL=
+          refuses 7 "${manifest[@]}" -e "DATABASE_URL=postgres://praxeon:wrong@db:5432/praxeon?sslmode=disable"
           # FIPS (#1540). With PRAXEON_FIPS=1 the service refuses to start (exit 6) unless OpenSSL's
           # default properties ask for the FIPS provider. The image's own OpenSSL configuration
           # does not, so it refuses. A configuration that activates the RHEL 9 FIPS provider and
@@ -146,19 +223,17 @@ jobs:
             'alg_section = evp_properties' '[evp_properties]' 'default_properties = fips=yes' \
             '[provider_sect]' 'fips = fips_sect' 'base = base_sect' '[fips_sect]' 'activate = 1' \
             '[base_sect]' 'activate = 1' > "$fips/openssl.cnf"
-          expect 6 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=1
-          expect 6 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=required
-          expect 0 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=1 \
-            -v "$fips:/fips:ro" -e OPENSSL_CONF=/fips/openssl.cnf
-          said=$(run -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp -e PRAXEON_FIPS=1 \
-                   -v "$fips:/fips:ro" -e OPENSSL_CONF=/fips/openssl.cnf)
+          refuses 6 "${manifest[@]}" -e PRAXEON_FIPS=1
+          refuses 6 "${manifest[@]}" -e PRAXEON_FIPS=required
+          starts "${manifest[@]}" -e PRAXEON_FIPS=1 -v "$fips:/fips:ro" -e OPENSSL_CONF=/fips/openssl.cnf
+          stops
           echo "$said" | grep -F 'FIPS mode on' \
             || { echo "::error::the service did not report FIPS mode on"; exit 1; }
           echo "$said" | grep -F 'random numbers come from its RAND_bytes' \
             || { echo "::error::the service did not switch aion/random to RAND_bytes"; exit 1; }
 
           printf 'x' >> "$models/embed.gguf"
-          expect 3 -e PRAXEON_MODEL_MANIFEST=/models/manifest.sexp
+          refuses 3 "${manifest[@]}"
 
       - name: Check the image's licences against the policy (#1464)
         shell: bash
@@ -210,10 +285,9 @@ jobs:
 
       - name: Build the image from Red Hat's public UBI 9 images
         run: |
-          docker build -t llama-server:ci \
-            --build-arg BASE_REGISTRY=registry.access.redhat.com \
-            --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
-            "$RUNNER_TEMP/llama-context"
+          args=$(deploy/ubi9-build-args.sh)
+          # shellcheck disable=SC2086 # several options, split on purpose
+          docker build -t llama-server:ci $args "$RUNNER_TEMP/llama-context"
 
       - name: Check the image
         shell: bash

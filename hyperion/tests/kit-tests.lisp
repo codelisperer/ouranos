@@ -12,7 +12,9 @@
                     (#:tb #:hyperion/kit/toolbar)
                     (#:panel #:hyperion/kit/panel)
                     (#:dock #:hyperion/kit/dock)
+                    (#:pane #:hyperion/kit/pane)
                     (#:picker #:hyperion/kit/appearance)
+                    (#:form #:hyperion/kit/form)
                     (#:app #:hyperion/appearance)
                     (#:http #:hyperion/http)
                     (#:csrf #:hyperion/csrf)
@@ -933,3 +935,197 @@ detail, with null for one that follows the system."
     (is (search "'hy-appearance'" js))
     (is (search "removeAttribute" js))
     (is (search "aria-pressed" js))))
+
+;;; The pane that docks, floats and minimizes (#1544). What it does in a page is tested in a
+;;; browser, in pane-browser-tests.
+
+(defun %pane (&rest options)
+  "The document for a pane with an empty body and OPTIONS."
+  (%dom (lambda ()
+          (apply #'pane:pane "help" "Help"
+                 (append options (list :body (lambda () (spin:with-html (:div :id "contents")))))))))
+
+(defun %pane-root (dom) (plump:get-element-by-id dom "help"))
+
+(test the-pane-writes-what-the-app-saved-within-bounds
+  (flet ((saved (&rest saved)
+           (let ((root (%pane-root (%pane :saved saved))))
+             (mapcar (lambda (name) (%attr root name))
+                     '("data-posture" "data-reopen" "data-x" "data-y" "data-w" "data-h")))))
+    (is (equal '("docked" "docked" nil nil "380" "520") (saved)))
+    (is (equal '("floating" "floating" "10" "20" "400" "300")
+               (saved :posture :floating :x 10 :y 20 :w 400 :h 300)))
+    (is (equal '("minimized" "floating" nil nil "380" "520")
+               (saved :posture "Minimized" :reopen "floating")))
+    ;; The launcher never returns to :MINIMIZED.
+    (is (equal '("minimized" "docked" nil nil "380" "520")
+               (saved :posture "minimized" :reopen "minimized")))
+    ;; A settings file a person edited: out of range, the wrong type, a word that is no posture.
+    (is (equal '("docked" "docked" "0" "0" "260" "10000")
+               (saved :posture "sideways" :reopen 7 :x -1d300 :y -5 :w 1 :h (expt 10 40))))
+    (is (equal '("docked" "docked" nil nil "380" "520")
+               (saved :posture 12 :x "10 px" :y '(1) :w nil :h "\"><script>")))
+    (is (equal '("docked" "docked" "11" "4" "380" "520") (saved :x 10.6 :y 7/2 :w #c(1 2))))
+    (is (equal '("docked" "docked" "120" "3" "400" "520")
+               (saved :x "120" :y " 3.9 " :w "400" :h "1e3")))
+    (is (equal '("docked" "docked" nil nil "380" "520") (saved :x))))
+  ;; What is not a plist at all.
+  (dolist (saved (list "floating" 7 '(:x . 1)))
+    (is (equal "docked" (%attr (%pane-root (%pane :saved saved)) "data-posture"))))
+  ;; A posture the app no longer offers is not used.
+  (is (equal "docked" (%attr (%pane-root (%pane :postures '(:docked) :saved '(:posture :floating)))
+                             "data-posture"))))
+
+(test the-pane-s-controls-follow-the-postures-the-app-offers
+  (flet ((has (dom name)
+           (some (lambda (b) (%attr b name)) (%all dom "button"))))
+    (let ((dom (%pane)))
+      (is-true (has dom "data-hy-pane-toggle"))
+      (is-true (has dom "data-hy-pane-minimize"))
+      (is-true (has dom "data-hy-pane-open"))
+      (is-true (has dom "data-hy-pane-resize")))
+    (let ((dom (%pane :postures '(:docked))))
+      (is (null (%all dom "button")) "a pane that only docks has a control"))
+    (let ((dom (%pane :postures '(:floating :minimized))))
+      (is-false (has dom "data-hy-pane-toggle"))
+      (is-true (has dom "data-hy-pane-minimize"))
+      (is (equal "floating" (%attr (%pane-root dom) "data-posture"))))))
+
+(test the-pane-is-named-and-uses-none-of-bulma-s-class-names
+  (let* ((dom (%pane :header (lambda () (spin:with-html (:span :id "slot" "x")))
+                     :footer (lambda () (spin:with-html (:span :id "foot" "y")))
+                     :texts '(:float "Detach") :launcher-label "Open help" :nonce "n1"))
+         (root (%pane-root dom)))
+    (is (equal "complementary" (%attr root "role")))
+    (is (equal "Help" (string-trim '(#\Space #\Newline)
+                                  (plump:text (plump:get-element-by-id
+                                               dom (%attr root "aria-labelledby"))))))
+    (is (equal "Open help" (%attr (plump:get-element-by-id dom "help-launcher") "aria-label")))
+    (is (equal "help" (%attr (plump:get-element-by-id dom "help-launcher") "aria-controls")))
+    (is-true (plump:get-element-by-id dom "slot"))
+    (is-true (plump:get-element-by-id dom "foot"))
+    (is (null (%all dom "section")))
+    (is (equal "n1" (%attr (%one dom "script") "nonce")))
+    (is (search "Detach" (plump:text root)))
+    (dolist (tag '("div" "p" "button" "span"))
+      (dolist (element (%all dom tag))
+        (dolist (class (uiop:split-string (or (%attr element "class") "")))
+          (is (or (string= class "") (eql 0 (search "hy-pane" class)))
+              "<~A> has the class ~A" tag class))))))
+
+(test the-pane-refuses-what-it-cannot-write
+  (signals error (%dom (lambda () (pane:pane "help" "Help"))))    ; no body
+  (signals error (%dom (lambda () (pane:pane "a b" "Help" :body (lambda ())))))
+  (dolist (options '((:postures (:minimized)) (:postures (:docked :docked)) (:postures (:left))
+                     (:postures (:docked) :posture :floating) (:dock-id "a\"]") (:min-width 10)
+                     (:width 200) (:height 100) (:breakpoint "700") (:texts (:nope "x"))
+                     (:texts (:float 1))))
+    (signals error (apply #'%pane options))))
+
+(test the-pane-s-script-keeps-nothing-in-the-browser-and-leaves-htmx-alone
+  (let ((js (concatenate 'string (pane:pane-js) (plump:text (%one (%pane) "script")))))
+    (is (null (search "localStorage" js)))
+    (is (null (search "sessionStorage" js)))
+    (is (null (search "htmx =" js)))
+    (is (null (search "define(" js)))))
+
+;;; --- form fields (#1547) ----------------------------------------------------------
+
+(defun %post (&rest pairs)
+  "A urlencoded body of PAIRS, a plist of names and values."
+  (format nil "~{~A=~A~^&~}" (mapcar (lambda (s) (quri:url-encode s)) pairs)))
+
+(test a-field-ties-its-label-help-and-problems-to-the-control
+  (let* ((dom (%dom (lambda () (form:text-field "title[ru]" "Title" "A \"b\" <c>" :help "Shown in the list."
+                                                :problems '((:error "It is too long.") (:warning "Odd."))))))
+         (input (%one dom "input")))
+    (is (equal "title[ru]" (%attr input "name")))
+    (is (equal (%attr input "id") (%attr (%one dom "label") "for")))
+    (is (equal "A \"b\" <c>" (plump:decode-entities (%attr input "value"))))
+    (is (equal "true" (%attr input "aria-invalid")))
+    (let ((notes (mapcar (lambda (id) (%text (%by-id dom id)))
+                         (uiop:split-string (%attr input "aria-describedby") :separator " "))))
+      (is (= 2 (length notes)))
+      (is (search "Error: It is too long." (first notes)))
+      (is (search "Warning: Odd." (first notes)))
+      (is (equal "Shown in the list." (second notes))))))
+
+(test a-warning-alone-does-not-mark-the-field-invalid
+  (let ((input (%one (%dom (lambda () (form:text-field "a" "A" "" :problems '((:warning "Odd."))))) "input")))
+    (is (null (%attr input "aria-invalid")))
+    (is (not (null (%attr input "aria-describedby")))))
+  (let ((input (%one (%dom (lambda () (form:text-field "a" "A" ""))) "input")))
+    (is (null (%attr input "aria-describedby")) "control: no notes, nothing to name"))
+  (signals error (%dom (lambda () (form:text-field "a" "A" "" :problems '("plain"))))))
+
+(test a-text-area-holds-its-text-exactly
+  "A parser drops one line break after <textarea>. What is left must be the text, and a long line must
+not be broken."
+  (let ((text (format nil "~%first~%~%  <b>two</b> & ~A~%" (make-string 300 :initial-element #\x))))
+    (setf text (concatenate 'string text (format nil "~{~A ~}" (loop repeat 80 collect "word"))))
+    (dolist (*print-pretty* '(t nil))
+      (let* ((html (spin:with-html-string (:div (:section (form:text-area "b" "B" text)))))
+             (start (1+ (position #\> html :start (search "<textarea" html))))
+             (body (subseq html start (search "</textarea>" html))))
+        (is (char= #\Newline (char body 0)))
+        (is (equal text (plump:decode-entities (subseq body 1))))))))
+
+(test lines-are-written-one-a-line-and-read-back
+  (let ((dom (%dom (lambda () (form:lines-field "must-not" "Must not" '("Invent." "Rewrite."))))))
+    (is (equal (format nil "Invent.~%Rewrite.") (%text (%one dom "textarea")))))
+  (is (equal '("Invent." "Rewrite.")
+             (form:form-lines (%post "must-not" (format nil " Invent. ~C~%~C~%Rewrite.~C~%" #\Return #\Return #\Return))
+                              "must-not")))
+  (is (null (form:form-lines (%post "other" "x") "must-not")))
+  (signals error (%dom (lambda () (form:lines-field "a" "A" (list (format nil "x~%y")))))))
+
+(test a-posted-text-has-lf-line-ends
+  (is (equal (format nil "a~%~%b") (form:form-text (%post "t" (format nil "a~C~%~Cb" #\Return #\Return)) "t")))
+  (is (equal "" (form:form-text (%post "t" "") "t")))
+  (is (null (form:form-text (%post "u" "") "t"))))
+
+(test a-select-has-its-choice-and-refuses-one-it-does-not-offer
+  (let ((dom (%dom (lambda () (form:select-field "v" "V" '(("user" "User") ("operator" "Operator")) :selected "operator")))))
+    (is (equal '("operator") (mapcar (lambda (o) (%attr o "value"))
+                                     (remove-if-not (lambda (o) (%attr o "selected")) (%all dom "option"))))))
+  (signals error (%dom (lambda () (form:select-field "v" "V" '(("user" "User")) :selected "other")))))
+
+(test checkboxes-share-a-name-in-a-named-group
+  (let* ((dom (%dom (lambda () (form:checkbox-group "means" "Tools" '(("search" "Search") ("read" "Read"))
+                                                    :checked '("read") :problems '((:error "No."))))))
+         (group (%one dom "fieldset")))
+    (is (equal "Tools" (%text (%one dom "legend"))))
+    (is (equal "true" (%attr group "aria-invalid")))
+    (is (equal '("search" "read") (mapcar (lambda (i) (%attr i "value")) (%all dom "input"))))
+    (is (equal '("read") (mapcar (lambda (i) (%attr i "value"))
+                                 (remove-if-not (lambda (i) (%attr i "checked")) (%all dom "input")))))))
+
+(test a-colour-can-be-none
+  (flet ((inputs (value)
+           (let ((found (%all (%dom (lambda () (form:colour-field "accent" "Colour" value :fallback "#112233"))) "input")))
+             (list (and (%attr (first found) "checked") t) (%attr (second found) "value")))))
+    (is (equal '(nil "#3366cc") (inputs "#3366CC")))
+    (is (equal '(t "#112233") (inputs "")))
+    (is (equal '(t "#112233") (inputs "red"))))
+  (is (equal "#3366cc" (form:form-colour (%post "accent" "#3366CC") "accent")))
+  (is (equal "" (form:form-colour (%post "accent-none" "1" "accent" "#3366cc") "accent")))
+  (is (null (form:form-colour (%post "accent" "red;x") "accent")))
+  (is (null (form:form-colour "" "accent"))))
+
+(test each-locale-has-its-own-control
+  (let* ((locales '(("en" "English") ("ru" "Русский") ("de" "Deutsch")))
+         (dom (%dom (lambda ()
+                      (form:locale-fields "role" "Role" '(("en" . "You edit.") ("ru" . "Вы редактируете.")) locales
+                                          :default "en" :problems '(("de" (:warning "Missing.")))))))
+         (details (%all dom "details")))
+    (is (equal '("role[en]" "role[ru]" "role[de]") (mapcar (lambda (e) (%attr e "name")) (%all dom "textarea"))))
+    (is (equal '("en" "ru" "de") (mapcar (lambda (e) (%attr e "lang")) (%all dom "textarea"))))
+    (is (= 3 (length (remove-duplicates (mapcar (lambda (e) (%attr e "id")) (%all dom "textarea")) :test #'equal))))
+    (is (= 2 (length details)) "the default is shown, outside any")
+    (is (equal '(nil t) (mapcar (lambda (d) (and (%attr d "open") t)) details)) "the one with a problem is open")
+    (is (equal '(nil t) (mapcar (lambda (d) (and (search "(empty)" (%text (%one d "summary"))) t)) details)))
+    (signals error (%dom (lambda () (form:locale-fields "r" "R" '(("fr" . "x")) locales)))
+      "a value that would not be shown, and so would be lost on saving"))
+  (let ((body (%post "role[en]" "You edit." "role[ru]" " " "role[fr]" "x" "not[en]" (format nil "a~C~%b" #\Return))))
+    (is (equal '(("en" . "You edit.")) (form:form-locales body "role" '("en" "ru" "de"))))
+    (is (equal '(("en" "a" "b")) (form:form-locales body "not" '("en" "ru") :kind :lines)))))

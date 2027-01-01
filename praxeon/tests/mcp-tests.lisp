@@ -9,6 +9,7 @@
 (cl:defpackage #:praxeon/mcp/tests
   (:use #:cl #:fiveam)
   (:local-nicknames (#:mcp #:praxeon/mcp)
+                    (#:schema #:praxeon/mcp/test-schema)
                     (#:th #:aion/test-http)
                     (#:jzon #:com.inuoe.jzon)
                     (#:actor #:praxeon/actor)
@@ -48,6 +49,12 @@ plist's :SCHEMA is the inputSchema, and :DO is :ECHO, :FAIL, :SLOW, :STATUS-500,
 :STRUCTURED. REQUIRE-TOKEN is NIL or the bearer token every request must carry."
   era reply page-size tools require-token legacy-version
   (reject-headers nil)
+  ;; True to send each result with every field its revision requires, and to check the reply
+  ;; against that revision's schema (#1616). Otherwise a result leaves resultType out, as a
+  ;; server on an earlier revision does, which the client must read as complete.
+  (published nil) (published-problems '()) (published-replies 0)
+  ;; A resultType to put on every current-revision result, or NIL.
+  (result-type nil)
   (fail-next nil) (endless nil) (initialize-status nil) (bad-tools nil)
   ;; Part 4: lists of JSON objects for resources/list, resources/templates/list and
   ;; prompts/list; CONTENTS maps a URI to its contents vector; PROMPT-MESSAGES maps a prompt's
@@ -306,6 +313,31 @@ out."
            (list :error -32602 "unknown prompt"))))
     (t (list :error -32601 "Method not found"))))
 
+(defun %published (fake message reply)
+  "REPLY, the answer to MESSAGE, as FAKE's PUBLISHED and RESULT-TYPE say to send it."
+  (let* ((method (gethash "method" message))
+         (result (gethash "result" reply))
+         (current (nth-value 1 (gethash "_meta" (or (gethash "params" message) (%obj))))))
+    (when (and current (fake-result-type fake))
+      (setf (gethash "resultType" result) (fake-result-type fake)))
+    (when (fake-published fake)
+      (when (eq 'null (gethash "nextCursor" result))
+        (remhash "nextCursor" result))
+      (when current
+        (unless (nth-value 1 (gethash "resultType" result))
+          (setf (gethash "resultType" result) "complete"))
+        (when (member method '("tools/list" "resources/list" "resources/templates/list"
+                               "prompts/list" "resources/read")
+                      :test #'equal)
+          (setf (gethash "ttlMs" result) 60000 (gethash "cacheScope" result) "public")))
+      ;; Checked as the client reads it: written out and parsed again.
+      (let ((problems (schema:reply-problems (jzon:parse (jzon:stringify reply)) method
+                                             (if current mcp:+protocol-version+ (fake-legacy-version fake)))))
+        (sb-thread:with-mutex ((fake-lock fake))
+          (incf (fake-published-replies fake))
+          (setf (fake-published-problems fake) (append (fake-published-problems fake) problems)))))
+    reply))
+
 (defun %modern-headers-ok-p (request message)
   "Whether REQUEST carries the headers the 2026-07-28 revision requires, matching MESSAGE."
   (let* ((params (gethash "params" message))
@@ -354,7 +386,8 @@ out."
                       (th:write-response stream (second result) '() "server error"))
                      ((consp result)
                       (%reply stream fake 200 (%error-message id (second result) (third result))))
-                     (t (%reply stream fake 200 (%obj "jsonrpc" "2.0" "id" id "result" result))))))
+                     (t (%reply stream fake 200
+                                (%published fake message (%obj "jsonrpc" "2.0" "id" id "result" result)))))))
         (cond
           ((fake-fail-next fake)
            ;; One answer that is not the server's, as a proxy or a deploy can give.
@@ -404,7 +437,8 @@ out."
                    (t (answer (%result fake method params)))))))))))
 
 (defmacro with-fake ((client fake &rest connection-args) &body body)
-  "Run BODY with CLIENT talking to a test server configured by FAKE."
+  "Run BODY with CLIENT talking to a test server configured by FAKE. Every message the client
+sent is then checked against the published schema of the revision it was sent in (#1616)."
   (let ((server (gensym "SERVER")))
     `(th:with-server (,server (%serve ,fake))
        (let ((,client (mcp:make-client
@@ -412,13 +446,98 @@ out."
                                             ,@connection-args))))
          (flet ((requests () (reverse (th:server-requests ,server))))
            (declare (ignorable #'requests))
-           ,@body)))))
+           (multiple-value-prog1 (progn ,@body)
+             (is (null (schema:client-problems (%sent (requests))
+                                               :legacy (fake-legacy-version ,fake))))))))))
+
+(defun %sent (requests)
+  "The messages in REQUESTS, parsed."
+  (mapcar (lambda (r) (jzon:parse (th:request-body-string r))) requests))
 
 (defun %methods (requests)
   (mapcar (lambda (r) (gethash "method" (jzon:parse (th:request-body-string r)))) requests))
 
 (defun %tools (&rest names)
   (mapcar (lambda (n) (if (consp n) n (list n))) names))
+
+;;; --- the published schemas (#1616) -------------------------------------------------------
+;;;
+;;; WITH-FAKE and WITH-STDIO-CLIENT check every message the client sends, in every test. These
+;;; two are the other direction: the client reads what the schemas say a server may answer.
+
+(test the-client-reads-replies-that-satisfy-each-revisions-schema
+  (dolist (revision schema:+revisions+)
+    (let* ((current (equal revision mcp:+protocol-version+))
+           (fake (make-fake :era (if current :modern :legacy)
+                            :legacy-version (if current "2025-11-25" revision)
+                            :page-size 1 :tools (%tools "one" '("two" :do :fail)))))
+      (setf (fake-published fake) t
+            (fake-resources fake) (list (%obj "uri" "file:///a" "name" "a"))
+            (fake-templates fake) (list (%obj "uriTemplate" "file:///{x}" "name" "x"))
+            (fake-contents fake) (list (cons "file:///a" (vector (%obj "uri" "file:///a" "text" "the text"))))
+            (fake-prompts fake) (list (%obj "name" "p"))
+            (fake-prompt-messages fake)
+            (list (cons "p" (vector (%obj "role" "user" "content" (%obj "type" "text" "text" "say it"))))))
+      (with-fake (client fake)
+        (let ((tools (mcp:list-tools client)))
+          (is (equal '("one" "two") (mapcar #'mcp:tool-name tools)) "~A" revision)
+          (is (search "echo" (mcp:call-tool client (first tools) (%obj "a" 1))))
+          (signals mcp:tool-error (mcp:call-tool client (second tools) nil)))
+        (is (= 1 (length (mcp:list-resources client))))
+        (is (= 1 (length (mcp:list-resource-templates client))))
+        (is (not (null (mcp:read-resource client "file:///a"))))
+        (let ((prompts (mcp:list-prompts client)))
+          (is (= 1 (length prompts)))
+          (is (not (null (mcp:get-prompt client (first prompts)))))))
+      ;; Two pages of tools, two calls, and one reply to each of the other five requests.
+      (is (= 9 (fake-published-replies fake)) "~A: ~D replies were checked" revision (fake-published-replies fake))
+      (is (null (fake-published-problems fake)) "~A: ~S" revision (fake-published-problems fake)))))
+
+(test a-result-of-a-kind-the-client-does-not-know-is-refused
+  "2026-07-28: a resultType the client does not recognize is invalid, and an absent one means
+complete. A legacy revision gives the member no meaning."
+  (dolist (type '("made/up" 7 null))
+    (let ((fake (make-fake :tools (%tools "one"))))
+      (setf (fake-result-type fake) type)
+      (with-fake (client fake)
+        (signals mcp:request-failed (mcp:list-tools client)))))
+  ;; For a tool call the tool may have run, so its outcome is unknown.
+  (let ((fake (make-fake :tools (%tools "one"))))
+    (with-fake (client fake)
+      (let ((tool (first (mcp:list-tools client))))
+        (setf (fake-result-type fake) "made/up")
+        (let ((failure (handler-case (progn (mcp:call-tool client tool nil) nil)
+                         (mcp:request-failed (e) e))))
+          (is (and failure (search "its outcome is unknown" (cnd:tool-error-result-text failure))))))
+      ;; Controls: complete, and absent.
+      (setf (fake-result-type fake) "complete")
+      (is (= 1 (length (mcp:list-tools client))))
+      (setf (fake-result-type fake) nil)
+      (is (= 1 (length (mcp:list-tools client)))))))
+
+(test the-schema-validator-checks-each-keyword-and-refuses-one-it-does-not-know
+  (flet ((problems (value schema)
+           (length (schema:value-problems (jzon:parse value) (jzon:parse schema) (%obj)))))
+    (loop for (schema good bad) in
+          '(("{\"type\":\"string\"}" "\"a\"" "1")
+            ("{\"type\":\"boolean\"}" "false" "null")
+            ("{\"type\":\"array\"}" "[]" "\"a\"")
+            ("{\"type\":[\"string\",\"integer\"]}" "3" "3.5")
+            ("{\"const\":\"a\"}" "\"a\"" "\"A\"")
+            ("{\"enum\":[\"a\",\"b\"]}" "\"b\"" "\"c\"")
+            ("{\"minimum\":0}" "0" "-1")
+            ("{\"maximum\":1}" "1" "2")
+            ("{\"maxItems\":1}" "[1]" "[1,2]")
+            ("{\"items\":{\"type\":\"integer\"}}" "[1,2]" "[1,\"a\"]")
+            ("{\"required\":[\"a\"]}" "{\"a\":null}" "{}")
+            ("{\"properties\":{\"a\":{\"type\":\"string\"}}}" "{\"b\":1}" "{\"a\":1}")
+            ("{\"properties\":{\"a\":{}},\"additionalProperties\":false}" "{\"a\":1}" "{\"b\":1}")
+            ("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}" "1" "true")
+            ("{\"allOf\":[{\"type\":\"integer\"},{\"minimum\":2}]}" "2" "1"))
+          do (is (= 0 (problems good schema)) "~A refused ~A" schema good)
+             (is (= 1 (problems bad schema)) "~A did not refuse ~A once" schema bad)))
+  (signals error (schema:value-problems 1 (%obj "multipleOf" 2) (%obj)))
+  (signals error (schema:value-problems 1 (%obj "$ref" "#/$defs/None") (%obj "$defs" (%obj)))))
 
 ;;; --- both eras -------------------------------------------------------------------------
 
@@ -2719,3 +2838,75 @@ and fails another way."
           (is (not (eq :refused (first (%offline-outcome (lambda () (mcp:list-tools (mcp:make-client connection)))))))
               "a server on 127.0.0.1 is not refused")
           (is (plusp (length (th:server-requests s))) "the local server received the request"))))))
+
+(test while-offline-an-oauth-broker-sends-only-to-allowed-hosts
+  "The ruling on #1459: OAUTH-TOKEN-SOURCE holds its broker to offline mode's rule. A token whose
+server's metadata is at a host that is not allowed is refused, and the host is not looked up. The app's own
+sign-in with the same broker is refused too. A sign-in and a call at 127.0.0.1 work. Control: with
+PRAXEON_OFFLINE off the host is looked up."
+  (let* ((lookups '())
+         (broker (aion/oauth/tests::%broker
+                  :resolve (lambda (host &rest more) (declare (ignore more)) (push host lookups) nil)))
+         (resource "https://mcp.example.invalid/mcp")
+         (source (mcp:oauth-token-source broker))
+         (connection (mcp:make-connection :name "docs" :url resource :per-user t :token-source source)))
+    (mcp:oauth-token-source broker)
+    (is (= 1 (length (aion/oauth:broker-url-checks broker))) "a second source adds no second check")
+    (aion/oauth:put-token (aion/oauth:broker-store broker) "u1" "docs"
+                          (aion/oauth:make-token-set
+                           :access (aion/secret:make-secret "t") :resource resource
+                           :issuer "https://login.example.invalid" :client-id "c"
+                           :token-endpoint "https://login.example.invalid/token"
+                           :metadata-url "https://mcp.example.invalid/prm"))
+    (flet ((token () (%offline-outcome (lambda () (mcp:token-for source connection "u1"))))
+           (sign-in ()
+             (%offline-outcome (lambda () (aion/oauth:start-sign-in broker "u1" "docs" resource)))))
+      (%call-with-offline "1"
+        (lambda ()
+          (is (equal '(:refused "mcp.example.invalid") (token)))
+          (is (equal '(:refused "mcp.example.invalid") (sign-in)))
+          (is (null lookups) "nothing was looked up: ~S" lookups)))
+      (%call-with-offline nil
+        (lambda ()
+          (is (eq :other (first (token))))
+          (is (equal '("mcp.example.invalid") lookups) "control: with offline off it is looked up")))))
+  ;; An MCP call whose server is allowed and whose token is not to be had offline: the refusal
+  ;; reaches the caller as itself, and nothing is sent to the server.
+  (th:with-server (s (lambda (request stream)
+                       (declare (ignore request))
+                       (th:write-response stream 500 '() "no")))
+    (let* ((url (th:server-url s "/mcp"))
+           (broker (aion/oauth/tests::%broker))
+           (client (mcp:make-client (mcp:make-connection :name "docs" :url url :per-user t
+                                                         :token-source (mcp:oauth-token-source broker)))))
+      (aion/oauth:put-token (aion/oauth:broker-store broker) "u1" "docs"
+                            (aion/oauth:make-token-set
+                             :access (aion/secret:make-secret "t") :resource url
+                             :issuer "https://login.example.invalid" :client-id "c"
+                             :token-endpoint "https://login.example.invalid/token"
+                             :metadata-url "https://login.example.invalid/prm"))
+      (%call-with-offline "1"
+        (lambda ()
+          (is (equal '(:refused "login.example.invalid")
+                     (%offline-outcome (lambda () (mcp:list-tools client :principal "u1")))))
+          (is (null (th:server-requests s)) "nothing was sent to the MCP server")))))
+  (with-oauth-mcp (as fake url) (:rotate t) (:tools (%tools "a"))
+    (%call-with-offline "1"
+      (lambda ()
+        (is (equal '("a") (mapcar #'mcp:tool-name
+                                  (mcp:list-tools (%signed-in-oauth-client as url) :principal "u1")))
+            "an authorization server on 127.0.0.1 is allowed"))))
+  ;; The server refuses a good token, and the refresh would go to a host that is not allowed: the
+  ;; refusal reaches the caller. Control: with offline off the refresh is attempted.
+  (with-oauth-mcp (as fake url) (:rotate t) (:tools (%tools "a"))
+    (multiple-value-bind (client broker) (%signed-in-oauth-client as url)
+      (let* ((store (aion/oauth:broker-store broker))
+             (tokens (aion/oauth:get-token store "u1" "docs")))
+        (setf (aion/oauth:token-set-token-endpoint tokens) "https://login.example.invalid/token")
+        (aion/oauth:put-token store "u1" "docs" tokens)
+        (clrhash (aion/oauth/tests::as-access as))
+        (flet ((outcome () (%offline-outcome (lambda () (mcp:list-tools client :principal "u1")))))
+          (%call-with-offline "1"
+            (lambda () (is (equal '(:refused "login.example.invalid") (outcome)))))
+          (%call-with-offline nil
+            (lambda () (is (eq :other (first (outcome)))))))))))

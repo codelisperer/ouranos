@@ -249,7 +249,8 @@ The components so far:
 - `dialog`, `dialog-opener`, `confirm-dialog`, `notice-region` and `undo-notice`, described
   below;
 - `list-toolbar`, and `selectable-row` with `properties-panel`, described below;
-- `appearance-picker` (`hyperion/kit/appearance`), described above.
+- `appearance-picker` (`hyperion/kit/appearance`), described above;
+- form fields (`hyperion/kit/form`), described below.
 
 The tests parse the HTML the components write and check roles, names and pressed state. They
 do not search the HTML as a string.
@@ -279,6 +280,22 @@ The tests for these come in two parts. `hyperion/kit/tests` parses the markup. I
 in the same headless browser as the htmx smoke page. A script on that page presses the
 controls and records which element has focus and whether each dialog is open, and the test
 reads that record back from the page.
+
+Form fields (`hyperion/kit/form`) write a label, a control, a help text and the problems the server
+found, tied together with `aria-describedby` and `aria-invalid`. None needs script.
+
+```lisp
+(form:text-field "name" "Name" (name draft) :required t
+                 :problems '((:error "Another one has this name.")))      ; or (:warning "...")
+(form:lines-field "rules" "Rules" (rules draft) :help "One on each line.")
+(form:locale-fields "title" "Title" '(("en" . "Editor")) '(("en" "English") ("ru" "Русский")) :kind :text)
+```
+
+- `text-area`, `select-field` and `checkbox-group` are the other plain ones. `colour-field` can hold no
+  colour, which a browser's own picker cannot.
+- `locale-fields` shows the default language and puts each other one in a `<details>`.
+- `form-text`, `form-lines`, `form-colour` and `form-locales` read them from the posted body, with LF line
+  ends. Name the locales to read: one that is not named is ignored.
 
 `list-toolbar` (`hyperion/kit/toolbar`) is built on `hyperion/list`. It is a GET form with
 `role="search"`, so it works without JavaScript; the list's other parameters ride along as
@@ -313,6 +330,45 @@ with `:load :on-open`, the first time it receives the event `hy-dock-open`, whic
 was shown, so `intersect` could not be tested. The browser test puts three panels in a page that
 has its own htmx and checks their widths, the tab switches, the launcher, how many times each
 panel's contents were requested, and that `window.htmx` is still the page's own.
+
+A page that wants a panel the user can move uses `hyperion/kit/pane` (#1544). `pane` writes a
+title, whatever the app's `:body` function writes, and a launcher; `pane-js`, once per page, lets
+the user dock it, float it, drag and resize the floating card, and minimize it to the launcher at
+the bottom right.
+
+```lisp
+(:div :id "side")                                  ; the page's own side panel
+...
+(pane:pane "help" "Help" :body #'write-help        ; at the end of the body
+           :dock-id "side" :focus "#question"
+           :saved (list :posture (setting :pane-posture) :x (setting :pane-x) ...))
+(:script (:raw (pane:pane-js)))
+```
+
+There is one pane element. It is moved between the docking element and the page, and its contents
+are never written again, so a script that holds a reference into it keeps working. When the page
+swaps the side panel with the pane docked in it, the same pane goes back into the new one. For
+that, `pane` has to be called outside the docking element and outside anything the page swaps.
+Without a docking element, a docked pane is against the window's right edge, below
+`--hy-pane-top`, and `<html>` has the attribute `data-hy-pane-docked` so the page can make room.
+On a window wider than `:breakpoint` a docked pane is hidden with its side panel, so an app that
+puts it in a tab shows that tab when `pane:change` says the pane was docked. On a narrower one, a
+pane whose side panel is not displayed, is `visibility:hidden` or is outside the window starts
+minimized, and its launcher opens it over the page. That is for the one page: `pane:change` is not
+dispatched, so the saved posture stays. A page has one pane.
+
+The app keeps the state. The pane dispatches one event, `pane:change`, when the user lets go of it
+or changes its posture. Its `detail` has `posture`, `reopen`, `x`, `y`, `w` and `h`. The app saves
+them where it likes and passes them back as `:saved`; a script right after the pane fits them to
+the window before the pane is first shown. Nothing is kept in `localStorage`, which belongs to one
+origin, because a desktop app's origin changes with its port.
+
+`:attention` is a selector for something in the pane that waits for the user. While it matches, a
+minimized pane's launcher shows a dot and a status line says so. Escape, minimizing and moving
+never touch the contents. The attribute `data-hy-pane-off` on `<html>` hides every pane and
+launcher. The colours and sizes are the `--hy-pane-*` properties in `kit.css`, set on `:root`
+because the pane changes parents. The browser tests run it on a page with Bulma, with real pointer
+and key events. They do not cover a touch screen or an on-screen keyboard.
 
 ### The hot-reload dev loop — the signature feature
 

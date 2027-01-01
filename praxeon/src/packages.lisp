@@ -226,11 +226,14 @@
    #:anthropic #:anthropic-model #:anthropic-api-key
    #:openai-compatible #:openai-responses #:openai-connection #:model-of
    #:ollama-model-location
+   ;; which models a provider or an agent backend offers (#1546)
+   #:list-models #:model-choice #:make-model-choice #:model-choice-p
+   #:model-choice-id #:model-choice-label #:model-choice-default-p
    #:*default-model* #:*default-max-tokens*
    #:*connect-timeout* #:*read-timeout* #:*retry*
    ;; environment-driven provider selection
    #:make-provider-from-env #:register-provider-impl #:env-setting #:offline-p
-   #:offline-hosts #:check-offline-url #:provider-url
+   #:offline-hosts #:check-offline-url #:check-provider-url #:provider-url
    ;; vendor-specific fields in a provider's request body (#1172)
    #:*extra-body* #:supports-extra-body-p #:provider-extra-body
    ;; #758: the #719 mapping of a failed HTTP request, for a module that calls a service itself
@@ -392,7 +395,7 @@
    #:thread-memory-replace-at #:*read-observed-messages-means* #:thread-observations-text
    #:agent-taint-scope
    ;; the recorded taint of a conversation, for an app that stores text transcripts (#948)
-   #:agent-conversation-taint #:conversation-taint-unrecorded
+   #:agent-conversation-taint #:agent-delegates #:conversation-taint-unrecorded
    #:conversation-taint-unrecorded-agent
    ;; The accessors of what AGENT-MEANS-FOR returns. NAME and DESCRIPTION were missing, so an
    ;; app could enumerate the means it may use and not read them -- which is the
@@ -400,14 +403,16 @@
    #:means-entry-name #:means-entry-description #:means-entry-capability #:means-entry-schema
    #:agent-tool-specs #:register-agent-as-means
    #:deliberate #:act #:run-turn #:converse-repl
-   #:run-turn-through #:*principal*
+   #:run-turn-through #:*principal* #:*on-hold*
    ;; cancelling a turn (#984)
    #:turn-cancel #:make-turn-cancel #:cancel-turn #:turn-cancelled-p #:*turn-cancel*
+   #:on-cancel #:remove-on-cancel   ; for work a closed connection does not stop (#1562)
    ;; work that finishes after the call that started it (#532)
    #:started-result #:started-result-p #:started-result-text #:*tool-call-id*
    ;; holding a call until the user decides (#531)
    #:held-turn #:held-turn-id #:held-turn-principal #:held-turn-agent #:held-turn-calls
    #:held-turn-expires-at #:held-turn-to-json #:held-turn-from-json
+   #:held-call-to-json #:held-call-from-json
    #:continue-turn #:abandon-held-turn
    #:wrong-principal #:held-turn-mismatch #:held-turn-mismatch-reason
    #:held-turn-required #:held-turn-required-ids

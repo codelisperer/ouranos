@@ -49,6 +49,54 @@ SESSION-PRINCIPAL."
         (is (= 400 (first response)))
         (is-true (search "another instance" (first (third response))))))))
 
+(define-condition %app-refusal (error) ()
+  (:report "a report that names internal.example"))
+
+(defun %refuse-every-url (url)
+  (declare (ignore url))
+  (error '%app-refusal))
+
+(test an-error-that-is-not-an-oauth-error-also-reaches-on-failure
+  "A URL check signals the app's own condition when the callback asks for the token (#1604)."
+  (at::with-as (as)
+    (flet ((answer (&rest options)
+             (let* ((broker (at::%broker))
+                    (url (%return-url as broker "u1")))
+               (oauth:add-url-check broker #'%refuse-every-url)
+               (values (funcall (apply #'hoauth:sign-in-return-handler broker
+                                       :principal-of (lambda (env) (getf env :session)) options)
+                                (%env-for url "u1"))
+                       (oauth:get-token (oauth:broker-store broker) "u1" "docs")))))
+      (let ((seen nil))
+        (multiple-value-bind (response token)
+            (answer :on-failure (lambda (env e) (declare (ignore env)) (setf seen e) '(302 () (""))))
+          (is (= 302 (first response)))
+          (is (typep seen '%app-refusal))
+          (is (null token) "nothing was stored")))
+      (let ((response (answer)))
+        (is (= 500 (first response)))
+        (is (null (search "internal.example" (%body response)))
+            "the default page does not show the report of an error that is not an OAUTH-ERROR")))))
+
+(test an-error-from-the-app-s-own-functions-does-not-reach-on-failure
+  (at::with-as (as)
+    (let ((failures 0))
+      (flet ((answer (principal-of on-success)
+               (let ((broker (at::%broker)))
+                 (funcall (hoauth:sign-in-return-handler
+                           broker :principal-of principal-of :on-success on-success
+                           :on-failure (lambda (env e) (declare (ignore env e)) (incf failures) '(400 () (""))))
+                          (%env-for (%return-url as broker "u1") "u1"))))
+             (refuse (&rest args) (declare (ignore args)) (error 'oauth:oauth-error :detail "from the app"))
+             (session (env) (getf env :session)))
+        (signals oauth:oauth-error (answer #'session #'refuse))
+        (signals oauth:oauth-error (answer #'refuse #'refuse))
+        (is (= 0 failures))
+        (is (equal '(200 () ("ok"))
+                   (answer #'session (lambda (env principal connection)
+                                       (declare (ignore env principal connection)) '(200 () ("ok")))))
+            "control: the sign-in itself finishes")))))
+
 (test the-client-metadata-document-names-itself
   (let* ((broker (oauth:make-broker :store (oauth:make-memory-store)
                                     :redirect-uri "https://app.example/oauth/return"

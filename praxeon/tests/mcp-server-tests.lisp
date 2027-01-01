@@ -10,6 +10,8 @@
   (:use #:cl #:fiveam)
   (:local-nicknames (#:srv #:praxeon/mcp-server)
                     (#:mcp #:praxeon/mcp)
+                    (#:link #:praxeon/approval-link)
+                    (#:schema #:praxeon/mcp/test-schema)
                     (#:actor #:praxeon/actor)
                     (#:cnd #:praxeon/conditions)
                     (#:jzon #:com.inuoe.jzon))
@@ -81,6 +83,13 @@
   (apply #'srv:make-server (%agent) :only +offered+ :principal "user-1" keys))
 
 (defun %exchange (server &rest messages)
+  "%SEND-ALL, with every reply checked against the published schema of the revision its request was
+sent in, and every request checked to have one reply (#1616)."
+  (multiple-value-bind (replies lines) (apply #'%send-all server messages)
+    (is (null (schema:exchange-problems messages replies)))
+    (values replies lines)))
+
+(defun %send-all (server &rest messages)
   "Send MESSAGES, each a hash table or a string written as it is, to SERVER through SERVE, and
 return the parsed replies in order, and the raw lines."
   (let* ((input (format nil "~{~A~%~}"
@@ -88,14 +97,22 @@ return the parsed replies in order, and the raw lines."
          (output (with-output-to-string (out)
                    (with-input-from-string (in input)
                      (srv:serve server :input in :output out))))
-         (lines (remove "" (uiop:split-string output :separator '(#\Newline)) :test #'string=)))
-    (values (mapcar #'jzon:parse lines) lines)))
+         (lines (remove "" (uiop:split-string output :separator '(#\Newline)) :test #'string=))
+         (replies (mapcar #'jzon:parse lines)))
+    (values replies lines)))
 
 (defvar *next-id* 0)
 
 (defun %request (method &optional params)
   (%object "jsonrpc" "2.0" "id" (incf *next-id*) "method" method
            "params" (or params (%object))))
+
+(defun %current-request (method &rest params)
+  "A request in the current revision: METHOD with PARAMS, alternating keys and values, and the
+_meta every such request carries."
+  (%request method (apply #'%object "_meta" (%object "io.modelcontextprotocol/protocolVersion" "2026-07-28"
+                                                     "io.modelcontextprotocol/clientCapabilities" (%object))
+                          params)))
 
 (defun %call-message (name &optional arguments)
   (%request "tools/call" (%object "name" name "arguments" (or arguments (%object)))))
@@ -123,17 +140,16 @@ return the parsed replies in order, and the raw lines."
     (is (equal "praxeon" (%get (first replies) "result" "serverInfo" "name")))))
 
 (test server-discover-answers-the-current-revision
-  (let ((reply (first (%exchange (%server) (%request "server/discover")))))
-    (is (equalp #("2026-07-28") (%get reply "result" "supportedVersions")))))
+  (let ((reply (first (%exchange (%server) (%current-request "server/discover")))))
+    (is (equalp #("2026-07-28") (%get reply "result" "supportedVersions")))
+    (is (equal "praxeon" (%get reply "result" "_meta" "io.modelcontextprotocol/serverInfo" "name")))))
 
 (test a-request-for-another-current-revision-is-refused-with-the-supported-list
   (let ((replies (%exchange (%server)
                             (%request "tools/list"
                                       (%object "_meta" (%object "io.modelcontextprotocol/protocolVersion"
                                                                 "2099-01-01")))
-                            (%request "tools/list"
-                                      (%object "_meta" (%object "io.modelcontextprotocol/protocolVersion"
-                                                                "2026-07-28"))))))
+                            (%current-request "tools/list"))))
     (is (eql -32022 (%get (first replies) "error" "code")))
     (is (equalp #("2026-07-28") (%get (first replies) "error" "data" "supported")))
     ;; Control: the same request at the server's revision is answered.
@@ -151,6 +167,164 @@ return the parsed replies in order, and the raw lines."
     (is (eql -32600 (%get (second replies) "error" "code")))
     (is (eql -32601 (%get (third replies) "error" "code")))
     (is (hash-table-p (%get (fourth replies) "result")))))
+
+;;; --- the published schemas (#1616) ----------------------------------------------------------
+
+(defparameter +current-additions+ '("_meta" "cacheScope" "resultType" "ttlMs")
+  "The members only a result of the current revision carries.")
+
+(defun %members (object)
+  (sort (loop for key being the hash-keys of object collect key) #'string<))
+
+(test every-result-in-the-current-revision-carries-the-fields-it-requires
+  "%EXCHANGE checks each reply against the schema; this also says which results carry which
+fields, so that a check that stopped running would not go unseen."
+  (let ((replies (%exchange (%server)
+                            (%current-request "server/discover")
+                            (%current-request "tools/list")
+                            (%current-request "tools/call" "name" "echo" "arguments" (%object "text" "hi"))
+                            (%current-request "tools/call" "name" "broken")
+                            (%current-request "tools/call" "name" "no-such-tool"))))
+    (is (= 5 (length replies)))
+    (is (equal '("_meta" "cacheScope" "capabilities" "resultType" "supportedVersions" "ttlMs")
+               (%members (%get (first replies) "result"))))
+    (is (equal '("_meta" "cacheScope" "resultType" "tools" "ttlMs")
+               (%members (%get (second replies) "result"))))
+    (dolist (reply (subseq replies 0 2))
+      (is (eql 0 (%get reply "result" "ttlMs")))
+      (is (equal "private" (%get reply "result" "cacheScope"))))
+    ;; tools/call is not a cacheable result, so it carries no caching hints.
+    (dolist (reply (subseq replies 2))
+      (is (equal '("_meta" "content" "isError" "resultType") (%members (%get reply "result")))))
+    (dolist (reply replies)
+      (is (equal "complete" (%get reply "result" "resultType"))))))
+
+(test a-client-on-a-legacy-revision-gets-what-that-revision-defines
+  "For each legacy revision, the replies satisfy its schema and hold nothing the current one added."
+  (dolist (revision srv:+legacy-protocol-versions+)
+    (let* ((requests (list (%request "initialize"
+                                     (%object "protocolVersion" revision "capabilities" (%object)
+                                              "clientInfo" (%object "name" "t" "version" "1")))
+                           (%request "ping")
+                           (%request "tools/list")
+                           (%call-message "echo" (%object "text" "hi"))
+                           (%call-message "broken")
+                           (%request "no/such/method")))
+           (replies (apply #'%exchange (%server) requests)))
+      (is (= 6 (length replies)))
+      (is (equal revision (%get (first replies) "result" "protocolVersion")))
+      (is (equal '("capabilities" "protocolVersion" "serverInfo")
+                 (%members (%get (first replies) "result"))))
+      (is (null (%members (%get (second replies) "result"))))
+      (is (equal '("tools") (%members (%get (third replies) "result"))))
+      (is (equal '("content" "isError") (%members (%get (fourth replies) "result"))))
+      (is (eql -32601 (%get (sixth replies) "error" "code"))))))
+
+(test one-process-answers-both-eras-each-in-its-own-form
+  "What a request gets depends on the request, not on what came before it on the same pipe."
+  (let ((replies (%exchange (%server)
+                            (%request "initialize" (%object "protocolVersion" "2025-06-18"))
+                            (%current-request "tools/list")
+                            (%request "tools/list"))))
+    (is (equal "complete" (%get (second replies) "result" "resultType")))
+    (is (equal '("tools") (%members (%get (third replies) "result"))))
+    (is (null (intersection +current-additions+ (%members (%get (third replies) "result"))
+                            :test #'equal)))))
+
+(test a-current-request-without-its-required-fields-is-refused
+  (let* ((*ran* '())
+         (version "io.modelcontextprotocol/protocolVersion")
+         (capabilities "io.modelcontextprotocol/clientCapabilities")
+         (replies (%exchange (%server)
+                             (%request "server/discover")
+                             (%request "tools/call" (%object "name" "echo" "_meta" (%object version "2026-07-28")))
+                             (%request "tools/call" (%object "name" "echo"
+                                                             "_meta" (%object version 7 capabilities (%object))))
+                             (%current-request "ping")
+                             ;; No version, but a key only this revision has: not a legacy request.
+                             (%request "tools/call"
+                                       (%object "name" "echo"
+                                                "_meta" (%object capabilities (%object)
+                                                                 "io.modelcontextprotocol/clientInfo"
+                                                                 (%object "name" "t" "version" "1"))))
+                             (%request "tools/list" (%object "_meta" (%object "io.modelcontextprotocol/logLevel"
+                                                                              "info"))))))
+    (is (equal '(-32602 -32602 -32602 -32601 -32602 -32602)
+               (mapcar (lambda (reply) (%get reply "error" "code")) replies)))
+    (is (null *ran*))))
+
+(test a-legacy-request-may-carry-a-meta-key-of-its-own-revision
+  "2025-11-25 has a _meta key under the same prefix as the current revision's request keys."
+  (let ((reply (first (%exchange (%server)
+                                 (%request "tools/list"
+                                           (%object "_meta" (%object "io.modelcontextprotocol/related-task"
+                                                                     (%object "taskId" "t1")
+                                                                     "progressToken" 1)))))))
+    (is (equal '("tools") (%members (%get reply "result"))))))
+
+(test a-tools-call-without-a-tool-name-is-refused
+  (let ((*ran* '()))
+    (is (equal '(-32602 -32602 -32602)
+               (mapcar (lambda (reply) (%get reply "error" "code"))
+                       (%exchange (%server)
+                                  (%current-request "tools/call" "arguments" (%object))
+                                  (%request "tools/call" (%object "arguments" (%object)))
+                                  (%request "tools/call" (%object "name" 7))))))
+    (is (null *ran*))))
+
+(test an-unreadable-message-has-no-valid-reply-after-two-of-the-legacy-revisions
+  "2025-06-18 and 2025-03-26 require an id on an error and allow no null, so no reply to a message
+whose id could not be read satisfies them. The server answers as it does in every revision, and
+the missing id is the one thing the schema finds wrong."
+  (dolist (revision '("2025-11-25" "2025-06-18" "2025-03-26"))
+    (let* ((messages (list (%request "initialize" (%object "protocolVersion" revision)) "not JSON"))
+           (replies (apply #'%send-all (%server) messages)))
+      (is (eql -32700 (%get (second replies) "error" "code")))
+      (is (equal (if (equal revision "2025-11-25")
+                     '()
+                     (list (format nil "~A, unreadable: $ lacks \"id\"" revision)))
+                 (schema:exchange-problems messages replies))))))
+
+(test an-error-reply-to-a-message-that-could-not-be-read-has-no-id
+  (let ((replies (%exchange (%server) "not JSON" "[1, 2]"
+                            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"
+                            "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":7}")))
+    (is (equal '(-32700 -32600 -32600 -32600)
+               (mapcar (lambda (reply) (%get reply "error" "code")) replies)))
+    (is (equal '(nil nil nil t)
+               (mapcar (lambda (reply) (nth-value 1 (gethash "id" reply))) replies)))
+    (is (equal "a" (%get (fourth replies) "id")))))
+
+(test a-tool-is-listed-with-an-object-schema-whatever-the-means-declared
+  (let ((agent (actor:make-agent :name "schemas"))
+        (untyped (%object "properties" (%object "q" (%object "type" "string")))))
+    (actor:register-means agent "untyped" "No type." (lambda (args) (declare (ignore args)) "ran")
+                          :schema untyped)
+    (let* ((reply (first (%exchange (srv:make-server agent :only :all) (%current-request "tools/list"))))
+           (tools (%get reply "result" "tools")))
+      (is (equal "object" (%get (aref tools 0) "inputSchema" "type")))
+      (is (equal "string" (%get (aref tools 0) "inputSchema" "properties" "q" "type")))
+      ;; The means's own schema is left as the app wrote it.
+      (is (not (nth-value 1 (gethash "type" untyped)))))))
+
+(test the-schema-check-finds-what-codex-refused
+  "The control for the check itself: v0.1.9's server/discover result, which codex-cli refused."
+  (let* ((request (%current-request "server/discover"))
+         (reply (jzon:parse (format nil "{\"jsonrpc\":\"2.0\",\"id\":~D,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"praxeon\",\"version\":\"1\"}}}"
+                                    (%get request "id"))))
+         (problems (schema:exchange-problems (list request) (list reply))))
+    (dolist (field '("resultType" "ttlMs" "cacheScope"))
+      (is (find-if (lambda (problem) (search (format nil "lacks ~S" field) problem)) problems)
+          "the check did not miss ~A" field))))
+
+(test the-schema-check-finds-an-unanswered-request-and-a-reply-to-nothing
+  (let* ((request (%request "ping"))
+         (other (%request "ping"))
+         (reply (%object "jsonrpc" "2.0" "id" (gethash "id" request) "result" (%object))))
+    (is (null (schema:exchange-problems (list request) (list reply))))
+    (is (= 1 (length (schema:exchange-problems (list request other) (list reply)))))
+    (is (= 1 (length (schema:exchange-problems (list request) (list reply reply)))))
+    (is (= 1 (length (schema:exchange-problems '() (list reply)))))))
 
 ;;; --- which tools are offered ----------------------------------------------------------------
 
@@ -470,6 +644,10 @@ reports whether the turn has read untrusted content."
       (when (sb-ext:process-alive-p process) (sb-ext:process-kill process 9)))
     (is (eql 0 (sb-ext:process-exit-code process)))
     ;; Every line on stdout is a protocol message: six replies, nothing printed while loading.
+    ;; The first request asked for 2025-11-25, so that is the revision each reply must satisfy.
+    (is (null (loop for line in lines
+                    for method in '("initialize" "tools/list" "tools/call" "tools/call" "tools/call" "tools/call")
+                    append (schema:reply-problems (jzon:parse line) method "2025-11-25"))))
     (is (= 6 (length lines)))
     (let ((replies (mapcar #'jzon:parse lines)))
       (flet ((text (n) (%get (aref (%get (nth n replies) "result" "content") 0) "text"))
@@ -511,3 +689,64 @@ reports whether the turn has read untrusted content."
                         (search "this turn has already read content"
                                 (cnd:tool-error-result-text refused)))))))
       (mcp:close-client client))))
+
+;;; --- asking the app (#1618) ---------------------------------------------------------------
+
+(test a-child-server-asks-the-app-before-a-confirm-call
+  "As a CLI's server does: another process, with only the environment variable to find the app by."
+  (let* ((asked '()) (answer nil) (link (link:make-link))
+         (door (link:open-door link (lambda (call gone-p)
+                                      (declare (ignore gone-p))
+                                      (push call asked)
+                                      answer)))
+         (client (mcp:make-client
+                  (mcp:make-connection
+                   :name "child" :command (%child-command)
+                   :environment (append
+                                 (loop for entry in (sb-ext:posix-environ)
+                                       for at = (position #\= entry)
+                                       when (and at (plusp at))
+                                         collect (cons (subseq entry 0 at) (subseq entry (1+ at))))
+                                 (list (cons "PRAXEON_APPROVALS"
+                                             (uiop:native-namestring (link:door-path door)))))
+                   :timeout 300 :call-timeout 300))))
+    (unwind-protect
+         (let ((tools (mcp:list-tools client)))
+           (flet ((call (name arguments)
+                    (handler-case
+                        (mcp:call-tool client (find name tools :key #'mcp:tool-name :test #'equal)
+                                       arguments)
+                      (mcp:tool-error (e) (list :error (cnd:tool-error-result-text e))))))
+             ;; The control: a tool that is not :confirm asks nobody.
+             (is (equal "hello" (call "echo" (%object "text" "hello"))))
+             (is (null asked))
+             (setf answer :approve)
+             (is (equal "published über" (call "publish" (%object "text" "über"))))
+             (is (equal "publish" (getf (first asked) :name)))
+             (is (equal "über" (gethash "text" (getf (first asked) :arguments))))
+             (is (null (getf (first asked) :untrusted)))
+             (setf answer '(:decline "The user said no."))
+             (let ((refused (call "publish" (%object "text" "x"))))
+               (is (eq :error (and (consp refused) (first refused))))
+               (is (search "The user said no." (princ-to-string refused))))
+             ;; The server says so itself once it has returned something untrusted.
+             (call "read-page" (%object))
+             (setf answer :approve)
+             (is (equal "published y" (call "publish" (%object "text" "y"))))
+             (is-true (getf (first asked) :untrusted))
+             (is (eql 3 (length asked)))
+             ;; The session has ended, and the server still runs.
+             (link:close-door link door)
+             (is (eq :error (let ((r (call "publish" (%object "text" "z")))) (and (consp r) (first r)))))
+             (is (eql 3 (length asked)))))
+      (link:close-link link)
+      (mcp:close-client client))))
+
+(test ask-the-app-with-no-app-to-ask-says-no
+  (if (uiop:getenvp "PRAXEON_APPROVALS")
+      (skip "PRAXEON_APPROVALS is set here")
+      (is (eq :decline (first (funcall (srv:ask-the-app) (list :name "x" :arguments nil))))))
+  ;; What the assistant sets when it could make no file (assistant-tests.lisp).
+  (is (eq :decline (first (funcall (srv:ask-the-app "") (list :name "x" :arguments nil)))))
+  (is (eq :decline (first (funcall (srv:ask-the-app "/no/such/file")
+                                   (list :name "x" :arguments nil))))))

@@ -32,34 +32,44 @@
     (when (uiop:process-alive-p process) (ignore-errors (uiop:terminate-process process :urgent t)))
     (uiop:wait-process process)))
 
-(defun %run-briefly (arguments &key environment with-stderr)
-  "Run ARGUMENTS, the program and its arguments, with stdin closed, for at most *STATUS-SECONDS*.
+(defun %run-briefly (arguments &key environment with-stderr input directory
+                                    (seconds *status-seconds*))
+  "Run ARGUMENTS, the program and its arguments, for at most SECONDS, in DIRECTORY when it is given,
+or, with :PRIVATE, in the new directory only this user can open that holds its output.
+Its stdin is closed, or, with INPUT, a string, gives that string and then ends.
 Returns its output as a string and its exit code. Its stderr is discarded, or, with WITH-STDERR,
 written into the same output, for a program that prints its answer there, as `codex login status'
 does. When it has not ended in that time it is ended with the processes it started, and the values
 are NIL and :TIMEOUT. Signals %CANNOT-START when the program cannot be started."
   (let* ((dir (%private-directory))
-         (out (merge-pathnames "output" dir)))
+         (out (merge-pathnames "output" dir))
+         (in (and input (merge-pathnames "input" dir))))
+    (when in
+      (with-open-file (stream in :direction :output :external-format :utf-8)
+        (write-string input stream)))
     (unwind-protect
          (let ((process (handler-case
                             (apply #'uiop:launch-program arguments
-                                   :input nil :output out :if-output-exists :supersede
+                                   :input in :output out :if-output-exists :supersede
                                    :error-output (if with-stderr :output nil)
-                                   (and environment (list :environment environment)))
+                                   (append (and environment (list :environment environment))
+                                           (and directory
+                                                (list :directory (if (eq directory :private) dir directory)))))
                           (error () (error '%cannot-start))))
                (deadline (+ (get-internal-real-time)
-                            (round (* *status-seconds* internal-time-units-per-second)))))
+                            (round (* seconds internal-time-units-per-second)))))
            (loop while (and (uiop:process-alive-p process) (< (get-internal-real-time) deadline))
                  do (sleep 0.02))
            (cond ((uiop:process-alive-p process)
                   (%end-process-tree process)
                   (values nil :timeout))
                  (t (let ((code (uiop:wait-process process)))
-                      (values (if (probe-file out) (uiop:read-file-string out) "") code)))))
+                      (values (if (probe-file out) (uiop:read-file-string out :external-format :utf-8) "") code)))))
       ;; On Windows a file another process has just closed can stay open for a moment, for
       ;; example while a virus scanner reads it, so removing it is tried for up to a second.
       (loop repeat 20
-            do (ignore-errors (when (probe-file out) (delete-file out)))
+            do (dolist (file (list out in))
+                 (ignore-errors (when (and file (probe-file file)) (delete-file file))))
                (ignore-errors (uiop:delete-empty-directory dir))
             while (uiop:directory-exists-p dir)
             do (sleep 0.05)))))
@@ -76,9 +86,6 @@ are NIL and :TIMEOUT. Signals %CANNOT-START when the program cannot be started."
         do (setf object (and (hash-table-p object) (gethash key object))))
   object)
 
-
-(defparameter *kill-seconds* 2
-  "How long the CLI has to exit after it is asked to stop before it is killed (#1578).")
 
 (defun %signal-group (process hard)
   "Ask PROCESS, and the processes it started, to stop; with HARD, kill them. SBCL starts each
@@ -111,3 +118,32 @@ that its id cannot belong to another process."
       (progn (%signal-group process t)
              (%ended-within-p process *kill-seconds*))))
 
+;;; --- the app's MCP servers, for a backend that runs their tools itself ---------------------------
+
+(defun %check-server (server)
+  (destructuring-bind (&key name command environment) server
+    (declare (ignore environment))
+    (unless (and (stringp name) (consp command) (every #'stringp command))
+      (error "open-session: an MCP server needs :name, a string, and :command, a list of strings"))))
+
+(defparameter +passed-variables+ '(#+win32 "ALLUSERSPROFILE")
+  "Variables of this process that each server gets beside the ones PRAXEON/MCP gives it, when the app
+gives it none of that name. On Windows ASDF makes one of its directories from ALLUSERSPROFILE, and a
+server that loads its code with ASDF stops when it is missing (#1617). It is a path, and no secret.")
+
+(defun %server-environment (environment &optional (variables +passed-variables+))
+  "ENVIRONMENT, an alist of a server's variables, with those of VARIABLES that this process has and
+ENVIRONMENT does not. Windows does not tell the case of a name apart, so neither does this."
+  (append environment
+          (loop for name in variables
+                for value = (uiop:getenvp name)
+                when (and value (not (assoc name environment :test #'string-equal)))
+                  collect (cons name value))))
+
+(defun %server-client (server directory &rest limits)
+  "A PRAXEON/MCP client for SERVER, one of OPEN-SESSION's MCP-SERVERS. It is started when first used.
+LIMITS are MAKE-CONNECTION's options for how long it waits."
+  (destructuring-bind (&key name command environment) server
+    (mcp:make-client (apply #'mcp:make-connection :name (format nil "mcp__~A" name)
+                                                  :command command :directory directory
+                                                  :environment (%server-environment environment) limits))))

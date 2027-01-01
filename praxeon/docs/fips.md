@@ -52,7 +52,7 @@ service to count, all of these must hold:
 - the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
 
 **The service checks the second condition at start when `PRAXEON_FIPS` is on (#1540).** The
-service image's program (`deploy/praxeon-service/service.lisp`) calls
+service image's program (`praxeon/service`, `praxeon/src/service.lisp`) calls
 `(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
 makes any secret. That call refuses unless `EVP_default_properties_is_fips_enabled`, which
 `aion/evp:fips-enabled-p` reports, is true, and the program then refuses to start (exit 6). Both
@@ -90,17 +90,23 @@ praxeon refuses to send to a host that is not loopback and not named in `PRAXEON
 (#1459). That covers every model provider, the Tika parser, the llama-server tokenizer, web search,
 both web-page readers, the OTLP trace exporter and the MCP client, and a test fails on any new
 call in `praxeon/src` that sends without the check. The user guide's section on offline mode lists
-them. One path is not covered: the `aion/oauth` broker behind an MCP connection's OAuth token
-source sends to its authorization server without reading the setting. So the deployment's egress
-rules, such as a Kubernetes NetworkPolicy or a firewall, still block outbound traffic from the
-service. The setting makes a misconfigured URL fail at startup. The egress rules are what keep
+them. The `aion/oauth` broker behind an MCP connection's OAuth token source is held to the same
+rule from the moment the token source is made. A broker used before that is not checked, unless the
+app gave it the check itself with `:url-checks`. The deployment's egress rules, such as a Kubernetes NetworkPolicy or a firewall, still block
+outbound traffic from the service. The setting makes a misconfigured URL fail at startup. The egress rules are what keep
 traffic inside the boundary.
+
+**Programs praxeon starts.** While `PRAXEON_OFFLINE` is on, no vendor's command-line agent, such as
+Claude Code or Codex, is started, for a turn or for a status check, because praxeon cannot see where it
+connects (#1459). An MCP server the app runs over stdio is a program of the app's choosing. Praxeon does
+start it, and does not check where it connects.
 
 ## Cryptography inside the service
 
 Each use below was read at `main` 16161bf6. The systems the service loads are `praxeon`,
-`praxeon/retrieval` and `praxeon/tika`, plus `praxeon/web` and `hyperion` when it serves its
-own web pages. "Security-relevant" means a wrong result, or a value someone else could
+`praxeon/retrieval` and `praxeon/tika`, plus `praxeon/web` and `hyperion` for a service that serves
+its own web pages. The image's program (`praxeon/service`) serves none: it loads
+`hyperion/server-uv` and not those two. "Security-relevant" means a wrong result, or a value someone else could
 predict, would let a party do something it is not allowed to do.
 
 | Where | What | Security-relevant | What is to be done |
@@ -126,6 +132,10 @@ so that nobody adds one to the service without reading this document first:
 
 Each of these is security-relevant, so the service must not load any of them in a FIPS deployment
 until it is moved to OpenSSL.
+
+`hyperion/oidc` and `aion/oidc`, which sign an app's own users in with OpenID Connect (#1505), are not in
+that list: OpenSSL computes the PKCE challenge and checks the ID token's signature. Their state, nonce
+and verifier come from `aion/random`, so load `aion/random/openssl` as well.
 
 ## Signed grants and random numbers
 

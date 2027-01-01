@@ -203,7 +203,10 @@
     ;; prefix, and the backend's state.
     :praxeon/assistant
     ;; The MCP client and its OAuth sign-in (#527).
-    :praxeon/mcp :aion/oauth :hyperion/oauth
+    :praxeon/mcp :aion/oauth :hyperion/forwarding :hyperion/oauth :aion/oidc :hyperion/oidc
+    ;; Agents on a vendor's CLI or a local model, and the example that changes between them by
+    ;; its setting (#1534, #1546).
+    :praxeon/agent-backend :praxeon/examples/any-backend
     ;; OpenTelemetry spans from the event stream (#1225).
     :praxeon/trace
     ;; Agent evaluations and their example dataset (#1224).
@@ -306,6 +309,7 @@ Build libuv, then set OURANOS_WITH_UV=1 to fold them in -- see +UV-SYSTEMS+ belo
     ;; The OAuth client and its routes (#527 part 2), registered in the commit that adds them.
     ;; Their authorization server runs on 127.0.0.1 in the test image.
     :aion/oauth/tests :hyperion/oauth/tests
+    :aion/oidc/tests :hyperion/oidc/tests
     ;; The job scheduler (#689) and its database store, registered in the commit that adds
     ;; them. The store's suite runs on SQLite everywhere and on Postgres where the gate has it.
     :aion/schedule/tests :mnemosyne/jobs/tests
@@ -401,6 +405,8 @@ decision someone made, not an accident -- which is the difference that matters."
     :aion/schedule/uv
     ;; Watching a folder for settled files, over aion/uv's watch and timers (#996).
     :aion/folder-watch
+    ;; The offline question-answering service (#1517): a program that serves on server-uv.
+    :praxeon/service
     ;; The Ouranos IDE example (#1218). It is here and not in +SYSTEMS+ because it depends on
     ;; hyperion/server-uv, so it cannot load without libuv. hyperion/desktop-ui, which it is
     ;; built on, declares no server and is in +SYSTEMS+.
@@ -432,6 +438,8 @@ not evidence of anything.")
     ;; compiled; nothing EXERCISED it, so elise hand-rolled a sleep loop around a blocking
     ;; entry that did not exist and no check count ever moved.
     :praxeon/web/tests
+    ;; The offline service's suite (#1517). It needs Postgres as well as libuv.
+    :praxeon/service/tests
     ;; The Ouranos IDE example's suite (#1218), here with the example because it starts the IDE
     ;; on server-uv. It makes its own SQLite file and needs no Postgres. The runtime client's
     ;; suite, praxeon/examples/ouranos-ide/runtime/tests, needs no libuv and is in
@@ -990,6 +998,7 @@ it, hades/credentials/tests on Windows, macOS and Linux.")
     (:praxeon/results-db/tests "postgres")
     (:praxeon/persona-db/tests "postgres")
     (:praxeon/retrieval/tests "postgres")
+    (:praxeon/service/tests "postgres")
     (:hyperion/list-db/tests "postgres")
     (:hyperion/notifications-db/tests "postgres"))
   "Each suite that must print a BACKEND-CHECKS line for a backend, as (SUITE BACKEND &key HOSTS),

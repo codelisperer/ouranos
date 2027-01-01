@@ -130,3 +130,53 @@ is not a loopback endpoint, so a check that requires one refuses it."
   (let ((p (make-instance 'scripted :script '())))
     (is (null (llm:provider-endpoint p)))
     (is (null (llm:endpoint-loopback-p (llm:provider-endpoint p))))))
+
+(test parse-endpoint-refuses-a-url-whose-host-the-http-client-reads-differently
+  "The review of #1600. Splitting an authority by hand and QURI, which a request's URL is parsed
+with, disagree about these. An address in brackets, a user name and capitals are read alike, and
+are accepted. A sweep over generated authorities checks the property itself: what is accepted has
+the host the request goes to, read from the URL as FETCH-PUBLIC writes it out again before it
+connects. PARSE-ENDPOINT compares with URL-HOST, so comparing with that here would prove nothing."
+  (dolist (bad '("http://::1:/" "http://::1:" "http://::1/" "http://0::1:80/"
+                 "https://localhost@::1:" "https://@0::1:" "https://[localhost@localhost"
+                 "https://[evil.com@localhost/" "https://[@127.0.0.1" "https://bücher.example/v1"
+                 "https://[[127.0.0.1]" "https://[::1[]"))
+    (signals error (llm:parse-endpoint bad) "~A" bad))
+  (loop for (url host) in '(("http://[::1]:9000/x" "::1") ("https://user@LocalHost:80/" "localhost")
+                            ("https://allowed.example" "allowed.example"))
+        do (is (equal host (llm:endpoint-host (llm:parse-endpoint url))) "~A" url))
+  (let ((tokens #("localhost" "127.0.0.1" "::1" "evil.com" ":" "@" "[" "]" "%40" "/" "?" "#" "80" "."))
+        (accepted 0) (differing '()))
+    (labels ((sweep (depth authority)
+               (let* ((url (concatenate 'string "http://" authority))
+                      (endpoint (ignore-errors (llm:parse-endpoint url))))
+                 (when endpoint
+                   (incf accepted)
+                   (unless (equal (%endpoint-list endpoint)
+                                  (ignore-errors
+                                   (%quri-endpoint-list (aion/http-client::%encoded-url url))))
+                     (push url differing))))
+               (when (plusp depth)
+                 (loop for token across tokens
+                       do (sweep (1- depth) (concatenate 'string authority token))))))
+      (sweep 3 ""))
+    (is (null differing) "~S" differing)
+    (is (< 300 accepted) "the sweep reached accepted URLs: ~D" accepted)))
+
+(test parse-endpoint-puts-none-of-the-url-in-its-error
+  "The last check of #1600. A malformed URL can carry a secret anywhere, before or after a # or ?,
+and a key may be given in the URL's place."
+  (dolist (url '("http://me:sec-ret@::1:80/v1" "http://::1:80/v1?key=sec-ret"
+                 "http://u:pa#sec-ret@host/v1" "http://sec-ret:pa#ss@host/v1"
+                 "http://sec-ret:pa?ss@host/v1" "sk-ant-sec-ret" "sec-ret://host/v1"
+                 "http://host.example:sec-ret/v1" "http://[sec-ret/v1" "http://a@sec-ret@host/v1"))
+    (dolist (parse (list #'llm:parse-endpoint #'llm:check-provider-url
+                         (lambda (url) (llm:local-request-arguments url nil))
+                         (lambda (url) (make-instance 'llm:openai-compatible :model "m" :base-url url))))
+      (let ((text (handler-case (progn (funcall parse url) nil) (error (e) (princ-to-string e)))))
+        (is (stringp text) "~A is refused" url)
+        (is (null (search "sec-ret" (or text ""))) "~A" text))))
+  (is (search "the base URL of the openai-compatible provider"
+              (handler-case (progn (make-instance 'llm:openai-compatible :model "m" :base-url "nowhere") "")
+                (error (e) (princ-to-string e))))
+      "the error says which provider's URL it is"))

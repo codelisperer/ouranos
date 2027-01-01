@@ -574,12 +574,13 @@ every result is complete; an index would let the database drop rows after the co
 
 (defun %advisory-key (store corpus &optional purpose)
   "A signed 64-bit lock key for (table, corpus), or for (table, corpus, PURPOSE) when PURPOSE is
-given: the background-run lock uses \"run\", so it never shares a key with the ingest lock."
+given: the background-run lock uses \"run\", so it never shares a key with the ingest lock. PURPOSE
+is a string, or a list of them."
   (let* ((digest (ironclad:digest-sequence
                   :sha256 (sb-ext:string-to-octets
                            (der:frame-inputs (append (list "praxeon/retrieval" (store-table store)
                                                            (corpus-name corpus))
-                                                     (when purpose (list purpose))))
+                                                     (if (listp purpose) purpose (list purpose))))
                            :external-format :utf-8)))
          (n (loop for i below 8 for b = (aref digest i) sum (ash b (* 8 i)))))
     (if (>= n (expt 2 63)) (- n (expt 2 64)) n)))
@@ -616,13 +617,17 @@ process does that."
 (defmacro with-corpus-lock ((corpus) &body body)
   `(call-with-corpus-lock ,corpus (lambda () ,@body)))
 
-(defun %run-lock (store corpus)
-  (bt:with-lock-held ((%corpus-locks-guard store))
-    (or (gethash (corpus-name corpus) (%run-locks store))
-        (setf (gethash (corpus-name corpus) (%run-locks store))
-              (bt:make-recursive-lock (format nil "corpus run ~A" (corpus-name corpus)))))))
+(defun %run-lock (store corpus document)
+  ;; The documents share 64 locks, so that a store that lives long does not keep one for each.
+  (let ((key (if document
+                 (list (corpus-name corpus) (mod (sxhash document) 64))
+                 (corpus-name corpus))))
+    (bt:with-lock-held ((%corpus-locks-guard store))
+      (or (gethash key (%run-locks store))
+          (setf (gethash key (%run-locks store))
+                (bt:make-recursive-lock (format nil "corpus run ~A" (corpus-name corpus))))))))
 
-(defun call-with-corpus-run-lock (corpus thunk)
+(defun call-with-corpus-run-lock (corpus thunk &key document)
   "Call THUNK holding CORPUS's background-run lock (#1194), in this process and, on Postgres,
 across every process that uses the same database: the same two locks as CALL-WITH-CORPUS-LOCK,
 under a different key.
@@ -632,6 +637,11 @@ around each read and each write, so the provider is called with no corpus lock h
 does not wait for a rebuild. This lock keeps one run per corpus at a time: a second run waits for
 the first, and then finds the first's chunks done, so nothing is paid for twice. Syncs never take
 it. When both are taken, this one is taken first.
+
+DOCUMENT, a document's id, takes a lock for that document's run instead (#1609). It excludes another
+run for the same document, and in this process now and then one for another, so one document's slow provider call does not hold up the
+next document. A run for the whole corpus beside it can embed the same chunk twice, which costs a call
+and is otherwise harmless, because a write is refused when its chunk has changed.
 
 THAT ORDER IS ENFORCED (#1200). A thread that already holds CORPUS's ingest lock, such as app code
 calling EMBED-PENDING inside its own WITH-CORPUS-LOCK, would take the two locks the other way
@@ -646,8 +656,8 @@ detection."
       (error "praxeon/retrieval: a background run of corpus ~S (EMBED-PENDING or CONTEXTUALIZE-PENDING) was started while this thread holds the corpus's ingest lock (WITH-CORPUS-LOCK). A run takes its run lock first and the ingest lock second, so starting it inside the ingest lock takes them the other way round and can deadlock with a concurrent run. Call it outside WITH-CORPUS-LOCK."
              (corpus-name corpus))))
   (let* ((store (corpus-store corpus))
-         (key (%advisory-key store corpus "run")))
-    (bt:with-recursive-lock-held ((%run-lock store corpus))
+         (key (%advisory-key store corpus (if document (list "run" document) "run"))))
+    (bt:with-recursive-lock-held ((%run-lock store corpus document))
       (if (%sqlite-p store)
           (funcall thunk)
           (progn
@@ -656,8 +666,8 @@ detection."
               (with-db (store)
                 (conn:query (store-connection store) "SELECT pg_advisory_unlock(?)" key))))))))
 
-(defmacro with-corpus-run-lock ((corpus) &body body)
-  `(call-with-corpus-run-lock ,corpus (lambda () ,@body)))
+(defmacro with-corpus-run-lock ((corpus &key document) &body body)
+  `(call-with-corpus-run-lock ,corpus (lambda () ,@body) :document ,document))
 
 ;;; --- sync --------------------------------------------------------------------------
 
@@ -1044,7 +1054,10 @@ made from is the original stored now, :OLDER-ORIGINAL when the original has chan
   derived-from translation chunker boundary)
 
 (defstruct (passage (:constructor %make-passage))
-  "A retrieved chunk. DISTANCE is the cosine distance for a similarity result, NIL otherwise.
+  "A retrieved chunk. ID is the chunk's id in the store, a string (#1517). It names a
+place, not a text: the corpus, document, section, locale and the chunk's position in the section. So
+it is the same in every result, and after a sync that changed the section it can name other text.
+DISTANCE is the cosine distance for a similarity result, NIL otherwise.
 SCORE is a keyword or hybrid result's score, higher meaning a better match, NIL otherwise: the
 BM25 score from RETRIEVE-KEYWORD, the reciprocal-rank-fusion score from RETRIEVE-HYBRID, or the
 reranker's score when a reranker ordered the result. They are on different scales, so compare
@@ -1055,7 +1068,7 @@ without the context. UNTRUSTED is the corpus's CORPUS-UNTRUSTED when the passage
 :VECTOR from RETRIEVE-SIMILAR, :KEYWORD from RETRIEVE-KEYWORD, :FUSED from RETRIEVE-HYBRID,
 :RERANKED when a reranker ordered the result, and NIL from RETRIEVE-EXACT and RETRIEVE-WHOLE,
 which do not rank (#1460)."
-  text provenance distance score context untrusted stage)
+  id text provenance distance score context untrusted stage)
 
 (defstruct (complete (:constructor make-complete))
   "Every chunk of the corpus was a candidate, and nothing was cut off.")
@@ -1073,7 +1086,7 @@ missing both says :NOT-EMBEDDED, and PENDING counts every chunk missing either."
   passages completeness)
 
 (defparameter +passage-columns+
-  '(:text :section_id :document_id :document_version :locator :sub_locator :locale
+  '(:id :text :section_id :document_id :document_version :locator :sub_locator :locale
     :locale_role :derived_from :source_fingerprint :chunker :boundary :context)
   "What a retrieval selects. Never the embedding.")
 
@@ -1129,6 +1142,7 @@ list of scores parallel to ROWS. STAGE is each passage's PASSAGE-STAGE."
   (let ((sources (%source-fingerprints corpus rows)))
     (mapcar (lambda (row score)
               (%make-passage
+               :id (param:row-value row :id)
                :text (param:row-value row :text)
                :context (param:row-value row :context)
                :untrusted (corpus-untrusted corpus)
@@ -1340,7 +1354,7 @@ average length."
         (list :select '(:m.chunk_id :m.tf :d.df :c2.term_count :st.n :st.avgdl)
               :from (list (list :as matches :m))
               :join joins)))
-    (list :select (append (%qualified "c" +passage-columns+) '(:c.id :s.score))
+    (list :select (append (%qualified "c" +passage-columns+) '(:s.score))
           :from (list (list :as chunks :c))
           :join (list (list :inner (list :as scored :s) '(:= :s.chunk_id :c.id)))
           :where (corpus-where corpus)
@@ -1373,7 +1387,7 @@ the passage rows of the LIMIT best, each with its SCORE. Ties are ordered by id,
            (best (subseq ranked 0 (min limit (length ranked)))))
       (when best
         (let ((by-id (make-hash-table :test #'equal)))
-          (dolist (row (%fetch store (list :select (append +passage-columns+ '(:id))
+          (dolist (row (%fetch store (list :select +passage-columns+
                                            :from (list (store-table store))
                                            :where (corpus-where corpus
                                                                 (list :in :id (mapcar #'car best))))))

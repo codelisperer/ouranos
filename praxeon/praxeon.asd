@@ -58,6 +58,7 @@
                              (:file "results")      ; tool results outside the prompt (#319)
                              (:file "memory")       ; observational memory (pre-publication issue 60)
                              (:file "llm")          ; provider protocol + Anthropic
+                             (:file "model-list")   ; which models a provider offers (#1546)
                              (:file "embedding")    ; the embedding seam (#138, #150)
                              (:file "rerank")       ; the rerank seam (#316)
                              (:file "structured")   ; forced tool calls (pre-publication issue 416)
@@ -295,13 +296,21 @@
                              (:file "tasks"))))
   :in-order-to ((test-op (test-op "praxeon/mcp/tests"))))
 
+;;; Checks MCP messages against the protocol's published JSON Schemas, for the two suites below
+;;; (#1616). The schemas are pinned in tests/fixtures/mcp-schema/ASSETS.pin.
+(defsystem "praxeon/mcp/test-schema"
+  :description "The MCP specification's JSON Schemas, and a check of MCP messages against them, for tests (#1616)."
+  :depends-on ("com.inuoe.jzon")
+  :components ((:file "tests/mcp-schema")
+               (:static-file "tests/fixtures/mcp-schema/ASSETS.pin")))
+
 (defsystem "praxeon/mcp/tests"
   :description "Tests for praxeon/mcp, against MCP servers of both eras run in the test image."
   ;; aion/oauth/tests for its test authorization server, which the OAuth path here runs against.
   ;; aion/log and log4cl, which aion/log is built on, for the stdio tests, which check what is
   ;; logged and put the log's setup back afterwards. tests/mcp-stdio-server.lisp is the local
   ;; server those tests start as a child process; it is never loaded here.
-  :depends-on ("praxeon/mcp" "praxeon" "fiveam" "aion/test-http" "aion/test-threads" "aion/dynamic"
+  :depends-on ("praxeon/mcp" "praxeon/mcp/test-schema" "praxeon" "fiveam" "aion/test-http" "aion/test-threads" "aion/dynamic"
                "aion/http-client" "aion/oauth" "aion/oauth/tests" "aion/secret" "aion/log"
                "log4cl" "com.inuoe.jzon" "cl-base64"
                ;; On Windows, for WIN32-ERROR, which the job-object tests signal (#599).
@@ -319,21 +328,49 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon"
+               "praxeon/approval-link"   ; ask-the-app asks the app's user before a call (#1618)
                "aion/log"          ; tool name, duration and outcome, never arguments or results
                "com.inuoe.jzon")   ; JSON-RPC messages
   :serial t
   :components ((:module "src/mcp-server"
                 :serial t
                 :components ((:file "packages")
-                             (:file "server"))))
+                             (:file "server")
+                             (:file "ask"))))
   :in-order-to ((test-op (test-op "praxeon/mcp-server/tests"))))
+
+;;; How a tool server that a CLI started asks the app about a call. praxeon/assistant has the app's
+;;; end and praxeon/mcp-server the server's (#1618). It adds no library the tree lacks.
+(defsystem "praxeon/approval-link"
+  :description "Lets a tool server in another process ask the app before it runs a call, over 127.0.0.1 (#1618)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon"                  ; held-call-to-json, held-call-from-json
+               "alexandria"
+               "aion/dynamic"             ; unblock-interrupts, first in each thread (#541)
+               "aion/log"                 ; what went wrong, never a call or a secret
+               "aion/private-directory"   ; the directory that holds the secrets
+               "aion/random"              ; the secrets, and the files' names
+               "com.inuoe.jzon"
+               (:require "sb-bsd-sockets")
+               (:feature :unix (:require "sb-posix")))   ; the files' mode
+  :components ((:file "src/approval-link"))
+  :in-order-to ((test-op (test-op "praxeon/approval-link/tests"))))
+
+(defsystem "praxeon/approval-link/tests"
+  :description "praxeon/approval-link: both ends against each other, and each against a peer that does not follow the rules (#1618)."
+  :depends-on ("praxeon/approval-link" "praxeon" "aion/dynamic" "aion/private-directory"
+               "com.inuoe.jzon" "fiveam" (:require "sb-bsd-sockets")
+               (:feature :unix (:require "sb-posix")))   ; the files' mode, read back
+  :components ((:file "tests/approval-link-tests"))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/approval-link/tests :run-tests)))
 
 (defsystem "praxeon/mcp-server/tests"
   :description "praxeon/mcp-server through string streams, and over a pipe to a child process with a test client and praxeon/mcp's client (#1536)."
   ;; praxeon/mcp is the second, independent reader of what the server writes. log4cl, which
   ;; aion/log is built on, to put the log's setup back after the test that captures it.
   ;; tests/mcp-server-child.lisp is the program the pipe tests start; it is never loaded here.
-  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon" "aion/log" "log4cl"
+  :depends-on ("praxeon/mcp-server" "praxeon/mcp" "praxeon/approval-link" "praxeon/mcp/test-schema" "praxeon" "aion/log" "log4cl"
                "com.inuoe.jzon" "fiveam")
   :components ((:file "tests/mcp-server-tests")
                (:static-file "tests/mcp-server-child.lisp"))
@@ -342,13 +379,15 @@
 ;;; Agents whose loop runs in another process, such as the Claude Code CLI (#1534). Opt-in,
 ;;; outside core; it adds no library the tree lacks.
 (defsystem "praxeon/agent-backend"
-  :description "Agents whose loop runs in another process, with the Claude Code CLI (#1534) and codex app-server (#1546) as backends."
+  :description "One protocol for running an agent on the Claude Code CLI (#1534), codex app-server or a local model (#1546)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :depends-on ("praxeon"
                "aion/dynamic"      ; unblock-interrupts, first in the codex reader thread (#541)
                "aion/log"          ; a turn's duration and step count, never its text
                "aion/secret"       ; an API key given as a secret
+               "aion/http-client"  ; the local model server's health check
+               "praxeon/mcp"       ; the app's MCP servers, for Codex and a local model
                "com.inuoe.jzon"    ; stream-json messages
                (:feature :unix (:require "sb-posix")))  ; a status check's 0700 directory, killpg
   :serial t
@@ -359,22 +398,38 @@
                              (:file "support")
                              (:file "claude")
                              (:file "codex")
+                             (:file "local")
                              (:file "choice"))))
   :in-order-to ((test-op (test-op "praxeon/agent-backend/tests"))))
 
+;;; The example app that runs on any backend by its setting alone (#1546).
+(defsystem "praxeon/examples/any-backend"
+  :description "A terminal chat that runs on a subscription CLI, an API key or a local model, chosen by one setting (#1546)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/agent-backend")
+  :components ((:file "examples/any-backend/chat")))
+
 (defsystem "praxeon/agent-backend/tests"
-  :description "praxeon/agent-backend against stand-ins for the Claude Code CLI and codex app-server, run with this image's SBCL (#1534, #1546)."
+  :description "praxeon/agent-backend against stand-ins for the Claude Code CLI, codex app-server and llama-server, run with this image's SBCL (#1534, #1546)."
   ;; log4cl, which aion/log is built on, to put the log's setup back after the test that
   ;; captures it. sb-posix, on Unix, to set the variables the environment test checks.
   ;; tests/fake-claude.lisp and tests/fake-codex.lisp are the programs the tests start; they are
   ;; never loaded here.
   :depends-on ("praxeon/agent-backend" "praxeon" "aion/log" "log4cl" "com.inuoe.jzon" "fiveam"
                "aion/dynamic"   ; unblock-interrupts in the threads the tests start
+               "aion/test-http" ; the stand-in for llama-server
+               "praxeon/mcp"    ; what a session's servers are started with
+               "praxeon/examples/any-backend"
                (:feature (:not :win32) "sb-posix"))
   :serial t
   :components ((:file "tests/agent-backend-tests")
                (:file "tests/codex-backend-tests")
                (:file "tests/choice-tests")
+               (:file "tests/local-backend-tests")
+               (:file "tests/any-backend-tests")
+               (:file "tests/backend-model-list-tests")   ; after them, whose helpers it uses (#1546)
+               (:file "tests/backend-offline-tests")   ; after them, whose helpers it uses (#1459)
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))
@@ -715,7 +770,9 @@
                              ;; praxeon-tests, whose stub server and fixtures it uses
                              (:file "responses-tests")
                              ;; #1171: where an Ollama model runs
-                             (:file "ollama-location-tests"))))
+                             (:file "ollama-location-tests")
+                             ;; #1546: which models a provider offers
+                             (:file "model-list-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 
@@ -737,18 +794,24 @@
                "praxeon/chat-ui" "hyperion/assets"  ; the bubble and embed tests (#67)
                "hyperion/assets/tests" "hyperion/test-ports"  ; the embed test's headless browser
                "aion/cdp"                    ; FIND-BROWSER names that browser (#1028)
+               "aion/dynamic"                ; unblock-interrupts in the #1618 tests' threads
                "aion/uv"                     ; %BROWSER-OR-SKIP asks whether libuv loads (#1544)
                "hyperion/server-uv" "fiveam" "aion/test-threads" "aion/log"
                "aion/signature" "com.inuoe.jzon"  ; the #67 tests mint grants and read JSON
-               "aion/test-http" "aion/http-client")  ; the #1339 tests: a stub provider, a request
+               "aion/test-http" "aion/http-client"   ; the #1339 tests: a stub provider, a request
+               "praxeon/assistant-pane" "praxeon/assistant"     ; the #1544 pane, and its example
+               "praxeon/examples/assistant-pane" "spinneret")
   :serial t
   :components ((:module "tests"
                 :serial t
                 :components ((:file "web-tests")
                              (:file "web-stream-tests")
                              (:file "web-service-tests")
+                             (:file "web-approval-tests")
                              (:file "web-prefix-tests")
-                             (:file "chat-fragment-tests"))))
+                             (:file "chat-fragment-tests")
+                             ;; #1544: after chat-fragment-tests, whose browser helpers it uses
+                             (:file "assistant-pane-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run!
                                (uiop:find-symbol* :praxeon-web :praxeon/web/tests))))
@@ -763,6 +826,33 @@
                "spinneret" "parenscript")
   :components ((:file "src/chat-ui")))
 
+;;; The offline question-answering service (#1517), the program deploy/praxeon-service runs.
+(defsystem "praxeon/service"
+  :description "The offline question-answering service: documents in over HTTP, and answers from them by local models (#1517)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon" "praxeon/models" "praxeon/retrieval" "praxeon/tika"
+               "mnemosyne" "mnemosyne/postgres"
+               ;; It is a program and not a library, so it chooses its HTTP server: the native one.
+               ;; Not hyperion itself: src/service.lisp says why.
+               "hyperion/server-uv" "quri"
+               "aion/evp" "aion/random" "aion/random/openssl"   ; the startup FIPS check (#1540)
+               "aion/log" "com.inuoe.jzon")
+  :components ((:file "src/service"))
+  :in-order-to ((test-op (test-op "praxeon/service/tests"))))
+
+(defsystem "praxeon/service/tests"
+  :description "praxeon/service end to end: stand-in model and Tika servers on loopback, and a real Postgres (#1517)."
+  :depends-on ("praxeon/service" "praxeon" "praxeon/retrieval" "mnemosyne" "mnemosyne/postgres"
+               "hyperion/server-uv"
+               "aion/test-http" "aion/http-client" "aion/log"
+               "aion/evp"                     ; asks whether libcrypto is installed
+               "ironclad"                     ; the manifests' digests, as a second implementation
+               "usocket" "sb-posix" "com.inuoe.jzon" "fiveam")
+  :components ((:module "tests" :components ((:file "service-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/service/tests :run-tests)))
+
 ;;; An assistant with personas, each its own praxeon/web conversation, served as a JSON API under
 ;;; one prefix for an app's own chat panel (#1544). Opt-in.
 (defsystem "praxeon/assistant"
@@ -771,14 +861,41 @@
   :license "MIT"
   :depends-on ("praxeon" "praxeon/web"       ; one praxeon/web service app per persona, under a prefix
                "praxeon/agent-backend"       ; the backend's state and the conditions that set it
+               "praxeon/approval-link"       ; a CLI's tool servers ask the user through it (#1618)
                "aion/dynamic"                ; unblock-interrupts in a backend check's thread
+               "aion/log"                    ; when no way to ask can be offered
                "com.inuoe.jzon")             ; the personas and status routes' JSON
   :components ((:file "src/assistant"))
   :in-order-to ((test-op (test-op "praxeon/assistant/tests"))))
 
+;;; The assistant's chat in hyperion/kit's pane, with a persona picker (#1544). Opt-in.
+(defsystem "praxeon/assistant-pane"
+  :description "An assistant's personas in a pane that docks, floats and minimizes, for an app's own pages."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/assistant"           ; the check of the personas, and the routes the script calls
+               "praxeon/chat-ui"             ; each persona's chat
+               "hyperion" "hyperion/kit"     ; the CSRF token, output style, and the pane
+               "spinneret" "parenscript")
+  :components ((:file "src/assistant-pane"))
+  :in-order-to ((test-op (test-op "praxeon/web/tests"))))
+
+;;; Its example: a page with the pane, two personas and answers from a script, so it needs no model.
+(defsystem "praxeon/examples/assistant-pane"
+  :description "Example: an assistant with two personas in a pane that docks, floats and minimizes (#1544)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/assistant-pane" "praxeon/assistant" "praxeon" "hyperion"
+               "hyperion/assets"             ; the stylesheets of the page and the pane
+               "hyperion/server-uv"          ; the app chooses its HTTP server
+               "spinneret" "com.inuoe.jzon")
+  :components ((:module "examples/assistant-pane"
+                :components ((:file "assistant-pane")))))
+
 (defsystem "praxeon/assistant/tests"
   :description "Test suite for praxeon/assistant, driving its HTTP API directly."
   :depends-on ("praxeon/assistant" "praxeon" "praxeon/web" "praxeon/agent-backend"
+               "praxeon/approval-link"      ; the fake sessions ask as a tool server does (#1618)
                "praxeon/persona"            ; persona-choices with the request's caller (#1544)
                "aion/dynamic"               ; unblock-interrupts in the threads the tests start
                "hyperion" "com.inuoe.jzon" "fiveam")
@@ -794,7 +911,8 @@
   :license "MIT"
   :depends-on ("praxeon" "hyperion"          ; server, hot-reload, request utils, JS
                "aion/dynamic"                ; web.lisp wraps the turn thread in INHERITING
-               "aion/random"                 ; a session id (web-session.lisp, #67)
+               "aion/random"                 ; a session id (web-session.lisp, #67), an approval's id
+               "aion/log"                    ; approvals.lisp logs how a question was decided (#1618)
                "hyperion/assets"             ; vendored htmx/Bulma, embedded (no CDN)
                "praxeon/chat-ui"             ; the page's parts, shared with the embed panel
                "spinneret" "com.inuoe.jzon"  ; still used directly by the chat UI
@@ -830,7 +948,7 @@
                ;; and is why nothing is substituted here.
                )
   :serial t
-  :components ((:file "src/web-session") (:file "src/web"))
+  :components ((:file "src/web-session") (:file "src/approvals") (:file "src/web"))
   ;; An unregistered suite, an unrun suite and a passing suite are identical at the exit
   ;; code, so the suite is wired to the system it tests rather than left to be remembered.
   :in-order-to ((test-op (test-op "praxeon/web/tests"))))

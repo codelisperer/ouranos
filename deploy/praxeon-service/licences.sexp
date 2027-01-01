@@ -14,6 +14,9 @@
  (:component :name "alexandria" :release "20241012-git" :spdx "LicenseRef-Public-Domain"
   :licence-file "alexandria-20241012-git/LICENCE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "array-utils" :release "20260101-git" :spdx "Zlib"
+  :licence-file "array-utils-20260101-git/LICENSE"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "autoload" :release "20260101-git" :spdx "MIT"
   :licence-file "mgl-pax-20260101-git/COPYING (autoload ships in the mgl-pax release)"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -41,6 +44,9 @@
  (:component :name "cl-cookie" :release "20241012-git" :spdx "BSD-2-Clause"
   :licence-file "cl-cookie-20241012-git/README.markdown, section License; no licence file ships"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "cl-postgres" :release "20260101-git" :spdx "Zlib"
+  :licence-file "postmodern-20260101-git/LICENSE (its other two licences are for files of postmodern, which is not loaded)"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "cl-ppcre" :release "20250622-git" :spdx "BSD-2-Clause"
   :licence-file "cl-ppcre-20250622-git/LICENSE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -68,6 +74,12 @@
  (:component :name "cons" :release "0.0.0" :spdx "MIT"
   :licence-file "LICENSE at the root of this tree"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "dbd-postgres" :release "20260101-git" :spdx "BSD-2-Clause"
+  :licence-file "cl-dbi-20260101-git/README.markdown, section License; no licence file ships"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
+ (:component :name "dbi" :release "20260101-git" :spdx "BSD-2-Clause"
+  :licence-file "cl-dbi-20260101-git/README.markdown, section License; no licence file ships"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "dexador" :release "20260101-git" :spdx "MIT"
   :licence-file "dexador-20260101-git/README.markdown, section License; no licence file ships"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -95,6 +107,9 @@
  (:component :name "global-vars" :release "20141106-git" :spdx "MIT"
   :licence-file "global-vars-20141106-git/global-vars.lisp, its header; no licence file ships"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "hyperion" :release "0.0.0" :spdx "MIT"
+  :licence-file "LICENSE at the root of this tree"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "idna" :release "20120107-git" :spdx "MIT"
   :licence-file "idna-20120107-git/LICENSE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -107,15 +122,24 @@
  (:component :name "log4cl" :release "20230618-git" :spdx "Apache-2.0"
   :licence-file "log4cl-20230618-git/LICENSE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "md5" :release "20210630-git" :spdx "LicenseRef-Public-Domain"
+  :licence-file "md5-20210630-git/COPYING"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "mgl-pax-bootstrap" :release "20260101-git" :spdx "MIT"
   :licence-file "mgl-pax-20260101-git/COPYING"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
  (:component :name "mgl-pax.asdf" :release "20260101-git" :spdx "MIT"
   :licence-file "mgl-pax-20260101-git/COPYING"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "mnemosyne" :release "0.0.0" :spdx "MIT"
+  :licence-file "LICENSE at the root of this tree"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "named-readtables" :release "20260101-git" :spdx "BSD-3-Clause"
   :licence-file "named-readtables-20260101-git/LICENSE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "plump" :release "20260101-git" :spdx "Zlib"
+  :licence-file "plump-20260101-git/LICENSE"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "proc-parse" :release "20190813-git" :spdx "BSD-2-Clause"
   :licence-file "proc-parse-20190813-git/LICENSE.txt"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -146,6 +170,9 @@
  (:component :name "trivial-mimes" :release "20260101-git" :spdx "Zlib"
   :licence-file "trivial-mimes-20260101-git/LICENSE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "uax-15" :release "20241012-git" :spdx "MIT"
+  :licence-file "uax-15-20241012-git/LICENSE"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "usocket" :release "0.8.9" :spdx "MIT"
   :licence-file "usocket-0.8.9/LICENSE"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
@@ -166,6 +193,10 @@
   :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
   :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
   :read-by "Ouranos Claude (Windows)" :read-on "2026-12-22")
+ (:component :name "sb-concurrency" :group "sbcl-contrib" :release "2.6.11"
+  :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
+  :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"
+  :read-by "Ouranos Claude (Linux/WSL)" :read-on "2026-12-27")
  (:component :name "sb-posix" :group "sbcl-contrib" :release "2.6.11"
   :spdx "LicenseRef-Public-Domain OR BSD-2-Clause"
   :licence-file "COPYING in SBCL's source at the tag sbcl-2.6.11"

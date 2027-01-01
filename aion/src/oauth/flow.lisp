@@ -50,7 +50,7 @@ this: those tokens are deleted, and ACCESS-TOKEN returns NIL."))
                        (&key store redirect-uri (client-name "aion/oauth client")
                              (application-type "web") client-metadata-url pre-registered
                              (timeout 30) (sign-in-lifetime 600) (metadata-lifetime 3600)
-                             (metadata-grace 60)
+                             (metadata-grace 60) url-checks
                              (address-policy #'http:address-category)
                              (resolve #'http:resolve-host))))
   "What an app's sign-ins share.
@@ -64,6 +64,14 @@ PRE-REGISTERED is an alist of (ISSUER . CLIENT-ID) for clients registered by han
 seconds, bounds each connect and each read of a request, and the whole request is given up
 after TIMEOUT + 1 seconds (see %WITHIN). SIGN-IN-LIFETIME is how long a started sign-in waits.
 ADDRESS-POLICY and RESOLVE are passed to FETCH-PUBLIC; tests use them to allow 127.0.0.1.
+URL-CHECKS is a list of functions, each called with the URL of a request before the request is
+made and before its host is looked up, and with each issuer DISCOVER considers. A CHECK REFUSES BY
+SIGNALLING AN ERROR. ITS RETURN VALUE IS IGNORED, so a predicate that answers NIL for a URL it does
+not like refuses nothing. The error stops the request and reaches the caller as itself. The
+authorization endpoint START-SIGN-IN returns is not checked, because the user's browser goes there
+and the broker does not. ADD-URL-CHECK adds a check to a broker already made. An app uses them to
+hold the broker to a rule of its own about where it may send, such as praxeon's offline mode
+(#1459), which this system does not know about.
 
 METADATA-LIFETIME is how many seconds the protected-resource metadata a token was issued under
 is kept before ACCESS-TOKEN fetches it again to check that the resource still names the same
@@ -72,6 +80,7 @@ sign-in. When that fetch fails, the expired answer is used for METADATA-GRACE se
 and never renewed; after that ACCESS-TOKEN signals OAUTH-ERROR until a fetch succeeds."
   store redirect-uri client-name application-type client-metadata-url pre-registered
   timeout sign-in-lifetime metadata-lifetime metadata-grace address-policy resolve
+  (url-checks '())
   (metadata-cache (make-hash-table :test #'equal))
   ;; key -> how many times its entry was forgotten; see %CURRENT-ISSUERS.
   (metadata-generations (make-hash-table :test #'equal))
@@ -79,6 +88,18 @@ and never renewed; after that ACCESS-TOKEN signals OAUTH-ERROR until a fetch suc
   ;; host -> how many requests to it were given up at their deadline and are still running.
   (abandoned (make-hash-table :test #'equalp))
   (abandoned-lock (sb-thread:make-mutex :name "aion/oauth abandoned requests")))
+
+(defun add-url-check (broker check)
+  "Call CHECK, a function or its name, with the URL of every request BROKER makes from now on, as
+its URL-CHECKS says: CHECK refuses a URL by signalling an error, and its return value is ignored.
+Adding the same one again changes nothing; give the name of a global function and not #'NAME, so
+that it is still the same one after the function is redefined. Returns BROKER."
+  (sb-ext:atomic-update (broker-url-checks broker) (lambda (checks) (adjoin check checks)))
+  broker)
+
+(defun %check-allowed (broker url)
+  "Call BROKER's URL-CHECKS with URL. Whatever one of them signals passes through."
+  (dolist (check (broker-url-checks broker)) (funcall check url)))
 
 ;;; --- URLs ------------------------------------------------------------------------------
 
@@ -229,11 +250,13 @@ HOST is refused without being sent. This follows PRAXEON/MCP's %SEND-WITHIN."
 (defun %fetch (broker method url &key content headers)
   "One request to URL, a URL from a server, through FETCH-PUBLIC: the address is checked and
 the connection pinned to it, and no redirect is followed, so a code, a refresh token or client
-metadata is never sent anywhere else.
+metadata is never sent anywhere else. BROKER's URL-CHECKS run first, on the caller's thread, so a
+URL one of them refuses costs no request and no DNS query.
 
 FETCH-PUBLIC pins the connection on every platform, Windows included since #536, so there is no
 fallback that connects without the check (#295). A PINNED-CONNECT-UNSUPPORTED from a platform
 that cannot pin is passed on as itself."
+  (%check-allowed broker url)
   (handler-case
       (%within broker (%host-of url) (1+ (broker-timeout broker))
                (lambda ()
@@ -409,7 +432,10 @@ with METADATA-REFUSED."
 (defun discover (broker resource-url &key challenge expected-issuer)
   "Find and check the authorization server for the protected resource at RESOURCE-URL.
 CHALLENGE is the WWW-Authenticate value of the 401 that started this, or NIL. EXPECTED-ISSUER,
-when given, is the only issuer accepted. Returns a METADATA."
+when given, is the only issuer accepted. Returns a METADATA.
+
+An issuer that BROKER's URL-CHECKS refuse is passed over for the next one. When none checks out,
+the first such refusal is signalled as itself, because it says what to change."
   (%check-url resource-url "protected resource")
   (let* ((resource (canonical-resource resource-url))
          (params (parse-challenge challenge))
@@ -423,10 +449,15 @@ when given, is the only issuer accepted. Returns a METADATA."
          (issuers (%strings (gethash "authorization_servers" prm)))
          (issuers (if expected-issuer
                       (remove expected-issuer issuers :test-not #'string=)
-                      issuers)))
+                      issuers))
+         (refusal nil))
     (dolist (issuer issuers
-                    (error 'metadata-refused :detail "no authorization server checked out"))
-      (let ((doc (ignore-errors (%as-metadata broker issuer))))
+                    (if refusal
+                        (error refusal)
+                        (error 'metadata-refused :detail "no authorization server checked out")))
+      (let ((doc (and (handler-case (progn (%check-allowed broker issuer) t)
+                        (error (e) (setf refusal (or refusal e)) nil))
+                      (ignore-errors (%as-metadata broker issuer)))))
         (when doc
           (flet ((endpoint (name &optional required)
                    (let ((url (gethash name doc)))
@@ -826,8 +857,8 @@ cache has expired or the server has refused a token."
 
 (defun disconnect (broker principal connection)
   "Revoke PRINCIPAL's tokens for CONNECTION at the authorization server when it offers a
-revocation endpoint (RFC 7009), and delete them either way. A revocation that fails, or that the
-server refuses, is logged and does not stop the deletion. Runs under the refresh lock, so a
+revocation endpoint (RFC 7009), and delete them either way. A revocation that fails, that the
+server refuses, or that a URL-CHECK of BROKER's stops, is logged and does not stop the deletion. Runs under the refresh lock, so a
 refresh still running cannot store rotated tokens after the disconnect.
 
 A TOKEN THE STORE CANNOT READ IS DELETED TOO (#1175). When GET-TOKEN answers NIL, because the

@@ -11,6 +11,9 @@
 ;;;; The means: echo (returns its text argument), read-page (registered :untrusted), send
 ;;;; (registered :requires-user-intent), whoami (returns the principal) and secret, which is
 ;;;; registered and not offered.
+;;;;
+;;;; When PRAXEON_APPROVALS is set, as praxeon/assistant sets it for a CLI's servers, it also serves
+;;;; publish (registered :confirm), and asks the app before it runs (#1618).
 
 (let ((*standard-output* *error-output*))
   (load (second sb-ext:*posix-argv*))
@@ -29,8 +32,16 @@
   (means agent "whoami" (lambda (args) (declare (ignore args))
                           (symbol-value (intern "*PRINCIPAL*" "PRAXEON/ACTOR"))))
   (means agent "secret" (lambda (args) (declare (ignore args)) "secret"))
-  (funcall (intern "SERVE-STDIO" "PRAXEON/MCP-SERVER")
-           (funcall (intern "MAKE-SERVER" "PRAXEON/MCP-SERVER") agent
-                    :only '("echo" "read-page" "send" "whoami")
-                    :principal "user-1" :name "child-server")))
+  (let ((asks (sb-ext:posix-getenv "PRAXEON_APPROVALS")))
+    (when asks
+      (means agent "publish" (lambda (args) (format nil "published ~A" (gethash "text" args "")))
+             :confirm t
+             ;; Asked after read-page too, where the default for :confirm is to refuse.
+             :requires-user-intent nil))
+    (funcall (intern "SERVE-STDIO" "PRAXEON/MCP-SERVER")
+             (apply (intern "MAKE-SERVER" "PRAXEON/MCP-SERVER") agent
+                    :only (append '("echo" "read-page" "send" "whoami") (and asks '("publish")))
+                    :principal "user-1" :name "child-server"
+                    (and asks (list :on-hold (funcall (intern "ASK-THE-APP"
+                                                              "PRAXEON/MCP-SERVER"))))))))
 (sb-ext:exit :code 0 :abort t)

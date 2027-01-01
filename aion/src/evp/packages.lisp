@@ -1,13 +1,15 @@
-;;;; packages.lisp --- aion/evp: SHA-256 computed by the system's OpenSSL, through EVP (#1458, #1463).
+;;;; packages.lisp --- aion/evp: SHA-256 and signature checks by the system's OpenSSL, through EVP (#1458, #1463).
 
 (cl:defpackage #:aion/evp
   (:use #:cl)
   (:export #:sha256 #:file-sha256 #:fips-enabled-p #:libcrypto-version
+           #:verify-rs256 #:verify-es256 #:key-refused #:key-refused-reason
            #:load-libcrypto #:libcrypto-function
            #:evp-unavailable #:evp-unavailable-reason
            #:evp-failed #:evp-failed-call #:evp-failed-detail)
   (:documentation
-   "SHA-256 computed by the system's OpenSSL 3 libcrypto through its EVP interface (#1458).
+   "SHA-256, and the check of an RS256 or ES256 signature (#1505), computed by the system's OpenSSL
+3 libcrypto through its EVP interface (#1458).
 
 WHY OPENSSL AND NOT A LISP HASH. In a FIPS 140-3 deployment only cryptography done by the
 validated module counts, and on a RHEL or UBI host that module is the system OpenSSL with its FIPS

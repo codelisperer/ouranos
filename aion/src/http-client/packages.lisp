@@ -38,6 +38,7 @@
            #:request-stay-local #:loopback-host-p
            #:stay-local-refused #:stay-local-refused-url #:stay-local-refused-from
            #:stay-local-refused-address
+           #:request-malformed
            #:response #:make-response #:response-p
            #:response-status #:response-headers #:response-body #:response-bytes
            #:responsep
@@ -53,7 +54,7 @@
            #:address-category #:parse-address #:address-string #:resolve-host
            ;; The one rule for whether a host may be sent requests in the clear, and the
            ;; host-from-a-URL reading it takes, shared by hermes core and hermes/blob (#1082).
-           #:local-host-p #:url-host #:proxy-arguments #:credential-url-refusal
+           #:local-host-p #:url-host #:proxy-arguments #:proxied-p #:credential-url-refusal
            #:response-too-large #:response-too-large-limit
            #:pinned-connect-unsupported
            ;; a pinned connection's certificate, refused by the OS (#536)

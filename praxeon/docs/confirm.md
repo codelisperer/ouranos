@@ -41,13 +41,15 @@ To have such a call **held for the user's confirmation** instead, with a warning
 
 The calls of the step being decided are not sources: the model asked for them all before any of them ran. `:sources` can be empty while the turn is untrusted, when the content came from outside this agent's history: the untrusted call that started a delegated turn, or a conversation taint recorded without a history to show it. `held-turn-to-json` writes the description and `held-turn-from-json` reads it back; a held turn stored before #1183 reads back with NIL.
 
+**On a CLI backend** (#1618), a call that `praxeon/mcp-server:ask-the-app` brings to the app has a value for `:untrusted` in every case. It is `:unknown` when the server itself has read nothing untrusted, because praxeon does not know what else the CLI has read. Such a call also has `:vendor`, the vendor of the CLI. A function that reads `:untrusted` as a plist checks for `:unknown` first.
+
 ## What a turn does with a held call
 
 `run-turn :on-hold` is the app's policy. When it is not given, a turn uses the enclosing turn's (see Delegated turns below).
 
 | `:on-hold` | What happens |
 |---|---|
-| NIL (default) | No confirmation is available. The call is not run, and the model is told so. `workflow`, praxeon/web's chat, `studio` and `converse-repl` pass no `:on-hold`, so a held means is never run through them. |
+| NIL (default) | No confirmation is available. The call is not run, and the model is told so. `workflow`, `studio` and `converse-repl` pass no `:on-hold`, so a held means is never run through them. praxeon/web's chat passes none unless the app gives it `:approvals`; then the user is asked in the chat (#1618, the user guide's "Asking the user before a tool runs"). |
 | a function | It is called on the turn's thread with a plist describing the call (`:principal :agent :name :source :arguments :estimate :untrusted`) and returns `:approve`, `:decline`, `(:decline "text")` or `:hold`. A REPL or a desktop app can ask the user here and wait. |
 | `:hold` | The turn ends: `run-turn` returns `(values nil :held held-turn)`. A server-rendered app uses this, stores the held turn, and asks the user. |
 
