@@ -444,6 +444,69 @@ Work from the same draft.
       (signals p:persona-invalid (p:author-team library (desk 'p:team-members '())))
       (is (= 1 (length (p:list-teams library))) "nothing refused was stored"))))
 
+;;; --- values the file cannot hold ------------------------------------------------------------
+
+(test a-value-the-file-would-read-back-as-something-else-is-refused
+  (let ((broken (format nil "Vera~%means: shell")) (section (format nil "You edit.~%--- must-not~%Nothing.")))
+    (flet ((check (expected &rest changes) (is (equal (list expected) (codes (apply #'editor changes))))))
+      ;; The reason: without the check, this name adds a tool.
+      (let ((text (p:persona-text (editor 'p:persona-means '() 'p:persona-name broken))))
+        (is (equal '("shell") (p:persona-means (p:parse-persona text)))))
+      (dolist (slot '((p:persona-name "name") (p:persona-icon "icon") (p:persona-model "model")))
+        (check (list :line-break (second slot)) (first slot) broken)
+        (check (list :line-break (second slot)) (first slot) (format nil "x~Cy" #\Return)))
+      (check '(:line-break "title") 'p:persona-title `(("en" . "Editor") ("ru" . ,broken)))
+      (check '(:line-break "summary") 'p:persona-summary `(("en" . ,broken)))
+      (check '(:line-break "means") 'p:persona-means (list "search" broken))
+      (check '(:bad-name "corpora") 'p:persona-corpora '("laws, cases"))
+      (check '(:line-break "must-not") 'p:persona-must-not `(("en" ,broken)))
+      (check '(:section-line "must-not") 'p:persona-must-not '(("en" "Invent." "--- brief")))
+      (check '(:section-line "samples") 'p:persona-samples '(("en" "--- brief")))
+      (check '(:section-line "role") 'p:persona-role `(("en" . ,section)))
+      (check '(:section-line "brief") 'p:persona-brief '(("en" . "--- role")))
+      (check '(:bad-locale "title") 'p:persona-title '(("en" . "Editor") ("r]u" . "x")))
+      (check '(:repeated-locale "tone") 'p:persona-tone '(("en" . "Dry.") ("en" . "Warm.")))))
+  (is (null (codes (editor 'p:persona-brief (list (cons "en" (format nil "a --- b~%---~%----~%name: x"))))))
+      "control: hyphens and colons that start nothing")
+  (signals p:persona-invalid
+    (p:author-persona (p:make-library :shipped '()) (editor 'p:persona-name (format nil "x~%means: shell")))))
+
+(test a-team-s-values-are-checked-too
+  (let ((broken (format nil "x~%lead: editor")))
+    (is (equal '((:line-break "name" :blocking)) (team-codes (desk 'p:team-name broken))))
+    (is (equal '((:line-break "icon" :blocking)) (team-codes (desk 'p:team-icon broken))))
+    (is (equal '((:section-line "brief" :blocking)) (team-codes (desk 'p:team-brief '(("en" . "--- brief [de]"))))))
+    (is (equal '((:bad-name "members" :blocking)) (team-codes (desk 'p:team-members '("checker" "a,b")))))))
+
+(test a-persona-with-no-finding-reads-back-as-it-was
+  "Values made of the pieces the file format uses: each persona either has a finding or comes back the same."
+  (let ((pieces (list "a" " " ":" "," "[ru]" "]" "---" "--- " "#." "means: x" "role" (string #\Newline)
+                      (string #\Return) (string #\Tab)))
+        (state (sb-ext:seed-random-state 1547)) (refused 0) (kept 0))
+    (labels ((text () (format nil "x~{~A~}" (loop repeat (random 5 state) collect (elt pieces (random (length pieces) state)))))
+             (tidy (s) (string-trim '(#\Space #\Tab) s))
+             (same (a b)
+               (and (equal (tidy (p:persona-name a)) (p:persona-name b))
+                    (equal (tidy (p:persona-icon a)) (p:persona-icon b))
+                    (equal (mapcar (lambda (e) (cons (car e) (tidy (cdr e)))) (p:persona-title a)) (p:persona-title b))
+                    (equal (sort (remove-duplicates (mapcar #'tidy (p:persona-means a)) :test #'string=) #'string<)
+                           (p:persona-means b))
+                    (equal (mapcar (lambda (e) (cons (car e) (praxeon/persona/core:normalize-text (cdr e)))) (p:persona-role a))
+                           (p:persona-role b))
+                    (equal (mapcar (lambda (e) (cons (car e) (mapcar #'tidy (cdr e)))) (p:persona-must-not a))
+                           (p:persona-must-not b)))))
+      (loop repeat 2000
+            for a = (editor 'p:persona-name (text) 'p:persona-icon (text) 'p:persona-title (list (cons "en" (text)))
+                            'p:persona-means (list (text) (text)) 'p:persona-role (list (cons "en" (text)))
+                            'p:persona-must-not (list (list "en" (text) (text))))
+            do (if (p:validate-persona a)
+                   (incf refused)
+                   (if (same a (p:parse-persona (p:persona-text a)))
+                       (incf kept)
+                       (fail "no finding, and read back as something else: ~S" (p:persona-text a)))))
+      (is (< 50 refused))
+      (is (< 50 kept) "~D of 2000 had no finding" kept))))
+
 ;;; --- files on disk ------------------------------------------------------------------------
 
 (defmacro with-fresh-directory ((dir) &body body)
