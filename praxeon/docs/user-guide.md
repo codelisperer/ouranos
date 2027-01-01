@@ -2849,6 +2849,52 @@ or repeated field or section. `load-persona-file` also validates: `persona-inval
 findings, each with a code such as `:bad-id`, the field and a sentence.
 `load-persona-directory` reads an app's `personas/*.persona` files.
 
+### What a good definition holds
+
+Write to the agent ("You edit drafts"), in short sentences, and say each thing once.
+
+| Part | What to write | A pattern to start from |
+|---|---|---|
+| `role` | What it is for, and for whom, in one or two sentences. | You help NOVELISTS to CUT A DRAFT. You work on ONE CHAPTER at a time. |
+| `expertise` | What it knows that a general assistant would not use unasked. | You know THE HOUSE STYLE and HOW A SUBMISSION IS JUDGED. |
+| `tone` | How it writes, in a way a reader could check. | Plain and direct. Name the problem before the praise. At most FIVE sentences. |
+| `must-not` | One rule a line. Each names something a user could ask for, or a mistake a model makes. | Rewrite the user's sentences. / Invent a quotation. |
+| `brief` | Anything else, such as the steps to follow or what to do when the text is missing. | When there is no draft yet, ask for one. |
+| `samples` | Three or so prompts a user would really send, with one it should decline. | Shorten this paragraph. / Write my next chapter for me. |
+
+What it must not do goes in `must-not`, not in the brief, so that the check can see it. A rule for every
+persona goes in the app's own rules, which come first and which no persona can change.
+
+`check-persona` returns the findings an editor shows before it saves:
+
+```lisp
+(praxeon/persona:check-persona draft
+  :means '("search" "read-document")     ; the tools this app offers
+  :corpora '("style-guide")
+  :excluded-means '("write-document")    ; the tools no persona may use
+  :others (praxeon/persona:list-personas *personas*)
+  :rules *house-rules* :budget 2000      ; tokens, for the rules and the persona together
+  :count-tokens #'my-tokenizer)          ; without it, an estimate
+```
+
+| Code | | |
+|---|---|---|
+| `:missing-role`, `:missing-display`, and the other codes of `validate-persona` | blocking | |
+| `:means-not-offered`, `:corpus-not-offered`, `:means-excluded-by-rules` | blocking | One for each name. |
+| `:too-long` | blocking over the budget, advisory over four fifths of it | For the longest locale. |
+| `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |
+
+**Build the agent's system prompt from the same text the check counts**, which is your rules, a blank line,
+and `(praxeon/persona:persona-instructions persona :locale locale)`. Nothing in praxeon builds an agent from
+a persona yet, so an app that writes its prompt another way has a length the check did not see.
+
+**Pass `:count-tokens` when a persona has text in a language not written in Latin letters.** The estimate
+divides the number of characters by `praxeon/prompt:*chars-per-token*`, and in such a language a token is
+likely to hold fewer characters, so the estimate is likely to be too low.
+
+`edit-persona` and `author-persona` refuse only the findings of `validate-persona`, so an app that wants
+the others to stop a save checks first. No check can say whether a persona contradicts the app's rules.
+
 ### The version
 
 `persona-version` is the SHA-256 of the definition's canonical text (`persona-text`), as 64 hex
@@ -2890,6 +2936,48 @@ connection or pool, on Postgres or SQLite:
 Each row holds the definition's canonical text and is read back with `parse-persona`, so a
 stored persona keeps its version. `personas-ddl` returns the `CREATE TABLE` statement for an app
 that puts it in its own migrations instead of passing `:ensure t`.
+
+### Teams
+
+A team is a set of personas an app offers together. Its file has a persona's `format`, `id`, `locale`,
+`name`, `title`, `summary`, `accent` and `icon`, then `members`, the personas' ids, and an optional `lead`,
+the one a conversation starts with. Its one section, `brief`, is what every member is told as well:
+
+```
+format: 1
+id: desk
+locale: en
+name: The Desk
+title: Two editors
+summary: One edits and one checks facts.
+members: editor, checker
+lead: checker
+
+--- brief
+Work from the same draft.
+```
+
+```lisp
+(multiple-value-bind (personas teams) (praxeon/persona:load-persona-directory #p"/srv/app/")
+  (praxeon/persona:make-library :shipped personas :teams teams))   ; teams/*.team
+
+(praxeon/persona:persona-choices *personas* :team "desk")          ; its members, the lead first
+(praxeon/persona:persona-instructions persona :team (praxeon/persona:resolve-team *personas* "desk"))
+```
+
+- A member that a user has edited has the edit in the team too. `team-version` covers the team's own file
+  only, so record both versions with a turn.
+- `persona-choices` leaves out a member the caller may not see, so it can return an empty list, for
+  example for a user when every member is an operator's persona. An app shows no picker then.
+- A team gives its members no tool they do not have, and cannot change the app's rules.
+- `validate-team` and `check-team` return findings as `validate-persona` and `check-persona` do.
+- `edit-team`, `author-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
+  counterparts do for personas. A local team may have authored personas as members. When one of them is
+  deleted, the team keeps its id, `persona-choices` leaves it out and `check-team` reports it.
+- Local teams are kept in `make-library`'s `:team-store`, a store apart from the personas'. It is in memory
+  unless the app passes one, such as `(praxeon/persona-db:make-db-team-store pool :ensure t)`, whose table is
+  `praxeon_persona_teams`. `(personas-ddl :table "praxeon_persona_teams")` returns its `CREATE TABLE`.
+- No work passes from one member to another by itself.
 
 ### Choosing one
 

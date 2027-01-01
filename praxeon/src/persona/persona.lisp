@@ -94,10 +94,32 @@ sentence for the person editing it."
                      (persona-invalid-id c)
                      (loop for f in (persona-invalid-findings c)
                            collect (finding-message f) collect (finding-field f)))))
-  (:documentation "Signalled when a definition with a blocking finding is loaded or saved."))
+  (:documentation "Signalled when a definition, a persona's or a team's, with a blocking finding is
+loaded or saved."))
 
 (defun %keyword-text (value)
   (if (keywordp value) (string-downcase (symbol-name value)) (princ-to-string value)))
+
+;;; A TEAM is a set of personas an app offers together (#1547). Its members are named by id, so a
+;;; member's local edit applies in the team too, and the team's version covers its own file only.
+
+(defstruct (team (:copier copy-team))
+  "A team of personas. TITLE, SUMMARY and BRIEF are per locale, as a persona's are. MEMBERS is a list of
+persona ids, and LEAD the id of the member a conversation starts with, or \"\" for the first. BRIEF is what
+every member is told besides its own instructions. ORIGIN and BASE-VERSION are as a persona's."
+  (id "" :type string)
+  (format "1" :type string)
+  (locale "en" :type string)
+  (name "" :type string)
+  (title '() :type list)
+  (summary '() :type list)
+  (accent "" :type string)
+  (icon "" :type string)
+  (members '() :type list)
+  (lead "" :type string)
+  (brief '() :type list)
+  (origin :shipped)
+  (base-version nil))
 
 (defun validate-persona (persona)
   "PERSONA's findings, as a list of FINDING, empty when there are none."
@@ -112,6 +134,149 @@ sentence for the person editing it."
                                   (%keyword-text (persona-visibility persona))
                                   (%keyword-text (persona-owner persona))))))
 
+;;; --- the quality checks -----------------------------------------------------------------
+
+(defparameter +parts+
+  '(("Role" . persona-role) ("Expertise" . persona-expertise) ("Tone" . persona-tone)
+    ("What you must not do" . persona-must-not) ("Further instructions" . persona-brief))
+  "The parts of a definition an agent is told, in order, each with its heading.")
+
+(defun %part-text (value)
+  "VALUE, a part's text or its list of items, as an agent is given it: \"\" when there is nothing in it."
+  (if (listp value)
+      (format nil "~{- ~A~^~%~}" (remove "" value :key #'core:normalize-text :test #'string=))
+      (core:normalize-text value)))
+
+(defun %texts (alist)
+  "ALIST, a part per locale, as the texts an agent is given, without the blank ones."
+  (loop for (locale . value) in alist
+        for text = (%part-text value)
+        unless (string= "" text) collect (cons locale text)))
+
+(defun persona-instructions (persona &key locale team)
+  "What PERSONA tells the agent built from it, as one string: its role, expertise, tone, what it must
+not do, and its brief, each under a heading. A part missing in LOCALE, by default the persona's own, is
+taken from the persona's default locale, and a part it does not have is left out. With TEAM, a TEAM the
+persona is working in, the team's brief comes first.
+
+An app builds the agent's system prompt from its own rules, a blank line and this. The rules are not in
+it, and come first."
+  (let* ((default (persona-locale persona))
+         (locale (or locale default))
+         (team-brief (and team (localized (%texts (team-brief team)) locale (team-locale team)))))
+    (flet ((part (heading text) (format nil "## ~A~%~A" heading text)))
+      (format nil "~{~A~^~%~%~}"
+              (append (when team-brief (list (part "Your team" team-brief)))
+                      (loop for (heading . reader) in +parts+
+                            for text = (localized (%texts (funcall reader persona)) locale default)
+                            when text collect (part heading text)))))))
+
+(defun %locales (persona)
+  "Every locale PERSONA has text in, the default one first."
+  (let ((locales (list (persona-locale persona))))
+    (dolist (reader '(persona-title persona-summary persona-role persona-expertise persona-tone
+                      persona-must-not persona-brief persona-samples)
+                    (nreverse locales))
+      (loop for (locale) in (%texts (funcall reader persona))
+            do (pushnew locale locales :test #'string=)))))
+
+(defun %length-findings (personas rules budget count-tokens &key team)
+  "The finding for the longest instructions one of PERSONAS has in any locale, working in TEAM when it is
+given, when they are too long."
+  (let ((longest nil) (tokens -1))
+    (dolist (persona personas)
+      (dolist (locale (union (%locales persona)
+                             (and team (mapcar #'car (%texts (team-brief team))))
+                             :test #'string=))
+        (let* ((text (format nil "~@[~A~%~%~]~A" rules
+                             (persona-instructions persona :locale locale :team team)))
+               (n (funcall (or count-tokens #'prompt:estimate-tokens) text)))
+          (when (> n tokens) (setf tokens n longest locale)))))
+    (when longest
+      (core:check-length tokens budget (null count-tokens) longest))))
+
+(defun check-persona (persona &key (means nil means-p) (corpora nil corpora-p) excluded-means others
+                                rules budget count-tokens)
+  "PERSONA's findings before it is saved: VALIDATE-PERSONA's, then those of the quality checks. A
+:BLOCKING finding should stop the save and an :ADVISORY one should be shown. EDIT-PERSONA and
+AUTHOR-PERSONA refuse only VALIDATE-PERSONA's, because the rest depend on what the app passes here:
+
+  MEANS, CORPORA    the names the app offers. A name in the persona's allowlist that is not among them is
+                    :MEANS-NOT-OFFERED or :CORPUS-NOT-OFFERED. Without the argument that is not checked.
+  EXCLUDED-MEANS    the means the app's rules let no persona use: :MEANS-EXCLUDED-BY-RULES.
+  OTHERS            the app's personas, such as LIST-PERSONAS returns. One with another id and the same
+                    name is :DUPLICATE-NAME, advisory.
+  BUDGET            the most tokens that RULES, the app's rules, and the persona's instructions may take
+                    together: :TOO-LONG, advisory from four fifths of it. COUNT-TOKENS is a function from
+                    a string to its number of tokens; without it they are estimated.
+
+The checks that need nothing from the app are all advisory: :EMPTY-MUST-NOT, :NO-SAMPLES, and :LOCALE-GAP
+for a locale that has some of the persona's text and not its role."
+  (check-type budget (or null (integer 1)))
+  (let ((default (persona-locale persona)))
+    (flet ((strings (list name)
+             (boundary:check-elements list 'string :function 'check-persona :argument name)))
+      (let ((wanted (strings (persona-means persona) "persona-means")))
+        (append
+         (validate-persona persona)
+         (mapcar
+          #'%finding
+          (append
+           (core:check-text (%join-lines (localized (persona-must-not persona) default default))
+                            (%join-lines (localized (persona-samples persona) default default))
+                            (strings (%locales persona) "locales")
+                            ;; A default locale without a role is VALIDATE-PERSONA's to report.
+                            (strings (cons default (loop for (l . role) in (persona-role persona)
+                                                         unless (string= "" (core:normalize-text role))
+                                                           collect l))
+                                     "role-locales"))
+           (when means-p
+             (core:check-offered "means-not-offered" "means" "tool" wanted (strings means "means")))
+           (core:check-excluded wanted (strings excluded-means "excluded-means"))
+           (when corpora-p
+             (core:check-offered "corpus-not-offered" "corpora" "collection of documents"
+                                 (strings (persona-corpora persona) "persona-corpora")
+                                 (strings corpora "corpora")))
+           (core:check-name (persona-name persona)
+                            (strings (loop for p in others
+                                           unless (string= (persona-id p) (persona-id persona))
+                                             collect (persona-name p))
+                                     "others"))
+           (when budget (%length-findings (list persona) rules budget count-tokens)))))))))
+
+(defun validate-team (team)
+  "TEAM's findings, as VALIDATE-PERSONA gives a persona's: :NO-MEMBERS, :REPEATED-MEMBER,
+:TEAM-LEAD-NOT-MEMBER, and the codes a persona's header can have."
+  (let ((default (team-locale team)))
+    (mapcar #'%finding
+            (core:check-team-structure (team-format team) (team-id team) default (team-name team)
+                                       (or (localized (team-title team) default default) "")
+                                       (or (localized (team-summary team) default default) "")
+                                       (team-accent team)
+                                       (boundary:check-elements (team-members team) 'string
+                                                                :function 'validate-team :argument "members")
+                                       (team-lead team)))))
+
+(defun check-team (team personas &key rules budget count-tokens)
+  "TEAM's findings before it is saved: VALIDATE-TEAM's, then :TEAM-MEMBER-MISSING for each member that is
+not among PERSONAS, such as LIST-PERSONAS returns, and :TOO-LONG as in CHECK-PERSONA, for the member
+whose instructions, with the team's brief and RULES, are the longest."
+  (check-type budget (or null (integer 1)))
+  (append (validate-team team)
+          (mapcar #'%finding
+                  (append (core:check-members (team-members team) (mapcar #'persona-id personas))
+                          (when budget
+                            (%length-findings (remove-if-not (lambda (p) (member (persona-id p) (team-members team)
+                                                                                 :test #'string=))
+                                                             personas)
+                                              rules budget count-tokens :team team))))))
+
+(defun %check-team (team personas)
+  "TEAM, or a PERSONA-INVALID error when it has a blocking finding or a member not among PERSONAS."
+  (let ((blocking (remove :advisory (check-team team personas) :key #'finding-severity)))
+    (when blocking (error 'persona-invalid :id (team-id team) :findings blocking))
+    team))
+
 (defun %check (persona)
   "PERSONA, or a PERSONA-INVALID error when it has a blocking finding."
   (let ((blocking (remove :advisory (validate-persona persona) :key #'finding-severity)))
@@ -125,6 +290,8 @@ sentence for the person editing it."
 (defparameter +header-keys+
   '("format" "id" "locale" "name" "title" "summary" "accent" "icon" "visibility" "owner"
     "model" "means" "corpora"))
+(defparameter +team-header-keys+
+  '("format" "id" "locale" "name" "title" "summary" "accent" "icon" "members" "lead"))
 (defparameter +section-names+ '("role" "expertise" "tone" "must-not" "brief" "samples"))
 
 (defun %join-lines (items)
@@ -133,45 +300,73 @@ sentence for the person editing it."
 (defun %list-text (items)
   (format nil "~{~A~^, ~}" items))
 
+(defun %canonical-text (default header sections)
+  "The canonical text of a definition whose default locale is DEFAULT. HEADER is a list of (KEY LOCALE
+VALUE) and SECTIONS one of (NAME LOCALE BODY)."
+  (flet ((strings (key list name)
+           (boundary:check-elements (mapcar key list) 'string
+                                    :function 'core:canonical-text :argument name)))
+    (core:canonical-text default
+                         (strings #'first header "hkeys") (strings #'second header "hlocales")
+                         (strings #'third header "hvalues")
+                         (strings #'first sections "snames") (strings #'second sections "slocales")
+                         (strings #'third sections "sbodies"))))
+
+(defun %per-locale (name alist &optional (text #'identity))
+  (loop for (locale . value) in alist collect (list name locale (funcall text value))))
+
 (defun persona-text (persona)
   "PERSONA's definition as canonical text: the form a shipped file is written in and the text its
 version is taken over. See the commentary of praxeon/persona/core for the rules."
-  (let ((hk '()) (hl '()) (hv '()) (sn '()) (sl '()) (sb '()))
-    (flet ((header (key locale value) (push key hk) (push locale hl) (push value hv))
-           (section (name locale body) (push name sn) (push locale sl) (push body sb)))
-      (header "format" "" (persona-format persona))
-      (header "id" "" (persona-id persona))
-      (header "locale" "" (persona-locale persona))
-      (header "name" "" (persona-name persona))
-      (loop for (l . v) in (persona-title persona) do (header "title" l v))
-      (loop for (l . v) in (persona-summary persona) do (header "summary" l v))
-      (header "accent" "" (persona-accent persona))
-      (header "icon" "" (persona-icon persona))
-      (header "visibility" "" (%keyword-text (persona-visibility persona)))
-      (header "owner" "" (%keyword-text (persona-owner persona)))
-      (header "model" "" (persona-model persona))
-      (header "means" "" (%list-text (persona-means persona)))
-      (header "corpora" "" (%list-text (persona-corpora persona)))
-      (loop for (name reader joiner) in `(("role" ,#'persona-role ,#'identity)
-                                          ("expertise" ,#'persona-expertise ,#'identity)
-                                          ("tone" ,#'persona-tone ,#'identity)
-                                          ("must-not" ,#'persona-must-not ,#'%join-lines)
-                                          ("brief" ,#'persona-brief ,#'identity)
-                                          ("samples" ,#'persona-samples ,#'%join-lines))
-            do (loop for (l . v) in (funcall reader persona)
-                     do (section name l (funcall joiner v)))))
-    (flet ((strings (list name)
-             (boundary:check-elements (nreverse list) 'string
-                                      :function 'core:canonical-text :argument name)))
-      (core:canonical-text (persona-locale persona)
-                           (strings hk "hkeys") (strings hl "hlocales") (strings hv "hvalues")
-                           (strings sn "snames") (strings sl "slocales") (strings sb "sbodies")))))
+  (%canonical-text
+   (persona-locale persona)
+   (append (list (list "format" "" (persona-format persona))
+                 (list "id" "" (persona-id persona))
+                 (list "locale" "" (persona-locale persona))
+                 (list "name" "" (persona-name persona)))
+           (%per-locale "title" (persona-title persona))
+           (%per-locale "summary" (persona-summary persona))
+           (list (list "accent" "" (persona-accent persona))
+                 (list "icon" "" (persona-icon persona))
+                 (list "visibility" "" (%keyword-text (persona-visibility persona)))
+                 (list "owner" "" (%keyword-text (persona-owner persona)))
+                 (list "model" "" (persona-model persona))
+                 (list "means" "" (%list-text (persona-means persona)))
+                 (list "corpora" "" (%list-text (persona-corpora persona)))))
+   (append (%per-locale "role" (persona-role persona))
+           (%per-locale "expertise" (persona-expertise persona))
+           (%per-locale "tone" (persona-tone persona))
+           (%per-locale "must-not" (persona-must-not persona) #'%join-lines)
+           (%per-locale "brief" (persona-brief persona))
+           (%per-locale "samples" (persona-samples persona) #'%join-lines))))
+
+(defun team-text (team)
+  "TEAM's definition as canonical text, as PERSONA-TEXT is a persona's."
+  (%canonical-text
+   (team-locale team)
+   (append (list (list "format" "" (team-format team))
+                 (list "id" "" (team-id team))
+                 (list "locale" "" (team-locale team))
+                 (list "name" "" (team-name team)))
+           (%per-locale "title" (team-title team))
+           (%per-locale "summary" (team-summary team))
+           (list (list "accent" "" (team-accent team))
+                 (list "icon" "" (team-icon team))
+                 (list "members" "" (%list-text (team-members team)))
+                 (list "lead" "" (team-lead team))))
+   (%per-locale "brief" (team-brief team))))
+
+(defun %digest (text)
+  (ironclad:byte-array-to-hex-string
+   (ironclad:digest-sequence :sha256 (sb-ext:string-to-octets text :external-format :utf-8))))
 
 (defun persona-version (persona)
   "The SHA-256 of PERSONA-TEXT, as 64 lowercase hex digits."
-  (ironclad:byte-array-to-hex-string
-   (ironclad:digest-sequence :sha256 (sb-ext:string-to-octets (persona-text persona)
-                                                               :external-format :utf-8))))
+  (%digest (persona-text persona)))
+
+(defun team-version (team)
+  "The SHA-256 of TEAM-TEXT. It covers the team's own definition, and not its members'."
+  (%digest (team-text team)))
 
 ;;; --- reading a file ------------------------------------------------------------------
 
@@ -231,10 +426,10 @@ version is taken over. See the commentary of praxeon/persona/core for the rules.
   (remove "" (mapcar (lambda (l) (string-trim '(#\Space #\Tab) l)) (%split-lines body))
           :test #'string=))
 
-(defun parse-persona (text &key source)
-  "The persona defined by TEXT, a definition file's contents, without validating it. Signals
-PERSONA-FILE-INVALID, naming SOURCE and the line, for an unknown or repeated field or section,
-a header line with no colon, or text outside a section. Use LOAD-PERSONA-FILE to validate too."
+(defun %read-definition (text source header-keys section-names)
+  "The header and the sections of TEXT, a definition file's contents, each as a list of (NAME LOCALE
+TEXT), in the file's order, where the default locale is NIL. The names allowed are HEADER-KEYS and
+SECTION-NAMES. Signals PERSONA-FILE-INVALID as PARSE-PERSONA says."
   (let ((lines (%split-lines text))
         (header '()) (sections '()) (seen (make-hash-table :test #'equal))
         (n 0))
@@ -249,7 +444,7 @@ a header line with no colon, or text outside a section. Use LOAD-PERSONA-FILE to
                  (unless colon (fail n nil "a header line must be `key: value'"))
                  (multiple-value-bind (key locale)
                      (%key-and-locale (string-trim " " (subseq line 0 colon)))
-                   (unless (member key +header-keys+ :test #'string=)
+                   (unless (member key header-keys :test #'string=)
                      (fail n key "unknown field"))
                    (when (and locale (not (member key +per-locale-header+ :test #'string=)))
                      (fail n key "this field is not per locale"))
@@ -271,7 +466,7 @@ a header line with no colon, or text outside a section. Use LOAD-PERSONA-FILE to
                    (multiple-value-bind (name locale) (%section-head line)
                      (cond
                        (name
-                        (unless (member name +section-names+ :test #'string=)
+                        (unless (member name section-names :test #'string=)
                           (fail n name "unknown section"))
                         (when (gethash (list :section name locale) seen)
                           (fail n name "the section appears twice"))
@@ -283,78 +478,129 @@ a header line with no colon, or text outside a section. Use LOAD-PERSONA-FILE to
                           (fail n nil "text before the first section")))
                        (t (push line body)))))
           (close-section))))
-    (let* ((get (lambda (key) (third (find-if (lambda (h) (and (string= (first h) key)
-                                                                 (null (second h))))
-                                                header))))
-           (default (or (funcall get "locale") ""))
-           (persona (make-persona :id (or (funcall get "id") "")
-                                  :format (or (funcall get "format") "")
-                                  :locale default
-                                  :name (or (funcall get "name") "")
-                                  :accent (or (funcall get "accent") "")
-                                  :icon (or (funcall get "icon") "")
-                                  :model (or (funcall get "model") "")
-                                  :means (%split-list (or (funcall get "means") ""))
-                                  :corpora (%split-list (or (funcall get "corpora") ""))
-                                  :visibility (%keyword-value (or (funcall get "visibility") "user")
-                                                              '(:user :operator) "visibility"
-                                                              source nil)
-                                  :owner (%keyword-value (or (funcall get "owner") "system")
-                                                         '(:system :user) "owner" source nil))))
-      (flet ((per-locale (key)
-               (loop for (k l v) in (reverse header)
-                     when (string= k key) collect (cons (or l default) v)))
-             (section (name itemize)
-               (loop for (s l b) in (reverse sections)
-                     when (string= s name)
-                       collect (cons (or l default)
-                                     (if itemize (%items b) (core:normalize-text b))))))
-        (setf (persona-title persona) (per-locale "title")
-              (persona-summary persona) (per-locale "summary")
-              (persona-role persona) (section "role" nil)
-              (persona-expertise persona) (section "expertise" nil)
-              (persona-tone persona) (section "tone" nil)
-              (persona-must-not persona) (section "must-not" t)
-              (persona-brief persona) (section "brief" nil)
-              (persona-samples persona) (section "samples" t)))
-      persona)))
+    (values (nreverse header) (nreverse sections))))
+
+(defun %field (header key)
+  "The value of KEY without a locale in HEADER, or \"\"."
+  (or (third (find-if (lambda (h) (and (string= (first h) key) (null (second h)))) header)) ""))
+
+(defun %localised-entries (entries name default &optional (read #'identity))
+  "The alist from locale to value of NAME in ENTRIES, a header or the sections."
+  (loop for (n locale text) in entries
+        when (string= n name) collect (cons (or locale default) (funcall read text))))
+
+(defun parse-persona (text &key source)
+  "The persona defined by TEXT, a definition file's contents, without validating it. Signals
+PERSONA-FILE-INVALID, naming SOURCE and the line, for an unknown or repeated field or section,
+a header line with no colon, or text outside a section. Use LOAD-PERSONA-FILE to validate too."
+  (multiple-value-bind (header sections) (%read-definition text source +header-keys+ +section-names+)
+    (let ((default (%field header "locale")))
+      (flet ((choice (key default allowed)
+               (let ((value (%field header key)))
+                 ;; A field that is there and empty is refused; one that is absent has its default.
+                 (%keyword-value (if (find key header :key #'first :test #'string=) value default)
+                                 allowed key source nil)))
+             (section (name &optional (read #'core:normalize-text))
+               (%localised-entries sections name default read)))
+        (make-persona :id (%field header "id") :format (%field header "format") :locale default
+                      :name (%field header "name")
+                      :title (%localised-entries header "title" default)
+                      :summary (%localised-entries header "summary" default)
+                      :accent (%field header "accent") :icon (%field header "icon")
+                      :model (%field header "model")
+                      :means (%split-list (%field header "means"))
+                      :corpora (%split-list (%field header "corpora"))
+                      :visibility (choice "visibility" "user" '(:user :operator))
+                      :owner (choice "owner" "system" '(:system :user))
+                      :role (section "role") :expertise (section "expertise") :tone (section "tone")
+                      :must-not (section "must-not" #'%items) :brief (section "brief")
+                      :samples (section "samples" #'%items))))))
+
+(defun parse-team (text &key source)
+  "The team defined by TEXT, a team file's contents, without validating it. The file is a persona's
+with other fields: `members', the members' ids separated by commas, and `lead'. Its one section is
+`brief'. Signals PERSONA-FILE-INVALID as PARSE-PERSONA does."
+  (multiple-value-bind (header sections) (%read-definition text source +team-header-keys+ '("brief"))
+    (let ((default (%field header "locale")))
+      (make-team :id (%field header "id") :format (%field header "format") :locale default
+                 :name (%field header "name")
+                 :title (%localised-entries header "title" default)
+                 :summary (%localised-entries header "summary" default)
+                 :accent (%field header "accent") :icon (%field header "icon")
+                 :members (%split-list (%field header "members"))
+                 :lead (%field header "lead")
+                 :brief (%localised-entries sections "brief" default #'core:normalize-text)))))
+
+(defun %file-text (path)
+  (with-open-file (in path :external-format :utf-8)
+    (let* ((buffer (make-string (file-length in)))
+           (n (read-sequence buffer in)))
+      (subseq buffer 0 n))))
 
 (defun load-persona-file (path)
   "The shipped persona defined in the file at PATH. Signals PERSONA-FILE-INVALID when it is not a
 definition file and PERSONA-INVALID when it has a blocking finding."
-  (let ((text (with-open-file (in path :external-format :utf-8)
-                (let* ((buffer (make-string (file-length in)))
-                       (n (read-sequence buffer in)))
-                  (subseq buffer 0 n)))))
-    (%check (parse-persona text :source (namestring path)))))
+  (%check (parse-persona (%file-text path) :source (namestring path))))
+
+(defun load-team-file (path personas)
+  "The team defined in the file at PATH, whose members must be among PERSONAS. Signals as
+LOAD-PERSONA-FILE does."
+  (%check-team (parse-team (%file-text path) :source (namestring path)) personas))
+
+(defun %load-each (load directory wildcard id kind)
+  "What LOAD makes of each file in DIRECTORY that WILDCARD matches, sorted by ID and with distinct ones."
+  (let ((all (sort (mapcar load (directory (merge-pathnames wildcard (uiop:ensure-directory-pathname directory))))
+                   #'string< :key id)))
+    (loop for (a b) on all
+          when (and b (string= (funcall id a) (funcall id b)))
+            do (error "praxeon/persona: two files in ~A define the ~A ~S" directory kind (funcall id a)))
+    all))
 
 (defun load-persona-directory (directory)
-  "The shipped personas in DIRECTORY's personas/*.persona files, sorted by id. Signals when two
-files define the same id."
-  (let ((personas (sort (mapcar #'load-persona-file
-                                (directory (merge-pathnames "personas/*.persona"
-                                                            (uiop:ensure-directory-pathname directory))))
-                        #'string< :key #'persona-id)))
-    (loop for (a b) on personas
-          when (and b (string= (persona-id a) (persona-id b)))
-            do (error "praxeon/persona: two files in ~A define the persona ~S" directory (persona-id a)))
-    personas))
+  "The shipped personas in DIRECTORY's personas/*.persona files, sorted by id, and as a second value the
+teams in its teams/*.team files, for MAKE-LIBRARY's :TEAMS. Signals when two files define the same id, or
+when a team names a persona the directory does not define."
+  (let ((personas (%load-each #'load-persona-file directory "personas/*.persona" #'persona-id "persona")))
+    (values personas
+            (%load-each (lambda (path) (load-team-file path personas)) directory "teams/*.team"
+                        #'team-id "team"))))
 
 ;;; --- stores ----------------------------------------------------------------------------
+;;;
+;;; A store holds one kind of definition, personas or teams, and an app that has both has two. The
+;;; functions below read either kind, so one store class serves both.
+
+(defgeneric definition-id (definition)
+  (:documentation "The id of DEFINITION, a persona or a team.")
+  (:method ((d persona)) (persona-id d))
+  (:method ((d team)) (team-id d)))
+(defgeneric definition-text (definition)
+  (:documentation "The canonical text of DEFINITION: PERSONA-TEXT's or TEAM-TEXT's.")
+  (:method ((d persona)) (persona-text d))
+  (:method ((d team)) (team-text d)))
+(defgeneric definition-origin (definition)
+  (:documentation "Where DEFINITION came from: :SHIPPED, :EDITED or :AUTHORED.")
+  (:method ((d persona)) (persona-origin d))
+  (:method ((d team)) (team-origin d)))
+(defgeneric definition-base-version (definition)
+  (:documentation "For an edited DEFINITION, the version of the shipped one it was copied from, or NIL.")
+  (:method ((d persona)) (persona-base-version d))
+  (:method ((d team)) (team-base-version d)))
 
 (defgeneric persona-get (store id)
   (:documentation "The local definition stored under ID in STORE, or NIL."))
 (defgeneric persona-put (store persona)
-  (:documentation "Store PERSONA under its id, replacing any definition stored there; return it."))
+  (:documentation "Store PERSONA, or a team in a store of teams, under its id, replacing any definition
+stored there; return it."))
 (defgeneric persona-list (store)
   (:documentation "Every local definition in STORE, sorted by id."))
 (defgeneric persona-delete (store id)
   (:documentation "Remove the definition stored under ID; return T if there was one."))
 
 (defclass persona-store () ()
-  (:documentation "Where an app keeps its local persona definitions, edited and authored. An app
-implements the four generic functions for its own storage, or uses the memory store here or a
-database store from praxeon/persona-db."))
+  (:documentation "Where an app keeps its local definitions, edited and authored: of personas, or, in a
+second store, of teams. An app implements the four generic functions for its own storage, or uses the
+memory store here or a database store from praxeon/persona-db."))
 
 (defclass memory-persona-store (persona-store)
   ((table :initform (make-hash-table :test #'equal) :reader %table)
@@ -367,17 +613,17 @@ so changing a persona after storing it does not change what is stored."))
 
 (defmethod persona-get ((store memory-persona-store) id)
   (bt:with-lock-held ((%lock store))
-    (let ((p (gethash id (%table store)))) (and p (copy-persona p)))))
+    (let ((d (gethash id (%table store)))) (and d (copy-structure d)))))
 
 (defmethod persona-put ((store memory-persona-store) persona)
   (bt:with-lock-held ((%lock store))
-    (setf (gethash (persona-id persona) (%table store)) (copy-persona persona)))
+    (setf (gethash (definition-id persona) (%table store)) (copy-structure persona)))
   persona)
 
 (defmethod persona-list ((store memory-persona-store))
   (bt:with-lock-held ((%lock store))
-    (sort (loop for p being the hash-values of (%table store) collect (copy-persona p))
-          #'string< :key #'persona-id)))
+    (sort (loop for d being the hash-values of (%table store) collect (copy-structure d))
+          #'string< :key #'definition-id)))
 
 (defmethod persona-delete ((store memory-persona-store) id)
   (bt:with-lock-held ((%lock store))
@@ -388,16 +634,25 @@ so changing a persona after storing it does not change what is stored."))
 and can never be the id of a definition an app ships."
   (concatenate 'string "p-" (string-downcase (rnd:random-hex 128))))
 
+(defun new-team-id ()
+  "An id for an authored team: \"t-\" and 128 random bits as hex, as NEW-PERSONA-ID's."
+  (concatenate 'string "t-" (string-downcase (rnd:random-hex 128))))
+
 ;;; --- the library -----------------------------------------------------------------------
 
-(defstruct (library (:constructor %make-library (shipped store)))
-  "An app's personas: SHIPPED, its shipped definitions, and STORE, where local ones are kept."
+(defstruct (library (:constructor %make-library (shipped store teams team-store)))
+  "An app's personas: SHIPPED, its shipped definitions, STORE, where local ones are kept, TEAMS, its
+shipped teams, and TEAM-STORE, where local teams are kept."
   (shipped '() :type list)
-  store)
+  store
+  (teams '() :type list)
+  team-store)
 
-(defun make-library (&key shipped (store (make-memory-persona-store)))
-  "A library of SHIPPED, a list of shipped personas such as LOAD-PERSONA-DIRECTORY returns, and
-STORE. Each shipped persona is validated; their ids must be distinct."
+(defun make-library (&key shipped (store (make-memory-persona-store)) teams
+                       (team-store (make-memory-persona-store)))
+  "A library of SHIPPED, a list of shipped personas such as LOAD-PERSONA-DIRECTORY returns, STORE,
+TEAMS, its second value, and TEAM-STORE, a store of its own for local teams. Each definition is validated, and a team's members must be among SHIPPED. The ids
+of the personas must be distinct, and those of the teams."
   (let ((ids (make-hash-table :test #'equal)))
     (dolist (p shipped)
       (%check p)
@@ -406,48 +661,80 @@ STORE. Each shipped persona is validated; their ids must be distinct."
       (setf (gethash (persona-id p) ids) t)))
   (%make-library (mapcar (lambda (p) (let ((c (copy-persona p))) (setf (persona-origin c) :shipped) c))
                          shipped)
-                 store))
-
-(defun %shipped (library id)
-  (find id (library-shipped library) :key #'persona-id :test #'string=))
+                 store
+                 (loop for (team . rest) on teams
+                       when (find (team-id team) rest :key #'team-id :test #'string=)
+                         do (error "praxeon/persona: two teams have the id ~S" (team-id team))
+                       collect (let ((c (copy-team (%check-team team shipped))))
+                                 (setf (team-origin c) :shipped)
+                                 c))
+                 team-store))
 
 (define-condition no-shipped-definition (error)
   ((id :initarg :id :reader no-shipped-definition-id)
    (reason :initarg :reason :reader %reason))
   (:report (lambda (c stream)
              (format stream "praxeon/persona: ~S ~A" (no-shipped-definition-id c) (%reason c))))
-  (:documentation "Signalled by an operation that needs a shipped definition behind a persona,
-such as PERSONA-DIFF and PERSONA-REVERT, when there is none."))
+  (:documentation "Signalled by an operation that needs a shipped definition behind a persona
+or a team, such as PERSONA-DIFF and TEAM-REVERT, when there is none."))
+
+(defun %find (id definitions)
+  (find id definitions :key #'definition-id :test #'string=))
+
+(defun %resolve (id shipped store)
+  "The definition that applies for ID: the one in STORE, or else the one in SHIPPED, or NIL."
+  (or (persona-get store id)
+      (let ((d (%find id shipped))) (and d (copy-structure d)))))
+
+(defun %list (shipped store)
+  "Every definition as it resolves: the SHIPPED ones in their order, then STORE's others by id."
+  (let ((local (persona-list store)))
+    (append (mapcar (lambda (d) (or (%find (definition-id d) local) (copy-structure d))) shipped)
+            (remove-if (lambda (d) (%find (definition-id d) shipped)) local))))
 
 (defun resolve-persona (library id)
   "The definition that applies for ID: its local definition when the store has one, edited or
 authored, otherwise the shipped one, or NIL."
-  (or (persona-get (library-store library) id)
-      (let ((p (%shipped library id))) (and p (copy-persona p)))))
+  (%resolve id (library-shipped library) (library-store library)))
 
 (defun list-personas (library)
   "Every persona in LIBRARY as it resolves: the shipped ones, each replaced by its local edit
 when there is one, in shipped order, then the store's other definitions by id. An edit whose
 shipped definition is no longer shipped is among the latter, and keeps working."
-  (let ((local (persona-list (library-store library))))
-    (append (mapcar (lambda (p)
-                      (or (find (persona-id p) local :key #'persona-id :test #'string=)
-                          (copy-persona p)))
-                    (library-shipped library))
-            (remove-if (lambda (p) (%shipped library (persona-id p))) local))))
+  (%list (library-shipped library) (library-store library)))
+
+(defun resolve-team (library id)
+  "The team that applies for ID, as RESOLVE-PERSONA gives a persona, or NIL."
+  (%resolve id (library-teams library) (library-team-store library)))
+
+(defun list-teams (library)
+  "Every team in LIBRARY as it resolves, in LIST-PERSONAS's order."
+  (%list (library-teams library) (library-team-store library)))
+
+(defun %team-personas (library id)
+  "The definitions that apply for the members of LIBRARY's team ID, the lead first and the others in the
+team's order. A member that has been deleted is left out."
+  (let* ((team (or (resolve-team library id) (error "praxeon/persona: there is no team ~S" id)))
+         (lead (team-lead team)))
+    (loop for member in (if (string= lead "")
+                            (team-members team)
+                            (cons lead (remove lead (team-members team) :test #'string=)))
+          for persona = (resolve-persona library member)
+          when persona collect persona)))
+
+(defun %shipped-or-lose (id shipped)
+  (or (%find id shipped)
+      (error 'no-shipped-definition :id id :reason "is not shipped, so it cannot be edited; author a new one instead")))
 
 (defun edit-persona (library persona)
   "Store PERSONA as the local edit of the shipped definition with its id, recording the shipped
 version it was copied from. Signals NO-SHIPPED-DEFINITION when nothing is shipped under that id,
 and PERSONA-INVALID when PERSONA has a blocking finding. Returns the stored persona."
-  (let ((shipped (%shipped library (persona-id persona))))
-    (unless shipped
-      (error 'no-shipped-definition :id (persona-id persona)
-                                    :reason "is not shipped, so it cannot be edited; author a persona instead"))
-    (let ((p (copy-persona (%check persona))))
-      (setf (persona-origin p) :edited
-            (persona-base-version p) (persona-version shipped))
-      (persona-put (library-store library) p))))
+  (let ((shipped (%shipped-or-lose (persona-id persona) (library-shipped library)))
+        (p (copy-persona (%check persona))))
+    (setf (persona-origin p) :edited
+          (persona-base-version p) (persona-version shipped))
+    (persona-put (library-store library) p)))
 
 (defun author-persona (library persona)
   "Store PERSONA as a new authored definition, under an id the library generates, whatever id
@@ -458,6 +745,24 @@ PERSONA has. Signals PERSONA-INVALID when it has a blocking finding. Returns the
           (persona-base-version p) nil)
     (persona-put (library-store library) (%check p))))
 
+(defun edit-team (library team)
+  "Store TEAM as the local edit of the shipped team with its id, as EDIT-PERSONA does a persona. Its
+members may be any of LIBRARY's personas, authored ones too: PERSONA-INVALID when one does not exist."
+  (let ((shipped (%shipped-or-lose (team-id team) (library-teams library)))
+        (c (copy-team (%check-team team (list-personas library)))))
+    (setf (team-origin c) :edited
+          (team-base-version c) (team-version shipped))
+    (persona-put (library-team-store library) c)))
+
+(defun author-team (library team)
+  "Store TEAM as a new authored team, under an id the library generates, as AUTHOR-PERSONA does a
+persona. Its members may be any of LIBRARY's personas."
+  (let ((c (copy-team team)))
+    (setf (team-id c) (new-team-id)
+          (team-origin c) :authored
+          (team-base-version c) nil)
+    (persona-put (library-team-store library) (%check-team c (list-personas library)))))
+
 (defparameter +compared-fields+
   `((:name . ,#'persona-name) (:title . ,#'persona-title) (:summary . ,#'persona-summary)
     (:accent . ,#'persona-accent) (:icon . ,#'persona-icon) (:visibility . ,#'persona-visibility)
@@ -466,47 +771,78 @@ PERSONA has. Signals PERSONA-INVALID when it has a blocking finding. Returns the
     (:tone . ,#'persona-tone) (:must-not . ,#'persona-must-not) (:brief . ,#'persona-brief)
     (:samples . ,#'persona-samples) (:locale . ,#'persona-locale)))
 
+(defparameter +compared-team-fields+
+  `((:name . ,#'team-name) (:title . ,#'team-title) (:summary . ,#'team-summary)
+    (:accent . ,#'team-accent) (:icon . ,#'team-icon) (:members . ,#'team-members)
+    (:lead . ,#'team-lead) (:brief . ,#'team-brief) (:locale . ,#'team-locale)))
+
+(defun %authored-p (definition)
+  (and definition (eq (definition-origin definition) :authored)))
+
+(defun %diff (id shipped store fields)
+  (let ((local (persona-get store id))
+        (shipped (%find id shipped)))
+    (cond
+      ((%authored-p local)
+       (error 'no-shipped-definition :id id :reason "was authored locally, so there is no shipped definition to compare it with"))
+      ((null local) (values '() :not-edited))
+      ((null shipped) (values '() :not-shipped))
+      (t (values (loop for (field . reader) in fields
+                       for a = (funcall reader local)
+                       for b = (funcall reader shipped)
+                       unless (equal a b) collect (list field a b))
+                 (if (string= (%digest (definition-text shipped)) (or (definition-base-version local) ""))
+                     :unchanged
+                     :changed))))))
+
+(defun %revert (id shipped store)
+  (let ((local (persona-get store id))
+        (shipped (%find id shipped)))
+    (cond
+      ((%authored-p local)
+       (error 'no-shipped-definition :id id :reason "was authored locally, so there is nothing to revert to; delete it instead"))
+      ((null shipped)
+       (error 'no-shipped-definition :id id :reason "is no longer shipped, so there is nothing to revert to"))
+      (t (when local (persona-delete store id))
+         (copy-structure shipped)))))
+
 (defun persona-diff (library id)
   "Compare ID's local edit with the definition shipped now. Returns (values DIFFERENCES STATUS):
 DIFFERENCES is a list of (FIELD EDITED SHIPPED) for each field that differs, and STATUS is
 :UNCHANGED when the shipped definition is still the one the edit was copied from, :CHANGED when
 it has changed since, :NOT-SHIPPED when it is no longer shipped, and :NOT-EDITED when ID has no
 local edit. Signals NO-SHIPPED-DEFINITION for an authored persona."
-  (let ((local (persona-get (library-store library) id))
-        (shipped (%shipped library id)))
-    (cond
-      ((and local (eq (persona-origin local) :authored))
-       (error 'no-shipped-definition :id id :reason "was authored locally, so there is no shipped definition to compare it with"))
-      ((null local) (values '() :not-edited))
-      ((null shipped) (values '() :not-shipped))
-      (t (values (loop for (field . reader) in +compared-fields+
-                       for a = (funcall reader local)
-                       for b = (funcall reader shipped)
-                       unless (equal a b) collect (list field a b))
-                 (if (string= (persona-version shipped) (or (persona-base-version local) ""))
-                     :unchanged
-                     :changed))))))
+  (%diff id (library-shipped library) (library-store library) +compared-fields+))
+
+(defun team-diff (library id)
+  "Compare the local edit of the team ID with the team shipped now, as PERSONA-DIFF does a persona's."
+  (%diff id (library-teams library) (library-team-store library) +compared-team-fields+))
 
 (defun persona-revert (library id)
   "Delete ID's local edit, so the shipped definition applies again, and return that definition.
 Signals NO-SHIPPED-DEFINITION when ID is authored or is no longer shipped."
-  (let ((local (persona-get (library-store library) id))
-        (shipped (%shipped library id)))
-    (cond
-      ((and local (eq (persona-origin local) :authored))
-       (error 'no-shipped-definition :id id :reason "was authored locally, so there is nothing to revert to; delete it instead"))
-      ((null shipped)
-       (error 'no-shipped-definition :id id :reason "is no longer shipped, so there is nothing to revert to"))
-      (t (when local (persona-delete (library-store library) id))
-         (copy-persona shipped)))))
+  (%revert id (library-shipped library) (library-store library)))
+
+(defun team-revert (library id)
+  "Delete the local edit of the team ID, as PERSONA-REVERT does a persona's, and return the shipped team."
+  (%revert id (library-teams library) (library-team-store library)))
 
 (defun delete-persona (library id)
   "Delete the authored persona ID. Signals an error for a shipped or edited one, which is
-reverted rather than deleted. Returns T."
-  (let ((local (persona-get (library-store library) id)))
-    (unless (and local (eq (persona-origin local) :authored))
+reverted rather than deleted. A team that has it as a member keeps its id, which CHECK-TEAM then reports.
+Returns T."
+  (let ((store (library-store library)))
+    (unless (%authored-p (persona-get store id))
       (error "praxeon/persona: ~S is not an authored persona; a shipped one is reverted with PERSONA-REVERT" id))
-    (persona-delete (library-store library) id)))
+    (persona-delete store id)))
+
+(defun delete-team (library id)
+  "Delete the authored team ID, and not its members. Signals an error for a shipped or edited one, which
+is reverted with TEAM-REVERT. Returns T."
+  (let ((store (library-team-store library)))
+    (unless (%authored-p (persona-get store id))
+      (error "praxeon/persona: ~S is not an authored team; a shipped one is reverted with TEAM-REVERT" id))
+    (persona-delete store id)))
 
 ;;; --- choosing one ----------------------------------------------------------------------
 
@@ -531,8 +867,9 @@ LIBRARY and that CALLER may see; NIL when none does."
     (string-upcase (coerce (mapcar (lambda (w) (char w 0)) (subseq words 0 (min 2 (length words))))
                            'string))))
 
-(defun persona-choices (library &key locale (caller :user) (default-accent "#5b6573"))
-  "The personas CALLER may see, for a picker, as one plist each, in LIST-PERSONAS's order:
+(defun persona-choices (library &key locale (caller :user) (default-accent "#5b6573") team)
+  "The personas CALLER may see, for a picker, as one plist each, in LIST-PERSONAS's order, or with TEAM, a
+team's id, that team's members only, the lead first. A team of personas the caller may not see gives NIL.
   :ID       the id, which matches [A-Za-z0-9_-] and does not change when the persona is renamed;
   :VERSION  the version;
   :NAME     the name;
@@ -542,7 +879,7 @@ LIBRARY and that CALLER may see; NIL when none does."
   name. CALLER is :USER, the default, or :OPERATOR; a user never sees an operator's persona."
   (unless (core:accent-ok? default-accent)
     (error "praxeon/persona: the default accent ~S is not #rrggbb" default-accent))
-  (loop for p in (list-personas library)
+  (loop for p in (if team (%team-personas library team) (list-personas library))
         for default = (persona-locale p)
         for l = (or locale default)
         when (visible-p p caller)
