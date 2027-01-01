@@ -390,8 +390,8 @@ signals, and the path it asked for."
       (let ((parser (praxeon/tika:make-tika-parser (aion/test-http:server-url s "") :ocr-preset ocr-preset)))
         (values (handler-case (rt:parsed-document-text
                                (rt:parse-document parser (make-array 1 :element-type '(unsigned-byte 8))))
-                  (praxeon/tika:text-recognition-failed (c)
-                    (praxeon/tika:text-recognition-failed-reason c)))
+                  (rt:text-recognition-failed (c)
+                    (rt:text-recognition-failed-reason c)))
                 (aion/test-http:request-path (first (car seen))))))))
 
 (test (a-parser-with-an-ocr-preset-asks-for-it-by-name :suite chunkers)

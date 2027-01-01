@@ -25,7 +25,6 @@
   (:documentation "Apache Tika server as a PRAXEON/RETRIEVAL document parser (#1457).")
   (:export #:tika-parser #:make-tika-parser #:tika-base-url #:tika-stay-local #:tika-put
            #:tika-ocr-preset #:ocr-preset-name-p
-           #:text-recognition-failed #:text-recognition-failed-reason
            #:xhtml-text #:*max-reply-octets*))
 
 (in-package #:praxeon/tika)
@@ -45,12 +44,6 @@ that could not be parsed.")
 only one reply at a time is turned into text, because that takes many times the reply's own size. STAY-LOCAL is passed to each request, as with
 an embedding provider's PROVIDER-STAY-LOCAL (#1293). OCR-PRESET is the name of the preset each
 document is sent to, or NIL; see MAKE-TIKA-PARSER."))
-
-(define-condition text-recognition-failed (cnd:deliberation-failure)
-  ((reason :initarg :reason :reader text-recognition-failed-reason))
-  (:documentation "A document has pages that are images, and their text was not read (#1668). REASON is
-:NOT-RUN when Tika did not call Tesseract for it, :PAGES-LEFT-OUT when it read some pages and passed
-over others, and :NO-PRESET when the server answered 404 for the parser's OCR preset."))
 
 (defun ocr-preset-name-p (name)
   "Whether NAME can name a preset in Tika's configuration: 1 to 100 ASCII letters, digits, dots,
@@ -183,7 +176,7 @@ an exception in the document."
 (defun %check-recognition (document text preset)
   "Signal TEXT-RECOGNITION-FAILED when DOCUMENT, whose text is TEXT, needed OCR and did not get it.
 With no PRESET, that is only when TEXT is blank and no OCR engine was called."
-  (flet ((failed (reason detail) (error 'text-recognition-failed :reason reason :detail detail)))
+  (flet ((failed (reason detail) (error 'rc:text-recognition-failed :reason reason :detail detail)))
     (when (%needs-recognition-p document)
       (cond ((null preset)
              (when (and (every (lambda (c) (member c '(#\Space #\Tab #\Newline #\Return))) text)
@@ -237,7 +230,7 @@ in filename*, percent-encoded as UTF-8 (RFC 6266), because a header has no encod
   (handler-case (tika-put parser (format nil "/rmeta/preset/~A/html" preset) headers octets)
     (cnd:provider-request-failed (c)
       (if (eql 404 (cnd:provider-request-failed-status c))
-          (error 'text-recognition-failed
+          (error 'rc:text-recognition-failed
                  :reason :no-preset
                  :detail (format nil "the Tika server answered 404 for the preset ~A. Its configuration file has to define it, and presets need Tika 4.1 or later" preset))
           (error c)))))

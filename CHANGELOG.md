@@ -15,7 +15,7 @@ its tag.
 ### An app may have to act
 
 - **`praxeon/tika` signals a condition for a scanned PDF or an image file that nothing read**
-  (part of #1668): `praxeon/tika:text-recognition-failed`, a `praxeon/conditions:deliberation-failure`.
+  (part of #1668): `praxeon/retrieval:text-recognition-failed`, a `praxeon/conditions:deliberation-failure`.
   Before, `parse-document` returned a document whose text was empty. An app that checked for empty text
   to find scans now handles the condition. A page that is blank in a scan signals it too, unless the
   server has Tesseract.

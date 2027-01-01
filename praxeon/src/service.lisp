@@ -425,12 +425,12 @@ the client declared, is refused with CODE and MESSAGE."
 take. With one, a page left out is about the document, and anything else is the deployment's to fix."
   (cond ((null (tika:tika-ocr-preset (service-parser service)))
          (%refuse-request 422 "document_has_no_text" "The document's pages are images, and this service is not set up to read text from images."))
-        ((eq :pages-left-out (tika:text-recognition-failed-reason c))
+        ((eq :pages-left-out (rt:text-recognition-failed-reason c))
          (%refuse-request 422 "document_partly_read" "Some of the document's pages could not be read, so it was not stored. It may have more scanned pages than the service reads, or a page that is too large."))
         (t
          ;; The detail is the parser's own sentence and holds nothing from the document.
          (log:warn "praxeon-service: text recognition is not working"
-                   :reason (tika:text-recognition-failed-reason c))
+                   :reason (rt:text-recognition-failed-reason c))
          (%refuse-request 502 "text_recognition_unavailable" "The document has pages that are images, and the text recognition this service is set up with did not run. The service's log names the reason."))))
 
 (defun %parse (service octets content-type name)
@@ -442,7 +442,7 @@ caller's to fix; Tika not answering is not."
                           (rt:parsed-document-text
                            (rt:parse-document (service-parser service) octets
                                               :content-type content-type :name name)))
-                (tika:text-recognition-failed (c) (%refuse-unrecognized service c))
+                (rt:text-recognition-failed (c) (%refuse-unrecognized service c))
                 (cnd:provider-request-failed (c)
                   ;; 200 is a reply that records an exception in the document itself; Tika answers
                   ;; 422 for one it cannot parse and 415 for a type it does not take.
