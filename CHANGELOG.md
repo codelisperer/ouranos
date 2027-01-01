@@ -12,6 +12,8 @@ its tag.
 
 ## Unreleased
 
+## v0.1.11 — 2027-01-01
+
 ### An app may have to act
 
 - **`hyperion/server-uv` limits the octets of requests it holds over all connections**
