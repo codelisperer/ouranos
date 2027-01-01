@@ -2339,6 +2339,43 @@ Similarity is an exact scan of one corpus in this first build, with no vector in
 Postgres 18.6 with pgvector 0.8.6 at 1024 dimensions: about 8 ms for a corpus of 2,400 sections
 and 32 ms for 10,000 (`praxeon/bench/retrieval-scan.lisp` repeats the measurement).
 
+### Turning files into text: Apache Tika and Docling
+
+`parse-document` turns a PDF, a Word file or another document into the text a corpus takes, with each
+heading on a line of its own. It asks a server of yours. There are two kinds, and both answer with the
+same `parsed-document`:
+
+```lisp
+(ql:quickload :praxeon/tika)      ; or :praxeon/docling
+(defvar *parser* (praxeon/tika:make-tika-parser "http://127.0.0.1:9998" :ocr-preset "praxeon-ocr"))
+;; or    (praxeon/docling:make-docling-parser "http://127.0.0.1:5001" :languages '("eng"))
+
+(praxeon/retrieval:parsed-document-text
+ (praxeon/retrieval:parse-document *parser* #p"handbook.pdf" :name "handbook.pdf"))
+```
+
+| | `praxeon/tika` (#1457) | `praxeon/docling` (#1507) |
+|---|---|---|
+| Good for | most documents, and many file types | pages with several columns, and tables, also in scans |
+| Scanned pages | Tesseract, with `:ocr-preset` ([`deploy/tika`](../../deploy/tika/README.md)) | Tesseract, always asked for by name |
+| Models it needs | Tesseract's data files | those, and Docling's layout and table models |
+| The offline service | uses it | **cannot use it** |
+
+**The offline service cannot use Docling.** The model Docling finds a page's layout with fails
+[the model policy](licence-policy.md), and Docling cannot read a PDF without it. Check that policy, or
+your own, before you use Docling in a deployment with rules about the origin of models.
+
+- **A scan that was not read is an error, not an empty document.** `parse-document` signals
+  `praxeon/retrieval:text-recognition-failed`, and its reason says why. The docstrings of
+  `make-tika-parser` and `make-docling-parser` list what each server cannot tell.
+- **Docling needs Tesseract and the data file of each language,** under Tesseract's own names. When one
+  is missing, the server answers 500 and gives the reason only in its log.
+- **Long documents need longer limits.** Both clients wait `praxeon/llm:*read-timeout*` seconds, 120 by
+  default. Docling Serve also stops after `DOCLING_SERVE_MAX_SYNC_WAIT` seconds, 120 by default.
+- **A document over `praxeon/docling:*max-document-octets*`, 50 MiB, is not sent to Docling.**
+- **The text is whatever the document's author wrote.** Put it in a corpus that is marked untrusted,
+  which is the default, so that the model is told not to follow instructions in it.
+
 ## 13. Keep large tool results out of the prompt (#319)
 
 A tool result stays in the conversation, and so in the prompt, for every later step. In an agent

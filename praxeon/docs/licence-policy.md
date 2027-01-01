@@ -106,6 +106,13 @@ rejected. That includes a model whose licence is allowed but whose origin is unk
   Tesseract project publishes no list of the data they were trained on that we could find, and their
   origin record has to say so.
 
+- **The offline service cannot use Docling** (#1507). Docling finds a page's layout with a model
+  whose training code starts from weights made with Baidu's PaddlePaddle. Its origin record would
+  name them as an ancestor, so it fails the model-origin rule. Docling cannot read a PDF without it. The service reads scanned pages with Tesseract through Tika instead.
+  Two things stay unsolved for the service: the reading order of pages with a complex layout, and
+  tables in scanned pages. `praxeon/docling` is a client for other applications, and the service's
+  program does not load it.
+
 ## Findings in the service's Lisp graph
 
 **Sample.**

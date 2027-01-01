@@ -189,6 +189,7 @@
                "aion/http-client"             ; a test names STAY-LOCAL-REFUSED (train 113's review)
                "com.inuoe.jzon"
                "praxeon/tika"                 ; the Tika parser's tests (#1457)
+               "praxeon/docling" "cl-base64"  ; the Docling parser's tests (#1507)
                "fiveam")
   :components ((:module "tests"
                 :components ((:file "retrieval-tests")
@@ -196,6 +197,8 @@
                               :depends-on ("retrieval-tests"))
                              (:file "retrieval-tika-tests"
                               :depends-on ("retrieval-tests" "retrieval-structure-tests"))
+                             (:file "retrieval-docling-tests"
+                              :depends-on ("retrieval-tests" "retrieval-tika-tests"))
                              (:file "retrieval-eval-tests" :depends-on ("retrieval-tests")))))
   :perform (test-op (o c) (symbol-call :praxeon/retrieval/tests '#:run-tests)))
 
@@ -209,6 +212,18 @@
   :depends-on ("praxeon" "praxeon/retrieval" "aion/http-client" "com.inuoe.jzon"
                "plump")                       ; Tika's XHTML, as praxeon/web-page parses HTML
   :components ((:file "src/tika")))
+
+;;; Docling Serve as a document parser for praxeon/retrieval (#1507). praxeon/service does not load
+;;; it: a model Docling needs fails praxeon/docs/licence-policy.md.
+(defsystem "praxeon/docling"
+  :description "Docling Serve as a praxeon/retrieval document parser (#1507)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :version "0.0.0"
+  :depends-on ("praxeon" "praxeon/retrieval" "aion/http-client" "com.inuoe.jzon"
+               "cl-base64"                    ; the document's bytes go in a JSON string
+               "praxeon/tika")                ; XHTML-TEXT, for the HTML Docling answers with
+  :components ((:file "src/docling")))
 
 ;;; praxeon/examples/sqlite-probe --- praxeon's SQLite retrieval, run inside a built desktop
 ;;; bundle (#899). Dumped by build-desktop-app.lisp in desktop-release.yml's sqlite-probe job,

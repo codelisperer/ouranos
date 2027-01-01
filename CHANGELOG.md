@@ -53,6 +53,13 @@ its tag.
 
 ### Added
 
+- **New system `praxeon/docling`: Docling Serve as a document parser** (part of #1507), for pages with
+  several columns and for tables, also in scans. `make-docling-parser` makes one, and it is used through
+  `praxeon/retrieval:parse-document` like `praxeon/tika`'s. Every request names Tesseract for scanned
+  pages. A server that does not offer it, and a document of which no page was read, signal
+  `praxeon/retrieval:text-recognition-failed`. `*max-document-octets*` limits what is sent, and
+  `*max-reply-octets*` what is read. The offline service, `praxeon/service`, cannot use it: a model
+  Docling needs fails `praxeon/docs/licence-policy.md`.
 - **Scanned PDFs and image files can be read, with Tesseract through Apache Tika** (part of #1668).
   `praxeon/tika:make-tika-parser` takes `:ocr-preset`, the name of a preset in the Tika server's
   configuration, and asks for it with every document. `text-recognition-failed` is signalled, with its
