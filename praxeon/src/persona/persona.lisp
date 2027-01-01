@@ -175,7 +175,7 @@ it as a name and another field."
                    (let ((names (list (cons "means" (persona-means persona))
                                       (cons "corpora" (persona-corpora persona))))
                          (items (loop for (field . items) in lists
-                                      collect (cons field (apply #'append items)))))
+                                      collect (cons field (%tidy-items (apply #'append items))))))
                      (%writable-findings
                       :lines (append (list (list "name" (persona-name persona)) (list "icon" (persona-icon persona))
                                            (list "model" (persona-model persona)))
@@ -359,8 +359,15 @@ whose instructions, with the team's brief and RULES, are the longest."
 (defun %join-lines (items)
   (format nil "~{~A~^~%~}" items))
 
+(defun %tidy-items (items)
+  "ITEMS as the file holds them: without spaces and tabs at either end, and without blank ones."
+  (remove "" (mapcar (lambda (i) (string-trim '(#\Space #\Tab) i)) items) :test #'string=))
+
+(defun %items-text (items)
+  (%join-lines (%tidy-items items)))
+
 (defun %list-text (items)
-  (format nil "~{~A~^, ~}" items))
+  (format nil "~{~A~^, ~}" (%tidy-items items)))
 
 (defun %canonical-text (default header sections)
   "The canonical text of a definition whose default locale is DEFAULT. HEADER is a list of (KEY LOCALE
@@ -398,9 +405,9 @@ version is taken over. See the commentary of praxeon/persona/core for the rules.
    (append (%per-locale "role" (persona-role persona))
            (%per-locale "expertise" (persona-expertise persona))
            (%per-locale "tone" (persona-tone persona))
-           (%per-locale "must-not" (persona-must-not persona) #'%join-lines)
+           (%per-locale "must-not" (persona-must-not persona) #'%items-text)
            (%per-locale "brief" (persona-brief persona))
-           (%per-locale "samples" (persona-samples persona) #'%join-lines))))
+           (%per-locale "samples" (persona-samples persona) #'%items-text))))
 
 (defun team-text (team)
   "TEAM's definition as canonical text, as PERSONA-TEXT is a persona's."
@@ -485,8 +492,7 @@ version is taken over. See the commentary of praxeon/persona/core for the rules.
         do (setf start (1+ end))))
 
 (defun %items (body)
-  (remove "" (mapcar (lambda (l) (string-trim '(#\Space #\Tab) l)) (%split-lines body))
-          :test #'string=))
+  (%tidy-items (%split-lines body)))
 
 (defun %read-definition (text source header-keys section-names)
   "The header and the sections of TEXT, a definition file's contents, each as a list of (NAME LOCALE

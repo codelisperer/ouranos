@@ -288,7 +288,9 @@ its tag.
   `edit-persona`, `author-persona` and `make-library` now find `:line-break`, `:bad-name` (a comma in a tool's or
   a corpus's name), `:section-line` (a line that begins `--- `), `:bad-locale` and `:repeated-locale`. An app
   that stored personas written by users can run `validate-persona` on a persona before it stores it with
-  `persona-put` itself, which does not check.
+  `persona-put` itself, which does not check. A name, title, summary or role of only white space now counts
+  as missing, and `persona-text` writes the items of `must-not` and `samples` without spaces around them, so
+  a persona built in Lisp with such an item has the same `persona-version` before and after it is stored.
 
 ## v0.1.10 — 2026-12-29
 

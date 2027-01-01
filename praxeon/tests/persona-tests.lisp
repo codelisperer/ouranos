@@ -461,6 +461,12 @@ Work from the same draft.
       (check '(:bad-name "corpora") 'p:persona-corpora '("laws, cases"))
       (check '(:line-break "must-not") 'p:persona-must-not `(("en" ,broken)))
       (check '(:section-line "must-not") 'p:persona-must-not '(("en" "Invent." "--- brief")))
+      ;; An item is trimmed when it is read, so it is checked as it will be read.
+      (check '(:section-line "must-not") 'p:persona-must-not '(("en" "  --- brief")))
+      (check '(:section-line "samples") 'p:persona-samples `(("en" ,(format nil "~C--- brief" #\Tab))))
+      (check '(:missing-display "name") 'p:persona-name "  ")
+      (check '(:missing-display "title") 'p:persona-title `(("en" . ,(string #\Tab))))
+      (check '(:missing-role "role") 'p:persona-role `(("en" . ,(format nil " ~% "))))
       (check '(:section-line "samples") 'p:persona-samples '(("en" "--- brief")))
       (check '(:section-line "role") 'p:persona-role `(("en" . ,section)))
       (check '(:section-line "brief") 'p:persona-brief '(("en" . "--- role")))
@@ -478,34 +484,47 @@ Work from the same draft.
     (is (equal '((:section-line "brief" :blocking)) (team-codes (desk 'p:team-brief '(("en" . "--- brief [de]"))))))
     (is (equal '((:bad-name "members" :blocking)) (team-codes (desk 'p:team-members '("checker" "a,b")))))))
 
+(test a-persona-with-spaces-around-an-item-has-the-version-it-is-read-back-with
+  (let ((spaced (editor 'p:persona-must-not '(("en" "  One. " " " "Two.")) 'p:persona-means '(" " "search"))))
+    (is (equal (p:persona-version spaced) (p:persona-version (p:parse-persona (p:persona-text spaced)))))
+    (is (equal (p:persona-version spaced)
+               (p:persona-version (editor 'p:persona-must-not '(("en" "One." "Two.")) 'p:persona-means '("search")))))))
+
 (test a-persona-with-no-finding-reads-back-as-it-was
   "Values made of the pieces the file format uses: each persona either has a finding or comes back the same."
   (let ((pieces (list "a" " " ":" "," "[ru]" "]" "---" "--- " "#." "means: x" "role" (string #\Newline)
                       (string #\Return) (string #\Tab)))
         (state (sb-ext:seed-random-state 1547)) (refused 0) (kept 0))
-    (labels ((text () (format nil "x~{~A~}" (loop repeat (random 5 state) collect (elt pieces (random (length pieces) state)))))
+    (labels ((text ()
+               ;; Half of them start with a piece, and half with a letter, so that enough pass.
+               (format nil "~:[~;x~]~{~A~}" (zerop (random 2 state))
+                       (loop repeat (random 5 state) collect (elt pieces (random (length pieces) state)))))
              (tidy (s) (string-trim '(#\Space #\Tab) s))
+             (kept-texts (texts tidy)
+               (remove "" (mapcar (lambda (e) (cons (car e) (funcall tidy (cdr e)))) texts) :key #'cdr :test #'equal))
+             (items (list) (remove "" (mapcar #'tidy list) :test #'string=))
              (same (a b)
+               ;; Blank texts and items are not written, and the lists of names are sorted.
                (and (equal (tidy (p:persona-name a)) (p:persona-name b))
                     (equal (tidy (p:persona-icon a)) (p:persona-icon b))
-                    (equal (mapcar (lambda (e) (cons (car e) (tidy (cdr e)))) (p:persona-title a)) (p:persona-title b))
-                    (equal (sort (remove-duplicates (mapcar #'tidy (p:persona-means a)) :test #'string=) #'string<)
+                    (equal (kept-texts (p:persona-title a) #'tidy) (p:persona-title b))
+                    (equal (sort (remove-duplicates (items (p:persona-means a)) :test #'string=) #'string<)
                            (p:persona-means b))
-                    (equal (mapcar (lambda (e) (cons (car e) (praxeon/persona/core:normalize-text (cdr e)))) (p:persona-role a))
-                           (p:persona-role b))
-                    (equal (mapcar (lambda (e) (cons (car e) (mapcar #'tidy (cdr e)))) (p:persona-must-not a))
-                           (p:persona-must-not b)))))
-      (loop repeat 2000
+                    (equal (kept-texts (p:persona-role a) #'praxeon/persona/core:normalize-text) (p:persona-role b))
+                    (equal (items (rest (first (p:persona-must-not a)))) (rest (first (p:persona-must-not b)))))))
+      (loop repeat 4000
             for a = (editor 'p:persona-name (text) 'p:persona-icon (text) 'p:persona-title (list (cons "en" (text)))
                             'p:persona-means (list (text) (text)) 'p:persona-role (list (cons "en" (text)))
                             'p:persona-must-not (list (list "en" (text) (text))))
             do (if (p:validate-persona a)
                    (incf refused)
-                   (if (same a (p:parse-persona (p:persona-text a)))
-                       (incf kept)
-                       (fail "no finding, and read back as something else: ~S" (p:persona-text a)))))
+                   (let ((b (p:parse-persona (p:persona-text a))))
+                     (cond ((not (same a b)) (fail "no finding, and read back as something else: ~S" (p:persona-text a)))
+                           ((p:validate-persona b) (fail "what was read back has the findings ~S: ~S" (codes b) (p:persona-text a)))
+                           ((string/= (p:persona-text a) (p:persona-text b)) (fail "another text: ~S" (p:persona-text a)))
+                           (t (incf kept))))))
       (is (< 50 refused))
-      (is (< 50 kept) "~D of 2000 had no finding" kept))))
+      (is (< 50 kept) "~D of 4000 had no finding" kept))))
 
 ;;; --- files on disk ------------------------------------------------------------------------
 
