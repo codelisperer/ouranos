@@ -158,6 +158,9 @@ its tag.
   An app that formats the fragment's replies with a script of its own can drop it. The formatted reply
   has the class `px-chat-md`, and `chat-fragment-css` has the rules for it, so serve the new stylesheet
   and script with it.
+- **`praxeon/assistant-pane:assistant-pane` takes `:markdown`** (#1654). With `:markdown t`, every
+  persona's finished replies are shown formatted, as `chat-fragment` shows them. Without it, replies stay
+  plain text, as before.
 - **`praxeon/web`'s service gives a reply as HTML**: with `html=1`, `GET
   /api/conversations/ID/events` adds `html` to each `assistant` item (#1612). It is rendered as
   untrusted text unless the app has `:trusted-replies t`. `praxeon/chat-ui:reply-html` is the function

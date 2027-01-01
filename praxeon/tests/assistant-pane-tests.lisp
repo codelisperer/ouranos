@@ -62,7 +62,11 @@
     (is (null (search "<select" html)))
     (is (search "class=px-assistant-name" html)))
   (is (search "data-status=true" (%assistant-html)))
-  (is (null (search "data-status" (%assistant-html :status nil)))))
+  (is (null (search "data-status" (%assistant-html :status nil))))
+  ;; Every persona's chat is told to format replies, or none is (#1654).
+  (is (= (length +pane-personas+) (%times "data-px-chat-markdown=true" (%assistant-html :markdown t))))
+  (is (null (search "data-px-chat-markdown" (%assistant-html))))
+  (is (null (search "data-px-chat-markdown" (%assistant-html :markdown nil)))))
 
 (test the-assistant-pane-refuses-what-it-cannot-use
   (dolist (keys (list '(:prefix "assistant") '(:prefix "//other") '(:prefix "/a/")
@@ -405,3 +409,90 @@ again, without the message."
      (%send-in page (%in-persona "lead") "signed in")
      (is-true (%shows page (%in-persona "lead") "reply" "welcome"))
      (is-true (%js-in page "window.samePage === true") "sending loaded the page again"))))
+
+;;; --- formatted replies (#1654) --------------------------------------------------------------
+
+(defun %formatted-app ()
+  "A page with Bulma and the assistant in a side panel, with :MARKDOWN, whose personas repeat what they
+are told."
+  (let ((assistant (praxeon/assistant:make-assistant
+                    :prefix "/assistant" :personas +pane-personas+
+                    :agent-for (lambda (id) (declare (ignore id)) (quiet-agent))
+                    :conversation-key (constantly "me")
+                    :responder (lambda (agent message locale)
+                                 (declare (ignore agent locale))
+                                 message)))
+        (assets (hyperion/router:to-app (hyperion/router:router (hyperion/assets:mount)))))
+    (praxeon/assistant:wrap-assistant
+     assistant
+     (lambda (env)
+       (if (string= (getf env :path-info) "/")
+           (list 200 '(:content-type "text/html; charset=utf-8")
+                 (list (spinneret:with-html-string
+                         (:doctype)
+                         (:html
+                           (:head (:link :rel "stylesheet" :href (hyperion/assets:url :bulma))
+                                  (:link :rel "stylesheet" :href (hyperion/assets:url :kit))
+                                  (:style (:raw (praxeon/assistant-pane:assistant-pane-css))))
+                           (:body
+                             (:div :id "side" :style "width:24rem;height:100vh")
+                             (praxeon/assistant-pane:assistant-pane
+                              "helper" "Helper" :prefix "/assistant" :personas +pane-personas+
+                              :dock-id "side" :breakpoint 600 :status nil :markdown t)
+                             (:script (:raw (praxeon/assistant-pane:assistant-pane-js))))))))
+           (funcall assets env))))))
+
+(defparameter +contrast-script+
+  "(root => {
+  const ctx = Object.assign(document.createElement('canvas'), {width: 1, height: 1}).getContext('2d', {willReadFrequently: true});
+  // The colour that COLOURS, painted in order, one over the other, give.
+  const paint = colours => { ctx.clearRect(0, 0, 1, 1); colours.forEach(c => { ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); }); return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+  const light = c => { const [r, g, b] = c.map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  return Math.min(...[root, ...root.querySelectorAll('*')].map(e => {
+    const behind = [];
+    for (let p = e; p; p = p.parentElement) behind.unshift(getComputedStyle(p).backgroundColor);
+    behind.unshift('white');
+    const a = light(paint(behind)), b = light(paint([...behind, getComputedStyle(e).color]));
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); }));
+})(document.querySelector('~A'))"
+  "The lowest contrast between the text and the background of an element and of those in it.")
+
+(test the-pane-shows-every-persona-s-finished-replies-formatted-when-asked
+  "#1654. A wide table and a long line of code scroll in their own boxes, docked and floating, and the
+text can be read in both colour modes."
+  (%call-with-served-page
+   "the assistant pane's formatted replies" (%formatted-app)
+   (lambda (page again)
+     (declare (ignore again))
+     (flet ((check-width (id where)
+              (let ((reply (format nil "~A .px-chat-md" (%in-persona id))))
+                (dolist (part '("pre" "table"))
+                  (is-true (%within page (format nil "(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth && ['auto', 'scroll'].includes(getComputedStyle(e).overflowX))(document.querySelector('~A ~A'))" reply part))
+                           "~A, ~A's wide ~A does not scroll" where id part))
+                (is-true (%js-in page (format nil "(e => e.scrollWidth <= e.clientWidth)(document.querySelector('~A .px-chat-log'))" (%in-persona id)))
+                         "~A, ~A's transcript scrolls sideways" where id)
+                (is-true (%js-in page (format nil "(e => e.getBoundingClientRect().right <= document.querySelector('[data-hy-pane]').getBoundingClientRect().right)(document.querySelector('~A'))" reply))
+                         "~A, ~A's reply is wider than the pane" where id))))
+       ;; Critic's chat is put in the page when it is first chosen.
+       (dolist (id '("lead" "critic"))
+         (%pick page id)
+         (is-true (%within page (format nil "document.querySelector('~A .px-chat').pxChatStarted" (%in-persona id))))
+         (%js-in page (format nil "(c => { c.querySelector('.px-chat-input').value = ~A; c.querySelector('.px-chat-form').requestSubmit(); return true; })(document.querySelector('~A'))"
+                              (com.inuoe.jzon:stringify +markdown-reply+) (%in-persona id)))
+         (is-true (%within page (format nil "document.querySelector('~A .px-chat-md strong')" (%in-persona id)))
+                  "~A's reply was not formatted" id)
+         (check-width id "docked")
+         (is (equal (if (string= id "lead") "\"Lead \\\"one\\\"\"" "\"Critic\"")
+                    (%js-in page (format nil "getComputedStyle(document.querySelector('~A .px-chat-md'), '::before').content" (%in-persona id))))
+             "the formatted reply does not have its persona's name"))
+       (let ((reply (format nil "~A .px-chat-md" (%in-persona "critic"))) (backgrounds '()))
+         (dolist (theme '("light" "dark"))
+           (%js-in page (format nil "document.documentElement.dataset.theme = '~A'" theme))
+           (push (%style page reply "backgroundColor") backgrounds)
+           (let ((contrast (%js-in page (format nil +contrast-script+ reply))))
+             (is (>= contrast 4.5) "the lowest contrast in the ~A mode is ~A" theme contrast)))
+         (is (not (equal (first backgrounds) (second backgrounds)))
+             "the reply looks the same in both modes: ~S" backgrounds))
+       (aion/cdp:click page "[data-hy-pane-toggle]")
+       (is (equal "floating" (%posture page)))
+       (check-width "critic" "floating")))))
