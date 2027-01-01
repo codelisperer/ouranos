@@ -1038,7 +1038,8 @@ run on the machine this was written on, so check them against your llama.cpp rel
 - `--api-key-file <path>`, so a request needs one of the keys in that file. Without it,
   llama-server answers any request that reaches it. Use the file rather than `--api-key`, which
   puts the key on the command line, where other users of the machine can read it in the process
-  list;
+  list. llama-server's `/tokenize` needs the key too: give it to
+  `praxeon/retrieval:make-llama-server-tokenizer` as `:api-key`;
 - `-m <path>`, a fixed path to a model file you have checked;
 - a build without `GGML_RPC`.
 
@@ -1070,7 +1071,8 @@ host and the setting. Its `offline-host-refused-reason` says why:
   it, or a provider that sends over HTTP was made with no URL at all.
 
 The check runs when each provider is made: chat, embedding, rerank and image providers, from the
-environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a missing or mistyped base URL fails at startup, not on
+environment or with `make-instance`, and the Tika parser and the llama-server tokenizer. So a
+missing or mistyped base URL fails at startup, not on
 the first request. It runs again for each request, which catches a provider made before
 `PRAXEON_OFFLINE` was turned on. While offline, a request to an allowed host follows no redirect,
 so it reaches only the host that was checked. The refusal is not a `provider-request-failed`, so
@@ -1135,6 +1137,95 @@ The setting covers what praxeon sends. An offline deployment pairs it with:
   as an embedding or rerank server built on Hugging Face libraries;
 - `RAGAS_DO_NOT_TRACK=true` for an evaluation job that runs Ragas, which otherwise sends usage
   data.
+
+### An offline question-answering service (`praxeon/service`)
+
+`praxeon/service` is a program that answers questions from a deployment's own documents with local
+components only (#1517). [`deploy/praxeon-service`](../../deploy/praxeon-service/README.md) builds it
+into a container image. It runs only with `PRAXEON_OFFLINE` on. To run it from a REPL, set the
+settings below, load the system and call `(praxeon/service:serve (praxeon/service:start-service))`.
+
+| Request | What it does |
+|---|---|
+| `POST /ingest?document=ID` | Takes the body's bytes as one document. Tika reads it, and it is cut into chunks by its headings, embedded and indexed. `&name=` gives Tika the file's name, and `&locale=` the document's language (`en` by default). Sending the same id again replaces the document. |
+| `POST /ask` | Takes `{"question": "...", "locale": "en"}`; `locale` is optional. |
+| `GET /healthz` | 200 when the process answers. |
+| `GET /readyz` | 200 when the database answers too; 503 when it does not, or when the service is stopping. |
+
+```sh
+curl -H 'Content-Type: application/pdf' --data-binary @handbook.pdf \
+  'http://127.0.0.1:8080/ingest?document=handbook'
+# {"document":"handbook","result":"added","embedded":2}
+
+curl -d '{"question": "When is my payout sent?"}' http://127.0.0.1:8080/ask
+# {"answer":"It is sent on the first business day [1].","truncated":false,"searched_everything":true,
+#  "chunks":[{"id":"e23a95...","document":"handbook","locator":"Payouts","text":"...","cited":true}, ...]}
+```
+
+- `result` is `added`, `replaced` or `unchanged`. `embedded` is how many of the document's chunks were
+  embedded. If the embedding server fails on the document, it is stored and the reply is 502
+  `embedding_failed` with its id in `document`; sending it again embeds what is missing. Other
+  documents are not affected.
+- After the embedding model changes, each document is embedded again when it is next sent. Until then
+  `searched_everything` is false.
+- `chunks` lists every passage the model was given, and `cited` marks those the answer names. When
+  nothing is found the model is not asked, `answer` is null and `chunks` is empty.
+- `truncated` is true when the answer reached `PRAXEON_SERVICE_ANSWER_TOKENS`. `searched_everything`
+  is false while some chunk is not indexed yet.
+- When the model gives no text, the reply is 502 `answer_empty`. A model that reasons before it
+  answers can use every token it is allowed on the reasoning. Raise `PRAXEON_SERVICE_ANSWER_TOKENS`, and
+  give llama-server a context (`-c`) that holds the passages and that many tokens. Test before you
+  limit the reasoning instead: with granite-4.2-3b, both `PRAXEON_LLAMA_CPP_REASONING_EFFORT=none`
+  and llama-server's `--reasoning-budget 512` made it write its reasoning into some answers, which
+  then cited passages they did not use.
+- An error is `{"error": "a_code", "message": "..."}`. When every work slot is in use the reply is
+  503 `busy`. A query parameter with a control character in it is 400 `parameter_malformed`. A
+  document whose text is more than 16 MiB once Tika has read it is 422 `document_unreadable`.
+
+**There is one shared set of documents.** Any caller who can reach the service can read and cite text
+from every document in it, and can replace any document by sending another under the same id. It keeps
+no record of who sent what. Do not put documents in it that some of its callers may not see.
+
+**A document can mislead the citations.** The passages are given to the model as numbered text. A
+document can hold text that looks like another numbered passage, and the model may then cite the wrong
+number, or follow an instruction in the document although it is told not to. Take documents only from
+sources the deployment trusts, and read the cited passage's `text` before relying on an answer.
+
+**The service does not authenticate its callers.** It listens on loopback until told otherwise, and
+an authenticating proxy belongs in front of it. It answers only requests addressed to one of its
+names, and refuses any request a web page sends (one with an `Origin` or `Sec-Fetch-Site` header), so
+a page open on a machine that can reach it cannot use it. The two health paths answer anyone.
+
+| Setting | Default | |
+|---|---|---|
+| `DATABASE_URL` | required | A Postgres URL. The database needs the `vector` extension. The tables are made when absent. This host is not checked against `PRAXEON_OFFLINE_HOSTS`. |
+| `PRAXEON_MODEL_MANIFEST` | required | See "Model files checked at startup" below. |
+| `PRAXEON_LLM_*`, `PRAXEON_EMBED_*` | required | The chat and embedding providers. |
+| `PRAXEON_RERANK_*` | none | A reranker, used when set. |
+| `PRAXEON_TIKA_BASE_URL` | required | |
+| `PRAXEON_TOKENIZER_BASE_URL` | the embedding server's | The llama-server whose tokenizer measures chunks. |
+| `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
+| `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |
+| `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
+| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions worked on at once. Each has its own database connection. One more gets a 503. |
+| `PRAXEON_SERVICE_INGEST_CONCURRENCY` | 2 | Documents taken in at once, beside the questions. Each has its own database connection. One more gets a 503, and so does one that waits 30 seconds for another to be stored. |
+| `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
+| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
+| `PRAXEON_SERVICE_ANSWER_TOKENS` | 4096 | The most tokens the model may write for one answer, its reasoning included. |
+| `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
+| `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
+| `PRAXEON_SERVICE_DRAIN_TIMEOUT_SECONDS` | 20 | How long SIGTERM waits for requests in progress, after 5 seconds in which it still accepts. |
+
+**On a CPU the reranker takes most of the time an answer takes.** The time grows with the number of
+passages it orders. With granite-embedding-reranker-english-r2 in Text Embeddings Inference 1.10.1 on
+one laptop CPU, passages of up to 120 tokens took about a quarter of a second each: some 26 seconds
+for the default 150, against 3 to 9 seconds for the chat model on a GPU. Lower
+`PRAXEON_SERVICE_RERANK_CANDIDATES`, or run the reranker on a GPU. That server also took nearly two
+minutes to start answering there. Give the reranker's files a directory of their own: the service
+refuses to start when the model directory holds a file its manifest does not list.
+
+A setting that is missing or wrong stops the program before it listens, with an exit code the image's
+README lists.
 
 ### Model files checked at startup (`praxeon/models`)
 
@@ -1849,7 +1940,8 @@ naming the database, when it is absent.
 
 A sync makes the corpus hold exactly the sections it was given, and removes the rest in its
 scope. Unchanged sections are not touched, so running it at every boot is cheap. It needs no
-embedder. `embed-pending` embeds whatever has no embedding from the current model, which
+embedder. `embed-pending` embeds whatever has no embedding from the current model (`:document` limits
+it to one document), which
 includes everything after a model change. Syncs on one corpus run one at a time, across processes
 as well (a Postgres advisory lock; on SQLite, SQLite's own write lock). `embed-pending` and
 `contextualize-pending` take that lock only to read a batch and to write it, and call the

@@ -1008,7 +1008,7 @@ signals when the deadline has passed."
         (unless location (return (values response url)))
         (when (>= hops max-redirects)
           (error 'too-many-redirects :url url :limit max-redirects))
-        (let ((next (quri:merge-uris (quri:uri location) uri)))
+        (let ((next (quri:merge-uris (quri:uri (%location-url location)) uri)))
           (unless (equal (%origin next) (%origin uri))
             (setf headers (%without-credentials headers)))
           (when (and (member status '(301 302 303)) (not (member method '(:get :head))))

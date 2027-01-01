@@ -52,7 +52,7 @@ service to count, all of these must hold:
 - the host kernel is in FIPS mode, which on RHEL 9 is what turns that configuration on.
 
 **The service checks the second condition at start when `PRAXEON_FIPS` is on (#1540).** The
-service image's program (`deploy/praxeon-service/service.lisp`) calls
+service image's program (`praxeon/service`, `praxeon/src/service.lisp`) calls
 `(aion/random/openssl:use-openssl-random :require-fips t)` before it hashes the model files or
 makes any secret. That call refuses unless `EVP_default_properties_is_fips_enabled`, which
 `aion/evp:fips-enabled-p` reports, is true, and the program then refuses to start (exit 6). Both
@@ -104,8 +104,9 @@ start it, and does not check where it connects.
 ## Cryptography inside the service
 
 Each use below was read at `main` 16161bf6. The systems the service loads are `praxeon`,
-`praxeon/retrieval` and `praxeon/tika`, plus `praxeon/web` and `hyperion` when it serves its
-own web pages. "Security-relevant" means a wrong result, or a value someone else could
+`praxeon/retrieval` and `praxeon/tika`, plus `praxeon/web` and `hyperion` for a service that serves
+its own web pages. The image's program (`praxeon/service`) serves none: it loads
+`hyperion/server-uv` and not those two. "Security-relevant" means a wrong result, or a value someone else could
 predict, would let a party do something it is not allowed to do.
 
 | Where | What | Security-relevant | What is to be done |
