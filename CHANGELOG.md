@@ -253,6 +253,9 @@ its tag.
 
     A comment after a closing fence that is longer than the opening one used to be shown and is now
     removed.
+- **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
+  (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
+  panel, the chat could come back above that reply.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`

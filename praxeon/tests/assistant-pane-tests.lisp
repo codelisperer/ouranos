@@ -247,6 +247,66 @@ than its box, while another persona is shown, and again while the side panel is 
          (%pick page "editor")
          (is-true (%within page (format nil "~A.scrollTop === 120" log))))))))
 
+(test a-chat-is-at-its-end-when-it-was-hidden-before-the-page-was-drawn
+  "The browser reports a scroll, and that an element was hidden, when it next draws the page. Here a
+reply comes and the chat is hidden, or hidden and shown, before that (#1656)."
+  (%call-with-served-page
+   "the assistant pane's scrolling between two frames" (praxeon/examples/assistant-pane:make-app)
+   (lambda (page again)
+     (declare (ignore again))
+     (aion/cdp:set-viewport page 1200 380)
+     (let ((log "document.querySelector('[data-px-persona=guide] .px-chat-log')"))
+       (labels ((in-chat (&rest steps)
+                  (%js-in page (format nil "(l => { ~{~A; ~}return true; })(~A)" steps log)))
+                (pick (id)
+                  (format nil "(s => { s.value = '~A'; s.dispatchEvent(new Event('change', {bubbles: true})); })(document.querySelector('.px-assistant-select'))" id))
+                (side (display)
+                  (format nil "document.getElementById('side').style.display = '~A'" display))
+                ;; What the chat does with a reply: it goes in the transcript, which goes to its end.
+                (grow (pixels)
+                  (format nil "(d => { d.style.cssText = 'height: ~Dpx; flex: none'; l.append(d); l.scrollTop = l.scrollHeight; })(document.createElement('div'))" pixels))
+                (hidden-p ()
+                  (%within page (format nil "~A.clientHeight === 0 && ~:*~A.pxUnseen" log)))
+                ;; Once the script has dealt with the chat being shown, which can be after it is.
+                (at-p (place)
+                  (%within page (format nil "(l => l.clientHeight > 0 && !l.pxUnseen && ~A)(~A)" place log)))
+                (at-end-p () (at-p "l.scrollTop > 500 && l.scrollTop + l.clientHeight >= l.scrollHeight - 2"))
+                (scroll-up ()
+                  (in-chat "l.scrollTop = 120")
+                  (is-true (%within page (format nil "~A.pxLeftTop === 120" log)))))
+         (%send-in page (%in-persona "guide") "first")
+         ;; Not the draft, after which the chat still writes the reply.
+         (is-true (%within page "document.querySelector('[data-px-persona=guide] .px-chat-reply:not(.px-chat-draft)')"))
+         (in-chat (grow 900))
+         (is-true (at-end-p))
+         ;; The other persona's chat is started by its first choice, which takes longer.
+         (%pick page "editor")
+         (is-true (hidden-p))
+         (%pick page "guide")
+         (is-true (at-end-p))
+         ;; Hidden, a reply, and shown, all before the page is drawn.
+         (in-chat (pick "editor") (grow 200) (pick "guide"))
+         (is-true (at-end-p) "the chat is above a reply that came while another persona was shown")
+         ;; Scrolled up; then a reply, and hidden before the browser reports the scroll.
+         (scroll-up)
+         (in-chat (grow 200) (pick "editor"))
+         (is-true (hidden-p))
+         (%pick page "guide")
+         (is-true (at-end-p) "the chat is not at the reply that came just before another persona was chosen")
+         (scroll-up)
+         (in-chat (grow 200) (format nil "queueMicrotask(() => { ~A; })" (side "none")))
+         (is-true (hidden-p))
+         (in-chat (side ""))
+         (is-true (at-end-p) "the chat is not at the reply that came just before the panel was hidden")
+         ;; The panel hidden, a reply, and the panel shown, all before the page is drawn.
+         (in-chat (side "none") (grow 200) (format nil "queueMicrotask(() => { ~A; })" (side "")))
+         (is-true (at-end-p) "the chat is above a reply that came while the panel was hidden")
+         ;; With nothing new, it is where the user left it, also when that was not reported yet.
+         (in-chat "l.scrollTop = 150" (pick "editor"))
+         (is-true (hidden-p))
+         (%pick page "guide")
+         (is-true (at-p "l.scrollTop === 150") "the chat is not where the user left it"))))))
+
 (test the-example-has-the-pane-or-its-launcher-at-every-width
   "The page hides its side panel in the windows that the pane takes for narrow, and in no other."
   (%call-with-served-page
