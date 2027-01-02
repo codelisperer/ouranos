@@ -1751,9 +1751,30 @@ in the payload is believed, including its expiry.
                 (turn:make-turn user-input "en"))
 ```
 
-The guards are **enter** stages: a refusal halts the chain and the model call never happens.
+The guards are **enter** stages, so a refusal comes before the model call. `budget-guard` signals
+`ceiling:budget-exhausted`, an error, and your handler chooses a restart with a function of
+`praxeon/conditions`: `refuse-turn` halts the turn with the reason in its note, and `continue-over-budget`
+runs it anyway. With no handler the error leaves the chain. `capability-guard` halts the turn.
 The meter is a **leave** stage, so a refused turn is not billed for the budget it was
 refused by.
+
+These stages see a turn as one step: the budget is checked before its first model call only, and a turn
+that fails is not charged. An agent can carry its budget itself, which checks and charges every model call:
+
+```lisp
+(actor:make-agent
+ :provider provider
+ :before-model-call (lambda (estimate) (ceiling:check-budget ledger estimate))
+ :after-model-call  (lambda (usage)
+                      (ceiling:record-usage ledger :input (getf usage :input) :output (getf usage :output)
+                                                   :cache-read (getf usage :cache-read)
+                                                   :cache-write (getf usage :cache-write)
+                                                   :estimated-input (getf usage :estimated-input)
+                                                   :estimated-output (getf usage :estimated-output))))
+```
+
+`praxeon/persona:persona-agent` (section 17) sets both. The restarts are then `continue-over-budget` and
+`abandon-turn`. The last call before the cap can go past it, because its output is known only afterwards.
 
 **Wire all four counts** (pre-publication issue 417). A provider reports base input, output, tokens *read* from a
 cached prefix and tokens *written* to one, and `input_tokens` is the input that was **not**
@@ -2966,8 +2987,8 @@ persona goes in the app's own rules, which come first and which no persona can c
 | `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |
 
 **Build the agent's system prompt from the same text the check counts**, which is your rules, a blank line,
-and `(praxeon/persona:persona-instructions persona :locale locale)`. Nothing in praxeon builds an agent from
-a persona yet, so an app that writes its prompt another way has a length the check did not see.
+and `(praxeon/persona:persona-instructions persona :locale locale)`. `persona-agent` does
+that (see below). An app that writes its prompt another way has a length the check did not see.
 
 **Pass `:count-tokens` when a persona has text in a language not written in Latin letters.** The estimate
 divides the number of characters by `praxeon/prompt:*chars-per-token*`, and in such a language a token is
@@ -3070,6 +3091,64 @@ project's, the user's default and a built-in one, and returns the first that exi
 
 Both take `:caller`, which is `:user` (the default) or `:operator`. A persona whose visibility is
 `operator` is never returned to a user, even when it is named first.
+
+### An agent built from a persona (`persona-agent`)
+
+```lisp
+(praxeon/persona:persona-agent *personas* "editor"
+  :caller :user                            ; or :operator
+  :rules *house-rules*                     ; comes before every persona's instructions
+  :resolver (lambda (persona context) (provider-for persona context))   ; the app finds the key here
+  :context env
+  :ledger (praxeon/ceiling:make-ledger grant)
+  :policy :hosted                          ; or :local-only
+  :consent (lambda (provider label) (agreed-p user provider label))
+  :means (lambda (agent persona) (register-tools agent persona))
+  :excluded-means '("write-document")
+  :permit (praxeon/ceiling:grant-permit-fn grant))
+```
+
+It returns an ordinary agent. What it was given is set on the agent, so it holds for `run-turn`,
+`run-turn-through`, `continue-turn`, a workflow step, and another agent that calls it as a means. Make one for
+each user's session, and do not share it: the ledger, the permit and the consent are that user's.
+
+- **Who may have it.** `persona-unavailable` is signalled for a persona the caller may not see, and in the
+  same words for one that does not exist, so an id from a request can be passed in. With `:team`, the persona
+  must be a member, and the team's brief is in its instructions. A team gives nobody access to a member they
+  may not see.
+- **Tools.** `:means` registers the app's tools on the new agent, and those the persona does not name, or
+  `:excluded-means` does, are then taken away. A persona that names none has none. Limit a search tool to
+  `(persona-corpora persona)` in that function.
+- **The budget.** Each model call is checked and charged, as section 10 describes.
+  A call the provider gave no count for is charged by estimate.
+- **Where data goes.** With `:local-only`, the provider's model must be known to run on this machine, or
+  `provider-not-local` is signalled. `praxeon/llm:provider-on-this-machine-p` answers that from the base URL,
+  and an Ollama server is also asked whether the model is one it runs in its cloud. A server here that
+  forwards requests elsewhere cannot be told apart. With `:hosted`, `:consent` is asked about each label of a
+  tool result, before each request.
+- **Checks on replies.** `:stages` takes `praxeon/turn` stages that run around every turn. A leave stage can
+  change the reply that `run-turn` returns. The `:answer` and `:text-delta` events and the history have the
+  text as the model wrote it, so an app that shows those shows a reply the stage has not checked.
+- **What to record.** Every event of its turns has `:persona`, `:persona-version`, `:model` and `:provider`,
+  and `:team` and `:team-version` with a team.
+
+### Labelled tool results
+
+A tool whose result may not go to every provider says what kind of data it is:
+
+```lisp
+(actor:register-means agent "records" "Look up a record."
+                      (lambda (args) (actor:labelled-result (find-record args) :records)))
+```
+
+An agent with a data policy (`make-agent`'s `:data-policy`, which `persona-agent` sets) replaces a result the
+policy refuses by a note, in the request only, and emits `:result-withheld`. The label stays with the result:
+in the history, in a held turn, when `read-result` or `read-observed-messages` reads it back, and in the
+answer of an agent that was called as a means. A thread's observer is never given a labelled result of such an
+agent. An app that writes the history to its own storage must keep each tool result's `:labels`.
+
+The policy covers tool results. What a model wrote after reading one is ordinary text, so after a user changes
+provider, the new one is sent the earlier answers. Start a new conversation when that matters.
 
 ### Pages to edit them
 

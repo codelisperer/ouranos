@@ -106,6 +106,9 @@
 ;;;;   (:type :result-stored :id .. :name .. :handle .. :tokens .. :offloaded ..)
 ;;;;                        -- a tool result was put in the agent's result store; OFFLOADED is
 ;;;;                           true when the history carries a stand-in instead of the result
+;;;;   (:type :result-withheld :id .. :name .. :labels (..) :provider ..)
+;;;;                          -- the agent's data policy does not let PROVIDER see this tool result, so
+;;;;                          the request has a note in its place (ADR-0004); sent for each request
 ;;;;   (:type :results-cleared :count .. :estimated-tokens .. :budget .. :target ..)
 ;;;;                        -- COUNT stored tool results in the history were replaced by
 ;;;;                           stand-ins to bring it under BUDGET
@@ -217,12 +220,22 @@ asked about, such as the host READ-WEB-PAGE reads or the resource an MCP resourc
   (loop for (key value) on payload by #'cddr
         append (list key (if (member key +content-keys+) :withheld value))))
 
+(defvar *fields* '()
+  "A plist EMIT adds to every event, for what is the same through a turn, such as the persona an agent
+was built from (ACTOR:MAKE-AGENT :EVENT-FIELDS). A field the event has itself is not replaced.")
+
+;; Inheritable for the reason *OBSERVER* is.
+(aion/dynamic:register-inheritable '*fields*)
+
 (defun emit (type &rest payload)
   "Send an event of TYPE (a keyword) with PAYLOAD (a plist) to *OBSERVER*, if one
-is bound. A no-op otherwise. Returns NIL. Under *WITHHOLD-CONTENT*, each content field is
-:WITHHELD (#983)."
+is bound, with *FIELDS* after it. A no-op otherwise. Returns NIL. Under *WITHHOLD-CONTENT*, each
+content field is :WITHHELD (#983)."
   (when *observer*
-    (funcall *observer* (list* :type type (if *withhold-content* (%withhold payload) payload))))
+    (funcall *observer* (append (list* :type type (if *withhold-content* (%withhold payload) payload))
+                                (loop for (key value) on *fields* by #'cddr
+                                      unless (loop for (k) on payload by #'cddr thereis (eq k key))
+                                        append (list key value)))))
   nil)
 
 (defmacro with-observer ((observer) &body body)

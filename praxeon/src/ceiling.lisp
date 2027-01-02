@@ -66,16 +66,21 @@ caller debugging a rejected token needs to know whether it was the signature, th
 the audience -- and because an opaque rejection is the kind of thing people work around by
 turning verification off."))
 
-(define-condition budget-exhausted (cnd:praxeon-error)
+(define-condition budget-exhausted (cnd:praxeon-error cnd:decision-required)
   ((principal :initarg :principal :reader budget-exhausted-principal)
    (requested :initarg :requested :reader budget-exhausted-requested)
-   (remaining :initarg :remaining :reader budget-exhausted-remaining))
+   (remaining :initarg :remaining :reader budget-exhausted-remaining)
+   (limit :initarg :limit :initform :tokens :reader budget-exhausted-limit))
   (:report (lambda (c s)
-             (format s "praxeon/ceiling: budget exhausted for ~A: needed ~A, ~A remaining"
-                     (budget-exhausted-principal c)
-                     (budget-exhausted-requested c)
-                     (budget-exhausted-remaining c))))
-  (:documentation "Signalled when a caller asks for more than its grant allows. A HARD
+             (if (eq :calls (budget-exhausted-limit c))
+                 (format s "praxeon/ceiling: budget exhausted for ~A: no model call remains"
+                         (budget-exhausted-principal c))
+                 (format s "praxeon/ceiling: budget exhausted for ~A: needed ~A, ~A remaining"
+                         (budget-exhausted-principal c)
+                         (budget-exhausted-requested c)
+                         (budget-exhausted-remaining c)))))
+  (:documentation "Signalled when a caller asks for more than its grant allows. LIMIT is the cap that
+was reached, :TOKENS or :CALLS; REQUESTED and REMAINING are in tokens. A HARD
 refusal by design: silently switching to a cheaper model would be worse than refusing,
 because unpredictable output quality is a compliance problem and not merely a UX one."))
 
@@ -417,8 +422,30 @@ decorative."
 ;;; effect and the model call never happens. The meter is a LEAVE stage, so it sees a turn
 ;;; that actually completed.
 
+(defun check-budget (ledger estimate)
+  "Signal BUDGET-EXHAUSTED when LEDGER has no call left or fewer than ESTIMATE tokens, with the restart
+CND:CONTINUE-OVER-BUDGET, which returns from here. Returns NIL when the ledger can afford it.
+
+What a call will cost is known only after it, so the last call before the cap can go past it: by its
+output, and by whatever ESTIMATE left out."
+  (unless (affordable-p ledger estimate)
+    (restart-case
+        (error 'budget-exhausted :principal (grant-principal (ledger-grant ledger))
+                                 :requested estimate :remaining (remaining-tokens ledger)
+                                 :limit (if (plusp (remaining-calls ledger)) :tokens :calls))
+      (cnd:continue-over-budget ()
+        :report "Make the model call although the budget does not allow it."
+        nil))))
+
 (defun budget-guard (ledger &key (estimate 1000))
-  "An enter stage that refuses when LEDGER cannot afford the turn.
+  "An enter stage that stops a turn LEDGER cannot afford: it signals BUDGET-EXHAUSTED, an error, before
+the model is called, with two restarts that functions in PRAXEON/CONDITIONS invoke.
+
+  CONTINUE-OVER-BUDGET  run the turn anyway.
+  REFUSE-TURN           halt the turn, with the reason in its note, as this stage did without asking before it signalled (#1547).
+
+An agent that carries its own budget (ACTOR:MAKE-AGENT :BEFORE-MODEL-CALL, as PERSONA-AGENT sets it) is
+checked before each model call instead, and needs no such stage.
 
 ESTIMATE is what a turn is assumed to cost before it runs; a caller that can predict better
 should pass its own. Refusing on an estimate is deliberate -- the alternative is to discover
@@ -431,21 +458,21 @@ of the prefix, and wrong in the permitting direction -- which is the same defect
 one step earlier in the turn. A caller with a marked prefix (PRAXEON/LLM, `:cache t') knows
 its size and should pass it.
 
-The refusal is HARD and legible: the turn is halted with a reason, so a caller can tell a
+The refusal is HARD and legible: an error, or a halted turn with a reason, so a caller can tell a
 refusal from an answer without parsing text, and the panel can say so in the user's own
 language while the rest of the page keeps working. It does NOT quietly downgrade to a
 cheaper model -- unpredictable output quality is a compliance problem, not a UX one."
   (turn:guard-stage
    "budget"
    (lambda (tn)
-     (cond
-       ((not (plusp (remaining-calls ledger)))
-        (turn:halt-with tn (format nil "call limit reached for this session (~A used)"
-                                   (ledger-calls ledger))))
-       ((not (affordable-p ledger estimate))
-        (turn:halt-with tn (format nil "insufficient budget: ~A needed, ~A remaining"
-                                   estimate (remaining-tokens ledger))))
-       (t tn)))))
+     (restart-case (progn (check-budget ledger estimate) tn)
+       (cnd:refuse-turn ()
+         :report "Halt the turn, with the reason in its note."
+         (turn:halt-with tn (if (plusp (remaining-calls ledger))
+                                (format nil "insufficient budget: ~A needed, ~A remaining"
+                                        estimate (remaining-tokens ledger))
+                                (format nil "call limit reached for this session (~A used)"
+                                        (ledger-calls ledger)))))))))
 
 (defun capability-guard (ledger capability)
   "An enter stage that refuses a turn whose grant does not carry CAPABILITY."
