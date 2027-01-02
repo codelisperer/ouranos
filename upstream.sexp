@@ -518,13 +518,62 @@
          (:text "deploy/llama-server-cuda/hardening_manifest.yaml" "org.opencontainers.image.version: \"" "\""))
  :upstream (:github-release "ggml-org/llama.cpp"))
 
+;; What the Tika image is built from (#1668). Each of these reads files that users send. Each version is
+;; written twice in tika.pin, once on its own line and once in its file's URL, and both must agree.
+(:name "Apache Tika (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "version")
+         (:text "deploy/tika/tika.pin" "https://archive.apache.org/dist/tika/" "/")
+         (:text "deploy/tika/hardening_manifest.yaml" "org.opencontainers.image.version: \"" "\""))
+ :upstream (:github-tag "apache/tika" ""))
+
+(:name "Eclipse Temurin 25 (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "java"))
+ :upstream (:manual "https://github.com/adoptium/temurin25-binaries/releases")
+ :reviewed "2027-01-01")
+
+(:name "Tesseract (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "tesseract")
+         (:text "deploy/tika/tika.pin" "file tesseract-" ".tar.gz"))
+ :upstream (:github-release "tesseract-ocr/tesseract"))
+
+(:name "Leptonica (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "leptonica")
+         (:text "deploy/tika/tika.pin" "leptonica/releases/download/" "/"))
+ :upstream (:github-release "DanBloomberg/leptonica"))
+
+(:name "libtiff (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "libtiff")
+         (:text "deploy/tika/tika.pin" "libtiff/tiff-" ".tar.gz"))
+ :upstream (:manual "https://download.osgeo.org/libtiff/")
+ :reviewed "2027-01-01")
+
+(:name "libjpeg-turbo (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "libjpeg-turbo")
+         (:text "deploy/tika/tika.pin" "libjpeg-turbo/releases/download/" "/"))
+ :upstream (:github-release "libjpeg-turbo/libjpeg-turbo"))
+
+(:name "libpng (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "libpng")
+         (:text "deploy/tika/tika.pin" "download.sourceforge.net/libpng/libpng-" ".tar.gz"))
+ :upstream (:manual "https://www.libpng.org/pub/png/libpng.html")
+ :reviewed "2027-01-01")
+
+(:name "zlib (Tika image)" :category :native
+ :where ((:field "deploy/tika/tika.pin" "zlib")
+         (:text "deploy/tika/tika.pin" "zlib/releases/download/v" "/"))
+ :upstream (:github-release "madler/zlib"))
+
+(:name "tessdata_fast (Tika image)" :category :asset
+ :where ((:field "deploy/tika/tika.pin" "tessdata_fast"))
+ :upstream (:github-release "tesseract-ocr/tessdata_fast"))
+
 ;;; --- containers --------------------------------------------------------------------------
 
 (:name "pgvector test image" :category :container
  :where ((:text "docker-compose.test.yml" "image: pgvector/pgvector:" "@"))
  :upstream (:docker "pgvector/pgvector"))
 
-;; The UBI 9 images the Praxeon service and llama-server images build on and run on (#1462). In
+;; The UBI 9 images the Praxeon service, llama-server and Tika images build on and run on (#1462). In
 ;; Iron Bank the same tags come from its own registry. 9.9 was the version ubi9-minimal:latest
 ;; reported on 2026-12-17.
 (:name "UBI 9 base images" :category :container
@@ -535,7 +584,13 @@
          (:text "deploy/llama-server/Dockerfile" "ARG BUILDER_TAG=" nil)
          (:text "deploy/llama-server/Dockerfile" "ARG BASE_TAG=" nil)
          (:text "deploy/llama-server/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
-         (:text "deploy/llama-server/hardening_manifest.yaml" "BASE_TAG: \"" "\""))
+         (:text "deploy/llama-server/hardening_manifest.yaml" "BASE_TAG: \"" "\"")
+         (:text "deploy/tika/Dockerfile" "ARG BUILDER_TAG=" nil)
+         (:text "deploy/tika/Dockerfile" "ARG BASE_TAG=" nil)
+         (:text "deploy/tika/hardening_manifest.yaml" "BUILDER_TAG: \"" "\"")
+         (:text "deploy/tika/hardening_manifest.yaml" "BASE_TAG: \"" "\"")
+         (:text "deploy/tika/tika.pin" "ubi9/ubi:" " ")
+         (:text "deploy/tika/tika.pin" "ubi9/ubi-minimal:" " "))
  :upstream (:manual "https://catalog.redhat.com/en/software/base-images")
  :reviewed "2026-12-17")
 

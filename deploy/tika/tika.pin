@@ -15,10 +15,20 @@
 #   libpng, libtiff, Tesseract, the data files   the hash of the file as downloaded, nothing else
 # Tesseract's release has no source file of its own, so this is GitHub's archive of its commit.
 #
-# To move to a new version: change its line and the version below, run fetch-sources.sh, write the
-# manifest again, and run the image's check (README.md). For a new Tika, look for models in its jars
+# To move to a new version: change its line and the version below, read the advisories, run
+# fetch-sources.sh, write the manifest again, and run the image's check (README.md). For a new Tika, look for models in its jars
 # again too: its build fails until models.sexp lists them.
-tika           4.3.0
+#
+# `version' is Apache Tika's. Each `advisories' line is a page that publishes security advisories for
+# something below, and `reviewed' is the day they were last read. Leptonica, libtiff and zlib have no such
+# page of their own, so osv.dev was asked about their releases' commits, and about Tika's jars.
+#
+# ONE ADVISORY IS OPEN for a version here: CVE-2026-137063, a heap overflow in Leptonica 1.79.0 to 1.87.0
+# when l_byteaInitFromStream is given a file over 1,000,000,000 bytes. 1.87.0 is the latest release, and
+# the correction is Leptonica's commit c493a776e6bc6cfb1d8d15152a0b74f3d15b33fd. Only Leptonica's functions
+# that join PDF files call that function, and Tesseract 5.5.7 calls none of them. A scanner that goes by
+# version numbers will still report it. Move to the next Leptonica release when there is one.
+version        4.3.0
 java           25.0.5.1+2
 tesseract      5.5.7
 leptonica      1.87.0
@@ -27,6 +37,13 @@ libjpeg-turbo  3.2.2
 libpng         1.6.59
 zlib           1.4
 tessdata_fast  4.1.0
+advisories     https://tika.apache.org/security.html
+advisories     https://openjdk.org/groups/vulnerability/advisories/
+advisories     https://github.com/tesseract-ocr/tesseract/security/advisories
+advisories     https://github.com/pnggroup/libpng/security/advisories
+advisories     https://github.com/libjpeg-turbo/libjpeg-turbo/security/advisories
+advisories     https://osv.dev/list
+reviewed       2027-01-01
 builder  registry.access.redhat.com/ubi9/ubi:9.9 sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096
 base     registry.access.redhat.com/ubi9/ubi-minimal:9.9 sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 file tika-server-standard-4.3.0.zip 3a5b5599ff570ccb5cffd13a8d2bda15c4e8f6ca46f09f43dcd55fc2eda5c674 https://archive.apache.org/dist/tika/4.3.0/tika-server-standard-4.3.0.zip
