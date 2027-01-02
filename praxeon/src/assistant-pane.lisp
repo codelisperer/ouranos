@@ -96,7 +96,7 @@ string shows nothing for that state.")
                   (getf p :name))))
             (:span :class "px-assistant-name" (getf shown :name)))))))
 
-(defun %chats (prefix personas shown labels csrf-token status text)
+(defun %chats (prefix personas shown labels markdown csrf-token status text)
   (spin:with-html
     (:div :class "px-assistant" :data-px-assistant prefix
           :data-status (when status "true")
@@ -112,7 +112,8 @@ string shows nothing for that state.")
       (:div :class "px-assistant-line px-assistant-waiting" :role "status" :hidden t)
       (dolist (p personas)
         (let ((html (chat:chat-fragment :api (format nil "~A/p/~A" prefix (getf p :id))
-                                        :labels labels :csrf-token csrf-token)))
+                                        :labels labels :markdown markdown
+                                        :csrf-token csrf-token)))
           (:div :class "px-assistant-persona" :data-px-persona (getf p :id)
                 :data-name (getf p :name) :data-accent (getf p :accent)
                 :hidden (not (eq p shown))
@@ -121,7 +122,7 @@ string shows nothing for that state.")
                 (:template (:raw html)))))))))
 
 (defun assistant-pane (id title &rest pane-options
-                       &key prefix personas persona icon header labels
+                       &key prefix personas persona icon header labels markdown
                             (csrf-token (hyperion/csrf:current-token))
                             (status t) assistant-texts
                        &allow-other-keys)
@@ -144,8 +145,9 @@ persona with an icon shows the first letter of its name. HEADER is a function th
 app wants in the pane's header, after the picker.
 
 LABELS replaces words of the chat, as `praxeon/chat-ui:chat-fragment' takes it, and ASSISTANT-TEXTS
-any of +ASSISTANT-PANE-TEXTS+. CSRF-TOKEN is as CHAT-FRAGMENT takes it. STATUS NIL leaves the
-backend's state out, for an assistant with no :BACKEND."
+any of +ASSISTANT-PANE-TEXTS+. MARKDOWN, when true, shows every persona's finished replies formatted,
+as CHAT-FRAGMENT does with its :MARKDOWN; the default shows them as text. CSRF-TOKEN is as
+CHAT-FRAGMENT takes it. STATUS NIL leaves the backend's state out, for an assistant with no :BACKEND."
   (unless (%prefix-p prefix)
     (error "praxeon/assistant-pane: :PREFIX must be the assistant's prefix, such as \"/assistant\", not ~S." prefix))
   (%check-personas personas)
@@ -161,7 +163,8 @@ backend's state out, for an assistant with no :BACKEND."
     (flet ((text (key) (or (getf assistant-texts key) (getf +assistant-pane-texts+ key))))
       (apply #'pane:pane id title
              :body (lambda ()
-                     (%chats prefix personas shown labels csrf-token status #'text))
+                     (%chats prefix personas shown labels markdown csrf-token status
+                             #'text))
              :header (lambda ()
                        (%picker personas shown icon #'text)
                        (when header (funcall header)))
@@ -169,8 +172,8 @@ backend's state out, for an assistant with no :BACKEND."
              :focus "[data-px-persona]:not([hidden]) .px-chat-input"
              :attention ".px-chat-approval-open, .px-assistant-option-waiting"
              (loop for (k v) on pane-options by #'cddr
-                   unless (member k '(:prefix :personas :persona :icon :header :labels :csrf-token
-                                      :status :assistant-texts))
+                   unless (member k '(:prefix :personas :persona :icon :header :labels :markdown
+                                      :csrf-token :status :assistant-texts))
                      append (list k v))))))
 
 (defun assistant-pane-css ()
