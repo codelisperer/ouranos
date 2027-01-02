@@ -43,6 +43,17 @@ its tag.
 
 ### Fixed
 
+- **On Windows, an open Claude Code or Codex session no longer holds another program's output open**
+  (#1683). `praxeon/agent-backend`'s `open-session` started the CLI with `sb-ext:run-program`, so it
+  could inherit the pipe of a program the app was starting at the same moment, for example with
+  `uiop:run-program`. Reading that program's output then waited until the session ended. The CLI is
+  now started with `aion/windows:spawn-in-job`. An app that stopped starting programs during a turn
+  for this reason can start them again. On Windows:
+  - the CLI and every process it starts end with the session, or when the app's process ends;
+  - a `:command` that names a `.cmd` or `.bat` file is refused with `backend-not-installed`. Give the
+    path of the `.exe`;
+  - a long-running program that an app starts with `sb-ext:run-program` or `uiop:launch-program` can
+    still hold another program's pipe. Start it with `aion/windows:spawn-in-job`.
 - **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
   (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
   panel, the chat could come back above that reply.

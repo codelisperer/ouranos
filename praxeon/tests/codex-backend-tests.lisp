@@ -575,7 +575,7 @@ The limit on silence is there so that losing it fails this test rather than hold
                         (ab:backend-turn-failed (e) e))))
         (is (eq :error (and failure (ab:backend-turn-failed-reason failure))))
         (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 15))
-        (is (not (sb-ext:process-alive-p (cx::%session-process session))))))))
+        (is (not (ab::%cli-alive-p (cx::%session-process session))))))))
 
 (test codex-a-turn-s-usage-sent-after-it-ends-is-not-the-next-turn-s
   (with-codex-session (session "late-usage" record)
@@ -619,7 +619,7 @@ The limit on silence is there so that losing it fails this test rather than hold
         (is (member "turn/interrupt" (%recorded record "call ") :test #'equal))
         ;; turn/interrupt keeps app-server and the thread: the process is still there.
         (is (not (member "eof" (%record-lines record) :test #'equal)))
-        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+        (is (ab::%cli-alive-p (cx::%session-process session)))))))
 
 (test codex-cancelling-the-turn-s-handle-interrupts-the-turn-and-keeps-the-session
   "#1562, as for Claude Code, by turn/interrupt."
@@ -642,7 +642,7 @@ The limit on silence is there so that losing it fails this test rather than hold
                       (ab:backend-turn-failed (e) e))))
       (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
       (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
-      (is (not (sb-ext:process-alive-p (cx::%session-process session)))))))
+      (is (not (ab::%cli-alive-p (cx::%session-process session)))))))
 
 (test codex-a-failed-interrupt-with-a-null-id-does-not-fail-the-turn-as-refused
   "An error answer with a null id that comes while a turn/interrupt is in flight is the
@@ -658,7 +658,7 @@ interrupt's, not turn/start's: the turn ends as cancelled."
                        (ab:backend-turn-failed (e) e))))
         (sb-thread:join-thread canceller :default nil :timeout 30)
         (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
-        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+        (is (ab::%cli-alive-p (cx::%session-process session)))))))
 
 (test codex-a-cancel-whose-turn-has-ended-does-not-stop-the-next-turn
   "CANCEL-SESSION-TURN stops the process only while the turn it was called for is in progress.
@@ -672,10 +672,10 @@ SEND-TURN takes to start a turn, which is what keeps the next turn from starting
         (setf (cx::%session-in-turn session) t)
         (incf (cx::%session-turn-number session)))
       (cx::%stop-if-running session ended)
-      (is (sb-ext:process-alive-p (cx::%session-process session)))
+      (is (ab::%cli-alive-p (cx::%session-process session)))
       ;; The turn in progress is stopped.
       (cx::%stop-if-running session (1+ ended))
-      (is (not (sb-ext:process-alive-p (cx::%session-process session)))))))
+      (is (not (ab::%cli-alive-p (cx::%session-process session)))))))
 
 (test codex-no-interrupt-is-sent-before-turn-start-is-answered
   "A cancel that comes after turn/started has given the turn id, but before turn/start's answer,
@@ -695,7 +695,7 @@ sends turn/interrupt only once that answer has come, and only once."
         (is (null (remove-if-not (lambda (line) (search "before the answer" line))
                                  (%record-lines record))))
         (is (= 1 (count "call turn/interrupt" (%record-lines record) :test #'equal)))
-        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+        (is (ab::%cli-alive-p (cx::%session-process session)))))))
 
 (test codex-a-turn-start-answer-with-no-turn-id-keeps-the-id-turn-started-gave
   "turn/started gives the turn id, and turn/start's answer has none: a cancel still interrupts the
@@ -713,7 +713,7 @@ turn by that id, and the process is kept."
         (is (not (eq :timeout (sb-thread:join-thread canceller :default :timeout :timeout 30))))
         (is (eq :cancelled (and failure (ab:backend-turn-failed-reason failure))))
         (is (member "call turn/interrupt" (%record-lines record) :test #'equal))
-        (is (sb-ext:process-alive-p (cx::%session-process session)))))))
+        (is (ab::%cli-alive-p (cx::%session-process session)))))))
 
 #-win32
 (defun %scripted-group (answers sent)
@@ -761,7 +761,7 @@ and closing it again signals nothing either."
       (ab:send-turn session "one")
       (let ((process (cx::%session-process session)))
         (sb-ext:process-kill process sb-posix:sigkill)
-        (%await (lambda () (not (sb-ext:process-alive-p process))))
+        (%await (lambda () (not (ab::%cli-alive-p process))))
         (ab:close-session session)
         (is (null signals))))
     (with-codex-session (session "ok" record)
@@ -823,7 +823,7 @@ stays in the group as an MCP server would and does not exit at the end of app-se
          (progn
            (ab:close-session session)
            (is (member "eof" (%record-lines record) :test #'equal))
-           (is (not (sb-ext:process-alive-p (cx::%session-process session))))
+           (is (not (ab::%cli-alive-p (cx::%session-process session))))
            (signals ab:backend-turn-failed (ab:send-turn session "after close"))
            ;; Closing twice does nothing.
            (ab:close-session session))

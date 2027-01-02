@@ -752,6 +752,15 @@ The routes, all under the prefix:
   - a tool that is running when the user stops the turn runs to its end, and its result is not used;
   - `open-session` signals `codex-environment-not-off` when Codex does not report that the agent's
     access to files is off.
+- On Windows a session's CLI is started with `aion/windows:spawn-in-job` (#1683):
+  - the CLI inherits only its own pipes. Started with `sb-ext:run-program`, it could also inherit the
+    output pipe of a program that the app was starting at the same moment, and reading that program's
+    output then waited until the session ended;
+  - the CLI and every process it starts end with the session, or when the app's process ends;
+  - the command has to be an `.exe`. A `.cmd` or `.bat` file is refused with `backend-not-installed`,
+    because `cmd.exe` would read the prompt on the command line by its own rules;
+  - a long-running program that the app itself starts with `sb-ext:run-program` or `uiop:launch-program`
+    can still hold another program's pipe in the same way. Start it with `aion/windows:spawn-in-job`.
 - The consents are asked for when a session opens. A session that is already open keeps running
   turns after the user withdraws a consent. To end it, record the answer and then call
   `(praxeon/assistant:close-user-sessions assistant key)`, with the key `:conversation-key` returned
