@@ -104,7 +104,7 @@ rejected. That includes a model whose licence is allowed but whose origin is unk
   they fall under the model-origin rule. Tesseract runs in the Tika server's image (#1668;
   [`deploy/tika`](../../deploy/tika/README.md)). Its `eng` and `osd` data files are Apache-2.0. The
   Tesseract project publishes no list of the data they were trained on that we could find, and their
-  origin record has to say so.
+  origin records, in `deploy/tika/models/`, say so.
 
 ## Findings in the service's Lisp graph
 
@@ -155,7 +155,8 @@ but the code is loaded and ships in the image. Swank evaluates whatever its clie
 
 ```sh
 sbcl --script scripts/check-licences.lisp --policy deploy/praxeon-service/licence-policy.sexp \
-  [--sbom SBOM --components TABLE] [--manifest MANIFEST] [--programs FILE ...]
+  [--sbom SBOM --components TABLE] [--manifest MANIFEST] [--image-models LIST] \
+  [--programs FILE ...]
 ```
 
 It prints one `FAIL` line for each thing that breaks the policy, naming it and the rule. It exits 1
@@ -227,6 +228,22 @@ An origin record is:
 The record fails when its country is excluded, or when an excluded name appears in its developer, in
 any model of its ancestry, or in its training data: a model trained on the outputs of an excluded
 model is excluded (above).
+
+**Models in another program's image (`--image-models`).** The service's manifest names the models
+the service loads. A program beside it can carry models of its own: the Tika image has Tesseract's
+two data files and Tika's character-encoding model. Such an image has a list of them, as
+`deploy/tika/models.sexp` is:
+
+```lisp
+(:image-models
+ (:model :model-id "..." :file "<the file, and the archive it is in>" :sha256 "..."
+         :licence "..." :source "..." :origin-record "<path beside this list>")
+ ...)
+```
+
+The `tika` job of `.github/workflows/praxeon-image.yml` runs this check. Every field is required, and each
+model is held to the rules above. The check does not hash the
+files. The Tika image's build does: it fails when the models in the image are not the ones listed.
 
 **Usage policies.** A model's weights can be under an allowed licence while its card binds its use
 to a separate usage or acceptable-use policy. Muse Glimmer 1.5 is an example (#1571): its weights

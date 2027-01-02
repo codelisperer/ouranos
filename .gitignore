@@ -56,6 +56,8 @@ secrets.lisp
 
 # LaTeX paper build artifacts (papers build to PDF via build.sh/ps1)
 *.pdf
+# A page the Tika image is checked with (deploy/tika/check-image.sh).
+!deploy/tika/test/scan.pdf
 *.aux
 *.bbl
 *.blg

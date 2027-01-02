@@ -1,0 +1,58 @@
+# What deploy/tika's image is made of (#1668): Apache Tika's server, a Java runtime, and Tesseract
+# with the libraries it needs, built from source.
+#
+# Each `file NAME SHA256 URL' line is a file the build reads. fetch-sources.sh downloads it and refuses
+# it unless it hashes to SHA256. The builder checks it again. hardening_manifest.yaml lists the same
+# files, and CI fails when the two differ.
+#
+# `builder' and `base' are Red Hat's public images, pinned by digest. Iron Bank builds from its own
+# copies of them instead.
+#
+# How each SHA-256 was checked, on 2027-01-01:
+#   Tika       the release's .sha512 file matches, and its signature is by a key in Tika's KEYS file
+#   Temurin    the checksum Adoptium's API gives for the file
+#   zlib, libjpeg-turbo, Leptonica   the digest GitHub gives for the release's file
+#   libpng, libtiff, Tesseract, the data files   the hash of the file as downloaded, nothing else
+# Tesseract's release has no source file of its own, so this is GitHub's archive of its commit.
+#
+# To move to a new version: change its line and the version below, read the advisories, run
+# fetch-sources.sh, write the manifest again, and run the image's check (README.md). For a new Tika, look for models in its jars
+# again too: its build fails until models.sexp lists them.
+#
+# `version' is Apache Tika's. Each `advisories' line is a page that publishes security advisories for
+# something below, and `reviewed' is the day they were last read. Leptonica, libtiff and zlib have no such
+# page of their own, so osv.dev was asked about their releases' commits, and about Tika's jars.
+#
+# ONE ADVISORY IS OPEN for a version here: CVE-2026-137063, a heap overflow in Leptonica 1.79.0 to 1.87.0
+# when l_byteaInitFromStream is given a file over 1,000,000,000 bytes. 1.87.0 is the latest release, and
+# the correction is Leptonica's commit c493a776e6bc6cfb1d8d15152a0b74f3d15b33fd. Only Leptonica's functions
+# that join PDF files call that function, and Tesseract 5.5.7 calls none of them. A scanner that goes by
+# version numbers will still report it. Move to the next Leptonica release when there is one.
+version        4.3.0
+java           25.0.5.1+2
+tesseract      5.5.7
+leptonica      1.87.0
+libtiff        4.7.2
+libjpeg-turbo  3.2.2
+libpng         1.6.59
+zlib           1.4
+tessdata_fast  4.1.0
+advisories     https://tika.apache.org/security.html
+advisories     https://openjdk.org/groups/vulnerability/advisories/
+advisories     https://github.com/tesseract-ocr/tesseract/security/advisories
+advisories     https://github.com/pnggroup/libpng/security/advisories
+advisories     https://github.com/libjpeg-turbo/libjpeg-turbo/security/advisories
+advisories     https://osv.dev/list
+reviewed       2027-01-01
+builder  registry.access.redhat.com/ubi9/ubi:9.9 sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096
+base     registry.access.redhat.com/ubi9/ubi-minimal:9.9 sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
+file tika-server-standard-4.3.0.zip 3a5b5599ff570ccb5cffd13a8d2bda15c4e8f6ca46f09f43dcd55fc2eda5c674 https://archive.apache.org/dist/tika/4.3.0/tika-server-standard-4.3.0.zip
+file OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz 2edef9e4f81ec5ee426d023336d4cfbd7b4644e99884e7a73a6a867b70b17acf https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz
+file tesseract-5.5.7.tar.gz 7b8711b4cc402cbcdbc8751d9f6894ee07c89b91f27a3f979eae358e34e2122e https://github.com/tesseract-ocr/tesseract/archive/6c1a8129e2c60544df5234543cdd7c98836b358c.tar.gz
+file leptonica-1.87.0.tar.gz c73363397f96eb1295602bf44d708a994ad42046c791bf03ea0505d829bdb6a7 https://github.com/DanBloomberg/leptonica/releases/download/1.87.0/leptonica-1.87.0.tar.gz
+file tiff-4.7.2.tar.gz 672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz
+file libjpeg-turbo-3.2.2.tar.gz 6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz
+file libpng-1.6.59.tar.gz 86a3e4b501f7f50e392c4e456ea158893e9a595b1c63eb88c7bb9f6cf8772dad https://download.sourceforge.net/libpng/libpng-1.6.59.tar.gz
+file zlib-1.4.tar.gz 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+file eng.traineddata 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2 https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/eng.traineddata
+file osd.traineddata 9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/osd.traineddata

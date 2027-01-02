@@ -1,0 +1,96 @@
+# Iron Bank hardening manifest for the Apache Tika image of Praxeon's offline deployment (#1668).
+#
+# The format is Iron Bank's, as in deploy/llama-server/hardening_manifest.yaml, which also says why
+# `maintainers' is left out.
+#
+# The `resources:' section is written by scripts/hardening-manifest.lisp from a directory that
+# deploy/tika/fetch-sources.sh filled, and CI fails when it no longer matches. Do not edit that section
+# by hand; run:
+#   deploy/tika/fetch-sources.sh DIR
+#   sbcl --script scripts/hardening-manifest.lisp DIR deploy/tika/hardening_manifest.yaml --write
+#
+# The build context also needs the project's own files that deploy/tika/make-context.sh copies.
+apiVersion: v1
+
+name: "opensource/codelisperer/tika-ocr"
+
+# The first tag is the authoritative one and `latest' is last, as Iron Bank's documentation says.
+# It is the version of Apache Tika (tika.pin).
+tags:
+  - "4.3.0"
+  - "latest"
+
+args:
+  BASE_IMAGE: "redhat/ubi/ubi9-minimal"
+  BASE_TAG: "9.9"
+  BUILDER_IMAGE: "redhat/ubi/ubi9"
+  BUILDER_TAG: "9.9"
+
+labels:
+  org.opencontainers.image.title: "tika-ocr"
+  org.opencontainers.image.description: "Apache Tika's server with Tesseract, to take the text out of documents and scanned pages for Praxeon's offline service"
+  org.opencontainers.image.licenses: "Apache-2.0"
+  org.opencontainers.image.url: "https://github.com/codelisperer/ouranos"
+  org.opencontainers.image.vendor: "codelisperer"
+  org.opencontainers.image.version: "4.3.0"
+  mil.dso.ironbank.image.keywords: "tika,tesseract,ocr,offline"
+  mil.dso.ironbank.image.type: "opensource"
+  mil.dso.ironbank.product.name: "tika-ocr"
+
+resources:
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz"
+    filename: "OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz"
+    validation:
+      type: "sha256"
+      value: "2edef9e4f81ec5ee426d023336d4cfbd7b4644e99884e7a73a6a867b70b17acf"
+  - url: "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/eng.traineddata"
+    filename: "eng.traineddata"
+    validation:
+      type: "sha256"
+      value: "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/DanBloomberg/leptonica/releases/download/1.87.0/leptonica-1.87.0.tar.gz"
+    filename: "leptonica-1.87.0.tar.gz"
+    validation:
+      type: "sha256"
+      value: "c73363397f96eb1295602bf44d708a994ad42046c791bf03ea0505d829bdb6a7"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz"
+    filename: "libjpeg-turbo-3.2.2.tar.gz"
+    validation:
+      type: "sha256"
+      value: "6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a"
+  - url: "https://download.sourceforge.net/libpng/libpng-1.6.59.tar.gz"
+    filename: "libpng-1.6.59.tar.gz"
+    validation:
+      type: "sha256"
+      value: "86a3e4b501f7f50e392c4e456ea158893e9a595b1c63eb88c7bb9f6cf8772dad"
+  - url: "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/osd.traineddata"
+    filename: "osd.traineddata"
+    validation:
+      type: "sha256"
+      value: "9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/tesseract-ocr/tesseract/archive/6c1a8129e2c60544df5234543cdd7c98836b358c.tar.gz"
+    filename: "tesseract-5.5.7.tar.gz"
+    validation:
+      type: "sha256"
+      value: "7b8711b4cc402cbcdbc8751d9f6894ee07c89b91f27a3f979eae358e34e2122e"
+  - url: "https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz"
+    filename: "tiff-4.7.2.tar.gz"
+    validation:
+      type: "sha256"
+      value: "672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a"
+  - url: "https://archive.apache.org/dist/tika/4.3.0/tika-server-standard-4.3.0.zip"
+    filename: "tika-server-standard-4.3.0.zip"
+    validation:
+      type: "sha256"
+      value: "3a5b5599ff570ccb5cffd13a8d2bda15c4e8f6ca46f09f43dcd55fc2eda5c674"
+  # From the project's official repository on GitHub.
+  - url: "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz"
+    filename: "zlib-1.4.tar.gz"
+    validation:
+      type: "sha256"
+      value: "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+maintainers: []
