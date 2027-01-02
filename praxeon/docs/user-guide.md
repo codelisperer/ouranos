@@ -678,8 +678,8 @@ The routes, all under the prefix:
   `backend-offline-refused` and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
   is forgotten at its reset time, a sign-out after the conversations' idle time
   (`:conversation-idle-seconds`, 1800 by default), and `clear-backend-state` forgets a user's
-  state at once. While offline mode is on and none of the backends may be used in it, the state is
-  `"offline"` at every request. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
+  state at once. While offline mode is on, and turns run on a backend and none of the backends may be
+  used in it, the state is `"offline"` at every request, with a check or without one. With `?check=1`, the assistant also asks `:backend` for its `backend-status`. A
   check can start a process, so it runs at most once in 30 seconds per backend
   (`*check-seconds*`) and never while a check of that backend is still running; a request in
   between gets the state the last check found. A request waits for a check at most 10 seconds

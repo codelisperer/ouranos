@@ -479,6 +479,10 @@ ended by then, they are the last finished check's."
     (when (plusp left) (sb-thread:join-thread thread :default nil :timeout left))
     (sb-thread:with-mutex ((%a-lock a)) (values (%check-state c) (%check-at c)))))
 
+(defun %offline-p (backend)
+  "Whether offline mode is on and BACKEND may not be used in it. Nothing is asked or run."
+  (and (praxeon/llm:offline-p) (not (ab:backend-works-offline-p backend))))
+
 (defun %backend-check (a backend &key wait)
   "BACKEND's state, :READY, :NOT-INSTALLED, :LOGGED-OUT or :UNKNOWN, and as a second value the
 time the check that found it started, or NIL when no check has finished. BACKEND-STATUS is called
@@ -487,7 +491,11 @@ this is the last check's state. A clock that has gone back since the last check 
 the next. A call runs in its own thread, and a request waits for it at most
 *CHECK-DEADLINE-SECONDS*, then answers :UNKNOWN. A call that signals finds :UNKNOWN. Only the
 state is kept, never the status's note or version. With WAIT, a caller that finds a call running
-waits for it, for what is left of that time (%WAIT-FOR-CHECK)."
+waits for it, for what is left of that time (%WAIT-FOR-CHECK).
+
+While offline mode is on, the state of a backend that may not be used in it is :OFFLINE at once,
+whatever the last check found: that check can be from before the mode was turned on."
+  (when (%offline-p backend) (return-from %backend-check (values :offline nil)))
   (let ((now (funcall (%a-clock a)))
         (thread nil) (check nil) (running nil) (started 0))
     (sb-thread:with-mutex ((%a-lock a))
@@ -567,16 +575,16 @@ signals, or NIL. It starts no check. NIL when turns do not run on a backend."
            (error () :unknown)))))
 
 (defun %all-offline-p (a)
-  "Whether offline mode is on and none of A's backends may be used in it. Nothing is asked or run."
-  (and (praxeon/llm:offline-p) (%a-backends a)
-       (notany #'ab:backend-works-offline-p (%a-backends a))))
+  "Whether A's turns run on a backend and offline mode leaves it none. An assistant whose turns run
+on its agent or a responder is not stopped by that, and has its backends for ?check=1 only."
+  (and (eq (%a-turns a) :backend) (every #'%offline-p (%a-backends a))))
 
 (defun %status (a key check)
   "What the status route answers for KEY: :NOT-INSTALLED, :LOGGED-OUT, :OFFLINE, (:USAGE-LIMIT RESET),
 :VENDOR-CONSENT-NEEDED, :BILLING-CONSENT-NEEDED, :UNKNOWN or :READY. The consents are asked for
 again at each request, from the backends' last checks, so an answer shows at once. With CHECK the
-backends are asked (%BACKEND-CHECK). Without it the answer is :OFFLINE when no backend may be used in
-offline mode, which needs no check to know. A recorded signed-out, not-installed or offline state is
+backends are asked (%BACKEND-CHECK). Without it the answer is :OFFLINE when turns run on a backend and
+none may be used in offline mode, which needs no check to know. A recorded signed-out, not-installed or offline state is
 forgotten when a check that started after it was recorded found a backend ready, because the user has fixed it; a check from before the record says nothing about it. The
 comparison and the removal are made under one hold of the lock."
   (multiple-value-bind (checked ready-at) (cond (check (%checked a)) ((%all-offline-p a) :offline))

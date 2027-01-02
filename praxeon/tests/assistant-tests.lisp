@@ -640,6 +640,7 @@ session was open before the setting was turned on, and the stand-in records no s
              (is (eql 1 (turns)) "control: the CLI ran a turn")
              (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
              (is (equal "offline" (state)) "before any turn was refused, and with no check")
+             (is (equal "offline" (state t)) "with a check, although the last one, just now, said ready")
              (%say app "lead" "u1" "again")
              (is (eql 1 (turns)) "no turn reached the CLI")
              (is (equal "offline" (state)))
@@ -656,6 +657,23 @@ session was open before the setting was turned on, and the stand-in records no s
             (uiop:symbol-call :sb-posix :unsetenv "PRAXEON_OFFLINE"))
         (as:close-backend-sessions a)
         (ignore-errors (delete-file record))))))
+
+#-win32
+(test offline-mode-does-not-stop-an-assistant-whose-turns-run-on-its-agent
+  "Its backend is there for ?check=1 only, so that alone says \"offline\"."
+  (let* ((before (uiop:getenv "PRAXEON_OFFLINE"))
+         (backend (make-instance '%fake-backend :state :ready))
+         (app (as:assistant-app (%assistant :backend backend :turns :agent))))
+    (flet ((state (&optional check) (gethash "state" (%status app "u1" check))))
+      (unwind-protect
+           (progn
+             (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" "1" 1)
+             (is (equal "ready" (state)))
+             (is (equal "offline" (state t)))
+             (is (eql 0 (%fake-calls backend)) "the backend was not asked"))
+        (if before
+            (uiop:symbol-call :sb-posix :setenv "PRAXEON_OFFLINE" before 1)
+            (uiop:symbol-call :sb-posix :unsetenv "PRAXEON_OFFLINE"))))))
 
 (test a-signed-out-cli-makes-the-status-logged-out-for-that-user
   "#1546: a turn refused because the CLI is not signed in makes the status route say

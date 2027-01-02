@@ -618,7 +618,8 @@ process does that."
   `(call-with-corpus-lock ,corpus (lambda () ,@body)))
 
 (defun %run-lock (store corpus document)
-  ;; The documents share 64 locks, so that a store that lives long does not keep one for each.
+  ;; A document's lock is one of 64, chosen by its id. One lock for each document would stay in the
+  ;; table for as long as the store lives.
   (let ((key (if document
                  (list (corpus-name corpus) (mod (sxhash document) 64))
                  (corpus-name corpus))))
@@ -638,10 +639,11 @@ does not wait for a rebuild. This lock keeps one run per corpus at a time: a sec
 the first, and then finds the first's chunks done, so nothing is paid for twice. Syncs never take
 it. When both are taken, this one is taken first.
 
-DOCUMENT, a document's id, takes a lock for that document's run instead (#1609). It excludes another
-run for the same document, and in this process now and then one for another, so one document's slow provider call does not hold up the
-next document. A run for the whole corpus beside it can embed the same chunk twice, which costs a call
-and is otherwise harmless, because a write is refused when its chunk has changed.
+DOCUMENT, a document's id, takes a lock for that document's run instead (#1609), so a slow provider
+call for one document does not hold up the next. It excludes another run for the same document. In
+this process it can also exclude a run for another document, because the documents share a fixed
+number of locks (%RUN-LOCK). A run for the whole corpus beside it can embed the same chunk twice,
+which costs a call and is otherwise harmless, because a write is refused when its chunk has changed.
 
 THAT ORDER IS ENFORCED (#1200). A thread that already holds CORPUS's ingest lock, such as app code
 calling EMBED-PENDING inside its own WITH-CORPUS-LOCK, would take the two locks the other way
