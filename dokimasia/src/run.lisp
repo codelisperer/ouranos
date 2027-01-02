@@ -38,11 +38,11 @@ tests replace it to kill the first start.")
 when the first start was retried, or NIL.
 
 A browser killed by a signal before it is ready is started once more (#1353). On a macOS runner,
-the kernel killed browsers with SIGKILL because the installed Chrome's code signature failed to
-load (\"load code signature error 4\"), which happens while something rewrites the app bundle, and
-the run failed with none of its rows run. CI now gives the tests a copy of Chrome
-(scripts/ci-browser-copy.sh); the retry covers a short window of that kind on other machines. Any other failure to start, and a second failure of any kind, signals as
-before; a second failure's message carries both reasons."
+the kernel killed browsers with SIGKILL and logged \"load code signature error 4\", and the run
+failed with none of its rows run. CI then gave the tests a copy of Chrome
+(scripts/ci-browser-copy.sh), and the copy has been killed the same way since, so the cause is not
+known. Any other failure to start, and a second failure of any kind, signals as before; a second
+failure's message carries both reasons."
   (flet ((launch ()
            (funcall *%launch-browser* :executable executable :arguments arguments
                                       :timeout timeout)))

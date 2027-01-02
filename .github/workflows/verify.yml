@@ -692,9 +692,9 @@ jobs:
       # built above -- real checks over a real event loop that, until this workflow, were
       # verified by nothing that ran automatically.
       # #1353: on this runner a browser a test started was killed with "load code signature error
-      # 4" for the installed Chrome, twice, with later starts in the same job working. The likely
-      # cause is Chrome's updater replacing the installed bundle during the job. The tests use a
-      # copy instead, made here with its signature checked, which nothing else writes to.
+      # 4" for the installed Chrome, twice, with later starts in the same job working. The tests use
+      # a copy instead, made here with its signature checked, which rules out an update to the
+      # installed Chrome. The copy has been killed the same way since, and the cause is not known.
       - name: Give the tests their own copy of Chrome (macOS)
         id: give-the-tests-their-own-copy-of-chrome-macos
         if: runner.os == 'macOS'

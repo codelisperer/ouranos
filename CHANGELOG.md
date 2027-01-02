@@ -43,6 +43,12 @@ its tag.
 
 ### Fixed
 
+- **Copying Chrome does not prevent macOS from killing a starting browser with `load code signature
+  error 4`** (#1353). An earlier entry said that an app's CI on macOS can avoid the failure by
+  copying the browser and setting `OURANOS_BROWSER`. The kernel has since killed the copy the same
+  way, so Chrome's updater replacing the installed bundle does not explain every case, and the
+  cause is not known. `dokimasia:run` still starts a killed browser once more.
+
 - **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
   (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
   panel, the chat could come back above that reply.
