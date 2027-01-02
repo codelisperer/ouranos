@@ -12,6 +12,14 @@ its tag.
 
 ## Unreleased
 
+### Fixed
+
+- **`praxeon/assistant`'s status route follows `PRAXEON_OFFLINE` in two more cases** (part of #1459). With
+  `?check=1` it said `"ready"` for up to 30 seconds after offline mode was turned on, when a check had just
+  found the backend ready; it now says `"offline"`. And an assistant whose turns run on its agent or on a
+  `:responder`, with `:backend` given only for this route, no longer says `"offline"` without a check, because
+  its turns still run.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act
