@@ -55,10 +55,10 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:memory-persona-store #:make-memory-persona-store #:new-persona-id #:new-team-id
    #:definition-id #:definition-text #:definition-origin #:definition-base-version
    ;; the library
-   #:library #:make-library #:library-store #:library-shipped
-   #:library-teams #:library-team-store #:resolve-team #:list-teams #:edit-team #:author-team
+   #:library #:library-p #:make-library #:library-store #:library-shipped
+   #:library-teams #:library-team-store #:resolve-team #:list-teams #:edit-team #:author-team #:update-team
    #:team-diff #:team-revert #:delete-team
-   #:resolve-persona #:list-personas #:edit-persona #:author-persona #:persona-diff
+   #:resolve-persona #:list-personas #:edit-persona #:author-persona #:update-persona #:persona-diff
    #:persona-revert #:delete-persona #:no-shipped-definition #:no-shipped-definition-id
    ;; choosing one
    #:select-persona #:persona-choices #:visible-p))

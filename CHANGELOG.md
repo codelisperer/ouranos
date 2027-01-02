@@ -51,6 +51,14 @@ its tag.
   had only its last score. `passage-score`, `passage-distance` and `passage-stage` are unchanged.
 - **`praxeon/retrieval:retrieve-hybrid` takes `:filters`**, which restricts it to some documents,
   sections or locales of the corpus (#1506).
+- **New system `praxeon/persona-ui`: pages to create and edit personas and teams** (part of #1547).
+  `make-persona-editor` takes the app's library, a function that says who the caller is, and the app's page
+  layout, and `wrap-editor` serves the pages under a prefix. They show what `check-persona` and `check-team`
+  find next to the field it is about, need no script, and answer 409 when somebody else has saved since the
+  form was opened. A user does not see an operator's persona and cannot change a locked field.
+- **`praxeon/persona:update-persona` and `update-team`** (part of #1547) store a changed version of an
+  authored definition, or of an edit whose definition is no longer shipped. Before, an app had to call
+  `persona-put`, which checks nothing.
 
 ### Changed
 
@@ -92,6 +100,11 @@ its tag.
 
     A comment after a closing fence that is longer than the opening one used to be shown and is now
     removed.
+- **`hyperion/kit/form`: `select-field`'s dropdown is styled, and `checkbox-group` with a `:help` text shows its
+  options in the normal text size** (part of #1547). In v0.1.11, the first release with these fields, the
+  dropdown has the browser's own style, which is white on a dark page, and the options have the help text's
+  small size. The `select` class is now on a `<div>` around the `<select>`, and the help text of every field is
+  a `<div>` and not a `<p>`, for an app whose stylesheet or tests name them.
 
 ## v0.1.11 — 2027-01-01
 
