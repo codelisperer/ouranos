@@ -228,18 +228,13 @@ CLI gets no ANTHROPIC_API_KEY at all."
                            (merge-pathnames (format nil "praxeon-claude-~36R/"
                                                     (random (expt 36 10) (make-random-state t)))
                                             (uiop:temporary-directory)))))
-           (process (handler-case
-                        (sb-ext:run-program (first command) arguments
-                                            :search t :wait nil :directory directory
-                                            :environment (%child-environment key)
-                                            :input :stream :output :stream :error nil
-                                            :external-format :utf-8)
-                      (error ()
-                        (when made (ignore-errors (uiop:delete-empty-directory directory)))
-                        (error 'backend-not-installed :backend (backend-name backend)
-                                                      :detail "the Claude Code CLI could not be started")))))
+           (process (handler-bind ((error (lambda (e)
+                                            (declare (ignore e))
+                                            (when made (ignore-errors (uiop:delete-empty-directory directory))))))
+                      (%start-cli (backend-name backend) "the Claude Code CLI" command arguments
+                                  directory (%child-environment key)))))
       (log:info "praxeon/agent-backend: session started" :backend (backend-name backend)
-                                                          :pid (sb-ext:process-pid process))
+                                                          :pid (%cli-pid process))
       (make-instance 'claude-session :backend backend :process process :directory directory
                                      :made-directory made))))
 
@@ -322,10 +317,10 @@ process that has still not exited then is left unclosed rather than waited for."
   (sb-thread:with-mutex ((%session-state-lock session)) (setf (%session-closed session) t))
   (let ((process (%session-process session)))
     (if (%stop-process process)
-        (ignore-errors (sb-ext:process-close process))
+        (ignore-errors (%cli-close process))
         (log:warn "praxeon/agent-backend: the CLI did not exit when killed"
                   :backend (backend-name (%session-backend session))
-                  :pid (sb-ext:process-pid process)))
+                  :pid (%cli-pid process)))
     (when (%session-made-directory session)
       (ignore-errors (uiop:delete-empty-directory (%session-directory session))))))
 
@@ -384,7 +379,7 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
 
 (defun %write-message (session text)
   (sb-thread:with-mutex ((%session-input-lock session))
-    (let ((in (sb-ext:process-input (%session-process session))))
+    (let ((in (%cli-input (%session-process session))))
       (write-line (jzon:stringify (%object "type" "user"
                                            "message" (%object "role" "user" "content" text)))
                   in)
@@ -397,7 +392,7 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
   (sb-thread:with-mutex ((%session-state-lock session)) (eql (%session-cancelled session) number)))
 
 (defmethod session-open-p ((session claude-session))
-  (and (not (%closed-p session)) (sb-ext:process-alive-p (%session-process session))))
+  (and (not (%closed-p session)) (%cli-alive-p (%session-process session))))
 
 (defmethod send-turn ((session claude-session) text)
   (check-type text string)
@@ -422,7 +417,7 @@ model_usage_since_last_result, which is per turn where modelUsage is per session
         (%end-session session)
         (%fail session :exited "the Claude Code CLI is not running")))
     (loop
-      (let ((line (handler-case (read-line (sb-ext:process-output (%session-process session)) nil)
+      (let ((line (handler-case (read-line (%cli-output (%session-process session)) nil)
                     (error () nil))))
         (unless line
           (let ((cancelled (%cancelled-p session number)))
@@ -519,7 +514,7 @@ that lock is not free or the interrupt cannot be written, as when the CLI does n
   (when (sb-thread:grab-mutex (%session-input-lock session) :timeout seconds)
     (unwind-protect
          (when (%turn-running-p session number)
-           (let ((in (sb-ext:process-input (%session-process session))))
+           (let ((in (%cli-input (%session-process session))))
              (ignore-errors
               (sb-sys:with-deadline (:seconds seconds)
                 (write-line (jzon:stringify
@@ -567,9 +562,9 @@ the process.")
 (defmethod close-session ((session claude-session))
   (unless (%closed-p session)
     (let ((process (%session-process session)))
-      (ignore-errors (close (sb-ext:process-input process)))
+      (ignore-errors (close (%cli-input process)))
       (loop repeat (* 10 *close-seconds*)
-            while (sb-ext:process-alive-p process)
+            while (%cli-alive-p process)
             do (sleep 0.1))
       (%end-session session)))
   session)
