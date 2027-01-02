@@ -173,17 +173,27 @@ against the limit of a turn."
     (is (equal "wed" (gethash "day" (first (funcall ran)))))))
 
 (test a-call-without-arguments-fits-a-schema-that-requires-none
-  (let* ((ran 0) (agent (actor:make-agent
-                         :name "a" :provider (make-instance
-                                              'recording
-                                              :script (list (llm:make-completion
-                                                             :tool-calls (list (llm:make-tool-call :id "t" :name "now"))
-                                                             :stop-reason :tool-use)
-                                                            (llm:make-completion :text "done"))))))
-    (actor:register-means agent "now" "The time." (lambda (args) (declare (ignore args)) (incf ran) "noon")
-                          :schema (jzon:parse "{\"type\":\"object\",\"properties\":{}}"))
-    (actor:run-turn agent "what time is it?")
-    (is (= 1 ran))))
+  "Some models write null for no arguments. Anything else that is not an object is refused."
+  (flet ((runs (arguments schema)
+           (let* ((ran 0)
+                  (agent (actor:make-agent
+                          :name "a" :provider (make-instance
+                                               'recording
+                                               :script (list (llm:make-completion
+                                                              :tool-calls (list (llm:make-tool-call
+                                                                                 :id "t" :name "now" :arguments arguments))
+                                                              :stop-reason :tool-use)
+                                                             (llm:make-completion :text "done"))))))
+             (actor:register-means agent "now" "The time."
+                                   (lambda (args) (declare (ignore args)) (incf ran) "noon")
+                                   :schema (jzon:parse schema))
+             (actor:run-turn agent "what time is it?")
+             ran)))
+    (let ((none "{\"type\":\"object\",\"properties\":{}}"))
+      (is (= 1 (runs nil none)))
+      (is (= 1 (runs (jzon:parse "null") none)))
+      (is (= 0 (runs (jzon:parse "5") none))))
+    (is (= 0 (runs (jzon:parse "null") "{\"type\":\"object\",\"required\":[\"zone\"]}")))))
 
 (test a-long-list-of-problems-is-cut
   (let ((agent (actor:make-agent

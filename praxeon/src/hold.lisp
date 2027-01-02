@@ -69,10 +69,12 @@ string (#1191). The call is not run, as for :DECLINE, and the model is told TEXT
 
 (defun %arguments-refusal (entry args)
   "The text a call to ENTRY with ARGS is refused with because ARGS do not fit its schema (#987), or
-NIL. A call with no arguments fits a schema that requires none."
+NIL. A call with no arguments, which some models write as null, fits a schema that requires none."
   (let ((schema (means-entry-schema entry)))
     (when (and (means-entry-check-arguments entry) (hash-table-p schema))
-      (let* ((problems (llm:validate-against-schema schema (or args (make-hash-table :test #'equal))))
+      (let* ((problems (llm:validate-against-schema schema (if (member args '(nil null))
+                                                                 (make-hash-table :test #'equal)
+                                                                 args)))
              (count (length problems)))
         (when problems
           ;; Counts only: a problem can quote what the model wrote.
