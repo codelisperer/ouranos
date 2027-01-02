@@ -12,6 +12,69 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`praxeon/chat-ui:chat-fragment` can show finished replies formatted** (#1612). Pass `:markdown t`,
+  and lists, tables, headings, code and emphasis in a reply are shown as `assistant-bubble` shows them,
+  with images as their alt text and links as their text. Without it, replies stay plain text, as before.
+  An app that formats the fragment's replies with a script of its own can drop it. The formatted reply
+  has the class `px-chat-md`, and `chat-fragment-css` has the rules for it, so serve the new stylesheet
+  and script with it.
+- **`praxeon/web`'s service gives a reply as HTML**: with `html=1`, `GET
+  /api/conversations/ID/events` adds `html` to each `assistant` item (#1612). It is rendered as
+  untrusted text unless the app has `:trusted-replies t`. `praxeon/chat-ui:reply-html` is the function
+  that renders it.
+- **`praxeon/assistant`'s status route says which model a conversation ran on** (#1612). `GET
+  PREFIX/status` has a new key, `models`: for each persona whose conversation has started an
+  agent-backend session, `{"backend": NAME, "model": MODEL or null}`. An app that wrapped its backend
+  only to read `:model` from the `:backend-session` event can stop. A client that expects only `state`
+  and `resets_at` in the body has to accept the new key.
+- **A corpus can be searched over HTTP, and each chunk comes with its score from every stage**
+  (#1506). `praxeon/web`'s `make-app`, `start` and `serve-forever` take `:retrieve`, a handler from
+  the new system `praxeon/retrieval-http` (`make-retrieval-handler`, `make-served-corpus`), and then
+  answer `POST /api/retrieve`. It needs `:grant-verifier` or `:conversation-key`, and the app chooses
+  which corpora each caller may search. `praxeon/service` answers the same request at
+  `POST /retrieve`. The praxeon user guide has the request and the reply, "Search over HTTP".
+- **`praxeon/retrieval:passage-scores`** is a plist of what each step of a search gave a passage:
+  `:vector`, `:keyword`, `:fused` and `:reranked` (#1506). Before, a passage from `retrieve-hybrid`
+  had only its last score. `passage-score`, `passage-distance` and `passage-stage` are unchanged.
+- **`praxeon/retrieval:retrieve-hybrid` takes `:filters`**, which restricts it to some documents,
+  sections or locales of the corpus (#1506).
+
+### Fixed
+
+- **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
+  (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
+  panel, the chat could come back above that reply.
+- **`hyperion/markdown:render` reads lists, tables and headings as GitHub does** (#1611). This also
+  changes what `praxeon/chat-ui`'s bubbles and klio's pages show, which use it.
+  - A list right after a sentence, with no blank line between them, is a list.
+  - A list nested by 2 or 3 spaces stays nested.
+  - A table is a `<table>`, with `align` on the cells of a column whose dashes have colons. An app that
+    drew tables itself before calling `render` can stop. Its CSS may need rules for `table`, `th` and
+    `td`.
+  - `#145 is done` is text. A heading needs a space after its `#`.
+  - Text over a line of `---` or `===` is one heading, also when it has several lines. To draw a rule,
+    put a blank line before the `---`.
+  - A link definition, such as `[name]: address`, does not need a blank line after it.
+  - No text exhausts the control stack. `*a _b ` repeated 300 times did, which signalled a
+    `storage-condition`; an app that caught that around `render` can stop. Lists and quotes may be 24
+    deep inside each other, and one emphasis, link text or link address may be 2000 characters long with
+    100 marks in it. Past either limit the text is shown as typed.
+  - Long paragraphs, and with `:allow-html t` many tags that nothing closes, no longer take time that
+    grows with the square of their length.
+  - **klio publishes some HTML comments that it used to hide.** It keeps a comment that its page shows as
+    code and removes the others, and code is found differently now. Before upgrading, look in your
+    content for a note in `<!-- -->` in one of these places, and move it:
+    - after a list marker and five or more spaces;
+    - indented by four or more spaces, on the line after a rule, a table, a closed fence, a link
+      definition, an indented heading, or a quote whose fence is not closed;
+    - after a fence whose closing fence is longer or indented differently, or inside a fence that is in
+      a list item.
+
+    A comment after a closing fence that is longer than the opening one used to be shown and is now
+    removed.
+
 ## v0.1.11 — 2027-01-01
 
 ### An app may have to act

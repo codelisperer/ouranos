@@ -358,6 +358,11 @@ page, and these routes on the same conversations, turn runner and authentication
   and on a `turn-ended` item `outcome` (`"ok"`, `"error"`, ...) and, for an error, `message`.
   `draft` is the reply the model is writing, while it writes it. Poll again from the `cursor`
   the answer gave.
+- With `html=1` as well, such as `?after=N&html=1`, each reply (`kind` `"assistant"`) also has
+  `html`: its Markdown rendered as HTML, as the page renders replies (#1612). Raw HTML in it is
+  escaped, an image is its alt text and a link is its text, unless the app was made with
+  `:trusted-replies t`. The stream takes `?html=1` too. `praxeon/chat-ui:reply-html` is the function
+  that renders it.
 - `GET /api/conversations/ID/events` without `after`, on a server started with
   `:transport :sse`, is a Server-Sent Events stream of the same objects, from index 0 or from the
   `Last-Event-ID` a reconnecting client sends. Each event's id is its cursor. A server that polls
@@ -368,7 +373,8 @@ answers `404`, and the client calls `POST /api/conversations` again. With `:gran
 every route needs the `Authorization: Session ID` header from `POST /embed/session`; a browser's
 `EventSource`, which cannot send headers, opens the stream with `?ticket=` from
 `POST /embed/stream-ticket`. `POST /api/message` (blocking, for JSON) and `POST /api/cancel`
-are served on every surface.
+are served on every surface, and so is `POST /api/retrieve` when the app passes `:retrieve`
+("Search over HTTP" in section 12).
 
 `:surface :both` serves the page and the service together; `:ui`, the default, serves only the
 page. `:embed-origins` needs the page, so it is refused with `:service`. `serve-forever` reads
@@ -670,9 +676,9 @@ The routes, all under the prefix:
   request may see, in order, each with `id`, `name`, `title`, `summary`, `accent`, `version` and
   exactly one of `icon` or `initials`. `default` is `:default-persona` when the request may see
   it, and otherwise the first persona.
-- `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS}`. `STATE` is `"ready"`,
+- `GET /assistant/status` answers `{"state": STATE, "resets_at": SECONDS, "models": {...}}`. `STATE` is `"ready"`,
   `"not-installed"`, `"logged-out"`, `"offline"` (offline mode is on, so no CLI is started), `"usage-limit"`, `"vendor-consent-needed"`,
-  `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. The body holds nothing else: no
+  `"billing-consent-needed"` or `"unknown"`, and `resets_at`, for a usage limit, is the Unix time it resets; otherwise it is `null`. `models` is described below. The body holds nothing else: no
   command output, version, account name or address. The state comes from the conditions that
   ended this user's turns: `praxeon/agent-backend:backend-not-logged-in`, `backend-not-installed`,
   `backend-offline-refused` and `backend-usage-limit` with a reset time (`:classify-error` replaces that rule). A usage limit
@@ -693,6 +699,14 @@ The routes, all under the prefix:
   which one ran the turn, so a state that names its backend stays until its reset time, until a check
   finds a backend ready (not for a usage limit), or until the idle time. For both reasons, show such
   a state beside the chat and leave the chat usable: turns can be working while it is the answer.
+- `models` in the status answer says what this user's conversations ran on (#1612). It has a key for
+  each persona in the request's list whose conversation has started an agent-backend session, such as
+  `{"lead": {"backend": "claude", "model": "claude-opus-5-6"}}`. `model` is the name the backend
+  reported, or `null` when it reported none. A name that is the path of a model's file is cut to the
+  file's name. The key is there once the backend has reported, which is during a session's first turn,
+  and goes when a new session or a new conversation starts. With a `:responder`, it is what the
+  responder's own `praxeon/agent-backend` session reported. Turns that praxeon's own agent loop runs
+  (`:turns :agent`) are not in it, because the app chose their model in `:agent-for`.
 - With a list in `:backend`, a turn runs on the first backend that is ready. Moving from the first
   one in the list to another vendor's, or to one billed per token, needs that user's consent. The
   app keeps the answers and gives two functions: `:vendor-consent`, called with the user's key and
@@ -777,7 +791,8 @@ Tokens used before the stop are counted against the user's subscription or key a
 - **Requests.** `:api` must be a path on the page's own site: it starts with `/`, not with `//` or `/\`; it is not `/` alone and does not end with `/`, because the script adds `/api/...` after it and `//api/...` names another host; and it has no control character, because a browser's URL parser removes a tab or a newline. Before each request the script checks that the full URL is on the page's own origin, and makes no request when it is not. The script sends its requests from the host's page, so they carry the host's cookies, and the service's `:conversation-key` picks the user's conversation. It creates or finds the conversation and shows it so far. It posts each message, and polls for the turn's items only while a turn runs or a message waits for one. While a turn runs it shows the reply as the model writes it, at the end of the transcript, and a Stop button that posts `api/cancel`.
 - **CSRF.** Every POST carries `:csrf-token` as the `X-CSRF-Token` header. It defaults to `hyperion/csrf:current-token`, which is the token of the request being answered, so a page rendered inside `wrap-session` and `wrap-csrf` needs nothing more. Outside `wrap-csrf` it is NIL and no header is sent.
 - **Failures.** If the conversation could not be opened, the next message opens it first. A poll that fails is tried again after 2, 4, 8, 16 and then 30 seconds, six times at most. It is not tried again after a 4xx answer other than 404, or once the fragment has been removed from the page. A 404 means the conversation is gone, and the fragment opens a new one after the same waits, counted with the failures, so a service that keeps answering 404 is asked six times at most. A successful poll resets the count, and so does sending a message or pressing Stop.
-- **Text.** Messages are shown as text, never as HTML. A turn that failed shows the fragment's error label, not the error's text.
+- **Text.** Messages are shown as text, never as HTML, unless `:markdown` is true. A turn that failed shows the fragment's error label, not the error's text.
+- **Formatted replies.** With `:markdown t`, `chat-fragment` shows each finished reply formatted, as `assistant-bubble` does: lists, tables, headings, code and emphasis (#1612). The service renders the HTML, and the script asks for it with `html=1`. Raw HTML in a reply is shown as text, an image as its alt text and a link as its text. The reply is plain text while it is being written, and the user's own messages stay plain text. A formatted reply has the class `px-chat-md`. A wide table or a long line of code scrolls in its own box.
 - **Questions before a tool runs.** With the app's `:approvals` on (see "Asking the user before a tool runs" above), the transcript gets a card with the question, the tool's name, its arguments, the estimate if there is one, and a button for each choice. It warns when `untrusted` is true, and in milder words when it is `"unknown"`. More than 600 characters or 10 lines of arguments are cut, and then the card says how many characters are not shown and has a button that shows them all. The arguments are read left to right, and right-to-left text in them can still reorder the words within its line. The buttons for the choices are greyed (`aria-disabled`) and do nothing until they have been in view, in the same place and with nothing over them, for a second. So a double click on one question does not answer the next, and a click meant for something else, such as a dialog that was over the chat, is not an answer. A card that moves, for example when the user scrolls, waits again. The script sees what is over the card in its own page only. An app that shows the chat in an iframe must not put its own dialogs over the iframe while a question is open, and one that puts something with `pointer-events: none` over the chat must keep it off the card. The script does not see the open list of a `<select>` either, so keep one from opening over the card. The chat can be inside a shadow root when that root is open. In a closed one the choices never become usable, because the script cannot see what is there. An open card stays below the reply that is being written. When a button that has the focus is removed, the focus goes to what replaced it. Once decided, the buttons are replaced by what was decided. If an answer could not be sent, the card says so and the user can answer again. The card does not take the focus. While it waits it has the class `px-chat-approval-open`, which a host page can rely on, for example to mark a minimized chat that needs an answer.
 - **Keys.** Enter sends, and Shift+Enter starts a new line.
 - **More than one.** Every fragment in the page is connected at load. `window.pxChatStart(element)` connects one added later.
@@ -1149,6 +1164,7 @@ settings below, load the system and call `(praxeon/service:serve (praxeon/servic
 |---|---|
 | `POST /ingest?document=ID` | Takes the body's bytes as one document. Tika reads it, and it is cut into chunks by its headings, embedded and indexed. `&name=` gives Tika the file's name, and `&locale=` the document's language (`en` by default). Sending the same id again replaces the document. |
 | `POST /ask` | Takes `{"question": "...", "locale": "en"}`; `locale` is optional. |
+| `POST /retrieve` | A search without an answer: the chunks found, each with its score from every stage. The request and the reply are those of "Search over HTTP" in section 12, and the corpus is `documents`. |
 | `GET /healthz` | 200 when the process answers. |
 | `GET /readyz` | 200 when the database answers too; 503 when it does not, or when the service is stopping. |
 
@@ -1207,10 +1223,10 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
 | `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |
 | `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
-| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions worked on at once. Each has its own database connection. One more gets a 503. |
+| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions and searches worked on at once. Each has its own database connection. One more gets a 503. |
 | `PRAXEON_SERVICE_INGEST_CONCURRENCY` | 2 | Documents taken in at once, beside the questions. Each has its own database connection. One more gets a 503, and so does one that waits 30 seconds for another to be stored. |
 | `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
-| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
+| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question or search; never fewer than `PRAXEON_SERVICE_PASSAGES`, or than a search's `k`. See below. |
 | `PRAXEON_SERVICE_ANSWER_TOKENS` | 4096 | The most tokens the model may write for one answer, its reasoning included. |
 | `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
 | `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
@@ -2014,6 +2030,15 @@ the two rankings by reciprocal rank fusion, which uses only ranks. A chunk found
 once. Each passage's `passage-score` is its fused score, higher being better; `passage-distance`
 is NIL. The result is `truncated` while any chunk lacks an embedding or its terms.
 
+`passage-scores` is a plist of what each step gave the chunk (#1506): `:vector`, the cosine
+distance, where lower is better, and `:keyword` (BM25), `:fused` and `:reranked`, where higher is
+better. A step that did not run, or that did not return the chunk, has no entry.
+
+`:filters` restricts `retrieve-hybrid` to some of the corpus (#1506). It is a plist of `:document`,
+`:section` and `:locale`, each a string or a list of strings, and a chunk has to pass every one
+given: `:filters '(:document ("doc-7" "doc-9") :locale "en")`. Both searches apply it before they
+take their candidates. It does not change a chunk's BM25 score.
+
 To choose between them on the app's own documents, `evaluate-retrieval` takes a list of
 `make-eval-question`s, each a query and the sections that answer it, and reports figures for
 each strategy (`:similar`, `:keyword`, `:hybrid`) over the top `:k` passages:
@@ -2244,6 +2269,61 @@ corpus:
 - `:on-result` is called with the query and the `retrieval-result` before the model sees
   anything, so the app can keep the provenance it cites from. `:limit` and `:capability` are
   optional; a failed search reaches the caller as `means-failure`, as any means does.
+
+**Search over HTTP (`praxeon/retrieval-http`, #1506).** A client outside the image can search a
+corpus and see why each chunk was returned. Load `praxeon/retrieval-http`, make a handler, and give
+it to `praxeon/web`'s `make-app`, `start` or `serve-forever` as `:retrieve`. The app then answers
+`POST /api/retrieve`:
+
+```lisp
+(praxeon/web:serve-forever
+ :surface :service
+ :conversation-key #'signed-in-user-id  :make-agent #'agent-for
+ :retrieve (praxeon/retrieval-http:make-retrieval-handler
+            (list (praxeon/retrieval-http:make-served-corpus "terms" *terms* *embedder*
+                                                             :reranker *reranker*))))
+```
+
+A request is authenticated as the app's other routes are: here by whatever `signed-in-user-id`
+reads, such as a cookie, and with `:grant-verifier` by an open session:
+
+```sh
+curl -H 'Content-Type: application/json' -H 'Authorization: Session ID' \
+  -d '{"query": "error TS-999 on renewal", "corpus": "terms", "k": 5, "filters": {"locale": "en"}}' \
+  https://app.example.com/api/retrieve
+# {"corpus":"terms","stages":["vector_distance","bm25","fused","reranker"],"searched_everything":true,
+#  "chunks":[{"id":"e23a95...","document":"doc-7","section":"4.2","locator":"§4.2","sub_locator":null,
+#    "locale":"en","text":"...",
+#    "scores":{"vector_distance":0.21,"bm25":3.4,"fused":0.032,"reranker":0.97}}, ...]}
+```
+
+| Field | |
+|---|---|
+| `query` | Required. At most 4096 characters. |
+| `corpus` | Required. A name the app serves. |
+| `k` | The most chunks to return, from 1 to 50; 10 when it is not given. |
+| `locale` | Chooses the stop words dropped from the query for the keyword search. |
+| `filters` | `document`, `section` and `locale`, each a string or an array of at most 32 strings. |
+
+- `chunks` are in final order. `stages` lists the scores this search computes. A chunk that has no
+  entry for one of them was not among that stage's candidates; it is never given a zero. In
+  `vector_distance` lower is better, and in the others higher is better.
+- `searched_everything` is false while some chunk that passes the filters has no embedding or terms.
+- It always runs `retrieve-hybrid`, also for a corpus whose strategy is `:whole`, which has no scores.
+- **Who may call it.** It gives out the corpus's text, so `make-app` refuses `:retrieve` without
+  `:grant-verifier` or `:conversation-key`. A request without an open session gets 401, and one
+  without a key 403. To let each caller search only some corpora, pass `make-retrieval-handler` a
+  function of the corpus's name and the caller (the session's grant, or the key) in place of the
+  list. It returns the served corpus, or NIL.
+- **An error** is `{"error": "a_code", "message": "..."}`. 400 `field_invalid` has the field's name in
+  `field`, for example `filters.document`; a field it does not know is refused too. 404
+  `corpus_not_found` is the same for a corpus that does not exist and one this caller may not search.
+  A body over 65536 octets is 413. A model server that fails is 502, and the database 503.
+- At most four searches run at once (`:concurrency`), and one more gets 503 `busy`.
+- With a connection pool, give `make-served-corpus` a function in place of the corpus. It is called
+  with a function, which it calls with a corpus over a connection it has taken from the pool.
+- The limits are `*max-k*`, `*default-k*`, `*max-query-characters*`, `*max-filter-values*` and
+  `*max-body-octets*` in `praxeon/retrieval-http`.
 
 Similarity is an exact scan of one corpus in this first build, with no vector index. Measured on
 Postgres 18.6 with pgvector 0.8.6 at 1024 dimensions: about 8 ms for a corpus of 2,400 sections

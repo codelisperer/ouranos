@@ -86,7 +86,7 @@ Praxeon runs on it and dogfoods it.
 | `hyperion/channel` | A broadcast channel: an append-only log many readers consume by cursor, non-destructively. Transport-agnostic. |
 | `hyperion/i18n` | Per-locale JSON dictionaries, flat `:section/key` lookup, `{named}` interpolation, `resolve-locale` + a cookie language switch. Adding a language is dropping a file. |
 | `hyperion/static` | Static file serving — content-type by extension, `..`-traversal-guarded, cross-platform. |
-| `hyperion/markdown` | Markdown → HTML, **safe by default** (raw HTML in the source is escaped). |
+| `hyperion/markdown` | Markdown → HTML, **safe by default** (raw HTML in the source is escaped). Tables and nested lists work as on GitHub. |
 | `hyperion/output` | One knob for output formatting — dev **pretty**, prod **compact** — for HTML *and* JS. |
 | `hyperion/import` | HTML snippet → Spinneret s-expressions (a porting aid; separate Plump-only system). |
 | `hyperion/session-db` *(aux)* | A **mnemosyne-backed** `store` backend — sessions survive a restart and span processes. Dogfoods the mnemosyne query builder (upsert via `ON CONFLICT`, `COUNT(*)`). |

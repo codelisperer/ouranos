@@ -657,9 +657,12 @@ leaves exactly one, after the new items."
 (defun %assistant-html (conv text)
   "TEXT in CONV's agent's bubble: as untrusted text unless the app was made with
 :TRUSTED-REPLIES T (#1119)."
-  (if (conversation-trusted-replies conv)
-      (ui:assistant-bubble (conversation-agent-name conv) text :images t :links t)
-      (ui:assistant-bubble (conversation-agent-name conv) text)))
+  (apply #'ui:assistant-bubble (conversation-agent-name conv) text (%reply-options conv)))
+
+(defun %reply-options (conv)
+  "The :IMAGES and :LINKS a reply of CONV is rendered with: none, for the defaults, which are for
+untrusted text, unless the app was made with :TRUSTED-REPLIES T (#1119)."
+  (and (conversation-trusted-replies conv) '(:images t :links t)))
 
 (defun %items-html (conv items)
   (with-output-to-string (s)
@@ -1107,37 +1110,42 @@ CONV counts it, so it is not dropped as idle."
 (defun %no-such-conversation ()
   (%json-response 404 "error" "no such conversation: create one with POST /api/conversations"))
 
-(defun %item-object (item)
-  "ITEM, a transcript plist, as a hash table for jzon: its keys as lowercase strings, and a
-keyword value, such as :KIND's or :OUTCOME's, as a lowercase string."
+(defun %item-object (conv item html)
+  "ITEM, a transcript plist of CONV, as a hash table for jzon: its keys as lowercase strings, and a
+keyword value, such as :KIND's or :OUTCOME's, as a lowercase string. With HTML, a reply also has
+\"html\", its Markdown as HTML (`praxeon/chat-ui:reply-html')."
   (let ((h (make-hash-table :test #'equal)))
     (loop for (k v) on item by #'cddr
           do (setf (gethash (string-downcase (symbol-name k)) h)
                    (if (keywordp v) (string-downcase (symbol-name v)) v)))
+    (when (and html (eq :assistant (getf item :kind)))
+      (setf (gethash "html" h) (apply #'ui:reply-html (getf item :text) (%reply-options conv))))
     h))
 
-(defun %service-update (conv after)
+(defun %service-update (conv after html)
   "What the service's poll answers for CONV from index AFTER, and what each event of its stream
 carries, as JSON: the items from AFTER on (\"items\"), the index just past them (\"cursor\"),
-whether a turn is running (\"running\"), and the reply being written, or null (\"draft\").
+whether a turn is running (\"running\"), and the reply being written, or null (\"draft\"). With HTML,
+each reply has its HTML too (%ITEM-OBJECT).
 Returns the JSON, and as a second value the cursor."
   (multiple-value-bind (items next) (%items-since conv after)
     ;; Read after the items, as %PROGRESS-FRAGMENT does, so an update never has both a draft
     ;; and the reply that replaced it.
     (multiple-value-bind (draft running) (%draft-and-running conv)
       (let ((h (make-hash-table :test #'equal)))
-        (setf (gethash "items" h) (map 'vector #'%item-object items)
+        (setf (gethash "items" h) (map 'vector (lambda (item) (%item-object conv item html)) items)
               (gethash "cursor" h) next
               (gethash "running" h) (and running t)
               (gethash "draft" h) (or draft 'null))
         (values (jzon:stringify h) next)))))
 
-(defun %service-stream-body (conv after style live-p &optional on-close)
+(defun %service-stream-body (conv after html style live-p &optional on-close)
   "The body of a GET /api/conversations/:id/events stream: CONV's updates from AFTER as
-Server-Sent Events whose data is %SERVICE-UPDATE's JSON and whose id is its cursor."
+Server-Sent Events whose data is %SERVICE-UPDATE's JSON, with HTML as it takes it, and whose id is
+its cursor."
   (%stream-updates conv style live-p on-close
                    (lambda ()
-                     (multiple-value-bind (json next) (%service-update conv after)
+                     (multiple-value-bind (json next) (%service-update conv after html)
                        (prog1 (sse:encode-event json :id (princ-to-string next))
                          (setf after next))))))
 
@@ -1219,6 +1227,13 @@ JSON client gets {\"cancelled\": true} when a turn was running and false when no
               (list (http:json (list "cancelled" (and cancelled t)))))
         (list 200 '(:content-type "text/html; charset=utf-8" :hx-trigger "px-poll")
               (list "")))))
+
+(defun %handle-retrieve (env retrieve caller)
+  "RETRIEVE's answer to the search in ENV's body, for CALLER (#1506). Called once the caller is
+known, so a refused request's body is not read."
+  (handler-case (funcall retrieve (http:body-string env) caller)
+    (http:body-too-large ()
+      (%json-response 413 "error" "request_too_large" "message" "The request's body is too large."))))
 
 (defun %new-conversation (key agent agent-name responder
                           &key built-with rebuild (clock #'get-universal-time) trusted-replies
@@ -1329,7 +1344,7 @@ not before, and max_seconds says how long it can last at most."
                       (transport :poll) embed-origins trusted-replies (stream-text :auto)
                       render-item (surface :ui) (prefix "")
                       approvals on-approval
-                      (approval-seconds approvals:*default-approval-seconds*))
+                      (approval-seconds approvals:*default-approval-seconds*) retrieve)
   "A Clack app exposing an agent: GET / (chat page), POST /api/message (HTMX or JSON),
 GET /api/progress (live-progress poll). One agent holds one conversation, so turns
 are serialized; the HTMX turn runs on a background thread so no handler blocks.
@@ -1429,7 +1444,10 @@ POST /api/conversations/ID/messages, which takes {\"message\": TEXT}, starts the
 202 with {\"cursor\": N}, the index just past the message; and GET /api/conversations/ID/events.
 With ?after=N, that answers the items from index N on as JSON at once:
 {\"items\": [...], \"cursor\": N, \"running\": BOOLEAN, \"draft\": TEXT-OR-NULL}, each item an object
-with the keys of a transcript item (\"kind\", \"turn\", \"text\", \"outcome\", \"message\"). Without
+with the keys of a transcript item (\"kind\", \"turn\", \"text\", \"outcome\", \"message\"). With html=1
+as well, in either form, each reply, an item whose \"kind\" is \"assistant\", also has \"html\": its
+Markdown as HTML, rendered as the page renders replies, so as untrusted text unless
+TRUSTED-REPLIES is true. Without
 ?after, and with :TRANSPORT :SSE, it is a Server-Sent Events stream of those objects from index 0,
 or from the Last-Event-ID a reconnecting client sends, each event's id its cursor. With
 :TRANSPORT :POLL the stream form answers 400. An ID that is not the request's conversation, for
@@ -1499,6 +1517,14 @@ While a turn runs, `praxeon/actor:*principal*' is bound to the conversation's ke
 The JSON form of POST /api/message, which waits for the reply, is refused with 400 while APPROVALS is
 given, because a question would hold its server thread. Use POST /api/conversations/ID/messages.
 
+SEARCHING A CORPUS (#1506). RETRIEVE, a handler from `praxeon/retrieval-http:make-retrieval-handler',
+adds POST /api/retrieve on every SURFACE: a search of a corpus the app serves, answered as JSON with
+each chunk's score from every stage. It gives out the corpus's text, so it needs GRANT-VERIFIER or
+CONVERSATION-KEY, and is refused as the other routes are, 401 without an open session and 403
+without a key. The handler is called with the request's body and its caller, the session's grant or
+the key, so the app can decide which corpora each caller may search. The request makes no
+conversation and no agent.
+
 SERVED UNDER A PREFIX (#1544). PREFIX, \"\" by default, is a path such as \"/assistant/helper\" that
 the app answers under: every route above, and the vendored assets, are then at PREFIX followed by
 the route, a request outside PREFIX is answered 404, and every URL the page, its fragments, its
@@ -1530,6 +1556,10 @@ could otherwise be started or stopped in the user's conversation from another si
          (error "praxeon/web: :ON-APPROVAL is used only with :APPROVALS."))
         ((not (typep on-approval '(or function symbol)))
          (error "praxeon/web: :ON-APPROVAL must be a function of a conversation's key, a call and a choice's id, not ~S." on-approval))
+        ((not (typep retrieve '(or null function symbol)))
+         (error "praxeon/web: :RETRIEVE must be a handler from praxeon/retrieval-http:make-retrieval-handler, not ~S." retrieve))
+        ((and retrieve (not (or grant-verifier conversation-key)))
+         (error "praxeon/web: :RETRIEVE needs :GRANT-VERIFIER or :CONVERSATION-KEY. It answers with a corpus's text, and without one of them every request that reached the server would be answered."))
         ((not (typep approval-seconds '(integer 1)))
          (error "praxeon/web: :APPROVAL-SECONDS must be a whole number of seconds, at least 1, not ~S." approval-seconds))
         ((and conversation-key (not make-agent))
@@ -1850,7 +1880,8 @@ could otherwise be started or stopped in the user's conversation from another si
               (when service-p
                 (router:route :get "/api/conversations/:id/events"
                               (lambda (env)
-                                (let ((raw-after (http:query-param env "after")))
+                                (let ((raw-after (http:query-param env "after"))
+                                      (html (equal "1" (http:query-param env "html"))))
                                   (cond
                                     (raw-after
                                      (let ((conv (funcall service-conversation env
@@ -1861,7 +1892,7 @@ could otherwise be started or stopped in the user's conversation from another si
                                               (%json-response 400 "error" "'after' must be a whole number, at least 0"))
                                              (t (list 200 '(:content-type "application/json"
                                                             :cache-control "no-store")
-                                                      (list (%service-update conv after)))))))
+                                                      (list (%service-update conv after html)))))))
                                     ((not (eq transport :sse))
                                      (%json-response 400 "error" "this server does not stream; poll with ?after=N"))
                                     (t
@@ -1884,12 +1915,24 @@ could otherwise be started or stopped in the user's conversation from another si
                                            conv
                                            (list 200 (copy-list sse:*headers*)
                                                  (%service-stream-body
-                                                  conv (or start 0) style
+                                                  conv (or start 0) html style
                                                   (if grant-verifier
                                                       (lambda () (ws:session-open-p sessions session-id))
                                                       (constantly t))
                                                   (lambda () (funcall touch conv))))))))))
                               :name :conversation-events))
+              (when retrieve
+                (router:route :post "/api/retrieve"
+                              (lambda (env)
+                                (let ((caller (if grant-verifier
+                                                  (ws:session-grant sessions
+                                                                    (%authorization env "Session"))
+                                                  (funcall conversation-key env))))
+                                  (cond (caller (%handle-retrieve env retrieve caller))
+                                        (grant-verifier
+                                         (%unauthenticated "send an open session as: Authorization: Session <id>"))
+                                        (t (%no-conversation)))))
+                              :name :retrieve))
               (router:route :post "/api/message"
                             (lambda (env)
                               (multiple-value-bind (conv grant) (funcall conversation-for env)
@@ -1949,7 +1992,7 @@ process's arguments unless it is given :SURFACE."
 (defun %build-app (agent agent-name title responder intro footer dev theme-css
                    dictionary gate conversation-key make-agent
                    grant-verifier audience sessions conversation-idle-seconds transport
-                   embed-origins trusted-replies stream-text render-item surface)
+                   embed-origins trusted-replies stream-text render-item surface retrieve)
   "The app START and SERVE-FOREVER serve: MAKE-APP, called with the arguments they share.
 
 BOTH ENTRY POINTS GO THROUGH HERE. START and SERVE-FOREVER differ in how they BLOCK, not
@@ -1968,20 +2011,21 @@ forget one."
             :conversation-idle-seconds (or conversation-idle-seconds 1800)
             :transport transport :embed-origins embed-origins
             :trusted-replies trusted-replies :stream-text stream-text
-            :render-item render-item :surface surface))
+            :render-item render-item :surface surface :retrieve retrieve))
 
 (defun start (&key agent (agent-name "Praxeon") (title "Praxeon")
                    (responder #'%default-responder) intro footer dev theme-css
                    dictionary gate conversation-key make-agent
                    grant-verifier audience sessions conversation-idle-seconds embed-origins
-                   trusted-replies (stream-text :auto) render-item (surface :ui) (transport :auto)
+                   trusted-replies (stream-text :auto) render-item (surface :ui) retrieve
+                   (transport :auto)
                    (server (default-server)) (port *default-port*) (host "127.0.0.1") debug)
   "Start a web server exposing AGENT and return a handler; stop it with STOP.
 Builds the agent/chat Clack app and hands it to hyperion/server:start. SERVER is
 the Clack backend (DEFAULT-SERVER, re-exported from Hyperion). RESPONDER, INTRO,
 FOOTER, THEME-CSS, DICTIONARY, CONVERSATION-KEY, MAKE-AGENT, GRANT-VERIFIER, AUDIENCE,
 SESSIONS, CONVERSATION-IDLE-SECONDS, EMBED-ORIGINS, TRUSTED-REPLIES, STREAM-TEXT, RENDER-ITEM,
-SURFACE and DEV pass
+SURFACE, RETRIEVE and DEV pass
 through to MAKE-APP -- DICTIONARY turns
 on per-request locale negotiation (title/intro/footer may be locale functions); DEV
 t embeds the hot-reload poller so the page auto-refreshes on (MARK-RELOADED). TRANSPORT is
@@ -1998,7 +2042,7 @@ SERVE-FOREVER instead."
                          dictionary gate conversation-key make-agent
                          grant-verifier audience sessions conversation-idle-seconds
                          (%resolve-transport transport server) embed-origins
-                         trusted-replies stream-text render-item surface)
+                         trusted-replies stream-text render-item surface retrieve)
              :server server :port port :host host :debug debug))
 
 (defun serve-forever (&key agent (agent-name "Praxeon") (title "Praxeon")
@@ -2006,7 +2050,7 @@ SERVE-FOREVER instead."
                            dictionary gate conversation-key make-agent
                            grant-verifier audience sessions conversation-idle-seconds embed-origins
                            trusted-replies (stream-text :auto) render-item
-                           (surface :command-line) (transport :auto)
+                           (surface :command-line) retrieve (transport :auto)
                            (server (default-server)) (port *default-port*)
                            (host "127.0.0.1") debug (log t)
                            (name agent-name) (banner :derive) (signals t) on-ready)
@@ -2040,7 +2084,8 @@ here rather than porting the symptom."
                                  trusted-replies stream-text render-item
                                  (if (eq surface :command-line)
                                      (surface-from-arguments (uiop:command-line-arguments))
-                                     surface))
+                                     surface)
+                                 retrieve)
                      :server server :port port :host host :debug debug :log log
                      :name name :banner banner :signals signals :on-ready on-ready))
 

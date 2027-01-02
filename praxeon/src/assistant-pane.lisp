@@ -23,7 +23,10 @@
 ;;;; WHERE A CHAT IS SCROLLED TO. An element that is not displayed cannot scroll, so a question that
 ;;;; arrives in a chat out of sight is not scrolled to. When a chat comes into sight, because its
 ;;;; persona was chosen or the side panel was shown, the script scrolls to its open question, or to
-;;;; the end if it was at the end, or to where the user left it.
+;;;; the end if it was at the end, or to where the user left it. The browser reports a scroll, and an
+;;;; element that was hidden, only when it next draws the page, and a chat can be hidden, or hidden
+;;;; and shown again, before that. So the place is also noted when a chat changes and when another
+;;;; persona is chosen, and a change to a chat out of sight is noted at once (#1656).
 ;;;;
 ;;;; THE APP KEEPS THE CHOICE, as it keeps the pane's place. When the user picks a persona, the
 ;;;; pane dispatches assistant:persona, which bubbles, with the persona's id in event.detail.id.
@@ -220,6 +223,7 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                         (asked false)
                         (watcher nil)
                         (sizes nil)
+                        (logs (array))
                         (answer nil)
                         (number 0))
                    (labels ((attr (el name) (chain el (get-attribute name)))
@@ -302,20 +306,36 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                                    (- (+ above (@ b height)) (@ a height)))))
                                             ((@ log px-left-end) (@ log scroll-height))
                                             (t (@ log px-left-top))))))
+                            ;; Note where LOG is scrolled to, if it is in sight. One that was at its end
+                            ;; and has not been scrolled since still counts as there when its box got
+                            ;; smaller. Until BRING has run for a log that is shown again, where it is
+                            ;; says nothing.
+                            (note-place (log)
+                              (when (and (> (@ log client-height) 0) (not (@ log px-unseen)))
+                                (let ((top (@ log scroll-top)))
+                                  (setf (@ log px-left-end)
+                                        (or (>= (+ top (@ log client-height) 2) (@ log scroll-height))
+                                            (and (@ log px-left-end) (= top (@ log px-left-top))))
+                                        (@ log px-left-top) top))))
+                            ;; LOG is out of sight. Observed anew, its size is reported when it is shown
+                            ;; even if the page was not drawn in between.
+                            (lose (log)
+                              (setf (@ log px-unseen) t)
+                              (chain sizes (unobserve log))
+                              (chain sizes (observe log)))
+                            ;; LOG may have come into sight.
+                            (regain (log)
+                              (when (and (@ log px-unseen) (> (@ log client-height) 0))
+                                (bring log)
+                                (setf (@ log px-unseen) false)
+                                (note-place log)))
                             ;; Watch LOG for a question, a note or a reply, and for being shown.
                             (follow (log)
                               (setf (@ log px-left-end) t
                                     (@ log px-left-top) 0
                                     (@ log px-unseen) (= (@ log client-height) 0))
-                              (chain log
-                                     (add-event-listener
-                                      "scroll"
-                                      (lambda ()
-                                        (when (> (@ log client-height) 0)
-                                          (setf (@ log px-left-top) (@ log scroll-top)
-                                                (@ log px-left-end)
-                                                (>= (+ (@ log scroll-top) (@ log client-height) 2)
-                                                    (@ log scroll-height)))))))
+                              (chain logs (push log))
+                              (chain log (add-event-listener "scroll" (lambda () (note-place log))))
                               (chain sizes (observe log))
                               (chain watcher (observe log (create child-list t subtree t attributes t
                                                                   attribute-filter (array "class")))))
@@ -347,6 +367,7 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                     (setf (@ waiting text-content) text
                                           (@ waiting hidden) (not text))))))
                             (show (id)
+                              (chain logs (for-each note-place))
                               (chain chats
                                      (for-each
                                       (lambda (chat)
@@ -365,8 +386,18 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                      (for-each (lambda (el)
                                                  (setf (@ el hidden)
                                                        (not (= (attr el "data-px-persona-mark") id))))))
+                              (chain logs
+                                     (for-each
+                                      (lambda (log)
+                                        (if (= (@ log client-height) 0) (lose log) (regain log)))))
                               (mark))
                             (changed (records)
+                              (chain logs
+                                     (for-each
+                                      (lambda (log)
+                                        (if (> (@ log client-height) 0)
+                                            (note-place log)
+                                            (unless (@ log px-unseen) (lose log))))))
                               ;; A turn that ended without a reply leaves a note.
                               (when (chain records
                                            (some (lambda (r)
@@ -386,10 +417,10 @@ with the --px-chat-* properties and the pane with --hy-pane-*, except that --px-
                                            (chain entries
                                                   (for-each
                                                    (lambda (entry)
-                                                     (let* ((log (@ entry target))
-                                                            (unseen (= (@ log client-height) 0)))
-                                                       (when (and (@ log px-unseen) (not unseen)) (bring log))
-                                                       (setf (@ log px-unseen) unseen)))))))))
+                                                     (let ((log (@ entry target)))
+                                                       (if (= (@ log client-height) 0)
+                                                           (setf (@ log px-unseen) t)
+                                                           (regain log))))))))))
                        (chain chats
                               (for-each
                                (lambda (chat)
