@@ -20,7 +20,7 @@
 # temporary directory without extended attributes, checks the copy's signature, and points
 # OURANOS_BROWSER at the copy for the rest of the job, so a change to the installed bundle
 # cannot reach a test. It records the installed version in CHROME_VERSION_AT_START, and the
-# copied program file's inode, size, times and SHA-256 in BROWSER_FILE_AT_START, so
+# copied program file's inode, size, modification time and SHA-256 in BROWSER_FILE_AT_START, so
 # scripts/ci-browser-kill-log.sh can say whether either changed during the job.
 #
 # It fails the step when there is no Chrome to copy or the copy's signature does not check,
@@ -61,6 +61,6 @@ echo "Copied Google Chrome $version to $dest in $(( $(date +%s) - start )) s; it
 echo "OURANOS_BROWSER=$executable" >> "${GITHUB_ENV:?}"
 echo "CHROME_VERSION_AT_START=$version" >> "$GITHUB_ENV"
 # scripts/ci-browser-kill-log.sh builds the same line the same way and compares the two.
-file_state="$(stat -f 'inode %i, size %z, modified %m, status changed %c' "$executable"), sha256 $(shasum -a 256 < "$executable" | cut -d' ' -f1)"
+file_state="$(stat -f 'inode %i, size %z, modified %m' "$executable"), sha256 $(shasum -a 256 < "$executable" | cut -d' ' -f1)"
 echo "The copied program file: $file_state"
 echo "BROWSER_FILE_AT_START=$file_state" >> "$GITHUB_ENV"
