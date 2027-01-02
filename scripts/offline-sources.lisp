@@ -2,10 +2,12 @@
 ;;;;
 ;;;;   sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp [--sbcl-from-source] DIR
 ;;;;
-;;;; Run it on a Linux machine with network, after scripts/setup.sh. It fills DIR with every
-;;;; file setup.sh and bootstrap.lisp would otherwise download, under the name each of them
-;;;; looks for, so that with OURANOS_SOURCES_DIR=DIR they build the tree with networking
-;;;; disabled:
+;;;; Run it on a Linux or Windows machine with network, after scripts/setup.sh or setup.ps1. It
+;;;; fills DIR with every file setup and bootstrap.lisp would otherwise download, under the name
+;;;; each of them looks for, so that with OURANOS_SOURCES_DIR=DIR they build the tree with
+;;;; networking disabled. The directory is for the kind of machine it was filled on: Linux and
+;;;; Windows need a different SBCL, some different Quicklisp releases, and on Windows some
+;;;; prebuilt files. On Linux it holds:
 ;;;;
 ;;;;   - the SBCL x86-64 Linux tarball (SBCL_VERSION in scripts/versions.env), or, with
 ;;;;     --sbcl-from-source, what scripts/build-sbcl.sh --source-archive needs to build that SBCL
@@ -21,6 +23,18 @@
 ;;;;   - Coalton at the commit coalton.pin names, as GitHub's archive of that commit, checked by
 ;;;;     the git tree id of its files against coalton.pin's tree line (#1462);
 ;;;;   - the source tarballs libuv.pin, mbedtls.pin, libgit2.pin and sqlite.pin name.
+;;;;
+;;;; On Windows it holds the same, except the following (#1469):
+;;;;
+;;;;   - SBCL's MSI for this machine's architecture, in place of the Linux tarball.
+;;;;     --sbcl-from-source is refused;
+;;;;   - the releases only Windows needs, such as winhttp. The dist's index was made on Linux and
+;;;;     does not list them, so each release the tree needs is installed into this machine's
+;;;;     Quicklisp, as bootstrap would do, and its .asd is asked what it needs on Windows;
+;;;;   - SQLite's DLL (SQLITE_VERSION), and the WebView2 SDK (WEBVIEW2_SDK_VERSION), which
+;;;;     hyperion-view/build.ps1 compiles the desktop launcher against;
+;;;;   - the prebuilt libuv.dll, when libuv-prebuilt.pin names one, for a machine with no MSVC
+;;;;     Build Tools.
 ;;;;
 ;;;; Each file is checked as setup.sh and the build scripts check it: against its pin, against
 ;;;; the SHA-256 client-info.sexp gives, or, for a release archive, against the size and MD5
@@ -46,7 +60,7 @@
                                (or (uiop:getenv "QUICKLISP_HOME")
                                    (merge-pathnames "quicklisp/" (user-homedir-pathname)))))))
   (unless (probe-file setup)
-    (format *error-output* "~&offline-sources: no Quicklisp at ~A. Run scripts/setup.sh first.~%"
+    (format *error-output* "~&offline-sources: no Quicklisp at ~A. Run scripts/setup.sh, or scripts/setup.ps1 on Windows, first.~%"
             (uiop:native-namestring setup))
     (uiop:quit 1))
   (load setup))
@@ -101,13 +115,38 @@ DIR/URLS, which scripts/hardening-manifest.lisp reads with SHA256SUMS (#1462).")
 
 ;;; ---------------------------------------------------------------------------- checks
 
+(defun system32 (program)
+  "The full path of PROGRAM in Windows' System32, for the programs Windows ships that a Git
+installation also has. Git's tar, when it is first on PATH, reads the C: of a Windows path as the
+name of a remote machine."
+  (uiop:native-namestring
+   (merge-pathnames (format nil "System32/~A.exe" program)
+                    (uiop:ensure-directory-pathname
+                     (uiop:parse-native-namestring (or (uiop:getenv "SystemRoot") "C:/Windows"))))))
+
+(defun tar-program () (if (uiop:os-windows-p) (system32 "tar") "tar"))
+(defun curl-program () (if (uiop:os-windows-p) (system32 "curl") "curl"))
+
+(defun certutil-sha256 (output)
+  "The hash in what `certutil -hashfile FILE SHA256' printed: the line that is 64 hex digits once
+the spaces older Windows puts between the bytes are removed. NIL when no line is."
+  (loop for line in (uiop:split-string output :separator '(#\Newline))
+        for digits = (remove-if (lambda (c) (member c '(#\Space #\Return))) line)
+        when (and (= (length digits) 64) (every (lambda (c) (digit-char-p c 16)) digits))
+          return (string-downcase digits)))
+
 (defun sha256-of (file)
-  (string-downcase
-   (string-trim '(#\Space #\Newline)
-                (first (uiop:split-string
-                        (uiop:run-program (list "sha256sum" (uiop:native-namestring file))
-                                          :output :string)
-                        :separator '(#\Space))))))
+  (if (uiop:os-windows-p)
+      (or (certutil-sha256 (uiop:run-program (list (system32 "certutil") "-hashfile"
+                                                   (uiop:native-namestring file) "SHA256")
+                                             :output :string))
+          (error "certutil gave no SHA-256 for ~A." (uiop:native-namestring file)))
+      (string-downcase
+       (string-trim '(#\Space #\Newline)
+                    (first (uiop:split-string
+                            (uiop:run-program (list "sha256sum" (uiop:native-namestring file))
+                                              :output :string)
+                            :separator '(#\Space)))))))
 
 (defun md5-of (file)
   (string-downcase (format nil "~{~2,'0x~}" (coerce (sb-md5:md5sum-file file) 'list))))
@@ -128,8 +167,11 @@ manifest should name https URLs. Any other URL is returned as it is."
   "Download URL to FILE with curl. This script runs before a build, on a machine with network;
 nothing a build runs comes here."
   (let ((partial (concatenate 'string (uiop:native-namestring file) ".part")))
-    (uiop:run-program (list "curl" "-fsSL" "--retry" "6" "--retry-delay" "2" "--retry-all-errors"
-                            "--connect-timeout" "20" "--max-time" "900" "-o" partial url)
+    ;; --ssl-revoke-best-effort: as in setup.ps1's Get-Url (#275). Windows' curl otherwise refuses
+    ;; a good certificate when the revocation server does not answer.
+    (uiop:run-program (append (list (curl-program) "-fsSL" "--retry" "6" "--retry-delay" "2" "--retry-all-errors")
+                              (and (uiop:os-windows-p) (list "--ssl-revoke-best-effort"))
+                              (list "--connect-timeout" "20" "--max-time" "900" "-o" partial url))
                       :output t :error-output t)
     (uiop:rename-file-overwriting-target (uiop:parse-native-namestring partial) file)))
 
@@ -162,6 +204,42 @@ saying how it is wrong."
         (format nil "SHA-256 ~A, pinned ~A" got want)))))
 
 ;;; ------------------------------------------------------------------- the file sets
+
+(defun windows-arm64-p ()
+  "Whether this Windows machine is arm64, read as scripts/setup.ps1 reads it."
+  (equalp (uiop:getenv "PROCESSOR_ARCHITECTURE") "ARM64"))
+
+(defun url-file-name (url) (subseq url (1+ (position #\/ url :from-end t))))
+
+(defun sbcl-msi (dir)
+  (let* ((version (pin "SBCL_VERSION"))
+         (name (format nil "sbcl-~A-~A-windows-binary.msi" version (if (windows-arm64-p) "arm64" "x86-64"))))
+    (ensure-file dir name
+                 (format nil "https://downloads.sourceforge.net/project/sbcl/sbcl/~A/~A" version name)
+                 (sha256-check (pin (if (windows-arm64-p) "SBCL_SHA256_ARM64_WINDOWS" "SBCL_SHA256_X86_64_WINDOWS"))))))
+
+(defun windows-prebuilt-files (dir)
+  "What setup.ps1 and hyperion-view/build.ps1 download on Windows and build nothing from: SQLite's
+DLL, the WebView2 SDK, and the prebuilt libuv.dll when libuv-prebuilt.pin has a checksum for one."
+  (let* ((arm64 (windows-arm64-p))
+         (url (destructuring-bind (major minor &optional (patch "0"))
+                  (uiop:split-string (pin "SQLITE_VERSION") :separator ".")
+                ;; As Get-SqliteUrl in setup.ps1 derives it: 3.54.1 is 3540100.
+                (format nil "https://sqlite.org/~A/sqlite-dll-win-~A-~D~2,'0D~2,'0D00.zip"
+                        (pin "SQLITE_YEAR") (if arm64 "arm64" "x64")
+                        (parse-integer major) (parse-integer minor) (parse-integer patch)))))
+    (ensure-file dir (url-file-name url) url
+                 (sha256-check (pin (if arm64 "SQLITE_SHA256_ARM64" "SQLITE_SHA256_X64")))))
+  (let ((sdk (pin "WEBVIEW2_SDK_VERSION")))
+    (ensure-file dir (format nil "microsoft.web.webview2.~A.nupkg" sdk)
+                 (format nil "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/~A/microsoft.web.webview2.~:*~A.nupkg" sdk)
+                 (sha256-check (pin "WEBVIEW2_SDK_SHA256"))))
+  (let* ((arch (if (windows-arm64-p) "arm64" "x64"))
+         (sha (pin-file-field "libuv-prebuilt.pin" (format nil "~A-sha256" arch)))
+         (url (pin-file-field "libuv-prebuilt.pin" (format nil "~A-url" arch))))
+    (if (= (length sha) 64)
+        (ensure-file dir (url-file-name url) url (sha256-check sha))
+        (format t "~&  libuv-prebuilt.pin names no DLL for windows-~A yet, so the offline machine needs the MSVC Build Tools~%" arch))))
 
 (defun sbcl-files (dir)
   (let* ((version (pin "SBCL_VERSION"))
@@ -220,6 +298,20 @@ of the systems that could not be placed."
                                     (asdf:system-depends-on system)))
                  (let ((name (tree-deps:dep-name-and-guard dep)))
                    (when name (visit name)))))
+             (visit-windows-deps (name system release)
+               ;; The dist's index gives each system's dependencies as they were on Linux, so
+               ;; dexador's says cl+ssl and not winhttp. On Windows the .asd is asked, which
+               ;; needs the release installed; bootstrap installs the same ones. The systems the
+               ;; index does list are visited first, because reading a .asd can load one of them.
+               (ql-dist:ensure-installed release)
+               (let ((found (handler-case (asdf:find-system name nil)
+                              (error (e) (push (format nil "~A (its .asd does not load: ~A)" name e) unplaced) nil))))
+                 (when found
+                   (dolist (dep (append (asdf:system-defsystem-depends-on found) (asdf:system-depends-on found)))
+                     (multiple-value-bind (needed guard) (tree-deps:dep-name-and-guard dep)
+                       (when (and needed (or (eq guard t) (uiop:featurep guard))
+                                  (not (member needed (ql-dist:required-systems system) :test #'string-equal)))
+                         (visit needed)))))))
              (visit (name)
                (let ((name (string-downcase name)))
                  (unless (gethash name seen)
@@ -228,11 +320,16 @@ of the systems that could not be placed."
                          ((coalton-system-p name)
                           (visit-asdf-deps (asdf:find-system name)))
                          (t
-                          (let ((system (ql-dist:find-system name)))
+                          ;; The index does not list every NAME/PART system, serapeum/iter for
+                          ;; one, which only a .asd read on Windows names here. Its .asd is its
+                          ;; primary system's, so it is in that system's release.
+                          (let ((system (or (ql-dist:find-system name)
+                                            (ql-dist:find-system (asdf:primary-system-name name)))))
                             (if system
                                 (let ((release (ql-dist:release system)))
                                   (setf (gethash (ql-dist:project-name release) releases) release)
-                                  (mapc #'visit (ql-dist:required-systems system)))
+                                  (mapc #'visit (ql-dist:required-systems system))
+                                  (when (uiop:os-windows-p) (visit-windows-deps name system release)))
                                 (push name unplaced)))))))))
       (mapc #'visit (tree-deps:external-dependencies))
       ;; Coalton's own systems, whichever of them the tree names: setup.sh installs what the
@@ -247,7 +344,7 @@ of the systems that could not be placed."
 (defun quicklisp-archives (dir)
   (let ((dist (ql-dist:find-dist "quicklisp")))
     (unless (and dist (string= (ql-dist:version dist) (pin "QUICKLISP_DIST")))
-      (fail "the Quicklisp dist installed is ~A, and scripts/versions.env pins ~A. Run scripts/setup.sh."
+      (fail "the Quicklisp dist installed is ~A, and scripts/versions.env pins ~A. Run scripts/setup.sh, or scripts/setup.ps1 on Windows."
             (and dist (ql-dist:version dist)) (pin "QUICKLISP_DIST"))
       (return-from quicklisp-archives)))
   (multiple-value-bind (releases unplaced) (needed-releases)
@@ -277,9 +374,23 @@ the directory, and a name already taken is tried again with another random suffi
         (when (nth-value 1 (ensure-directories-exist dir))
           (return dir))))))
 
+(defun files-tree-id (top pin)
+  "The git tree id of the files under TOP, from scripts/tree-id.sh, or on Windows from
+scripts/tree-id.ps1, which reads the executable files from the pin file PIN. \"\" when it fails."
+  (uiop:run-program
+   (flet ((script (name) (uiop:native-namestring (merge-pathnames name cl-user::*scripts*))))
+     (if (uiop:os-windows-p)
+         (list (system32 "WindowsPowerShell/v1.0/powershell") "-NoProfile" "-ExecutionPolicy" "Bypass"
+               "-File" (script "tree-id.ps1")
+               ;; No trailing separator: a backslash before the closing quote would escape it.
+               "-Dir" (string-right-trim "\\/" (uiop:native-namestring top))
+               "-Pin" (uiop:native-namestring (merge-pathnames pin cl-user::*root*)))
+         (list "sh" (script "tree-id.sh") (uiop:native-namestring top))))
+   :output '(:string :stripped t) :error-output t :ignore-error-status t))
+
 (defun archive-tree-check (top tree pin &key restore)
   "A check, for ENSURE-FILE, that a GitHub archive holds a commit's files: extracted, its
-directory TOP must hash to TREE, the tree id in the file PIN, as scripts/tree-id.sh computes it
+directory TOP must hash to TREE, the tree id in the file PIN, as FILES-TREE-ID computes it
 (#1462). RESTORE, when given, is called with TOP's pathname first, to put back a file the archive
 changed from the commit (see sbcl.pin). The archive's own bytes are not pinned, because GitHub
 makes them on request and does not promise they stay the same; the tree id comes from the files,
@@ -288,18 +399,14 @@ so it holds if only the compression changes."
     (let ((unpack (fresh-temporary-directory "coalton-archive-check")))
       (unwind-protect
            (if (not (zerop (nth-value 2 (uiop:run-program
-                                         (list "tar" "-xzf" (uiop:native-namestring file)
+                                         (list (tar-program) "-xzf" (uiop:native-namestring file)
                                                "-C" (uiop:native-namestring unpack))
                                          :ignore-error-status t :output nil :error-output nil))))
                "it does not extract with tar -xzf"
                (let* ((top (merge-pathnames (format nil "~A/" top) unpack))
                       (got (and (uiop:directory-exists-p top)
                                 (progn (when restore (funcall restore top)) t)
-                                (uiop:run-program (list "sh" (uiop:native-namestring
-                                                              (merge-pathnames "tree-id.sh" cl-user::*scripts*))
-                                                        (uiop:native-namestring top))
-                                                  :output '(:string :stripped t)
-                                                  :ignore-error-status t))))
+                                (files-tree-id top pin))))
                  (cond ((not (uiop:directory-exists-p top))
                         (format nil "it holds no directory ~A" (car (last (pathname-directory top)))))
                        ((not (equal got tree))
@@ -382,16 +489,20 @@ did not ask for, such as the SBCL binary left by a run without --sbcl-from-sourc
     (unless (and (= (length args) 1) (not (uiop:string-prefix-p "--" (first args))))
       (format *error-output* "~&usage: sbcl --script scripts/offline-sources.lisp [--sbcl-from-source] DIR~%")
       (uiop:quit 2))
+    (when (and from-source (uiop:os-windows-p))
+      (format *error-output* "~&offline-sources: --sbcl-from-source is for the Linux image build; on Windows setup.ps1 installs SBCL's MSI.~%")
+      (uiop:quit 2))
     (let ((dir (uiop:ensure-directory-pathname (uiop:parse-native-namestring (first args)))))
       (ensure-directories-exist dir)
       (setf dir (truename dir))
       (format t "~&offline-sources: filling ~A~%" (uiop:native-namestring dir))
       (cond (from-source (format t "~&SBCL source, and the SBCL that compiles it~%") (sbcl-source-files dir))
-            (t (format t "~&SBCL~%") (sbcl-files dir)))
+            (t (format t "~&SBCL~%") (if (uiop:os-windows-p) (sbcl-msi dir) (sbcl-files dir))))
       (format t "~&Quicklisp client and dist~%") (quicklisp-client-files dir) (quicklisp-index-files dir)
       (format t "~&Quicklisp releases~%") (quicklisp-archives dir)
       (format t "~&Coalton~%") (coalton-archive dir)
       (format t "~&Native libraries~%") (native-tarballs dir)
+      (when (uiop:os-windows-p) (windows-prebuilt-files dir))
       (write-urls dir)
       (let ((count (write-sums dir)))
         (cond (*failures*
@@ -401,8 +512,11 @@ did not ask for, such as the SBCL binary left by a run without --sbcl-from-sourc
               (t
                (format t "~&~%offline-sources: ~D files in ~A, listed with their SHA-256 in SHA256SUMS.~%"
                        count (uiop:native-namestring dir))
-               (format t "Build with: OURANOS_SOURCES_DIR=~A scripts/setup.sh, then bootstrap.lisp.~%"
-                       (uiop:native-namestring dir))
+               (if (uiop:os-windows-p)
+                   (format t "Build with OURANOS_SOURCES_DIR set to ~A: scripts\\setup.ps1, then bootstrap.lisp.~%"
+                           (uiop:native-namestring dir))
+                   (format t "Build with: OURANOS_SOURCES_DIR=~A scripts/setup.sh, then bootstrap.lisp.~%"
+                           (uiop:native-namestring dir)))
                (uiop:quit 0)))))))
 
 (main (uiop:command-line-arguments))

@@ -1,0 +1,175 @@
+# windows-offline.yml --- a Windows machine with no network builds the tree from a directory of
+# checksummed files (#1469).
+#
+# Two jobs, each on a fresh runner:
+#   1. `fill': with network, scripts/setup.ps1, and then scripts/offline-sources.lisp, which puts
+#      every file an offline build reads into one directory.
+#   2. `offline': with outbound connections blocked by the Windows firewall, scripts/setup.ps1 and
+#      bootstrap.lisp from that directory alone. No Quicklisp, Coalton or SBCL is on the runner
+#      before it starts, and nothing is restored from a cache. Before the build, the job checks
+#      that a download really fails. It also removes one file at a time and checks that setup
+#      stops and names it.
+#
+# It runs on pull requests that touch what it tests, once a week, because a file can disappear from
+# the server it is downloaded from, and by hand.
+
+name: windows offline build
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-offline.yml"
+      - "bootstrap.lisp"
+      - "coalton.pin"
+      - "libuv.pin"
+      - "libuv-prebuilt.pin"
+      - "hyperion/hyperion-view/build.ps1"
+      - "scripts/build-libuv.lisp"
+      - "scripts/check-coalton.lisp"
+      - "scripts/offline-sources.lisp"
+      - "scripts/quicklisp-sources-dir.lisp"
+      - "scripts/setup.ps1"
+      - "scripts/sources-dir.lisp"
+      - "scripts/tree-deps.lisp"
+      - "scripts/tree-id.ps1"
+      - "scripts/versions.env"
+  workflow_dispatch:
+  schedule:
+    - cron: "41 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  fill:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Provision the toolchain, with network
+        shell: powershell
+        run: .\scripts\setup.ps1 -CI -WithoutUv
+
+      - name: Fill the sources directory
+        shell: pwsh
+        run: |
+          sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp "$env:RUNNER_TEMP\sources"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sources
+          path: ${{ runner.temp }}/sources
+          if-no-files-found: error
+          retention-days: 3
+
+  offline:
+    needs: fill
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      OURANOS_SOURCES_DIR: ${{ github.workspace }}\..\sources
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sources
+          path: ${{ github.workspace }}/../sources
+
+      - name: Check that the runner has none of the toolchain
+        shell: pwsh
+        run: |
+          foreach ($c in 'sbcl') { if (Get-Command $c -ErrorAction SilentlyContinue) { Write-Error "$c is already installed"; exit 1 } }
+          foreach ($d in "$HOME\quicklisp", "$HOME\common-lisp") { if (Test-Path $d) { Write-Error "$d already exists"; exit 1 } }
+          "files in the sources directory: $((Get-ChildItem $env:OURANOS_SOURCES_DIR -File).Count)"
+
+      # Every outbound connection is blocked unless a rule allows it. The programs already running
+      # are allowed by path, so that the runner can report the job's progress to GitHub; the shells
+      # are left out of that list, and SBCL, curl and git are not running, so nothing the build
+      # starts can connect.
+      - name: Block the network
+        shell: pwsh
+        run: |
+          $shells = 'pwsh', 'powershell', 'cmd', 'bash', 'sh', 'git', 'curl', 'tar', 'msiexec', 'sbcl'
+          Get-Process | Where-Object { $_.Path -and $_.ProcessName -notin $shells } | Select-Object -ExpandProperty Path -Unique |
+            ForEach-Object {
+              $program = $_
+              # The firewall refuses a rule for some paths. That program stays blocked.
+              try { New-NetFirewallRule -DisplayName "runner: $program" -Direction Outbound -Action Allow -Program $program -ErrorAction Stop | Out-Null; "allowed: $program" }
+              catch { "not allowed: ${program}: $_" }
+            }
+          Set-NetFirewallProfile -All -Enabled True -DefaultOutboundAction Block
+
+      - name: Check that a download fails
+        shell: pwsh
+        run: |
+          foreach ($curl in "$env:SystemRoot\System32\curl.exe", 'C:\Program Files\Git\mingw64\bin\curl.exe') {
+            if (-not (Test-Path $curl)) { continue }
+            foreach ($url in 'http://beta.quicklisp.org/dist/quicklisp.txt', 'https://github.com') {
+              & $curl -sS --max-time 20 -o NUL $url
+              if ($LASTEXITCODE -eq 0) { Write-Error "$curl reached $url"; exit 1 }
+            }
+          }
+          git ls-remote https://github.com/coalton-lang/coalton HEAD
+          if ($LASTEXITCODE -eq 0) { Write-Error 'git reached github.com'; exit 1 }
+          'curl and git cannot connect'
+          exit 0
+
+      # Each file is one a different step of setup reads, in the order setup reads them, so each
+      # run gets further than the one before it. The last run of setup, below, has every file.
+      - name: Without a file, setup stops and names it
+        shell: pwsh
+        run: |
+          foreach ($pattern in 'sbcl-*.msi', 'client-info.sexp', 'releases.txt', 'coalton-*.tar.gz', 'alexandria-*.tgz', 'libuv-v*.tar.gz') {
+            $file = Get-Item (Join-Path $env:OURANOS_SOURCES_DIR $pattern)
+            Move-Item $file.FullName "$env:RUNNER_TEMP\$($file.Name)"
+            $out = powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -CI 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            Move-Item "$env:RUNNER_TEMP\$($file.Name)" $file.FullName
+            # The message is one line, and names the file and the directory.
+            $named = $out | Where-Object { $_ -match 'nothing is downloaded' -and $_ -match [regex]::Escape($file.Name) } | Select-Object -First 1
+            if ($code -eq 0 -or -not $named) {
+              $out | Select-Object -Last 60
+              Write-Error "without $($file.Name), setup exited $code and $(if ($named) { 'named it' } else { 'did not name it' })"
+              exit 1
+            }
+            "exit ${code}: $($named.Trim())"
+          }
+          exit 0
+
+      - name: Set up, with every file and no network
+        shell: powershell
+        run: .\scripts\setup.ps1 -CI
+
+      - name: Check the setup
+        shell: powershell
+        run: .\scripts\setup.ps1 -Check -CI
+
+      - name: Bootstrap, with no network
+        shell: pwsh
+        run: |
+          sbcl --dynamic-space-size 4096 --script bootstrap.lisp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\bin\cons.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Bootstrap goes on without the launcher when it cannot be built, so its exit code does
+          # not say whether it was.
+          if (-not (Test-Path hyperion\hyperion-view\hyperion-view.exe)) { Write-Error 'the desktop launcher was not built'; exit 1 }
+
+      - name: Check which Coalton loads
+        shell: pwsh
+        run: sbcl --dynamic-space-size 4096 --script scripts/check-coalton.lisp
+
+      - name: Check that the network was still blocked
+        shell: pwsh
+        run: |
+          & "$env:SystemRoot\System32\curl.exe" -sS --max-time 20 -o NUL https://github.com
+          if ($LASTEXITCODE -eq 0) { Write-Error 'curl reached github.com'; exit 1 }
+          exit 0
+
+      - name: Restore the network
+        if: always()
+        shell: pwsh
+        run: Set-NetFirewallProfile -All -DefaultOutboundAction Allow

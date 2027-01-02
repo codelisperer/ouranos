@@ -156,6 +156,12 @@ per-checker list that would go stale."
     (let ((inventory (merge-pathnames "cons/src/inventory.lisp" tree)))
       (ensure-directories-exist inventory)
       (uiop:copy-file (merge-pathnames "../cons/src/inventory.lisp" *scripts*) inventory))
+    ;; check-coalton.lisp loads aion/fs through fs.lisp, which finds its files from the tree too.
+    (dolist (file '("scripts/fs.lisp" "aion/src/path/path.lisp" "aion/src/fs/packages.lisp"
+                    "aion/src/fs/delete-tree.lisp"))
+      (let ((copy (merge-pathnames file tree)))
+        (ensure-directories-exist copy)
+        (uiop:copy-file (merge-pathnames file td-root) copy)))
     target))
 
 (defun %install-root-markers (tree)
@@ -1067,6 +1073,22 @@ the loaded Coalton is not."
     (multiple-value-bind (code output) (%run (%install-checker tree "check-coalton.lisp"))
       (is (= 1 code) "a pin naming another commit must fail; exit was ~D~%~A" code output)
       (is (search "MISMATCH" output) "and the report says so: ~A" output))))
+
+(test coalton-detects-an-executable-line-missing-from-the-pin
+  "The pin's `executable` lines must name the commit's executable files (#1469). Only an offline
+Windows build reads them, so a pin moved without them has to fail here. The fixture is the real
+pin with its first such line removed, and the report names the file that is not listed."
+  (let* ((tree (%coalton-tree))
+         (pin (merge-pathnames "coalton.pin" tree))
+         (lines (uiop:read-file-lines pin))
+         (removed (find-if (lambda (line) (uiop:string-prefix-p "executable " line)) lines)))
+    (is-true removed "the real pin has an executable line to remove")
+    (%write pin (format nil "~{~A~%~}" (remove removed lines :test #'equal)))
+    (multiple-value-bind (code output) (%run (%install-checker tree "check-coalton.lisp"))
+      (is (= 1 code) "a pin missing an executable line must fail; exit was ~D~%~A" code output)
+      (is (search "pin executables   : MISMATCH" output) "and the report says which check failed: ~A" output)
+      (is (search (string-trim " " (subseq removed (length "executable "))) output)
+          "and names the file: ~A" output))))
 
 (test coalton-passes-against-the-real-pin
   "The control, and it is stronger than the usual shape: it uses THIS TREE's actual

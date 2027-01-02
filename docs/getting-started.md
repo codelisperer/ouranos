@@ -65,22 +65,27 @@ end, so an exit of 0 means the machine really is provisioned and `bootstrap.lisp
 genuinely the next step. This whole sequence is exercised on an operating system that has
 none of it by [`scripts/verify-clean-machine.sh`](../scripts/verify-clean-machine.sh).
 
-**A build with no network (Linux).** A build that may not download anything, such as an image
+**A build with no network.** A build that may not download anything, such as an image
 build for a registry that allows only declared resources, takes every file from one directory
-(#1469). Fill the directory once, on a Linux machine that has network and has run `setup.sh`:
+(#1469). Fill the directory once, on a machine that has network and has run `setup.sh`, or
+`setup.ps1` on Windows. Use the same kind of machine as the offline one: a directory filled on
+Linux is for Linux, and one filled on Windows is for Windows with the same processor type.
 
 ```sh
 sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp /path/to/sources
 ```
 
 It downloads, checks and keeps, under the name each step looks for:
-- the SBCL tarball;
+- the SBCL tarball, or on Windows the MSI;
 - Quicklisp's client files and the pinned dist's index files;
 - the Quicklisp release archives this tree needs, and no others;
 - Coalton at the pinned commit, as GitHub's archive of that commit. Offline, `setup.sh` extracts it
   and accepts it only if its files hash to the `tree` line in `coalton.pin`. That id is computed
   from the files, so it stays the same if GitHub changes how the archive is compressed;
-- the libuv, mbedTLS, libgit2 and SQLite source tarballs.
+- the libuv, mbedTLS, libgit2 and SQLite source tarballs;
+- on Windows, also SQLite's DLL, the WebView2 SDK that the desktop launcher is compiled against,
+  the Quicklisp releases only Windows needs, such as `winhttp`, and the prebuilt `libuv.dll` when
+  `libuv-prebuilt.pin` names one.
 
 It also writes `SHA256SUMS`, which lists every file with its SHA-256, and that list is what an
 image build declares. Then, on the machine with no network:
@@ -91,17 +96,29 @@ export OURANOS_SOURCES_DIR=/path/to/sources
 sbcl --dynamic-space-size 4096 --script bootstrap.lisp
 ```
 
+On Windows:
+
+```powershell
+$env:OURANOS_SOURCES_DIR = 'D:\path\to\sources'
+.\scripts\setup.ps1
+sbcl --dynamic-space-size 4096 --script bootstrap.lisp
+```
+
 Keep the setting exported for bootstrap and every later build. Quicklisp downloads whatever bootstrap
 still needs, and with the setting unset it would try the network.
 
 With `OURANOS_SOURCES_DIR` set:
-- `setup.sh` and the native build scripts take each file from the directory and download
+- `setup.sh`, `setup.ps1` and the native build scripts take each file from the directory and download
   nothing. A file that is not there stops the build with a message naming it.
 - Each file is checked against its pin, exactly as a download is.
-- Quicklisp gets its files the same way. `setup.sh` puts
+- Quicklisp gets its files the same way. Setup puts
   `scripts/quicklisp-sources-dir.lisp` into Quicklisp's `local-init/`, so bootstrap and the gate
   get their Quicklisp files from the directory too.
-- `setup.sh` installs no system packages, so install libsqlite3 and a C compiler beforehand.
+- `setup.sh` installs no system packages, so install libsqlite3 and a C compiler beforehand. On
+  Windows, install git and the MSVC C++ Build Tools beforehand. SBCL's MSI still needs
+  administrator rights.
+- On Windows, a missing WebView2 SDK does not stop bootstrap. It reports that the desktop launcher
+  was not built, names the file, and goes on, as it does on a machine with no C++ compiler.
 
 | | What | Why it is pinned |
 |---|---|---|

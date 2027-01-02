@@ -52,6 +52,12 @@
 # the archive is compressed, which changes its bytes. When adopting a new Coalton, update
 # all three lines; scripts/coalton-pin.sh fails when they disagree with a checkout.
 #
+# THE `executable` LINES (#1469). A tree id covers which files are executable, and Windows does
+# not record that on disk, so these lines name the commit's executable files for the check there
+# (scripts/tree-id.ps1). List them with
+#   git ls-tree -r <sha> | grep ^100755
+# scripts/check-coalton.lisp, which the gate runs, fails when they are not the commit's.
+#
 # To verify that the pinned Coalton is the one that actually LOADS (which the
 # checkout alone does not prove -- ASDF may resolve elsewhere, or serve stale
 # fasls):  sbcl --dynamic-space-size 4096 --script scripts/check-coalton.lisp
@@ -59,6 +65,9 @@
 sha     a07305a5
 commit  a07305a54bb111e3c2356e9a9912c3989362a9d2
 tree    23d7ec287e3c4e81d45923c107357cc2357facb2
+executable mine/ci/build-mine-app-linux.sh
+executable mine/ci/linux-mine-core-launcher.sh
+executable scripts/dependency-audit.lisp
 date    2026-11-22
 subject Use sentence case for documentation headings
 
