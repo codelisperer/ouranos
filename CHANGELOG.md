@@ -12,6 +12,17 @@ its tag.
 
 ## Unreleased
 
+### An app may have to act
+
+- **mbedTLS moves from 4.1.1 to 4.1.2, upstream's security release** (#740). Upstream lists what it fixes
+  in its [release notes](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-4.1.2). Build it again
+  once on every machine, with
+  `sbcl --dynamic-space-size 4096 --script scripts/build-mbedtls.lisp --force`, and make any desktop
+  bundle that carries it again. Until then `aion/tls` signals `mbedtls-mismatch`, whose message names
+  that command, because `aion/tls:+shim-version+` is now 5. A machine set up without a network
+  needs the new archive: run `scripts/offline-sources.lisp` again and copy the folder over. `mbedtls.pin` now names the page
+  where upstream publishes its advisories.
+
 ### Added
 
 - **`praxeon/chat-ui:chat-fragment` can show finished replies formatted** (#1612). Pass `:markdown t`,
@@ -40,6 +51,13 @@ its tag.
   had only its last score. `passage-score`, `passage-distance` and `passage-stage` are unchanged.
 - **`praxeon/retrieval:retrieve-hybrid` takes `:filters`**, which restricts it to some documents,
   sections or locales of the corpus (#1506).
+
+### Changed
+
+- **`aion/tls:make-server-config` and `certificate-chain-matches-key-p` accept an RSA key in PKCS#8 form**
+  (#740, #914), the form `openssl req -newkey rsa` writes. Nothing signals
+  `aion/tls:unsupported-private-key` any more; the name stays for code that handles it. An app that
+  converted its key with `openssl rsa -traditional` can keep the converted key.
 
 ### Fixed
 

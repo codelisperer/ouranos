@@ -19,9 +19,10 @@
 
 (in-package #:aion/tls)
 
-(defconstant +shim-version+ 4
+(defconstant +shim-version+ 5
   "The version of aion/src/tls/c/ouranos_tls.c this code was written against. The loaded
-library's ouranos_tls_shim_version must return exactly this.")
+library's ouranos_tls_shim_version must return exactly this. It is raised in both places when
+mbedtls.pin moves too, so that a library built before the move is refused and not used.")
 
 (defparameter *library-names*
   #+darwin  '("libmbedtls.1.dylib")
