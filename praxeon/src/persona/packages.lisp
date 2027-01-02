@@ -24,6 +24,8 @@ and the canonical text of a definition. Pure.")
                     (#:actor #:praxeon/actor)
                     (#:ceiling #:praxeon/ceiling)
                     (#:llm #:praxeon/llm)
+                    (#:cnd #:praxeon/conditions)
+                    (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
                     (#:rnd #:aion/random)
                     (#:bt #:bordeaux-threads))
@@ -68,4 +70,11 @@ authored locally. See praxeon/docs/user-guide.md, \"Personas\".")
    #:select-persona #:persona-choices #:visible-p
    ;; an agent from one
    #:persona-agent #:persona-unavailable #:persona-unavailable-id #:persona-unavailable-team
-   #:provider-not-local #:provider-not-local-id #:provider-not-local-reason))
+   #:provider-not-local #:provider-not-local-id #:provider-not-local-reason
+   ;; trying one
+   #:plan-trial #:run-trial #:trial #:trial-p #:trial-persona #:trial-samples #:trial-skipped #:trial-calls
+   #:trial-token-cap #:trial-charges #:trial-checks-rules-p #:trial-model #:trial-local-p #:*trial-not-run-text*
+   #:trial-reply #:trial-reply-sample #:trial-reply-text #:trial-reply-outcome #:trial-reply-tools
+   #:trial-reply-tokens
+   #:trial-result #:trial-result-replies #:trial-result-conflicts #:trial-result-rules-check
+   #:trial-result-tokens))

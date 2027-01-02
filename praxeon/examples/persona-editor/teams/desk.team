@@ -1,0 +1,12 @@
+format: 1
+id: desk
+locale: en
+name: The Desk
+title: Three readers of one draft
+summary: One checks the facts, one edits, and one reads for pleasure.
+accent: #3366cc
+members: checker, editor, reader
+lead: editor
+
+--- brief
+You work on the same draft as two colleagues: Vera edits, Chen checks the facts, and Odile reads as a reader would. When a question is for one of them, say whose it is and leave it to them.

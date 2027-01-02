@@ -79,6 +79,14 @@ its tag.
   stores `agent-history` itself must keep each tool result's `:labels`.
 - **`praxeon/llm:provider-on-this-machine-p`** (part of #1547) says whether a provider's model is known to run
   on this machine. A provider class an app wrote answers NIL until it has a method.
+- **A persona can be tried before it is saved** (part of #1547). `make-persona-editor` takes `:trial` and
+  `:person`, and a persona's form then has a "Try it" button that runs the draft's sample prompts.
+  `praxeon/persona:plan-trial` says what that can cost and `run-trial` runs it, for an app without the editor. A
+  tool runs only when `:safe-means` names it, and a model that may cost something needs the person's agreement.
+- **`praxeon/ceiling:local-grant`** (part of #1547) makes a grant inside the app's own process, for `make-ledger`.
+  Before, a ledger needed a signed grant.
+- **`praxeon/examples/persona-editor` ships a team of three personas in files** (part of #1547), which
+  `load-persona-directory` reads, and `ask` talks to one of them.
 
 ### Changed
 

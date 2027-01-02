@@ -161,7 +161,8 @@
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
   :version "0.0.0"
-  :depends-on ("dokimasia" "dokimasia/hyperion" "praxeon/examples/persona-editor")
+  :depends-on ("dokimasia" "dokimasia/hyperion" "praxeon/examples/persona-editor"
+               "praxeon")                   ; a scripted model for the trial
   :components ((:module "examples/persona-editor"
                 :components ((:file "acceptance"))))
   :in-order-to ((test-op (test-op "dokimasia/examples/persona-editor/tests"))))

@@ -29,9 +29,9 @@
   "Run the suite, and check that it passed and wrote each screenshot it should."
   (multiple-value-bind (passed report) (apply #'ex:run-acceptance :out out :explain nil options)
     (is-true passed "the run failed:~%~A" (uiop:read-file-string report))
-    (is (= (* 5 (length (getf options :viewports)) (length (getf options :schemes)))
+    (is (= (* 7 (length (getf options :viewports)) (length (getf options :schemes)))
            (length (directory (merge-pathnames "**/*.png" out))))
-        "five pages, in each viewport and scheme")))
+        "seven pages, in each viewport and scheme")))
 
 (defun call-with-temporary-out (function)
   (let ((dir (aion/fs:make-temporary-directory "persona-editor-out")))

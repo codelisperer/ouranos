@@ -12,6 +12,8 @@
 ;;;;   GET  PREFIX/KIND/ID/revert    asks; POST drops the local edit of a shipped definition
 ;;;;   GET  PREFIX/KIND/ID/delete    asks; POST deletes one that was written here
 ;;;;
+;;;;   PREFIX/trial, PREFIX/trials    run a draft's sample prompts: see persona-ui-trial.lisp
+;;;;
 ;;;; where KIND is "persona" or "team". These are ordinary links and form posts, so nothing needs
 ;;;; script. A saved form answers with a redirect (303) to the definition's page.
 ;;;;
@@ -48,6 +50,9 @@
                     (#:form #:hyperion/kit/form)
                     (#:page #:hyperion/kit/page)
                     (#:http #:hyperion/http)
+                    (#:actor #:praxeon/actor)
+                    (#:rnd #:aion/random)
+                    (#:log #:aion/log)
                     (#:spin #:spinneret)
                     (#:bt #:bordeaux-threads))
   (:documentation
@@ -93,7 +98,32 @@
     :help-samples "One prompt on each line, as a user would write it."
     :help-means "It can use only the tools ticked here."
     :help-corpora "It can search only the collections ticked here."
-    :help-model "Leave it empty for the user's own choice.")
+    :help-model "Leave it empty for the user's own choice."
+    :try "Try it" :not-tried "This was not tried. Correct the errors first."
+    :no-trial-model "This cannot be tried now: there is no model to run it on."
+    :no-trial-samples "Write a sample prompt first. Trying a persona runs its sample prompts."
+    :trial-title "Try ~A" :trial-model "Model: ~A." :trial-local "It runs on this computer."
+    :trial-remote "It does not run on this computer, so the persona and the prompts are sent to its service."
+    :trial-cost "At most ~D calls of the model, and about ~:D tokens."
+    :trial-effects "Each prompt below starts a new conversation. Nothing is saved, and a tool that could change something is not run."
+    :trial-skipped "Sample prompts that are not run, because there are too many: ~D."
+    :trial-agree "I agree that this may cost money or use some of my plan."
+    :trial-must-agree "Tick the box to say that you agree to the cost."
+    :trial-busy "Too many trials are running, yours or other people's. Start this one again when one has ended."
+    :trial-start "Start" :trial-stop "Stop" :trial-edit "Back to the form"
+    :trial-running "Running: ~D of ~D prompts are done. This page shows each reply when it is ready."
+    :trial-ended "The trial has ended. It used about ~:D tokens."
+    :trial-unsaved "This draft has not been saved."
+    :trial-wrapped-up "It used all its calls, and answered with what it had."
+    :trial-truncated "The reply was cut off, because it was too long. What a model writes while it reasons counts too."
+    :trial-halted "The app stopped this reply." :trial-over-budget "Stopped: the trial reached its limit."
+    :trial-cancelled "Stopped." :trial-failed "This failed: the model's service gave an error."
+    :trial-not-run "Not run."
+    :trial-tools "Tools it called:" :trial-tool-not-run "~A (not run)"
+    :trial-rules "The app's rules"
+    :trial-conflicts "The model thinks that the persona contradicts the rules. It can be wrong:"
+    :trial-no-conflicts "The model found nothing in the persona that contradicts the rules. It can be wrong."
+    :trial-rules-not-checked "The persona was not compared with the rules.")
   "The text on the pages, by key. An app passes its own plist, such as a translation, as
 MAKE-PERSONA-EDITOR's :LABELS; a key it leaves out takes the text here.")
 
@@ -122,8 +152,10 @@ label of its help.")
 
 (defstruct (editor (:constructor %make-editor))
   prefix library caller layout locales locale means corpora excluded-means rules budget count-tokens
-  locked may-edit may-create labels finding-text
-  (lock (bt:make-lock "praxeon/persona-ui")))
+  locked may-edit may-create labels finding-text trial person
+  (lock (bt:make-lock "praxeon/persona-ui"))
+  ;; The trials of persona-ui-trial.lisp, newest first.
+  (trials '()) (trials-lock (bt:make-lock "praxeon/persona-ui trials")))
 
 (defun %prefix-p (prefix)
   (and (stringp prefix) (> (length prefix) 1) (char= #\/ (char prefix 0))
@@ -140,7 +172,8 @@ label of its help.")
 (defun make-persona-editor (&key library caller layout locales (prefix "/personas") locale means corpora
                               excluded-means rules budget count-tokens
                               (locked '(:visibility :owner :model)) may-edit
-                              (may-create (constantly t)) labels (finding-text #'p:finding-message))
+                              (may-create (constantly t)) labels (finding-text #'p:finding-message)
+                              trial person)
   "An editor of an app's personas and teams, for EDITOR-APP. Signals when an argument is missing or not
 as described here.
 
@@ -161,7 +194,14 @@ as described here.
                   file's header for the default.
   MAY-CREATE      a function of the env: whether the caller may write a new one.
   LABELS          the pages' text, as *DEFAULT-LABELS*.
-  FINDING-TEXT    a function of a finding that returns its text, for an app that translates them."
+  FINDING-TEXT    a function of a finding that returns its text, for an app that translates them.
+  TRIAL           a function of the env and a draft persona. It returns a plist of PRAXEON/PERSONA:PLAN-TRIAL's
+                  arguments, :RESOLVER and :POLICY at least, or NIL when there is no model for this caller. With
+                  it, a persona's form has a button that runs the draft's sample prompts. RULES, CALLER and
+                  EXCLUDED-MEANS are the editor's.
+  PERSON          a function of the env that returns who the caller is, such as an account's id, compared with
+                  EQUAL. Nobody can open or start another person's trial. It is required with TRIAL when
+                  LIBRARY is a function, because the app then has accounts."
   (unless (or (p:library-p library) (functionp library))
     (error "praxeon/persona-ui: LIBRARY must be a library or a function of the env, not ~S." library))
   (unless (functionp caller) (error "praxeon/persona-ui: CALLER must be a function of the env."))
@@ -169,6 +209,11 @@ as described here.
   (unless (%prefix-p prefix)
     (error "praxeon/persona-ui: PREFIX must be a path such as \"/personas\", with no slash at its end, not ~S." prefix))
   (unless (%check-pairs locales "LOCALES") (error "praxeon/persona-ui: LOCALES needs at least one language."))
+  (loop for (name value) in `(("TRIAL" ,trial) ("PERSON" ,person))
+        do (unless (or (null value) (functionp value))
+             (error "praxeon/persona-ui: ~A must be a function, not ~S." name value)))
+  (when (and trial (functionp library) (null person))
+    (error "praxeon/persona-ui: with TRIAL and a LIBRARY for each request, pass PERSON, a function that says who the caller is."))
   (let ((unknown (set-difference locked (append (mapcar #'first +persona-fields+) (mapcar #'first +team-fields+)))))
     (when unknown (error "praxeon/persona-ui: LOCKED names no field of a persona or a team: ~S." unknown)))
   (%make-editor :prefix prefix :library library :caller caller :layout layout :locales locales
@@ -176,7 +221,7 @@ as described here.
                 :means (%check-pairs means "MEANS") :corpora (%check-pairs corpora "CORPORA")
                 :excluded-means excluded-means :rules rules :budget budget :count-tokens count-tokens
                 :locked locked :may-edit may-edit :may-create may-create :labels labels
-                :finding-text finding-text))
+                :finding-text finding-text :trial trial :person person))
 
 (defstruct (request (:conc-name %r-))
   "One request: the EDITOR, the ENV, the LIBRARY it uses, and who the CALLER is."
@@ -365,9 +410,9 @@ gives BASE's value."
 
 ;;; --- writing the pages -----------------------------------------------------------------------
 
-(defun %respond (r status title contents)
+(defun %respond (r status title contents &optional headers)
   (let ((form:*problem-labels* (list :error (%label r :error) :warning (%label r :warning))))
-    (list status (list :content-type "text/html; charset=utf-8" :cache-control "no-store")
+    (list status (list* :content-type "text/html; charset=utf-8" :cache-control "no-store" headers)
           (list (funcall (editor-layout (%r-editor r)) (%r-env r) title
                          (lambda ()
                            (spin:with-html (:div :class "hy-persona-editor" (funcall contents)))))))))
@@ -496,10 +541,12 @@ a draft in which it may be empty. LEFT-OUT is how many members of a copied team 
           (:form :method "post" :action action
             (when version (:input :type "hidden" :name "version" :value version))
             (dolist (field (%fields d)) (%write-field r d field findings read-only))
-            (unless read-only
+            (when (or (not read-only) (%may-try-p r d))
               (:div :class "buttons"
-                (:button :type "submit" :class "button is-primary" (%label r :save))
-                (%link (%url r) (%label r :cancel))))))))))
+                (unless read-only (:button :type "submit" :class "button is-primary" (%label r :save)))
+                (when (%may-try-p r d)
+                  (:button :type "submit" :class "button" :formaction (%trial-url r d new-p from) (%label r :try)))
+                (unless read-only (%link (%url r) (%label r :cancel)))))))))))
 
 (defun %list-section (r heading definitions kind new-label none-label)
   (spin:with-html
@@ -643,9 +690,9 @@ other path."
                                        :library (if (functionp library) (funcall library env) library)))
                       (segments (remove "" (uiop:split-string (subseq path (length prefix)) :separator "/")
                                         :test #'string=)))
-                 (if post-p
-                     (bt:with-lock-held ((editor-lock editor)) (%route r segments t))
-                     (%route r segments nil))))))))))
+                 (cond ((%trial-segments-p segments) (%trial-route r segments post-p))
+                       (post-p (bt:with-lock-held ((editor-lock editor)) (%route r segments t)))
+                       (t (%route r segments nil)))))))))))
 
 (defun wrap-editor (editor app)
   "A Clack app that sends requests under EDITOR's prefix to EDITOR-APP and the rest to APP."

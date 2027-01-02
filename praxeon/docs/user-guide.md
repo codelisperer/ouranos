@@ -3206,7 +3206,54 @@ links and forms, and need no script.
 - **Posts from another site** are refused by their `Sec-Fetch-Site` or `Origin` header, and each form carries the
   token of `hyperion/csrf:wrap-csrf` when the app uses it. A proxy in front must pass the `Host` header on.
 
-The editor cannot try a persona out. `praxeon/examples/persona-editor` is an app with the editor in it.
+`praxeon/examples/persona-editor` is an app with the editor in it, and with a team of three personas in files.
+
+### Try a persona before it is saved
+
+A persona's `samples` are prompts a user would write. With `:trial`, the editor's form has a button that runs
+them against the draft:
+
+```lisp
+(praxeon/persona-ui:make-persona-editor
+ ;; ... as above, and:
+ :person (lambda (env) (user-id (signed-in-user env)))     ; whose trial it is; required when LIBRARY is a function
+ :trial (lambda (env draft)                                ; plan-trial's arguments, or NIL for no model
+          (declare (ignore draft))
+          (list :resolver (lambda (persona context) (provider-for (signed-in-user env)))
+                :policy :hosted :consent #'consented-p
+                :means #'register-app-tools
+                :safe-means '("search" "read-document"))))
+```
+
+- **Nothing runs until the person starts it.** The button opens a page that says which model it is, whether it
+  runs on this computer, and the most calls and tokens the trial can use. When the model may cost something,
+  they must also tick a box that says they agree, and the server refuses to start without it. Every model
+  not known to run on this machine counts as one that may cost something; pass `:charges nil` for a server of
+  your own.
+- **The trial runs on the provider of the plan.** The resolver is called once, when the plan is made, so a
+  setting that changes afterwards does not send the draft to a model the person was not shown.
+- **A tool runs only when `:safe-means` names it.** The model is offered the others too, and a call of one is
+  recorded and answered with "not run". Name only tools that read. A tool that calls a model itself spends tokens
+  that the trial does not count.
+- **Each sample is a conversation of its own, and nothing is stored.** The agent is built with `persona-agent`,
+  so the app's rules come first and a caller cannot try a persona they may not see.
+- **Limits.** By default, five samples, four model calls for each, and `praxeon/llm:*default-max-tokens*` for each
+  reply; `:max-samples`, `:max-steps` and `:max-tokens` change them. A model that reasons before it answers uses
+  part of that limit for it, so a small one can leave no reply. The trial has a ledger of its own, so
+  an app that limits what its users spend does two things: it returns NIL from `:trial` when the user has nothing
+  left, and it passes `:on-end`, a function of the result, to add `trial-result-tokens` to what the user has used.
+- **The app's rules.** One more call asks the model whether the persona contradicts them, and the page shows what
+  it says as an opinion. It does not stop a save. A small model may not finish, and the page then says that the
+  persona was not compared. `:check-rules nil` leaves it out.
+- **In one process.** The drafts and the results are kept in memory for an hour, up to 100 of them, and four
+  trials run at once in one editor, two of them for one `:person`. Behind several processes, a person's requests must reach the same one.
+- **Personas only.** A team's form has no such button, and a persona is tried without a team's brief.
+
+Without the editor, `(praxeon/persona:plan-trial persona ...)` gives the plan and `run-trial` runs it. The app
+shows the plan and asks; `run-trial` does not.
+
+The ledger that `persona-agent` needs can come from a grant the app makes in its own process:
+`(praxeon/ceiling:make-ledger (praxeon/ceiling:local-grant "ann" :tokens 50000 :calls 20))`.
 
 ## 18. Run the tests
 

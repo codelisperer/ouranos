@@ -231,3 +231,9 @@ before, for these reasons.
   nothing needed the parts.
 - The section on who may reach which member of a team is new. It follows the hub's review of the editor
   (#1655), which found that a user could write instructions for an operator's persona through a team's brief.
+
+Revised again on 2027-01-01, for trying a persona before it is saved (#1547). `plan-trial` and `run-trial` build
+the draft's agent with `persona-agent`, so the rules, the caller and the provider policy hold in a trial as they
+do in use. What a trial adds: a ledger of its own with a cap, and tools that do nothing unless the app names
+them as safe. Whether a persona contradicts the app's rules is asked of the model in a trial, and is shown as
+its opinion. No fixed check can decide it, and it stops no save.
