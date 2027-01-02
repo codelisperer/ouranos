@@ -48,6 +48,14 @@ ABSENT from the tool table unless something permits it: see AGENT-TOOL-SPECS."
   (allow nil)
   (max-per-turn nil))
 
+(defstruct (labelled-result (:constructor %make-labelled-result (text labels)))
+  "What a means returns when its result may not go to every model provider. TEXT is what the model is
+told, and LABELS, a list of strings, says what kind of data it holds. An agent with a data policy
+(MAKE-AGENT :DATA-POLICY) asks it about each label before the result is sent to a provider. In an agent
+without one the result is sent as any other."
+  (text "" :type string)
+  (labels '() :type list))
+
 (defstruct (agent (:constructor make-agent))
   "A runtime agent.
 
@@ -147,6 +155,28 @@ client rendering `agent-history' still shows the whole conversation."
   ;; holds the untrusted calls either, since :CONVERSATION finds those in the history as well.
   ;; See %CONVERSATION-TAINTED-P.
   (conversation-taint nil)
+  ;; RULES AN AGENT CARRIES (ADR-0004), so they hold on every path that runs it: RUN-TURN,
+  ;; RUN-TURN-THROUGH, CONTINUE-TURN, a workflow step, or another agent calling it as a means. An
+  ;; agent that sets none of them runs as before.
+  ;;   STAGES             PRAXEON/TURN stages around each turn, outside any a caller passes. LOCALE
+  ;;                      is the locale of the TURN they get when the caller names none.
+  ;;   PERMIT             the caller's authority. Where a permit is passed too, both must allow.
+  ;;   DATA-POLICY        a function of a result's label and the provider, true when that provider may
+  ;;                      see such a result; see %WITH-WITHHELD. The provider is NIL when it is not
+  ;;                      known, as for a call from outside (RUN-GUARDED-CALL).
+  ;;   BEFORE-MODEL-CALL  a function of the estimated input tokens, called before each model call. It
+  ;;                      stops the call by signalling, as CEILING:CHECK-BUDGET does.
+  ;;   AFTER-MODEL-CALL   a function of a plist of what a model call used: :INPUT, :OUTPUT, :CACHE-READ
+  ;;                      and :CACHE-WRITE as the provider reported them, NIL for a count it did not,
+  ;;                      :ESTIMATED-INPUT, :ESTIMATED-OUTPUT and :BREAKDOWN.
+  ;;   EVENT-FIELDS       a plist added to each event of its turns, with its :MODEL and :PROVIDER.
+  (stages '() :type list)
+  (locale "en" :type string)
+  (permit nil)
+  (data-policy nil)
+  (before-model-call nil)
+  (after-model-call nil)
+  (event-fields '() :type list)
   ;; The agents REGISTER-AGENT-AS-MEANS made means of this one, for AGENT-DELEGATES (#1618).
   (sub-agents '() :type list)
   (history '() :type list))               ; list of praxeon/llm messages
@@ -161,7 +191,8 @@ NIL means not recorded, so either recorded value is kept over it."
   "Give TO, an agent just made, FROM's conversation, and return TO. What moves is the history and
 the state needed to read it as it was read before: the retrieved context, the offloaded and
 cleared tool results with the store they are in, the untrusted-content records, the turn guard,
-the thread memory, and where the last trim left the history (TRIM-FROM). TO's conversation
+the thread memory, and where the last trim left the history (TRIM-FROM). FROM's data policy moves too
+when TO has none, so that a labelled result does not reach a provider it was kept from. TO's conversation
 taint becomes the higher of the two agents' values (%HIGHER-TAINT), so a value the app gave TO is
 not lowered. TO is private when either agent is, so a conversation that was private stays
 private on an agent the app built without :PRIVATE (#983, the hub's review of #1027). TO keeps
@@ -178,6 +209,7 @@ its conversation should go on, such as praxeon/web when a session's grant change
         (agent-conversation-taint to) (%higher-taint (agent-conversation-taint from)
                                                      (agent-conversation-taint to))
         (agent-private to) (or (agent-private from) (agent-private to))
+        (agent-data-policy to) (or (agent-data-policy to) (agent-data-policy from))
         (agent-thread-memory to) (agent-thread-memory from)
         (agent-trim-from to) (agent-trim-from from))
   ;; The result index names results in FROM's store, so the store goes with it.
@@ -648,6 +680,14 @@ host that authorises some other way use the same machinery."
           ((null permit) nil)
           (t (and (funcall permit capability) t)))))
 
+(defun %permit-for (agent permit)
+  "The permit a call of AGENT's runs under: PERMIT, AGENT's own, or, with both, one that allows only what
+both allow."
+  (let ((own (agent-permit agent)))
+    (cond ((null own) permit)
+          ((null permit) own)
+          (t (lambda (capability) (and (funcall own capability) (funcall permit capability)))))))
+
 (defun agent-means-for (agent &key permit)
   "The MEANS-ENTRYs a caller described by PERMIT may use -- the tool table, ASSEMBLED.
 
@@ -657,6 +697,7 @@ prompt, no model output, no injected instruction -- can reach a means that was n
 advertised, because refusing it is not a decision anything makes at call time. It is a
 table that does not contain it."
   (loop for e being the hash-values of (agent-means agent)
+        with permit = (%permit-for agent permit)
         when (means-permitted-p e permit) collect e))
 
 (defun agent-tool-specs (agent &key permit)
@@ -759,6 +800,83 @@ is NIL. Messages and parts that do not change are the same objects."
                     (if changed (llm:msg (llm:role m) parts) m))
                   m)))
           messages))
+
+(defparameter +withheld-result+
+  "[The tool ran. Its result is withheld under the app's data policy, because this model may not see it.]"
+  "What takes the place of a tool result the agent's data policy keeps from its provider (ADR-0004).")
+
+(defun %labels-allowed-p (agent labels provider)
+  "Whether AGENT's data policy lets PROVIDER, or NIL for one that is not known, see a result with LABELS."
+  (let ((policy (agent-data-policy agent)))
+    (or (null policy) (every (lambda (label) (funcall policy label provider)) labels))))
+
+(defun %with-withheld (agent messages)
+  "MESSAGES with +WITHHELD-RESULT+ in place of every tool result AGENT's data policy keeps from its
+provider, and a :RESULT-WITHHELD event for each. The policy is asked for each request, because the
+provider, or what the user agreed to, can have changed since the last one. The history keeps the result."
+  (if (null (agent-data-policy agent))
+      messages
+      (let ((provider (agent-provider agent)) (uses nil))
+        (%map-tool-results
+         messages
+         (lambda (part)
+           (let ((id (getf part :tool-use-id)) (labels (getf part :labels)))
+             (unless (%labels-allowed-p agent labels provider)
+               (let ((use (find id (or uses (setf uses (%tool-uses messages)))
+                                :key (lambda (u) (getf u :id)) :test #'equal)))
+                 (evt:emit :result-withheld :id id :name (getf use :name) :labels labels
+                                            :provider (%provider-name provider)))
+               (llm:tool-result-part id +withheld-result+ (getf part :is-error)))))))))
+
+(defun %without-labelled (agent messages)
+  "MESSAGES for AGENT's thread observer, which has a provider of its own that the data policy is not asked
+about: with a data policy, no labelled result is in them."
+  (if (null (agent-data-policy agent))
+      messages
+      (%map-tool-results messages
+                         (lambda (part)
+                           (when (getf part :labels)
+                             (llm:tool-result-part (getf part :tool-use-id) +withheld-result+
+                                                   (getf part :is-error)))))))
+
+(defun %provider-name (provider)
+  (and provider (string-downcase (class-name (class-of provider)))))
+
+(defun %result-labels (messages)
+  "The labels of the tool results in MESSAGES, each once."
+  (let ((labels '()))
+    (dolist (m messages (nreverse labels))
+      (let ((content (llm:content m)))
+        (when (listp content)
+          (dolist (part content)
+            (dolist (label (getf part :labels))
+              (pushnew label labels :test #'equal))))))))
+
+(defun %with-labels (text messages)
+  "TEXT, labelled with the labels of the tool results in MESSAGES when there are any, because TEXT was
+made from them."
+  (let ((labels (%result-labels messages)))
+    (if labels (labelled-result text labels) text)))
+
+(defun %handle-labels (agent handle)
+  "The labels of the stored result HANDLE names, from its part in AGENT's history. When the history does
+not say, and AGENT has a data policy, the label is \"unknown\", which a policy that allows only the labels
+it knows refuses."
+  (let* ((id (loop for key being the hash-keys of (agent-result-index agent) using (hash-value entry)
+                   when (equal handle (getf entry :handle)) return key))
+         (named (format nil "kept outside the conversation as ~A:" handle)))
+    (dolist (m (agent-history agent) (and (agent-data-policy agent) (list "unknown")))
+      (let ((content (llm:content m)))
+        (when (listp content)
+          (dolist (part content)
+            (when (and (eq :tool-result (getf part :type))
+                       (if id
+                           (equal id (getf part :tool-use-id))
+                           ;; The index is this process's, so after a restart a result is found by
+                           ;; the stand-in that names it.
+                           (let ((text (getf part :content)))
+                             (and (stringp text) (search named text)))))
+              (return-from %handle-labels (getf part :labels)))))))))
 
 (defun %with-cleared (agent messages)
   "MESSAGES with the stand-in in place of every result AGENT has cleared."
@@ -912,7 +1030,10 @@ shows which values keep the task succeeding (#319, and the maintainer's rule on 
         (agent-never-clear agent) never-clear)
   (register-means agent *read-result-means*
                   "Read part of a tool result that is kept outside the conversation, by the handle its stand-in names: a range of lines, a range of characters, or the lines that contain a string. What it returns is the stored text exactly."
-                  (lambda (args) (%read-result agent args))
+                  (lambda (args)
+                    (let ((text (%read-result agent args))
+                          (labels (%handle-labels agent (and (hash-table-p args) (gethash "handle" args)))))
+                      (if labels (labelled-result text labels) text)))
                   :schema (%read-result-schema))
   agent)
 
@@ -1082,7 +1203,7 @@ Nothing in the history is mutated: the agent's history is the record, this is th
 the facts are never written back into the conversation (which would make them permanent, and pay
 for them on every later turn). The one change is to the turn's guard: when an assembled item is
 untrusted, the turn becomes untrusted (#317's taint ruling)."
-  (let* ((history (%clear-batch agent (%with-cleared agent (agent-history agent))))
+  (let* ((history (%clear-batch agent (%with-cleared agent (%with-withheld agent (agent-history agent)))))
          (memory (agent-thread-memory agent))
          (start (and memory (%replacing-start memory history)))
          ;; THE TEXT FIRST, and no cut without it (#908's review): with no observations, after
@@ -1216,7 +1337,12 @@ are marked as this agent judges its windows (#906)."
   (when read-tool
     (register-means agent *read-observed-messages-means*
                     "Return the messages of this conversation that an observation, given by its id, was taken from, exactly as they were written. Use it when an observation leaves out a detail you need."
-                    (lambda (args) (%read-observed-messages agent (and (hash-table-p args) (gethash "id" args))))
+                    (lambda (args)
+                      (let ((id (and (hash-table-p args) (gethash "id" args))))
+                        (%with-labels (%read-observed-messages agent id)
+                          (loop for i in (nth-value 1 (%observed-positions agent id))
+                                for message = (nth (1- i) (agent-history agent))
+                                when message collect message))))
                     :schema (%string-arg-schema "id" "The observation's id, as shown in the observations.")
                     ;; Each call can return many messages, so a turn reads a few at most.
                     :max-per-turn 5))
@@ -1302,7 +1428,8 @@ alternate for every provider."
 has already happened."
   (let ((memory (agent-thread-memory agent)))
     (when memory
-      (handler-case (obs:observe-turn (thread-memory-observer memory) (agent-history agent))
+      (handler-case (obs:observe-turn (thread-memory-observer memory)
+                                      (%without-labelled agent (agent-history agent)))
         (error (e)
           (log:warn "praxeon/actor: the thread's observer could not be given the turn"
                     :agent (agent-name agent)
@@ -1496,15 +1623,28 @@ the call."
   (multiple-value-bind (messages estimate breakdown) (request-messages agent)
     ;; A cancelled call reports the prompt estimate too, so a ledger can charge it when the
     ;; provider had reported no input count (#984).
+    (when (agent-before-model-call agent)
+      (funcall (agent-before-model-call agent) (+ estimate (getf breakdown :system 0))))
     (handler-bind ((cnd:completion-cancelled
-                     (lambda (c) (setf (cnd:completion-cancelled-estimated-input c) estimate))))
+                     (lambda (c)
+                       (setf (cnd:completion-cancelled-estimated-input c) estimate)
+                       (%after-model-call
+                        agent
+                        :input (cnd:completion-cancelled-input-tokens c)
+                        :output (cnd:completion-cancelled-output-tokens c)
+                        :cache-read (cnd:completion-cancelled-cache-read-tokens c)
+                        :cache-write (cnd:completion-cancelled-cache-write-tokens c)
+                        :estimated-input (+ estimate (getf breakdown :system 0))
+                        :estimated-output (cnd:completion-cancelled-estimated-output c)
+                        :breakdown breakdown))))
       (let* ((provider (agent-provider agent))
              (specs (agent-tool-specs agent :permit permit))
              ;; True when the wrap-up keeps the tools and forbids a call through the provider's
              ;; own setting. With no tools there is nothing to keep, and a tool choice sent
              ;; without tools is an error at Anthropic.
              (forbid (and wrap-up specs (llm:honours-tool-choice-none-p provider))))
-        (values (apply #'llm:complete provider
+        (let ((completion
+                (apply #'llm:complete provider
                        messages
                        :system (if wrap-up
                                    (%with-wrap-up (agent-system-parts agent))
@@ -1512,8 +1652,23 @@ the call."
                        :tools (if (and wrap-up (not forbid)) nil specs)
                        :max-tokens (%output-limit agent max-tokens)
                        ;; Only on a wrap-up, so every other request is built as before.
-                       (and forbid (list :tool-choice :none)))
-                estimate breakdown)))))
+                       (and forbid (list :tool-choice :none)))))
+          (%after-model-call
+           agent
+           :input (llm:completion-input-tokens completion)
+           :output (llm:completion-output-tokens completion)
+           :cache-read (llm:completion-cache-read-tokens completion)
+           :cache-write (llm:completion-cache-write-tokens completion)
+           :estimated-input (+ estimate (getf breakdown :system 0))
+           :estimated-output (prompt:messages-tokens (list (%assistant-message completion)))
+           :breakdown breakdown)
+          (values completion estimate breakdown))))))
+
+(defun %after-model-call (agent &rest usage)
+  "Give USAGE, a plist, to AGENT's AFTER-MODEL-CALL function, if it has one. Here rather than in the turn
+loop, so a call is counted when the turn fails after it."
+  (when (agent-after-model-call agent)
+    (funcall (agent-after-model-call agent) usage)))
 
 (defun %deliberate-step (agent permit limit step &optional wrap-up)
   "DELIBERATE for STEP of a turn, with the turn's cancel handle given to the provider and, while
@@ -1551,7 +1706,7 @@ only at the moment of listing."
     (unless entry
       (error 'cnd:means-failure :means means-name
                                 :cause "no such means registered"))
-    (unless (means-permitted-p entry permit)
+    (unless (means-permitted-p entry (%permit-for agent permit))
       ;; Deliberately the same shape of failure as an unknown means. A caller who may not
       ;; use a means learns nothing from the refusal that they could not learn by guessing
       ;; a name -- so the reply cannot be used to enumerate what exists.
@@ -1564,7 +1719,9 @@ only at the moment of listing."
       ;; different symbol, and recovery would silently never fire.
       (restart-case
           (handler-case (funcall fn argument)
-            (error (e)
+            ;; An error that waits for a decision about a delegated turn goes on to the app's
+            ;; handler with that turn's restarts.
+            ((and error (not cnd:decision-required)) (e)
               (error 'cnd:means-failure :means means-name :cause e)))
         (cnd:retry-action ()
           :report "Re-attempt this means."
@@ -1615,11 +1772,22 @@ rather than :OK, because the call has not produced its result yet; the means rep
 later with an event of its own that carries the call's :ID."
   (text "" :type string))
 
+(defun labelled-result (text labels)
+  "TEXT as a means's result, labelled with LABELS: a string or a keyword, or a list of them. A keyword
+counts as its name in lower case, since a label is stored with the history as text."
+  (let ((labels (mapcar (lambda (label)
+                          (etypecase label
+                            (string label)
+                            (keyword (string-downcase label))))
+                        (if (listp labels) labels (list labels)))))
+    (unless labels (error "praxeon/actor: a labelled result needs a label"))
+    (%make-labelled-result (%result-string text) labels)))
+
 (defun %apply-call (agent name args permit &key id)
   "Apply the means NAME to ARGS through ACT, with *TOOL-CALL-ID* bound to ID. Return its result
 as a string; a second value that is true when the means reported an error for the model to see
 (#527); the outcome, :OK, :STARTED for a STARTED-RESULT (#532), or the condition's OUTCOME; and
-how many milliseconds the call took.
+how many milliseconds the call took; and the labels of a LABELLED-RESULT.
 
 A means reports such an error by signalling CND:TOOL-ERROR-RESULT. The handler here takes only
 that case, and gives the model the condition's text as an error result. Every other failure
@@ -1637,9 +1805,11 @@ and ends the turn when nothing handles it, as before."
                                  (values (cnd:tool-error-result-text cause) t
                                          (cnd:tool-error-result-outcome cause) (ms))))))))
           (let ((result (let ((*tool-call-id* id)) (act agent name args :permit permit))))
-            (if (started-result-p result)
-                (values (started-result-text result) nil :started (ms))
-                (values (%result-string result) nil :ok (ms)))))))))
+            (cond ((started-result-p result)
+                   (values (started-result-text result) nil :started (ms)))
+                  ((labelled-result-p result)
+                   (values (labelled-result-text result) nil :ok (ms) (labelled-result-labels result)))
+                  (t (values (%result-string result) nil :ok (ms))))))))))
 
 (defun %means-source (agent name)
   (let ((entry (gethash name (agent-means agent))))
@@ -1676,20 +1846,63 @@ withholds, or AGENT is private. RETAIN-CONTENT does not change it, because it is
 and otherwise what it already was, which an enclosing private turn has made NIL."
   (and (not (agent-private agent)) aion/log:*log-condition-details*))
 
+(defun %event-fields-for (agent)
+  "What EVT:*FIELDS* is during a turn of AGENT: its EVENT-FIELDS with its model and provider, or NIL, so
+the events of an agent without any do not carry those of the one that called it."
+  (let ((provider (agent-provider agent)))
+    (and (agent-event-fields agent)
+         (append (agent-event-fields agent)
+                 (list :model (and provider (llm:model-of provider)) :provider (%provider-name provider))))))
+
 (defmacro %with-agent-privacy ((agent) &body body)
-  "Run BODY, a turn of AGENT, with its privacy in force (#983)."
+  "Run BODY, a turn of AGENT, with its privacy (#983) and its event fields in force."
   (let ((a (gensym "AGENT")))
     `(let* ((,a ,agent)
             (evt:*withhold-content* (%withhold-content-for ,a))
             (evt:*withhold-from-logs* (%withhold-from-logs-for ,a))
-            (aion/log:*log-condition-details* (%condition-details-for ,a)))
+            (aion/log:*log-condition-details* (%condition-details-for ,a))
+            (evt:*fields* (%event-fields-for ,a)))
        ,@body)))
 
 (defun %append-history (agent &rest messages)
   (setf (agent-history agent) (append (agent-history agent) messages)))
 
-(defun run-turn (agent user-input &key (max-steps 8) permit max-tokens principal
-                                       (on-hold nil on-hold-p) held claim cancel on-step-limit)
+(defun %through-stages (agent stages input locale function)
+  "Run FUNCTION, which takes the turn's input and returns RUN-TURN's values, inside AGENT's own stages and
+then STAGES. Returns the final TURN and FUNCTION's second and third values."
+  (let ((outcome nil) (more nil))
+    (values (turn:run-chain
+             (let ((chain stages))
+               ;; Coalton checks that CHAIN is a list, not what is in it (#110).
+               (boundary:check-elements chain 'aion/interceptor:interceptor
+                                        :function 'turn:run-chain :argument 'chain)
+               (append (boundary:check-elements (agent-stages agent) 'aion/interceptor:interceptor
+                                                :function 'turn:run-chain :argument 'agent-stages)
+                       chain))
+             (lambda (tn)
+               ;; It reads the turn's INPUT rather than the argument, so an enter stage that rewrote
+               ;; the input (translation, redaction) is what the model sees.
+               (multiple-value-bind (reply ended value) (funcall function (turn:turn-input tn))
+                 (setf outcome ended more value)
+                 ;; TURN-REPLY is a String, and an abandoned or held turn has no text.
+                 (turn:with-reply tn (or reply ""))))
+             (turn:make-turn input (or locale (agent-locale agent))))
+            outcome more)))
+
+(defun %through-own-stages (agent input function)
+  "FUNCTION's values, as %THROUGH-STAGES takes it, with AGENT's own stages around it: the reply is what
+they made of it, and a turn they halted gives NIL, :HALTED and the turn's note."
+  (if (null (agent-stages agent))
+      (funcall function input)
+      (multiple-value-bind (tn outcome more) (%through-stages agent '() input nil function)
+        (let ((reply (turn:turn-reply tn)))
+          (cond ((turn:turn-halted tn) (values nil :halted (turn:turn-note tn)))
+                ((null outcome) reply)
+                ;; A turn that ended without an answer has one only when a stage gave it one.
+                (t (values (and (plusp (length reply)) reply) outcome more)))))))
+
+(defun run-turn (agent user-input &rest options &key max-steps permit max-tokens principal on-hold
+                                                  held claim cancel on-step-limit)
   "Run one full turn: record USER-INPUT, then deliberate and act until the model
 replies with no further tool call. Returns the model's final text. MAX-STEPS
 bounds the deliberate/act cycle so a misbehaving loop stays finite.
@@ -1777,7 +1990,19 @@ ordinary answer. The wrap-up counts as a step, so MAX-STEPS
 stays the ceiling, and emits the usual :USAGE event. A turn that answers earlier is unchanged.
 :WRAP-UP needs MAX-STEPS of at least 2; any other value, or :WRAP-UP with fewer steps, signals an
 error before anything is recorded. A wrap-up that asks for tools anyway signals
-DELIBERATION-FAILURE, and its calls are not run or recorded."
+DELIBERATION-FAILURE, and its calls are not run or recorded.
+
+AN AGENT'S OWN RULES (MAKE-AGENT's :STAGES, :PERMIT, :DATA-POLICY, :BEFORE-MODEL-CALL and
+:AFTER-MODEL-CALL) apply here and on every other path that runs the agent. A turn one of its own stages
+halted returns NIL, :HALTED and the stage's reason. Its own stages change the reply that is returned, and
+not the history or the :ANSWER and :TEXT-DELTA events, which have what the model wrote."
+  (declare (ignore max-steps permit max-tokens principal on-hold held claim cancel on-step-limit))
+  (%through-own-stages agent user-input
+                       (lambda (input) (apply #'%run-turn-inside agent input options))))
+
+(defun %run-turn-inside (agent user-input &key (max-steps 8) permit max-tokens principal
+                                            (on-hold nil on-hold-p) held claim cancel on-step-limit)
+  "RUN-TURN without the agent's own stages."
   (%check-on-step-limit on-step-limit max-steps)
   (let* ((*principal* (or principal *principal*))
          (*turn-cancel* (or cancel *turn-cancel*))
@@ -1837,8 +2062,7 @@ steps use (praxeon/trace, #1225). A held turn that CONTINUE-TURN resumes emits i
   (let ((provider (agent-provider agent)))
     (evt:emit :turn-started :agent (agent-name agent)
                             :model (and provider (llm:model-of provider))
-                            :provider (and provider
-                                           (string-downcase (class-name (class-of provider))))
+                            :provider (%provider-name provider)
                             :conversation (agent-conversation agent)
                             :max-steps max-steps))
   (progn
@@ -1850,10 +2074,16 @@ steps use (praxeon/trace, #1225). A held turn that CONTINUE-TURN resumes emits i
         (return (%end-cancelled step)))
       (evt:emit :deliberating :step step)
       (multiple-value-bind (completion estimate breakdown)
-          (handler-case (%deliberate-step agent permit limit step
-                                          (and (eq on-step-limit :wrap-up)
-                                               (= step (1- max-steps))))
-            (cnd:completion-cancelled (c) (return (%end-cancelled step c))))
+          (restart-case
+              (handler-case (%deliberate-step agent permit limit step
+                                              (and (eq on-step-limit :wrap-up)
+                                                   (= step (1- max-steps))))
+                (cnd:completion-cancelled (c) (return (%end-cancelled step c))))
+            ;; For an error that asks what to do, such as the budget's before this call.
+            (cnd:abandon-turn ()
+              :report "End the turn with no answer."
+              :test (lambda (c) (or (null c) (typep c 'cnd:decision-required)))
+              (return (values nil :abandoned))))
         ;; Economic calculation: report what this step cost so the scarce resource
         ;; (the token budget) is visible. :ESTIMATED-INPUT is what the history budget was
         ;; enforced against and :INPUT is what the provider actually charged -- two numbers
@@ -2025,7 +2255,15 @@ acyclic to stay finite."
          ;; sees the coordinator's user texts instead (#827).
          (multiple-value-prog1 (let ((*outer-user-texts* (user-texts coordinator))
                                      (*delegated* t))
-                                 (run-turn sub (or task "") :permit permit))
+                                 (multiple-value-bind (reply outcome reason)
+                                     (run-turn sub (or task "") :permit (%permit-for coordinator permit))
+                                   ;; The answer was made from what the sub-agent read, so it has the
+                                   ;; labels of that.
+                                   (%with-labels (if (eq outcome :halted)
+                                                     (format nil "The ~A agent did not run: ~A"
+                                                             (agent-name sub) reason)
+                                                     reply)
+                                     (agent-history sub))))
            ;; What the sub-agent read reaches the coordinator in its answer (#827). Only what
            ;; it read: a sub-agent untrusted only because an earlier task was delegated to it
            ;; (:DELEGATED) has nothing untrusted to pass back (#949's review).
@@ -2088,14 +2326,15 @@ are the ones REGISTER-AGENT-AS-MEANS was given, whether or not the means is stil
 ;;;     is a fact about the chain rather than a comment.
 ;;; --------------------------------------------------------------------------
 
-(defun run-turn-through (agent input &key (locale "en") chain (max-steps 8) permit
+(defun run-turn-through (agent input &key locale chain (max-steps 8) permit
                                           max-tokens principal (on-hold nil on-hold-p) held
                                           claim on-step-limit)
   "Run one turn for AGENT through CHAIN, returning the final TURN (not a string).
 
 CHAIN is a list of stages built with PRAXEON/TURN's ENTER-STAGE / LEAVE-STAGE /
 GUARD-STAGE; the default is no stages, which is exactly RUN-TURN with a value wrapped
-around it. The model call is the effect at the edge, so a guard that halts on the way in
+around it. An agent's own stages (MAKE-AGENT :STAGES) run outside CHAIN. LOCALE is the turn's, and the
+agent's LOCALE, which is en by default, when it is NIL. The model call is the effect at the edge, so a guard that halts on the way in
 means it never happens.
 
 Returns the turn so the caller can distinguish an answer from a refusal -- ask
@@ -2113,25 +2352,10 @@ The leave stages run after the effect in every case, so the final reply is what 
 effect's reply. A guardrail that adds a note to the reply adds it to an abandoned turn's empty
 reply too, and the turn is returned with that note and :ABANDONED. The second value says how the
 model's part of the turn ended, not what the final reply contains."
-  (let ((outcome nil) (held-turn nil))
-    (values
-     (turn:run-chain
-      ;; Coalton checks that CHAIN is a list, not what is in it (#110).
-      (boundary:check-elements chain 'aion/interceptor:interceptor
-                               :function 'turn:run-chain :argument 'chain)
-      (lambda (tn)
-        ;; The one impure pivot. It reads the turn's INPUT rather than the argument, so an
-        ;; enter stage that rewrote the input (translation, redaction, a system preamble) is
-        ;; what the model actually sees.
-        (multiple-value-bind (reply ended held-value)
-            (apply #'run-turn agent (turn:turn-input tn)
-                   :max-steps max-steps :permit permit :max-tokens max-tokens
-                   :on-step-limit on-step-limit
-                   :principal principal :held held :claim claim
-                   (when on-hold-p (list :on-hold on-hold)))
-          (setf outcome ended held-turn held-value)
-          ;; TURN-REPLY is a String, and an abandoned or held turn has no text.
-          (turn:with-reply tn (or reply ""))))
-      (turn:make-turn input locale))
-     outcome
-     held-turn)))
+  (%through-stages agent chain input locale
+                   (lambda (input)
+                     (apply #'%run-turn-inside agent input
+                            :max-steps max-steps :permit permit :max-tokens max-tokens
+                            :on-step-limit on-step-limit
+                            :principal principal :held held :claim claim
+                            (when on-hold-p (list :on-hold on-hold))))))

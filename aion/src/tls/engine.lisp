@@ -44,10 +44,10 @@
    ;; A condition the config's server-name function signalled, held until ENGINE-HANDSHAKE can
    ;; signal it outside mbedTLS's frames (#125).
    (server-name-condition :initform nil :accessor %server-name-condition)
-   ;; The name the server-name callback was first given in this handshake, and what it
-   ;; returned to mbedTLS, as (NAME . CODE). A TLS 1.3 HelloRetryRequest makes mbedTLS run the
-   ;; callback again for the second ClientHello; the cached answer is returned instead of
-   ;; calling the server-name function twice (#125).
+   ;; The name the server-name callback was first given in this handshake, and the two values the
+   ;; server-name function returned for it, as (NAME CHAIN KEY). A TLS 1.3 HelloRetryRequest makes
+   ;; mbedTLS run the callback again for the second ClientHello; this answer is used again instead
+   ;; of calling the function twice (#125).
    (server-name-answer :initform nil :accessor %server-name-answer))
   (:documentation "One TLS connection, client or server by its config, over memory buffers."))
 
@@ -92,18 +92,17 @@ an ASCII name."
     (dotimes (i len s)
       (setf (char s i) (code-char (cffi:mem-aref name :unsigned-char i))))))
 
-(defun %choose-certificate (engine ssl name)
-  "Ask ENGINE's config's server-name function about NAME and act on the answer. Returns 0 to go
-on with the handshake, or a non-zero value to end it with the unrecognized_name alert."
-  (multiple-value-bind (chain key) (funcall (%server-name (%config engine)) name)
-    (cond ((null chain) 0)
-          ((eq chain :refuse) -1)
-          ((and (typep chain 'certificate-chain) (typep key 'private-key)
-                (%pointer chain) (%pointer key))
-           (let ((code (%ssl-set-hs-own-cert ssl (%pointer chain) (%pointer key))))
-             (if (zerop code) 0 (%check code "mbedtls_ssl_set_hs_own_cert"))))
-          (t (error "aion/tls: a server-name function must return a certificate chain and its key, NIL or :REFUSE, not ~S and ~S"
-                    chain key)))))
+(defun %use-certificate (ssl chain key)
+  "Act on a server-name function's answer, CHAIN and KEY. Returns 0 to go on with the handshake,
+or a non-zero value to end it with the unrecognized_name alert."
+  (cond ((null chain) 0)
+        ((eq chain :refuse) -1)
+        ((and (typep chain 'certificate-chain) (typep key 'private-key)
+              (%pointer chain) (%pointer key))
+         (let ((code (%ssl-set-hs-own-cert ssl (%pointer chain) (%pointer key))))
+           (if (zerop code) 0 (%check code "mbedtls_ssl_set_hs_own_cert"))))
+        (t (error "aion/tls: a server-name function must return a certificate chain and its key, NIL or :REFUSE, not ~S and ~S"
+                  chain key))))
 
 (cffi:defcallback %server-name-callback :int
     ((p :pointer) (ssl :pointer) (name :pointer) (len :size))
@@ -113,24 +112,26 @@ on with the handshake, or a non-zero value to end it with the unrecognized_name 
         -1
         (let ((name (%sni-name name len))
               (answer (%server-name-answer engine)))
-          (cond
-            ;; The second ClientHello after a HelloRetryRequest. The certificate chosen the
-            ;; first time is still in the handshake's list (mbedtls_ssl_set_hs_own_cert keeps
-            ;; it until the handshake ends), so the earlier code is all that is needed. RFC
-            ;; 8446 section 4.1.2 lets the second ClientHello change only a few named
-            ;; extensions, and server_name is not one of them, so a different name is refused.
-            (answer (if (string= name (car answer)) (cdr answer) -1))
-            (t
-             (let ((code
-                     ;; Nothing may unwind through mbedTLS's frames, which would leave the
-                     ;; context half-updated. A condition is kept on the engine, and
-                     ;; ENGINE-HANDSHAKE signals it once mbedTLS has returned.
-                     (handler-case (%choose-certificate engine ssl name)
-                       (serious-condition (c)
-                         (setf (%server-name-condition engine) c)
-                         -1))))
-               (setf (%server-name-answer engine) (cons name code))
-               code)))))))
+          ;; Nothing may unwind through mbedTLS's frames, which would leave the context
+          ;; half-updated. A condition is kept on the engine, and ENGINE-HANDSHAKE signals it
+          ;; once mbedTLS has returned.
+          (handler-case
+              (cond
+                ;; The second ClientHello after a HelloRetryRequest. mbedTLS has dropped the
+                ;; certificate chosen for the first one, so it is set again, and the function is
+                ;; not asked again. RFC 8446 section 4.1.2 lets the second ClientHello change only
+                ;; a few named extensions, and server_name is not one of them, so a different name
+                ;; is refused.
+                ((null answer)
+                 (multiple-value-bind (chain key) (funcall (%server-name (%config engine)) name)
+                   (setf (%server-name-answer engine) (list name chain key))
+                   (%use-certificate ssl chain key)))
+                ((string= name (first answer))
+                 (%use-certificate ssl (second answer) (third answer)))
+                (t -1))
+            (serious-condition (c)
+              (setf (%server-name-condition engine) c)
+              -1))))))
 
 ;;; --- a client's verifier, run while the server's certificate is being processed (#1530) ----
 ;;;

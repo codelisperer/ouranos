@@ -476,6 +476,7 @@
   :depends-on ("praxeon"
                "coalton"           ; core.lisp is Coalton
                "aion/boundary"     ; the lists core.lisp takes are checked before the call (#110)
+               "aion/log"          ; a persona that names a tool the app did not register
                "aion/random"       ; an authored persona's id
                "ironclad"          ; the version is a SHA-256 of the canonical text
                "bordeaux-threads") ; the memory store's lock
@@ -484,17 +485,48 @@
                 :serial t
                 :components ((:file "packages")
                              (:file "core")
-                             (:file "persona"))))
+                             (:file "persona")
+                             (:file "agent"))))      ; an agent built from a persona (ADR-0004)
   :in-order-to ((test-op (test-op "praxeon/persona/tests"))))
 
 (defsystem "praxeon/persona/tests"
   :description "Tests for praxeon/persona: the file, the canonical text and version, validation, the store and the library (#1547)."
   :author "Bob <eternal.recursion@proton.me>"
   :license "MIT"
-  :depends-on ("praxeon/persona" "fiveam")
+  :depends-on ("praxeon/persona" "praxeon" "fiveam")
   :serial t
-  :components ((:file "tests/persona-tests"))
+  :components ((:file "tests/persona-tests")
+               (:file "tests/persona-agent-tests"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/persona/tests :run-tests)))
+
+;;; Pages an app embeds to create and edit its personas and teams (#1547 step 4). Opt-in.
+(defsystem "praxeon/persona-ui"
+  :description "Pages an app embeds to create and edit its personas and teams (#1547)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/persona"
+               "hyperion" "hyperion/kit"     ; the request, the form fields and the page header
+               "spinneret" "bordeaux-threads")
+  :components ((:file "src/persona-ui"))
+  :in-order-to ((test-op (test-op "praxeon/persona-ui/tests"))))
+
+(defsystem "praxeon/persona-ui/tests"
+  :description "Tests for praxeon/persona-ui: its pages and forms, driven as a Clack app, for a user and an operator (#1547)."
+  :depends-on ("praxeon/persona-ui" "praxeon/persona" "hyperion" "spinneret" "plump" "quri" "fiveam")
+  :components ((:module "tests" :components ((:file "persona-ui-tests"))))
+  :perform (test-op (o c) (uiop:symbol-call :praxeon/persona-ui/tests :run-tests)))
+
+;;; The editor in an app's own page. dokimasia/examples/persona-editor runs it in a browser.
+(defsystem "praxeon/examples/persona-editor"
+  :description "Example: the pages that create and edit personas and teams, in an app's own page (#1547)."
+  :author "Bob <eternal.recursion@proton.me>"
+  :license "MIT"
+  :depends-on ("praxeon/persona-ui" "praxeon/persona" "hyperion"
+               "hyperion/assets"             ; the page's stylesheets
+               "hyperion/server-uv"          ; the app chooses its HTTP server
+               "spinneret")
+  :components ((:module "examples/persona-editor"
+                :components ((:file "persona-editor")))))
 
 ;;; Local persona definitions in a database (#1547 step 1b). An aux system, like
 ;;; praxeon/results-db: praxeon's core keeps no datastore of its own.

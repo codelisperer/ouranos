@@ -769,6 +769,10 @@ payload and signature, and VERIFY-GRANT accepts them under the matching public k
 
 ;;; --- refusal, which is the whole point -------------------------------------
 
+(defmacro refusing (&body body)
+  "BODY with each budget refusal answered by REFUSE-TURN, which halts the turn."
+  `(handler-bind ((ceiling:budget-exhausted #'praxeon/conditions:refuse-turn)) ,@body))
+
 (defun %counting-effect (calls)
   (lambda (tn) (incf (car calls)) (turn:with-reply tn "answered")))
 
@@ -785,8 +789,8 @@ payload and signature, and VERIFY-GRANT accepts them under the matching public k
   ;; by counting invocations rather than by inspecting a reply.
   (let* ((l (%ledger :token-cap 100 :call-cap 3))
          (calls (list 0))
-         (tn (turn:run-chain (list (ceiling:budget-guard l :estimate 5000))
-                             (%counting-effect calls) (turn:make-turn "hi" "en"))))
+         (tn (refusing (turn:run-chain (list (ceiling:budget-guard l :estimate 5000))
+                             (%counting-effect calls) (turn:make-turn "hi" "en")))))
     (is (turn:turn-halted tn))
     (is (zerop (car calls)) "THE MODEL CALL MUST NOT HAVE HAPPENED")
     (is (search "insufficient budget" (turn:turn-note tn)) "and the refusal says why")))
@@ -799,7 +803,7 @@ payload and signature, and VERIFY-GRANT accepts them under the matching public k
          (chain (list (ceiling:budget-guard l :estimate 1)
                       (ceiling:meter l :model "m" :input-fn (lambda () 1)))))
     (dotimes (i 4)
-      (turn:run-chain chain (%counting-effect calls) (turn:make-turn "hi" "en")))
+      (refusing (turn:run-chain chain (%counting-effect calls) (turn:make-turn "hi" "en"))))
     (is (= 2 (car calls)) "only the permitted calls reached the model; got ~A" (car calls))
     (is (zerop (ceiling:remaining-calls l)))))
 
@@ -807,8 +811,8 @@ payload and signature, and VERIFY-GRANT accepts them under the matching public k
   ;; Requirement 3. The panel says so in the user's language while the rest of the page
   ;; keeps working; it does NOT quietly answer with a cheaper model.
   (let* ((l (%ledger :token-cap 10 :call-cap 3))
-         (tn (turn:run-chain (list (ceiling:budget-guard l :estimate 5000))
-                             (%counting-effect (list 0)) (turn:make-turn "hi" "en"))))
+         (tn (refusing (turn:run-chain (list (ceiling:budget-guard l :estimate 5000))
+                             (%counting-effect (list 0)) (turn:make-turn "hi" "en")))))
     (is (turn:turn-halted tn) "a caller can tell refusal from answer without parsing text")
     (is (plusp (length (turn:turn-note tn))) "with a reason")
     (is (string= "" (turn:turn-reply tn)) "and no answer was invented to fill the gap")))
@@ -827,9 +831,9 @@ payload and signature, and VERIFY-GRANT accepts them under the matching public k
   ;; is refused forever.
   (let* ((l (%ledger :token-cap 100 :call-cap 3))
          (before (ceiling:remaining-tokens l)))
-    (turn:run-chain (list (ceiling:budget-guard l :estimate 5000)
+    (refusing (turn:run-chain (list (ceiling:budget-guard l :estimate 5000)
                           (ceiling:meter l :model "m" :input-fn (lambda () 50)))
-                    (%counting-effect (list 0)) (turn:make-turn "hi" "en"))
+                    (%counting-effect (list 0)) (turn:make-turn "hi" "en")))
     (is (= before (ceiling:remaining-tokens l))
         "a refused turn must not be billed")))
 
@@ -902,7 +906,7 @@ difference can survive"))))
          (calls (list 0))
          (chain (list (ceiling:budget-guard l :estimate 1) (%meter-for l completion))))
     (dotimes (i 10)
-      (turn:run-chain chain (%counting-effect calls) (turn:make-turn "hi" "en")))
+      (refusing (turn:run-chain chain (%counting-effect calls) (turn:make-turn "hi" "en"))))
     (is (= 1 (car calls))
         "the first turn spends 5050 against a 1000 cap, so the second is refused; got ~A
 turns through" (car calls))
@@ -10246,12 +10250,15 @@ that is not private, whose log holds it."
   '("CONTEXT" "RESULT-STORE" "CONVERSATION" "RESULT-INDEX" "CLEARED" "GUARD" "UNTRUSTED-INPUTS"
     "UNTRUSTED-CALLS" "CONVERSATION-TAINT" "THREAD-MEMORY" "HISTORY" "TRIM-FROM"
     ;; Moved one way only: TO is private when either agent is (#983).
-    "PRIVATE"))
+    "PRIVATE"
+    ;; Moved when TO has none (ADR-0004).
+    "DATA-POLICY"))
 
 (defparameter +kept-agent-slots+
   '("NAME" "PROVIDER" "SYSTEM-PROMPT" "CACHE-SYSTEM" "CACHE-MESSAGES" "MEANS" "HISTORY-BUDGET" "MAX-TOKENS"
     "OFFLOAD-THRESHOLD" "CLEAR-BUDGET" "CLEAR-TARGET" "KEEP-RECENT" "NEVER-CLEAR" "TAINT-SCOPE"
-    "RETAIN-CONTENT" "SUB-AGENTS"))
+    "RETAIN-CONTENT" "SUB-AGENTS"
+    "STAGES" "LOCALE" "PERMIT" "BEFORE-MODEL-CALL" "AFTER-MODEL-CALL" "EVENT-FIELDS"))
 
 (test every-agent-slot-is-either-moved-or-kept-by-move-conversation
   "A slot added to the agent fails this test until it is listed here as conversation state, which

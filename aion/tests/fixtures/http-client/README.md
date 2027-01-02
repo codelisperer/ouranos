@@ -24,19 +24,16 @@ Made with:
       -days 36500 -subj "/CN=ip.test" -addext "subjectAltName=IP:127.0.0.1,IP:::1"
 
 `pinned-test-ec.crt` and `pinned-test-ec.key` are the same certificate with an EC P-256 key, for
-the test server on Windows, which serves TLS through aion/tls (#536). mbedTLS 4.1.1's
-`mbedtls_pk_check_pair` refuses the RSA `pinned-test` pair above with
-`PSA_ERROR_INVALID_ARGUMENT`, so `aion/tls:make-server-config` cannot present it. Made with:
+the test server on Windows, which serves TLS through aion/tls (#536). It was made because mbedTLS
+4.1.1 could not present the RSA `pinned-test` pair above. mbedTLS 4.1.2 can. Made with:
 
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
       -keyout pinned-test-ec.key -out pinned-test-ec.crt \
       -days 36500 -subj "/CN=pinned.test" -addext "subjectAltName=DNS:pinned.test"
 
-`pinned-test.key` is in PKCS#8 form (`-----BEGIN PRIVATE KEY-----`). That form is the reason for
-the refusal above (#914): mbedTLS 4.1.1 cannot check an RSA key in PKCS#8 form against its
-certificate. `pinned-test-pkcs1.key` is the same key in PKCS#1 form
-(`-----BEGIN RSA PRIVATE KEY-----`), which mbedTLS accepts. The aion/tls tests use the two to show
-the difference. Made with:
+`pinned-test.key` is in PKCS#8 form (`-----BEGIN PRIVATE KEY-----`), which mbedTLS 4.1.1 could not
+check against its certificate (#914). `pinned-test-pkcs1.key` is the same key in PKCS#1 form
+(`-----BEGIN RSA PRIVATE KEY-----`). The aion/tls tests serve with each. Made with:
 
     openssl rsa -in pinned-test.key -traditional -out pinned-test-pkcs1.key
 
@@ -57,8 +54,8 @@ Made with:
 
 `ip-test-pkcs1.key`, `cn-and-san-test-pkcs1.key` and `cn-only-test-pkcs1.key` are the same keys
 as `ip-test.key`, `cn-and-san-test.key` and `cn-only-test.key` in PKCS#1 form, for the test server
-on Windows and macOS, which serves TLS through aion/tls and cannot use an RSA key in PKCS#8 form
-(#914, #905). Made with:
+on Windows and macOS, which serves TLS through aion/tls. mbedTLS 4.1.1 could not use an RSA key in
+PKCS#8 form there (#914, #905). Made with:
 
     openssl rsa -in ip-test.key -traditional -out ip-test-pkcs1.key
     openssl rsa -in cn-and-san-test.key -traditional -out cn-and-san-test-pkcs1.key

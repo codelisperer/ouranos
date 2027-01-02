@@ -323,11 +323,11 @@ resources:
       type: "sha256"
       value: "c5061fecceeb57f5ab007175007e5714c8d654665a95362b992f64b4881e1118"
   # From the project's official repository on GitHub.
-  - url: "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.1/mbedtls-4.1.1.tar.bz2"
-    filename: "mbedtls-4.1.1.tar.bz2"
+  - url: "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2"
+    filename: "mbedtls-4.1.2.tar.bz2"
     validation:
       type: "sha256"
-      value: "3359a349e23db3d5536fcee032ae7b2ecbfc08972fab643089b5cbf2a375c98c"
+      value: "392215e5e4846df04e2f4c4516079303bd73edde837d8f3e68fb4d4d7ddf0126"
   - url: "https://beta.quicklisp.org/archive/md5/2021-06-30/md5-20210630-git.tgz"
     filename: "md5-20210630-git.tgz"
     validation:

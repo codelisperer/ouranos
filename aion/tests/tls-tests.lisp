@@ -202,29 +202,10 @@ or signals whichever side's failure comes first."
        (tls:free-private-key ,key)
        (tls:free-certificate-chain ,chain))))
 
-(test a-pkcs8-rsa-server-key-is-refused-with-a-condition-that-says-how-to-convert-it
-  "#914: mbedTLS 4.1.1 cannot check an RSA key in PKCS#8 form against its certificate, even the
-right key. Before, MAKE-SERVER-CONFIG said the key was not the certificate's, which was false;
-now it signals UNSUPPORTED-PRIVATE-KEY, whose message names the openssl command that converts it."
-  (is (eql 0 (search "-----BEGIN PRIVATE KEY-----" (text (%fixture-octets "pinned-test.key"))))
-      "pinned-test.key is in PKCS#8 form")
-  (%with-rsa-pair (chain key "pinned-test.key")
-    (let ((c (handler-case (progn (tls:make-server-config chain key) nil)
-               (tls:unsupported-private-key (c) c))))
-      (is-true c "make-server-config did not signal UNSUPPORTED-PRIVATE-KEY")
-      (when c
-        (is (search "openssl rsa -traditional" (princ-to-string c)) "~A" c)
-        (is (search "#914" (princ-to-string c)) "~A" c)))
-    (signals tls:unsupported-private-key (tls:certificate-chain-matches-key-p chain key))))
-
-(test the-same-rsa-key-in-pkcs1-form-serves-a-handshake
-  "#914, the control for the test above, differing only in the key's form: pinned-test-pkcs1.key
-is pinned-test.key converted with openssl rsa -traditional. It matches the certificate, makes a
-server config, and the server completes a handshake and carries data."
-  (is (eql 0 (search "-----BEGIN RSA PRIVATE KEY-----"
-                     (text (%fixture-octets "pinned-test-pkcs1.key"))))
-      "pinned-test-pkcs1.key is in PKCS#1 form")
-  (%with-rsa-pair (chain key "pinned-test-pkcs1.key")
+(defun %serves-with-rsa-key (key-file)
+  "Check that pinned-test.crt and the key in KEY-FILE make a server config, and that the server
+completes a handshake and carries data."
+  (%with-rsa-pair (chain key key-file)
     (is-true (tls:certificate-chain-matches-key-p chain key))
     (let* ((client (tls:make-engine (tls:make-verifying-client-config (constantly t))
                                     :hostname "pinned.test"))
@@ -238,19 +219,27 @@ server config, and the server completes a handshake and carries data."
         (tls:free-engine client)
         (tls:free-engine server)))))
 
-(test a-key-that-is-not-the-rsa-certificates-is-still-reported-as-not-matching
-  "#914: the new condition is for the PKCS#8 form only. A key that is not the RSA certificate's
-(here an EC key) still makes CERTIFICATE-CHAIN-MATCHES-KEY-P answer NIL, and MAKE-SERVER-CONFIG
-signals an error that is not UNSUPPORTED-PRIVATE-KEY."
-  (let ((chain (tls:make-certificate-chain (%fixture-octets "pinned-test.crt"))))
-    (unwind-protect
-         (progn
-           (is-false (tls:certificate-chain-matches-key-p chain (getf (pki) :key)))
-           (let ((c (handler-case (progn (tls:make-server-config chain (getf (pki) :key)) nil)
-                      (error (c) c))))
-             (is-true c)
-             (is-false (typep c 'tls:unsupported-private-key))))
-      (tls:free-certificate-chain chain))))
+(test an-rsa-key-in-pkcs8-form-serves-a-handshake
+  "#914: mbedTLS 4.1.1 could not check such a key against its certificate, so it was refused."
+  (is (eql 0 (search "-----BEGIN PRIVATE KEY-----" (text (%fixture-octets "pinned-test.key"))))
+      "pinned-test.key is in PKCS#8 form")
+  (%serves-with-rsa-key "pinned-test.key"))
+
+(test the-same-rsa-key-in-pkcs1-form-serves-a-handshake
+  "pinned-test-pkcs1.key is pinned-test.key converted with openssl rsa -traditional."
+  (is (eql 0 (search "-----BEGIN RSA PRIVATE KEY-----"
+                     (text (%fixture-octets "pinned-test-pkcs1.key"))))
+      "pinned-test-pkcs1.key is in PKCS#1 form")
+  (%serves-with-rsa-key "pinned-test-pkcs1.key"))
+
+(test a-key-that-is-not-the-rsa-certificates-is-refused
+  "An EC key, and another certificate's RSA key in PKCS#8 form. mbedTLS 4.1.1 gave the same answer
+for the second as for the right key (#914)."
+  (let ((ec (getf (pki) :key)))
+    (%with-rsa-pair (chain other "ip-test.key")
+      (dolist (key (list ec other))
+        (is-false (tls:certificate-chain-matches-key-p chain key))
+        (signals error (tls:make-server-config chain key))))))
 
 (test garbage-is-not-a-certificate
   (signals tls:tls-error (tls:make-certificate-chain (octets "not a certificate at all"))))

@@ -43,9 +43,9 @@
 # internet-facing on-prem server that is disqualifying before the dormancy
 # argument is needed. Recorded so it is not re-proposed for its elegance.
 
-version 4.1.1
-sha256  3359a349e23db3d5536fcee032ae7b2ecbfc08972fab643089b5cbf2a375c98c
-url     https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.1/mbedtls-4.1.1.tar.bz2
+version 4.1.2
+sha256  392215e5e4846df04e2f4c4516079303bd73edde837d8f3e68fb4d4d7ddf0126
+url     https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2
 
 # Licence: dual Apache-2.0 OR GPL-2.0-or-later; WE TAKE APACHE-2.0. Permissive
 # and fine to ship beside MIT code, but it is not MIT -- it carries a patent
@@ -62,8 +62,8 @@ licence Apache-2.0
 # and only one of them is fine. Bump it when you look, including when the answer
 # is "nothing to do". See docs/versioning-and-pinning.md.
 
-advisories https://github.com/Mbed-TLS/mbedtls/security/advisories
-reviewed   2026-09-15
+advisories https://mbed-tls.readthedocs.io/en/latest/security-advisories/
+reviewed   2027-01-01
 
 # --- the source set --------------------------------------------------------
 #
@@ -73,7 +73,7 @@ reviewed   2026-09-15
 # "verified against 1.53.0" relies on and this pin cannot have.
 #
 # So the property is different: DID THE SET CHANGE BETWEEN PINS. mbedtls.sources
-# is the committed answer for 4.1.1, and scripts/mbedtls-sources.lisp re-globs a
+# is the committed answer for 4.1.2 (the same 110 files as 4.1.1), and scripts/mbedtls-sources.lisp re-globs a
 # tree and reports what appeared or vanished BY NAME. The digest below ties this
 # pin to that manifest so a version bump cannot quietly keep an old one.
 #
