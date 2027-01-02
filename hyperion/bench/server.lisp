@@ -37,6 +37,10 @@
 ;;;;                samples every thread instead of the loop's. Time mode, because on
 ;;;;                macOS sb-sprof's cpu mode does not sample threads in proportion to their
 ;;;;                CPU; the loop's idle time shows up as its wait for events.
+;;;;   GET /sse     a Server-Sent Events stream that writes one small event every
+;;;;                HYPERION_SSE_INTERVAL_MS milliseconds (250 when unset) until the client
+;;;;                leaves. On :uv each open stream holds a worker for its whole life (#1447),
+;;;;                so this is the load #1238's item 3 measures ordinary requests beside.
 ;;;;   GET /quit    stop the server (the harness uses it; keeps runs scriptable)
 
 (require :asdf)
@@ -185,6 +189,17 @@ per :uv loop, first to last, and are - on another backend."
             (/ sb-ext:*gc-run-time* internal-time-units-per-second)
             (car *gc-count*) (sb-ext:get-bytes-consed))))
 
+(defparameter *sse-interval*
+  (/ (or (ignore-errors (parse-integer (uiop:getenv "HYPERION_SSE_INTERVAL_MS"))) 250) 1000.0)
+  "Seconds between the events /sse writes.")
+
+(defun sse-body (writer)
+  "Write a small event every *SSE-INTERVAL* seconds until the client leaves, which the writer
+reports by signalling."
+  (loop for n from 1
+        do (funcall writer (format nil "data: ~D~%~%" n))
+           (sleep *sse-interval*)))
+
 (defun app (env)
   (let ((path (getf env :path-info)))
     (cond
@@ -199,6 +214,9 @@ per :uv loop, first to last, and are - on another backend."
              (list *tile*)))
       ((string= path "/board") (list 200 '(:content-type "text/html; charset=utf-8") (list *board*)))
       ((string= path "/ping")  (list 200 '(:content-type "text/plain") (list "ok")))
+      ((string= path "/sse")
+       (list 200 (list :content-type "text/event-stream; charset=utf-8" :cache-control "no-cache")
+             #'sse-body))
       ((string= path "/cpu")   (list 200 '(:content-type "text/plain") (list (cpu-report))))
       ((and *profile* (string= path "/prof-start"))
        (list 200 '(:content-type "text/plain") (list (profile-start))))
@@ -232,7 +250,10 @@ per :uv loop, first to last, and are - on another backend."
   (setf *handler* handler)
   (format t "~&bench: ~A listening on 127.0.0.1:~D  (tile ~D B, board ~D B, workers ~A, pid ~D)~%"
           backend port (length *tile*) (length *board*)
-          (if workers-env workers "the backend's default") (sb-unix:unix-getpid))
+          (if workers-env
+              workers
+              (format nil "~A (the backend's default)" (srv:default-workers backend)))
+          (sb-unix:unix-getpid))
   (finish-output)
   (unwind-protect
        (loop until *stop* do (sleep 0.1))
