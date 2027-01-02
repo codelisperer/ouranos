@@ -12,6 +12,74 @@ its tag.
 
 ## Unreleased
 
+### Added
+
+- **`praxeon/chat-ui:chat-fragment` can show finished replies formatted** (#1612). Pass `:markdown t`,
+  and lists, tables, headings, code and emphasis in a reply are shown as `assistant-bubble` shows them,
+  with images as their alt text and links as their text. Without it, replies stay plain text, as before.
+  An app that formats the fragment's replies with a script of its own can drop it. The formatted reply
+  has the class `px-chat-md`, and `chat-fragment-css` has the rules for it, so serve the new stylesheet
+  and script with it.
+- **`praxeon/assistant-pane:assistant-pane` takes `:markdown`** (#1654). With `:markdown t`, every
+  persona's finished replies are shown formatted, as `chat-fragment` shows them. Without it, replies stay
+  plain text, as before.
+- **`praxeon/web`'s service gives a reply as HTML**: with `html=1`, `GET
+  /api/conversations/ID/events` adds `html` to each `assistant` item (#1612). It is rendered as
+  untrusted text unless the app has `:trusted-replies t`. `praxeon/chat-ui:reply-html` is the function
+  that renders it.
+- **`praxeon/assistant`'s status route says which model a conversation ran on** (#1612). `GET
+  PREFIX/status` has a new key, `models`: for each persona whose conversation has started an
+  agent-backend session, `{"backend": NAME, "model": MODEL or null}`. An app that wrapped its backend
+  only to read `:model` from the `:backend-session` event can stop. A client that expects only `state`
+  and `resets_at` in the body has to accept the new key.
+- **A corpus can be searched over HTTP, and each chunk comes with its score from every stage**
+  (#1506). `praxeon/web`'s `make-app`, `start` and `serve-forever` take `:retrieve`, a handler from
+  the new system `praxeon/retrieval-http` (`make-retrieval-handler`, `make-served-corpus`), and then
+  answer `POST /api/retrieve`. It needs `:grant-verifier` or `:conversation-key`, and the app chooses
+  which corpora each caller may search. `praxeon/service` answers the same request at
+  `POST /retrieve`. The praxeon user guide has the request and the reply, "Search over HTTP".
+- **`praxeon/retrieval:passage-scores`** is a plist of what each step of a search gave a passage:
+  `:vector`, `:keyword`, `:fused` and `:reranked` (#1506). Before, a passage from `retrieve-hybrid`
+  had only its last score. `passage-score`, `passage-distance` and `passage-stage` are unchanged.
+- **`praxeon/retrieval:retrieve-hybrid` takes `:filters`**, which restricts it to some documents,
+  sections or locales of the corpus (#1506).
+
+### Fixed
+
+- **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
+  (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
+  panel, the chat could come back above that reply.
+- **`hyperion/markdown:render` reads lists, tables and headings as GitHub does** (#1611). This also
+  changes what `praxeon/chat-ui`'s bubbles and klio's pages show, which use it.
+  - A list right after a sentence, with no blank line between them, is a list.
+  - A list nested by 2 or 3 spaces stays nested.
+  - A table is a `<table>`, with `align` on the cells of a column whose dashes have colons. An app that
+    drew tables itself before calling `render` can stop. Its CSS may need rules for `table`, `th` and
+    `td`.
+  - `#145 is done` is text. A heading needs a space after its `#`.
+  - Text over a line of `---` or `===` is one heading, also when it has several lines. To draw a rule,
+    put a blank line before the `---`.
+  - A link definition, such as `[name]: address`, does not need a blank line after it.
+  - No text exhausts the control stack. `*a _b ` repeated 300 times did, which signalled a
+    `storage-condition`; an app that caught that around `render` can stop. Lists and quotes may be 24
+    deep inside each other, and one emphasis, link text or link address may be 2000 characters long with
+    100 marks in it. Past either limit the text is shown as typed.
+  - Long paragraphs, and with `:allow-html t` many tags that nothing closes, no longer take time that
+    grows with the square of their length.
+  - **klio publishes some HTML comments that it used to hide.** It keeps a comment that its page shows as
+    code and removes the others, and code is found differently now. Before upgrading, look in your
+    content for a note in `<!-- -->` in one of these places, and move it:
+    - after a list marker and five or more spaces;
+    - indented by four or more spaces, on the line after a rule, a table, a closed fence, a link
+      definition, an indented heading, or a quote whose fence is not closed;
+    - after a fence whose closing fence is longer or indented differently, or inside a fence that is in
+      a list item.
+
+    A comment after a closing fence that is longer than the opening one used to be shown and is now
+    removed.
+
+## v0.1.11 — 2027-01-01
+
 ### An app may have to act
 
 - **`hyperion/server-uv` limits the octets of requests it holds over all connections**
@@ -48,6 +116,11 @@ its tag.
 
 ### Added
 
+- **`hyperion/kit/form` has labelled form fields** (part of #1547): `text-field`, `text-area`, `lines-field`
+  (a list of items, one on each line), `select-field`, `checkbox-group`, `colour-field`, and `locale-fields`
+  for a text in several languages. Each takes a help text and the problems the server found, and ties them to
+  the control for screen readers. `form-text`, `form-lines`, `form-colour` and `form-locales` read them back.
+  They need no script. Their styles are in `kit.css`.
 - **New system `praxeon/assistant-pane`: an assistant's personas in a pane that docks, floats and
   minimizes** (#1544). `assistant-pane` puts one `chat-fragment` per persona in `hyperion/kit/pane`,
   with a picker in the header, the backend's state above the chat, and a mark on the launcher when a
@@ -152,24 +225,6 @@ its tag.
   reply being written. Ten new `:labels` keys, all starting with `:approval-`,
   replace its words. While a turn runs, the fragment scrolls to the end only when the reply's text
   has changed, where before it did so at every poll, so a user can scroll up and read.
-- **`praxeon/chat-ui:chat-fragment` can show finished replies formatted** (#1612). Pass `:markdown t`,
-  and lists, tables, headings, code and emphasis in a reply are shown as `assistant-bubble` shows them,
-  with images as their alt text and links as their text. Without it, replies stay plain text, as before.
-  An app that formats the fragment's replies with a script of its own can drop it. The formatted reply
-  has the class `px-chat-md`, and `chat-fragment-css` has the rules for it, so serve the new stylesheet
-  and script with it.
-- **`praxeon/assistant-pane:assistant-pane` takes `:markdown`** (#1654). With `:markdown t`, every
-  persona's finished replies are shown formatted, as `chat-fragment` shows them. Without it, replies stay
-  plain text, as before.
-- **`praxeon/web`'s service gives a reply as HTML**: with `html=1`, `GET
-  /api/conversations/ID/events` adds `html` to each `assistant` item (#1612). It is rendered as
-  untrusted text unless the app has `:trusted-replies t`. `praxeon/chat-ui:reply-html` is the function
-  that renders it.
-- **`praxeon/assistant`'s status route says which model a conversation ran on** (#1612). `GET
-  PREFIX/status` has a new key, `models`: for each persona whose conversation has started an
-  agent-backend session, `{"backend": NAME, "model": MODEL or null}`. An app that wrapped its backend
-  only to read `:model` from the `:backend-session` event can stop. A client that expects only `state`
-  and `resets_at` in the body has to accept the new key.
 - **`praxeon/actor:agent-delegates`** returns the agents an agent can delegate to, at any depth: those
   given to `register-agent-as-means`. A chat's approval card uses it for its `untrusted` (#1618).
 - **`praxeon/actor:*on-hold*` is exported.** Bind it to a function around a turn to decide its
@@ -197,6 +252,19 @@ its tag.
 - **`mnemosyne/conn:db-lock-timeout`**, a `db-error`, is what `exec`, `query` and `map-query` signal when
   Postgres gave up waiting for a lock, after the connection's `lock_timeout` or for `NOWAIT` (#1609). It was a
   plain `db-error`.
+- **`praxeon/persona:check-persona` finds what to fix in a persona before it is saved** (part of #1547): no
+  role, an empty "must not", a locale without a role, tools or corpora the app does not offer, tools its rules
+  exclude, a name another persona has, and instructions too long for the app's budget. The user guide's
+  "What a good definition holds" says what to write in each part. `persona-instructions` returns a persona's
+  text for an agent's system prompt.
+- **`praxeon/persona` has teams of personas** (part of #1547): files `teams/*.team`, which
+  `load-persona-directory` returns as its second value, `make-library`'s `:teams`, and `persona-choices`'
+  `:team`, which gives a picker that team's members, the lead first. A team's `brief` is added to each
+  member's instructions with `persona-instructions`' `:team`. No persona's version changes. Users can edit
+  teams and write their own (`edit-team`, `author-team`, `team-diff`, `team-revert`, `delete-team`), kept in
+  `make-library`'s `:team-store`: in memory, or in the table `praxeon_persona_teams` with
+  `praxeon/persona-db:make-db-team-store`. A persona store an app wrote itself can hold teams too, in a second
+  instance, if it reads a definition with `definition-id` and `definition-text`.
 
 ### Changed
 
@@ -225,40 +293,13 @@ its tag.
   `praxeon/agent-backend:backend-turn-failed-reason` is now `:model-refused` for a model that does not
   exist or that the user's account may not use, on the Claude Code and Codex backends. It was
   `:api-error`, so an app that handles that reason adds this one.
+- **A build of the offline service image or the CPU llama-server image outside Iron Bank uses Red Hat's
+  UBI 9 images by digest** (part of #1462), read from the new `deploy/ubi9.pin`, so two builds of one
+  commit start from the same images. Pass `$(deploy/ubi9-build-args.sh)` to `docker build` instead of the
+  `BASE_REGISTRY`, `BUILDER_IMAGE` and `BASE_IMAGE` options.
 
 ### Fixed
 
-- **`hyperion/markdown:render` reads lists, tables and headings as GitHub does** (#1611). This also
-  changes what `praxeon/chat-ui`'s bubbles and klio's pages show, which use it.
-  - A list right after a sentence, with no blank line between them, is a list.
-  - A list nested by 2 or 3 spaces stays nested.
-  - A table is a `<table>`, with `align` on the cells of a column whose dashes have colons. An app that
-    drew tables itself before calling `render` can stop. Its CSS may need rules for `table`, `th` and
-    `td`.
-  - `#145 is done` is text. A heading needs a space after its `#`.
-  - Text over a line of `---` or `===` is one heading, also when it has several lines. To draw a rule,
-    put a blank line before the `---`.
-  - A link definition, such as `[name]: address`, does not need a blank line after it.
-  - No text exhausts the control stack. `*a _b ` repeated 300 times did, which signalled a
-    `storage-condition`; an app that caught that around `render` can stop. Lists and quotes may be 24
-    deep inside each other, and one emphasis, link text or link address may be 2000 characters long with
-    100 marks in it. Past either limit the text is shown as typed.
-  - Long paragraphs, and with `:allow-html t` many tags that nothing closes, no longer take time that
-    grows with the square of their length.
-  - **klio publishes some HTML comments that it used to hide.** It keeps a comment that its page shows as
-    code and removes the others, and code is found differently now. Before upgrading, look in your
-    content for a note in `<!-- -->` in one of these places, and move it:
-    - after a list marker and five or more spaces;
-    - indented by four or more spaces, on the line after a rule, a table, a closed fence, a link
-      definition, an indented heading, or a quote whose fence is not closed;
-    - after a fence whose closing fence is longer or indented differently, or inside a fence that is in
-      a list item.
-
-    A comment after a closing fence that is longer than the opening one used to be shown and is now
-    removed.
-- **`praxeon/assistant-pane`: a chat that was at its end is at its end when it is shown again**
-  (#1656). When a reply came at about the moment the user chose another persona, or the page hid the side
-  panel, the chat could come back above that reply.
 - **`praxeon/assistant:close-user-sessions` stops a turn that is running** (part of #1608). The turn
   fails, and a session it was still opening is not kept. In v0.1.10 a running turn went on to its end.
 - **`praxeon/assistant`: a consent state is kept for each persona** (part of #1608). When a `:responder`
@@ -305,6 +346,15 @@ its tag.
 - **`hermes/blob`: `put-blob` checks `:content-type`** as `copy-blob` does (part of #1517), and signals
   `blob-invalid-metadata` for one that is empty or holds a control character. The S3 store also refuses a
   character above U+00FF in any header, which went out as its low eight bits and could be a line break.
+- **A persona with a value its file cannot hold is refused** (part of #1547). Before, a name with a line break
+  in it was saved, and with `praxeon/persona-db` the text after the break was read back as another field, such
+  as a tool the persona may use, or made `list-personas` signal for the whole store. `validate-persona`,
+  `edit-persona`, `author-persona` and `make-library` now find `:line-break`, `:bad-name` (a comma in a tool's or
+  a corpus's name), `:section-line` (a line that begins `--- `), `:bad-locale` and `:repeated-locale`. An app
+  that stored personas written by users can run `validate-persona` on a persona before it stores it with
+  `persona-put` itself, which does not check. A name, title, summary or role of only white space now counts
+  as missing, and `persona-text` writes the items of `must-not` and `samples` without spaces around them, so
+  a persona built in Lisp with such an item has the same `persona-version` before and after it is stored.
 
 ## v0.1.10 — 2026-12-29
 

@@ -322,6 +322,66 @@
   color: var(--bulma-text-weak);
 }
 
+/* Form fields. A problem names its severity in words, so the colour only repeats it. */
+.hy-field {
+  border: 0;
+  margin: 0 0 var(--hy-space-4, 16px);
+  padding: 0;
+  min-width: 0;
+}
+
+.hy-field-label {
+  display: block;
+  margin: 0 0 var(--hy-space-1, 4px);
+  padding: 0;
+  font-weight: 600;
+  color: inherit;
+}
+
+.hy-field-help {
+  margin: var(--hy-space-1, 4px) 0;
+  font-size: var(--hy-text-meta, 0.75rem);
+}
+
+.hy-field-problems {
+  list-style: none;
+  margin: var(--hy-space-1, 4px) 0;
+  padding: 0;
+}
+
+.hy-problem {
+  border-left: 3px solid var(--bulma-warning, #b86e00);
+  padding-left: var(--hy-space-2, 8px);
+}
+
+.hy-problem.is-error {
+  border-left-color: var(--bulma-danger, #cc0f35);
+}
+
+.hy-check,
+.hy-colour {
+  display: flex;
+  align-items: center;
+  gap: var(--hy-space-2, 8px);
+}
+
+/* No colour of its own: there is nothing to pick. */
+.hy-colour-none:checked ~ .hy-colour-picker {
+  display: none;
+}
+
+.hy-locale {
+  margin: 0 0 var(--hy-space-2, 8px);
+}
+
+.hy-locale > summary {
+  cursor: pointer;
+}
+
+.hy-locale-empty {
+  font-size: var(--hy-text-meta, 0.75rem);
+}
+
 /* Hover, press and keyboard focus for the buttons above. Their `background` replaces the one
    Bulma changes on hover, so they would otherwise show no hover at all. A translucent grey
    layer over the token's background darkens a light button and lightens a dark one, and works

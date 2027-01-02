@@ -373,7 +373,8 @@ answers `404`, and the client calls `POST /api/conversations` again. With `:gran
 every route needs the `Authorization: Session ID` header from `POST /embed/session`; a browser's
 `EventSource`, which cannot send headers, opens the stream with `?ticket=` from
 `POST /embed/stream-ticket`. `POST /api/message` (blocking, for JSON) and `POST /api/cancel`
-are served on every surface.
+are served on every surface, and so is `POST /api/retrieve` when the app passes `:retrieve`
+("Search over HTTP" in section 12).
 
 `:surface :both` serves the page and the service together; `:ui`, the default, serves only the
 page. `:embed-origins` needs the page, so it is refused with `:service`. `serve-forever` reads
@@ -1164,6 +1165,7 @@ settings below, load the system and call `(praxeon/service:serve (praxeon/servic
 |---|---|
 | `POST /ingest?document=ID` | Takes the body's bytes as one document. Tika reads it, and it is cut into chunks by its headings, embedded and indexed. `&name=` gives Tika the file's name, and `&locale=` the document's language (`en` by default). Sending the same id again replaces the document. |
 | `POST /ask` | Takes `{"question": "...", "locale": "en"}`; `locale` is optional. |
+| `POST /retrieve` | A search without an answer: the chunks found, each with its score from every stage. The request and the reply are those of "Search over HTTP" in section 12, and the corpus is `documents`. |
 | `GET /healthz` | 200 when the process answers. |
 | `GET /readyz` | 200 when the database answers too; 503 when it does not, or when the service is stopping. |
 
@@ -1222,10 +1224,10 @@ a page open on a machine that can reach it cannot use it. The two health paths a
 | `PRAXEON_CHUNK_TOKENS` | 512 | The largest chunk. |
 | `PRAXEON_SERVICE_HOST`, `PRAXEON_SERVICE_PORT` | 127.0.0.1, 8080 | |
 | `PRAXEON_SERVICE_NAMES` | none | The host names callers use, separated by commas, without ports. Required when `PRAXEON_SERVICE_HOST` is `0.0.0.0` or `::`. |
-| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions worked on at once. Each has its own database connection. One more gets a 503. |
+| `PRAXEON_SERVICE_CONCURRENCY` | 4 | Questions and searches worked on at once. Each has its own database connection. One more gets a 503. |
 | `PRAXEON_SERVICE_INGEST_CONCURRENCY` | 2 | Documents taken in at once, beside the questions. Each has its own database connection. One more gets a 503, and so does one that waits 30 seconds for another to be stored. |
 | `PRAXEON_SERVICE_PASSAGES` | 8 | Passages the model is given. |
-| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question; never fewer than `PRAXEON_SERVICE_PASSAGES`. See below. |
+| `PRAXEON_SERVICE_RERANK_CANDIDATES` | 150 | Passages the reranker orders for each question or search; never fewer than `PRAXEON_SERVICE_PASSAGES`, or than a search's `k`. See below. |
 | `PRAXEON_SERVICE_ANSWER_TOKENS` | 4096 | The most tokens the model may write for one answer, its reasoning included. |
 | `PRAXEON_SERVICE_TIMEOUT_SECONDS` | 600 | For each request to a model server. |
 | `PRAXEON_SERVICE_MAX_DOCUMENT_BYTES` | 52428800 | All the request bodies the service holds at once take at most an eighth of its heap, or twice this if that is more. A request past that gets a 503. |
@@ -2029,6 +2031,15 @@ the two rankings by reciprocal rank fusion, which uses only ranks. A chunk found
 once. Each passage's `passage-score` is its fused score, higher being better; `passage-distance`
 is NIL. The result is `truncated` while any chunk lacks an embedding or its terms.
 
+`passage-scores` is a plist of what each step gave the chunk (#1506): `:vector`, the cosine
+distance, where lower is better, and `:keyword` (BM25), `:fused` and `:reranked`, where higher is
+better. A step that did not run, or that did not return the chunk, has no entry.
+
+`:filters` restricts `retrieve-hybrid` to some of the corpus (#1506). It is a plist of `:document`,
+`:section` and `:locale`, each a string or a list of strings, and a chunk has to pass every one
+given: `:filters '(:document ("doc-7" "doc-9") :locale "en")`. Both searches apply it before they
+take their candidates. It does not change a chunk's BM25 score.
+
 To choose between them on the app's own documents, `evaluate-retrieval` takes a list of
 `make-eval-question`s, each a query and the sections that answer it, and reports figures for
 each strategy (`:similar`, `:keyword`, `:hybrid`) over the top `:k` passages:
@@ -2259,6 +2270,61 @@ corpus:
 - `:on-result` is called with the query and the `retrieval-result` before the model sees
   anything, so the app can keep the provenance it cites from. `:limit` and `:capability` are
   optional; a failed search reaches the caller as `means-failure`, as any means does.
+
+**Search over HTTP (`praxeon/retrieval-http`, #1506).** A client outside the image can search a
+corpus and see why each chunk was returned. Load `praxeon/retrieval-http`, make a handler, and give
+it to `praxeon/web`'s `make-app`, `start` or `serve-forever` as `:retrieve`. The app then answers
+`POST /api/retrieve`:
+
+```lisp
+(praxeon/web:serve-forever
+ :surface :service
+ :conversation-key #'signed-in-user-id  :make-agent #'agent-for
+ :retrieve (praxeon/retrieval-http:make-retrieval-handler
+            (list (praxeon/retrieval-http:make-served-corpus "terms" *terms* *embedder*
+                                                             :reranker *reranker*))))
+```
+
+A request is authenticated as the app's other routes are: here by whatever `signed-in-user-id`
+reads, such as a cookie, and with `:grant-verifier` by an open session:
+
+```sh
+curl -H 'Content-Type: application/json' -H 'Authorization: Session ID' \
+  -d '{"query": "error TS-999 on renewal", "corpus": "terms", "k": 5, "filters": {"locale": "en"}}' \
+  https://app.example.com/api/retrieve
+# {"corpus":"terms","stages":["vector_distance","bm25","fused","reranker"],"searched_everything":true,
+#  "chunks":[{"id":"e23a95...","document":"doc-7","section":"4.2","locator":"§4.2","sub_locator":null,
+#    "locale":"en","text":"...",
+#    "scores":{"vector_distance":0.21,"bm25":3.4,"fused":0.032,"reranker":0.97}}, ...]}
+```
+
+| Field | |
+|---|---|
+| `query` | Required. At most 4096 characters. |
+| `corpus` | Required. A name the app serves. |
+| `k` | The most chunks to return, from 1 to 50; 10 when it is not given. |
+| `locale` | Chooses the stop words dropped from the query for the keyword search. |
+| `filters` | `document`, `section` and `locale`, each a string or an array of at most 32 strings. |
+
+- `chunks` are in final order. `stages` lists the scores this search computes. A chunk that has no
+  entry for one of them was not among that stage's candidates; it is never given a zero. In
+  `vector_distance` lower is better, and in the others higher is better.
+- `searched_everything` is false while some chunk that passes the filters has no embedding or terms.
+- It always runs `retrieve-hybrid`, also for a corpus whose strategy is `:whole`, which has no scores.
+- **Who may call it.** It gives out the corpus's text, so `make-app` refuses `:retrieve` without
+  `:grant-verifier` or `:conversation-key`. A request without an open session gets 401, and one
+  without a key 403. To let each caller search only some corpora, pass `make-retrieval-handler` a
+  function of the corpus's name and the caller (the session's grant, or the key) in place of the
+  list. It returns the served corpus, or NIL.
+- **An error** is `{"error": "a_code", "message": "..."}`. 400 `field_invalid` has the field's name in
+  `field`, for example `filters.document`; a field it does not know is refused too. 404
+  `corpus_not_found` is the same for a corpus that does not exist and one this caller may not search.
+  A body over 65536 octets is 413. A model server that fails is 502, and the database 503.
+- At most four searches run at once (`:concurrency`), and one more gets 503 `busy`.
+- With a connection pool, give `make-served-corpus` a function in place of the corpus. It is called
+  with a function, which it calls with a corpus over a connection it has taken from the pool.
+- The limits are `*max-k*`, `*default-k*`, `*max-query-characters*`, `*max-filter-values*` and
+  `*max-body-octets*` in `praxeon/retrieval-http`.
 
 Similarity is an exact scan of one corpus in this first build, with no vector index. Measured on
 Postgres 18.6 with pgvector 0.8.6 at 1024 dimensions: about 8 ms for a corpus of 2,400 sections
@@ -2864,6 +2930,53 @@ or repeated field or section. `load-persona-file` also validates: `persona-inval
 findings, each with a code such as `:bad-id`, the field and a sentence.
 `load-persona-directory` reads an app's `personas/*.persona` files.
 
+### What a good definition holds
+
+Write to the agent ("You edit drafts"), in short sentences, and say each thing once.
+
+| Part | What to write | A pattern to start from |
+|---|---|---|
+| `role` | What it is for, and for whom, in one or two sentences. | You help NOVELISTS to CUT A DRAFT. You work on ONE CHAPTER at a time. |
+| `expertise` | What it knows that a general assistant would not use unasked. | You know THE HOUSE STYLE and HOW A SUBMISSION IS JUDGED. |
+| `tone` | How it writes, in a way a reader could check. | Plain and direct. Name the problem before the praise. At most FIVE sentences. |
+| `must-not` | One rule a line. Each names something a user could ask for, or a mistake a model makes. | Rewrite the user's sentences. / Invent a quotation. |
+| `brief` | Anything else, such as the steps to follow or what to do when the text is missing. | When there is no draft yet, ask for one. |
+| `samples` | Three or so prompts a user would really send, with one it should decline. | Shorten this paragraph. / Write my next chapter for me. |
+
+What it must not do goes in `must-not`, not in the brief, so that the check can see it. A rule for every
+persona goes in the app's own rules, which come first and which no persona can change.
+
+`check-persona` returns the findings an editor shows before it saves:
+
+```lisp
+(praxeon/persona:check-persona draft
+  :means '("search" "read-document")     ; the tools this app offers
+  :corpora '("style-guide")
+  :excluded-means '("write-document")    ; the tools no persona may use
+  :others (praxeon/persona:list-personas *personas*)
+  :rules *house-rules* :budget 2000      ; tokens, for the rules and the persona together
+  :count-tokens #'my-tokenizer)          ; without it, an estimate
+```
+
+| Code | | |
+|---|---|---|
+| `:missing-role`, `:missing-display`, and the other codes of `validate-persona` | blocking | |
+| `:line-break`, `:bad-name`, `:section-line`, `:bad-locale`, `:repeated-locale` | blocking | From `validate-persona` too: a value the file would read back as something else, such as a name with a line break. |
+| `:means-not-offered`, `:corpus-not-offered`, `:means-excluded-by-rules` | blocking | One for each name. |
+| `:too-long` | blocking over the budget, advisory over four fifths of it | For the longest locale. |
+| `:empty-must-not`, `:no-samples`, `:locale-gap`, `:duplicate-name` | advisory | |
+
+**Build the agent's system prompt from the same text the check counts**, which is your rules, a blank line,
+and `(praxeon/persona:persona-instructions persona :locale locale)`. Nothing in praxeon builds an agent from
+a persona yet, so an app that writes its prompt another way has a length the check did not see.
+
+**Pass `:count-tokens` when a persona has text in a language not written in Latin letters.** The estimate
+divides the number of characters by `praxeon/prompt:*chars-per-token*`, and in such a language a token is
+likely to hold fewer characters, so the estimate is likely to be too low.
+
+`edit-persona` and `author-persona` refuse only the findings of `validate-persona`, so an app that wants
+the others to stop a save checks first. No check can say whether a persona contradicts the app's rules.
+
 ### The version
 
 `persona-version` is the SHA-256 of the definition's canonical text (`persona-text`), as 64 hex
@@ -2905,6 +3018,48 @@ connection or pool, on Postgres or SQLite:
 Each row holds the definition's canonical text and is read back with `parse-persona`, so a
 stored persona keeps its version. `personas-ddl` returns the `CREATE TABLE` statement for an app
 that puts it in its own migrations instead of passing `:ensure t`.
+
+### Teams
+
+A team is a set of personas an app offers together. Its file has a persona's `format`, `id`, `locale`,
+`name`, `title`, `summary`, `accent` and `icon`, then `members`, the personas' ids, and an optional `lead`,
+the one a conversation starts with. Its one section, `brief`, is what every member is told as well:
+
+```
+format: 1
+id: desk
+locale: en
+name: The Desk
+title: Two editors
+summary: One edits and one checks facts.
+members: editor, checker
+lead: checker
+
+--- brief
+Work from the same draft.
+```
+
+```lisp
+(multiple-value-bind (personas teams) (praxeon/persona:load-persona-directory #p"/srv/app/")
+  (praxeon/persona:make-library :shipped personas :teams teams))   ; teams/*.team
+
+(praxeon/persona:persona-choices *personas* :team "desk")          ; its members, the lead first
+(praxeon/persona:persona-instructions persona :team (praxeon/persona:resolve-team *personas* "desk"))
+```
+
+- A member that a user has edited has the edit in the team too. `team-version` covers the team's own file
+  only, so record both versions with a turn.
+- `persona-choices` leaves out a member the caller may not see, so it can return an empty list, for
+  example for a user when every member is an operator's persona. An app shows no picker then.
+- A team gives its members no tool they do not have, and cannot change the app's rules.
+- `validate-team` and `check-team` return findings as `validate-persona` and `check-persona` do.
+- `edit-team`, `author-team`, `team-diff`, `team-revert` and `delete-team` do for teams what their
+  counterparts do for personas. A local team may have authored personas as members. When one of them is
+  deleted, the team keeps its id, `persona-choices` leaves it out and `check-team` reports it.
+- Local teams are kept in `make-library`'s `:team-store`, a store apart from the personas'. It is in memory
+  unless the app passes one, such as `(praxeon/persona-db:make-db-team-store pool :ensure t)`, whose table is
+  `praxeon_persona_teams`. `(personas-ddl :table "praxeon_persona_teams")` returns its `CREATE TABLE`.
+- No work passes from one member to another by itself.
 
 ### Choosing one
 

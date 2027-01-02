@@ -86,11 +86,12 @@ From the root of a checkout, with network:
 deploy/llama-server/fetch-sources.sh /tmp/llama-sources
 sbcl --script scripts/hardening-manifest.lisp /tmp/llama-sources deploy/llama-server/hardening_manifest.yaml
 deploy/llama-server/make-context.sh /tmp/llama-sources /tmp/llama-context
-docker build -t llama-server \
-  --build-arg BASE_REGISTRY=registry.access.redhat.com \
-  --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
-  /tmp/llama-context
+docker build -t llama-server $(deploy/ubi9-build-args.sh) /tmp/llama-context
 ```
+
+`deploy/ubi9-build-args.sh` prints the options that use Red Hat's public UBI 9 images, by the digests in
+`deploy/ubi9.pin`. The image gets no package updates of its own, so Red Hat's fixes arrive when a digest
+there moves.
 
 `.github/workflows/praxeon-image.yml`'s `llama-server` job runs these steps. It runs on pull
 requests that change `deploy/` or `llama-cpp.pin`, weekly, and when dispatched. It then checks

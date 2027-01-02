@@ -249,7 +249,8 @@ The components so far:
 - `dialog`, `dialog-opener`, `confirm-dialog`, `notice-region` and `undo-notice`, described
   below;
 - `list-toolbar`, and `selectable-row` with `properties-panel`, described below;
-- `appearance-picker` (`hyperion/kit/appearance`), described above.
+- `appearance-picker` (`hyperion/kit/appearance`), described above;
+- form fields (`hyperion/kit/form`), described below.
 
 The tests parse the HTML the components write and check roles, names and pressed state. They
 do not search the HTML as a string.
@@ -279,6 +280,22 @@ The tests for these come in two parts. `hyperion/kit/tests` parses the markup. I
 in the same headless browser as the htmx smoke page. A script on that page presses the
 controls and records which element has focus and whether each dialog is open, and the test
 reads that record back from the page.
+
+Form fields (`hyperion/kit/form`) write a label, a control, a help text and the problems the server
+found, tied together with `aria-describedby` and `aria-invalid`. None needs script.
+
+```lisp
+(form:text-field "name" "Name" (name draft) :required t
+                 :problems '((:error "Another one has this name.")))      ; or (:warning "...")
+(form:lines-field "rules" "Rules" (rules draft) :help "One on each line.")
+(form:locale-fields "title" "Title" '(("en" . "Editor")) '(("en" "English") ("ru" "Русский")) :kind :text)
+```
+
+- `text-area`, `select-field` and `checkbox-group` are the other plain ones. `colour-field` can hold no
+  colour, which a browser's own picker cannot.
+- `locale-fields` shows the default language and puts each other one in a `<details>`.
+- `form-text`, `form-lines`, `form-colour` and `form-locales` read them from the posted body, with LF line
+  ends. Name the locales to read: one that is not named is ignored.
 
 `list-toolbar` (`hyperion/kit/toolbar`) is built on `hyperion/list`. It is a GET form with
 `role="search"`, so it works without JavaScript; the list's other parameters ride along as

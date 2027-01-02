@@ -69,10 +69,9 @@ jobs:
 
       - name: Build the image from Red Hat's public UBI 9 images
         run: |
-          docker build -t praxeon-service:ci \
-            --build-arg BASE_REGISTRY=registry.access.redhat.com \
-            --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
-            "$RUNNER_TEMP/context"
+          args=$(deploy/ubi9-build-args.sh)
+          # shellcheck disable=SC2086 # several options, split on purpose
+          docker build -t praxeon-service:ci $args "$RUNNER_TEMP/context"
 
       - name: Check the image
         shell: bash
@@ -286,10 +285,9 @@ jobs:
 
       - name: Build the image from Red Hat's public UBI 9 images
         run: |
-          docker build -t llama-server:ci \
-            --build-arg BASE_REGISTRY=registry.access.redhat.com \
-            --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
-            "$RUNNER_TEMP/llama-context"
+          args=$(deploy/ubi9-build-args.sh)
+          # shellcheck disable=SC2086 # several options, split on purpose
+          docker build -t llama-server:ci $args "$RUNNER_TEMP/llama-context"
 
       - name: Check the image
         shell: bash

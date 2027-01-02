@@ -18,7 +18,7 @@ The same files also build the image anywhere else.
 
 A small HTTP service that answers questions from the deployment's own documents (#1517). It takes
 documents in at `POST /ingest`, answers at `POST /ask` with the id of every chunk the model was
-given, and answers a platform's probes at `GET /healthz` and `GET /readyz`. The requests, replies
+given, returns the chunks a search finds with their scores at `POST /retrieve`, and answers a platform's probes at `GET /healthz` and `GET /readyz`. The requests, replies
 and settings are in the user guide,
 ["An offline question-answering service"](../../praxeon/docs/user-guide.md#an-offline-question-answering-service-praxeonservice).
 
@@ -134,11 +134,12 @@ On Linux with network, from the root of a checkout, after `scripts/setup.sh`:
 sbcl --dynamic-space-size 4096 --script scripts/offline-sources.lisp --sbcl-from-source /tmp/sources
 sbcl --script scripts/hardening-manifest.lisp /tmp/sources deploy/praxeon-service/hardening_manifest.yaml
 deploy/praxeon-service/make-context.sh /tmp/sources /tmp/context
-docker build -t praxeon-service \
-  --build-arg BASE_REGISTRY=registry.access.redhat.com \
-  --build-arg BUILDER_IMAGE=ubi9/ubi --build-arg BASE_IMAGE=ubi9/ubi-minimal \
-  /tmp/context
+docker build -t praxeon-service $(deploy/ubi9-build-args.sh) /tmp/context
 ```
+
+`deploy/ubi9-build-args.sh` prints the options that use Red Hat's public UBI 9 images, by the digests in
+`deploy/ubi9.pin`. The image gets no package updates of its own, so Red Hat's fixes arrive when a digest
+there moves.
 
 The second command exits 1 and lists every difference when the manifest no longer matches the
 files. After a pin changes, rewrite the manifest's `resources:` with `--write` and commit it.
