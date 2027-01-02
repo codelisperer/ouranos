@@ -1993,13 +1993,16 @@ closed is declined, a later yes changes nothing, and another user's stays open."
 
 (test every-way-a-session-ends-ends-its-door
   (flet ((doors (a) (hash-table-count (as::%a-doors a))))
-    ;; A stopped turn, a failed one and an idle session.
+    ;; A turn that runs past its limit. Only this turn has a limit it can reach: "leave" takes a second of
+    ;; its own, so with the same limit it was sometimes stopped too, and its door with it.
+    (with-asking (a app b :approvals t :turn-seconds 1)
+      (is (equal "error" (gethash "outcome" (%one-turn app "lead" "ann" "wait"))))
+      (is-true (await (lambda () (eql 0 (doors a)))) "after a timed-out turn"))
+    ;; An idle session.
     (let ((now 100000))
-      (with-asking (a app b :approvals t :turn-seconds 1 :clock (lambda () now)
+      (with-asking (a app b :approvals t :clock (lambda () now)
                             :web-options '(:conversation-idle-seconds 60))
-        (%one-turn app "lead" "ann" "wait")
-        (is-true (await (lambda () (eql 0 (doors a)))) "after a timed-out turn")
-        (%one-turn app "lead" "ann" "leave")
+        (is (equal "ok" (gethash "outcome" (%one-turn app "lead" "ann" "leave"))))
         (is (eql 1 (doors a)) "the control: an open session has a door")
         (incf now 61)
         (is-true (await (lambda () (eql 0 (doors a)))) "after the idle time")
