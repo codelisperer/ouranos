@@ -17,6 +17,15 @@
 #   * every log line, from any process, that names the browser's process id as a whole number,
 #     whatever words surround it ("[N]", "process N", "p=N" and "pid N" are all forms the
 #     kernel and launchd use);
+#   * for each of those processes that the kernel refused with "load code signature error", what
+#     the kernel and the system's code-signing services logged from 3 seconds before to 2 seconds
+#     after, whether or not a line names the process. In Apple's published xnu source, error 4 is
+#     LOAD_FAILURE, a general failure, and the kernel gives the reason in a separate line. One
+#     such line, "load_code_signature: revalidation failed: N", names no process, so the search
+#     by process id cannot find it (#1353);
+#   * the crash report's path and termination reason for the process, when there is a report;
+#   * whether the browser's program file is the one scripts/ci-browser-copy.sh made (inode, size,
+#     times and SHA-256 against BROWSER_FILE_AT_START), and whether its signature still checks;
 #   * the machine's swap use and memory pressure as the step runs.
 # aion/cdp's BROWSER-EXITED message names the process id as "(process N)". With no such message
 # in the log, it prints one line about that. It always exits 0: it reports, and the gate step
@@ -24,9 +33,9 @@
 #
 # Whether or not a browser ended early, it first says whether the installed Chrome changed
 # during the job, against CHROME_VERSION_AT_START from scripts/ci-browser-copy.sh, and prints
-# the system log's lines from Google's updater since the job started (#1353). Twice, a browser
-# was killed with "load code signature error 4"; an update replacing the installed bundle
-# during the job is the likely cause, and these lines are what can confirm or rule it out.
+# the system log's lines from Google's updater since the job started (#1353). Browsers were killed
+# with "load code signature error 4", first the installed Chrome and later the copy that
+# scripts/ci-browser-copy.sh makes. These lines show whether the updater was at work at the time.
 set -u
 
 start_epoch=${JOB_START:-$(( $(date +%s) - 7200 ))}
@@ -60,7 +69,50 @@ for pid in $pids; do
   /usr/bin/log show --start "$start" --style compact \
     --predicate "process != \"log\" AND (processID == $pid OR eventMessage MATCHES \"(?s)(.*[^0-9])?$pid([^0-9].*)?\")" \
     2>&1 | tail -n 40
+
+  # The kernel's line starts with its time: "2027-01-02 02:28:27.952 Df kernel[0:185c6] proc N: ..."
+  refused=$(/usr/bin/log show --start "$start" --style compact \
+    --predicate "process == \"kernel\" AND eventMessage CONTAINS \"proc $pid: load code signature error\"" \
+    2>/dev/null | grep "proc $pid: load code signature error" | head -n 1 | cut -c1-19)
+  if [ -n "$refused" ]; then
+    at=$(date -j -f '%Y-%m-%d %H:%M:%S' "$refused" +%s)
+    from=$(date -r $(( at - 3 )) '+%Y-%m-%d %H:%M:%S')
+    to=$(date -r $(( at + 2 )) '+%Y-%m-%d %H:%M:%S')
+    echo "--- the kernel and the code-signing services from $from to $to, around process $pid (the first 200)"
+    /usr/bin/log show --start "$from" --end "$to" --info --debug --style compact \
+      --predicate '(process == "kernel" AND (eventMessage CONTAINS[c] "sign" OR eventMessage CONTAINS[c] "cs_blob" OR eventMessage CONTAINS "AMFI" OR eventMessage CONTAINS[c] "validat" OR eventMessage CONTAINS "Chrome" OR eventMessage CONTAINS[c] "mac_vnode")) OR process == "amfid" OR process == "syspolicyd" OR process == "trustd" OR process == "taskgated"' \
+      2>&1 | cut -c1-400 | head -n 200
+  fi
+
+  for dir in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+    [ -d "$dir" ] || continue
+    grep -rlE "\"pid\" ?: ?$pid," "$dir" 2>/dev/null | while IFS= read -r report; do
+      echo "--- the crash report for process $pid: $report"
+      grep -E '"(procPath|termination|codeSigning[A-Za-z]*|captureTime|procLaunch)"' "$report" | cut -c1-400
+    done
+  done
 done
+
+browser=${OURANOS_BROWSER:-}
+if [ -f "$browser" ]; then
+  file_state="$(stat -f 'inode %i, size %z, modified %m, status changed %c' "$browser"), sha256 $(shasum -a 256 < "$browser" | cut -d' ' -f1)"
+  echo "--- the browser's program file, $browser"
+  echo "when copied: ${BROWSER_FILE_AT_START:-not recorded}"
+  echo "now:         $file_state"
+  if [ -z "${BROWSER_FILE_AT_START:-}" ]; then
+    echo "No earlier state was recorded, so this cannot say whether the file changed."
+  elif [ "$file_state" = "$BROWSER_FILE_AT_START" ]; then
+    echo "The program file did not change after it was copied."
+  else
+    echo "The program file CHANGED after it was copied."
+  fi
+  bundle=${browser%/Contents/MacOS/*}
+  if verdict=$(codesign --verify --deep --strict "$bundle" 2>&1); then
+    echo "Its bundle's signature still checks (codesign --verify --deep --strict)."
+  else
+    echo "Its bundle's signature does NOT check now: $verdict"
+  fi
+fi
 
 echo "--- memory as this step runs"
 sysctl vm.swapusage
