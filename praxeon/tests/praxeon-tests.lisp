@@ -2666,40 +2666,48 @@ that refused those would be refusing the codebase."
       "a schema of required properties and top-level types has no unenforced declaration"))
 
 (test a-declaration-the-validator-never-reads-is-named-with-its-path
-  "ENUM and ITEMS both reach the provider and neither is read on the way back."
+  "These reach the provider and are not read on the way back. What the validator does read is not
+reported, at any level (#987)."
   (let ((found (llm:unenforced-declarations
                 (%schema-with "company" (%args "type" "string")
-                              "kind" (%args "type" "string" "enum" (vector "a" "b"))
-                              "rows" (%args "type" "array" "items" (%args "type" "object"))))))
-    (is (equal '("kind.enum" "rows.items") found)
+                              "kind" (%args "type" "string" "enum" (vector "a" "b") "pattern" "^a")
+                              "rows" (%args "type" "array"
+                                            "items" (%args "type" "object" "additionalProperties" nil
+                                                           "properties"
+                                                           (%args "day" (%args "type" "string" "maxLength" 10
+                                                                               "format" "date"))))
+                              "pair" (%args "type" "array" "items" (vector (%args "type" "string")))
+                              "open" (%args "type" "object"
+                                            "additionalProperties" (%args "type" "string"))))))
+    (is (equal '("kind.pattern" "open.additionalProperties" "pair.items" "rows[].day.format") found)
         "both are reported, by path so the author can find them; got ~S" found)))
 
 (test a-spec-declaring-what-nothing-checks-is-refused
   "Refusing rather than documenting. The declaration is not inert -- it is sent to the
-provider, so a model shown an enum usually honours it, and a caller watching that work
+provider, so a model shown a pattern usually honours it, and a caller watching that work
 concludes the constraint is enforced. It is the model's compliance doing the work."
   (let ((spec (llm:make-tool-spec
                :name "record"
-               :schema (%schema-with "kind" (%args "type" "string" "enum" (vector "a" "b"))))))
+               :schema (%schema-with "kind" (%args "type" "string" "pattern" "^[ab]$")))))
     (signals llm:unenforceable-schema (llm:check-schema-enforceable spec))))
 
 (test the-refusal-names-the-declarations-and-what-to-do-instead
   "A refusal that does not say what to do instead gets worked around rather than fixed."
   (let* ((spec (llm:make-tool-spec
                 :name "record"
-                :schema (%schema-with "kind" (%args "type" "string" "enum" (vector "a" "b")))))
+                :schema (%schema-with "kind" (%args "type" "string" "pattern" "^[ab]$"))))
          (text (handler-case (progn (llm:check-schema-enforceable spec) "")
                  (llm:unenforceable-schema (c) (format nil "~A" c)))))
-    (is (search "kind.enum" text) "the report names the declaration; got ~S" text)
+    (is (search "kind.pattern" text) "the report names the declaration; got ~S" text)
     (is (search "TOOL-SPEC-VALIDATORS" text)
         "and names the field that is the way out, rather than only refusing")))
 
 (test a-validator-takes-responsibility-for-the-gap
-  "The other direction, and the whole point of the rule. Declaring an enum is useful -- the
+  "The other direction, and the whole point of the rule. Declaring a pattern is useful -- the
 model reads it -- so the rule is not `do not declare it' but `declare it and check it'."
   (let ((spec (llm:make-tool-spec
                :name "record"
-               :schema (%schema-with "kind" (%args "type" "string" "enum" (vector "a" "b")))
+               :schema (%schema-with "kind" (%args "type" "string" "pattern" "^[ab]$"))
                :validators (list (lambda (args) (declare (ignore args)) nil)))))
     (finishes (llm:check-schema-enforceable spec))))
 
@@ -2709,22 +2717,12 @@ at the spec rather than at the model's answer. Asserts the provider was never as
   (let* ((provider (make-instance 'recording :script '()))
          (spec (llm:make-tool-spec
                 :name "record"
-                :schema (%schema-with "kind" (%args "type" "string" "enum" (vector "a" "b"))))))
+                :schema (%schema-with "kind" (%args "type" "string" "pattern" "^[ab]$")))))
     (signals llm:unenforceable-schema
       (llm:generate-structured provider (list (llm:msg "user" "go")) spec))
     (is (null (recording-requests provider))
         "the provider was never asked; it recorded ~D request(s)"
         (length (recording-requests provider)))))
-
-(test a-nested-object-property-is-unenforced-too
-  "Not only arrays. A property of type object with its own properties declares structure one
-level down, and the validator reads only the top."
-  (let ((found (llm:unenforced-declarations
-                (%schema-with "company" (%args "type" "string")
-                              "address" (%args "type" "object"
-                                               "properties" (%args "city" (%args "type" "string")))))))
-    (is (equal '("address.properties") found)
-        "the nested properties block is reported; got ~S" found)))
 
 ;;; --- the embedding seam (#138, #150) ---------------------------------------
 

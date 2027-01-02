@@ -278,7 +278,12 @@ value (a jzon-serializable hash-table, or NIL) describing its arguments."
   ;; and they change without telling us. A table of those limits in praxeon would be stale
   ;; the week after it was written, and wrong in a way the caller cannot override. So the
   ;; caller passes the predicate and praxeon runs it before returning a result.
-  (validators nil :type list))
+  (validators nil :type list)
+  ;; CHECK: how much of SCHEMA a returned record must fit (#987). :ALL is everything
+  ;; VALIDATE-AGAINST-SCHEMA reads, at every level. :TOP-LEVEL is the required properties and the
+  ;; types of the top level's properties, for a caller that keeps the good items of an array and
+  ;; drops the bad ones: with :ALL one bad item refuses the whole record.
+  (check :all :type (member :all :top-level)))
 
 (defstruct (tool-call (:constructor make-tool-call))
   "A tool invocation the model requested: a call ID, the tool NAME, and the

@@ -1913,6 +1913,26 @@ was never offered — from its training, from an injected instruction, from a st
 > loop refuse the means the section recommends. `run-turn-through` and a delegated sub-agent carry
 > it too; a subtask that silently lost the permit would be the same hole one level down.
 
+**The arguments are checked before the means runs (#987).** A call that does not fit the means's
+`:schema` is not run, and the model is told every problem, by path, so it can call again. The user is
+not asked about such a call, and the app's `:allow` and `:confirm` functions do not see it.
+
+- **What is checked**, at every level of nested objects and arrays: `type`, `required`, `properties`,
+  `items`, `additionalProperties: false`, `enum`, `nullable`, `minLength`, `maxLength`, `minItems`,
+  `maxItems`, `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum`.
+- **What is not:** `pattern`, `format`, `anyOf`, `$ref` and the other keywords. The model is shown them and
+  nothing enforces them, so the means has to. `(praxeon/llm:unenforced-declarations schema)` lists
+  them for a schema.
+- **A schema that is only known at run time**, such as one made from a database's tables, is a hash table
+  like any other. When it changes, for example after a migration, give the means the new one with
+  `(actor:replace-means-schema agent "contacts-at-company" schema)`. The next request carries it, and a call
+  that was held for the user's decision is checked against it when the user approves.
+- **A means that reads loose arguments itself** is registered with `:check-arguments nil`. `generate-image` is
+  one.
+
+A valid argument is still only what the model chose. Whether the caller may see that company is the query's
+question, as above.
+
 **Why not generated SQL, stated plainly:** it is three surfaces at once — exfiltration (the model
 reads what the *schema* permits, not what the *asker* permits), injection (the prompt is
 attacker-reachable wherever user content enters context), and unbounded cost (a join nobody

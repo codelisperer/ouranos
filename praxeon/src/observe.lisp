@@ -1104,8 +1104,8 @@ unlinked contradiction first, only the first is replaced."
    :description "Record which numbered observations the conversation supports."
    :schema (jzon:parse "{\"type\":\"object\",\"properties\":{\"supported\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"The numbers of the observations the conversation supports.\"}},\"required\":[\"supported\"]}")
    ;; ITEMS IS DECLARED BECAUSE SOME PROVIDERS REFUSE AN ARRAY PARAMETER WITHOUT IT (OpenAI's and
-   ;; Gemini's function calling), and praxeon's schema check does not read it, so this validator
-   ;; is what holds the answer to it; without one, GENERATE-STRUCTURED refuses the spec.
+   ;; Gemini's function calling). praxeon's schema check reads it too since #987; this validator
+   ;; says the same in words of its own.
    :validators (list (lambda (arguments)
                        (let ((numbers (and (hash-table-p arguments) (gethash "supported" arguments))))
                          (unless (and (vectorp numbers) (not (stringp numbers)) (every #'integerp numbers))

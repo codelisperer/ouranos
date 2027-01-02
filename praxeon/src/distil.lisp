@@ -81,11 +81,10 @@ does not silently become :OBSERVATION.")
 (defun %schema ()
   "The tool's JSON schema.
 
-DELIBERATELY SHALLOW AT THE TOP AND CHECKED PROPERLY IN A VALIDATOR.
-`llm:validate-against-schema' checks required top-level properties and top-level
-types; it does not descend into array items, and it says so. Declaring per-item structure
-here would look like validation and not be any. The per-observation checks are in
-`%validate-observations' below, which is what `tool-spec-validators' exists for."
+CHECKED AT THE TOP LEVEL ONLY, AND THE ITEMS IN A VALIDATOR (OBSERVATION-TOOL's :CHECK, #987). A
+date that cannot be read drops its own proposal, and the other observations of the window are
+kept, so an item of the wrong type must not refuse the record. What an observation must have is in
+`%validate-observations' below."
   (%hash "type" "object"
          "properties"
          (%hash "observations"
@@ -140,7 +139,7 @@ symbol NULL, as jzon parses it) or an empty string. Anything else claims a date.
 
 (defun %date-readable-p (value)
   "Whether VALUE, an applies_from field that claims a date, is one PARSE-DATE reads. A number or
-an object is not: the per-item schema is not checked recursively, so either can arrive here
+an object is not: the record is checked at its top level only, so either can arrive here
 (Copilot's review of #462)."
   (and (stringp value) (parse-date value) t))
 
@@ -154,7 +153,7 @@ an object is not: the per-item schema is not checked recursively, so either can 
 (defun %validate-observations (arguments)
   "Problems with the observations array, as one string, or NIL.
 
-This is the check the schema cannot do. It reports the index with each problem, because the
+It decides which problems of an item refuse the record. It reports the index with each problem, because the
 repair prompt is what the model has to act on and `content is missing' over an array of six
 does not say which one."
   (let ((raw (and (hash-table-p arguments) (gethash "observations" arguments)))
@@ -197,6 +196,7 @@ does not say which one."
    :description
    "Record the few things from this conversation worth remembering about the person, and nothing else."
    :schema (%schema)
+   :check :top-level
    :validators (list #'%validate-observations)))
 
 ;;; --- the prompt -------------------------------------------------------------

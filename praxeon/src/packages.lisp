@@ -215,7 +215,7 @@
    #:structured-result-invalid-problems #:structured-result-invalid-attempt
    #:structured-result-invalid-arguments
    #:structured-result-not-called #:structured-result-not-called-tool
-   #:tool-spec #:make-tool-spec #:tool-spec-validators
+   #:tool-spec #:make-tool-spec #:tool-spec-validators #:tool-spec-check
    #:tool-spec-name #:tool-spec-description #:tool-spec-schema #:tool-spec-cache
    #:tool-call #:make-tool-call
    #:tool-call-id #:tool-call-name #:tool-call-arguments #:tool-call-extra-content #:tool-call-provider-items
@@ -392,7 +392,8 @@
    #:labelled-result #:labelled-result-p #:labelled-result-text #:labelled-result-labels
    #:request-messages #:prompt-breakdown
    #:means-entry #:means-entry-source #:means-entry-fn #:make-means-entry
-   #:register-means #:means-permitted-p #:agent-means-for
+   #:register-means #:replace-means-schema #:means-entry-check-arguments
+   #:means-permitted-p #:agent-means-for
    ;; untrusted content in a turn (#827)
    #:means-entry-untrusted #:means-entry-requires-user-intent #:means-entry-allow
    #:means-entry-max-per-turn
