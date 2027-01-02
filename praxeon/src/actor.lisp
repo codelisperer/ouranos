@@ -46,7 +46,9 @@ ABSENT from the tool table unless something permits it: see AGENT-TOOL-SPECS."
   (untrusted nil)
   (requires-user-intent nil)
   (allow nil)
-  (max-per-turn nil))
+  (max-per-turn nil)
+  ;; #987: whether a call's arguments are checked against SCHEMA before FN runs.
+  (check-arguments t))
 
 (defstruct (agent (:constructor make-agent))
   "A runtime agent.
@@ -277,11 +279,19 @@ sub-turn keeps it, so cancelling the turn cancels the sub-agent's model calls to
 (defun register-means (agent name description fn &key schema capability source confirm
                                                        untrusted
                                                        (requires-user-intent nil requires-user-intent-p)
-                                                       allow max-per-turn)
+                                                       allow max-per-turn (check-arguments t))
   "Register a means under NAME: a human DESCRIPTION, the FN performing it (a
 function of one argument -- the tool arguments -- returning a string), an
-optional argument SCHEMA (a jzon-serializable JSON-schema value), and an optional
-CAPABILITY string a caller must hold to see or use it (#90). SOURCE is NIL or a plist that
+optional argument SCHEMA (a JSON-schema value: a hash table, as jzon parses one), and an optional
+CAPABILITY string a caller must hold to see or use it (#90).
+
+The arguments of a call the model makes are checked against SCHEMA before FN runs (#987). A call
+that does not fit is not run, and the model is told every problem, so it can call again. The user
+is not asked about such a call either. PRAXEON/LLM:VALIDATE-AGAINST-SCHEMA says which keywords are
+checked, and PRAXEON/LLM:UNENFORCED-DECLARATIONS lists what a schema declares beyond them.
+CHECK-ARGUMENTS NIL turns the check off, for a means that reads loose arguments itself.
+REPLACE-MEANS-SCHEMA changes the schema later.
+ SOURCE is NIL or a plist that
 names where the means comes from; the :TOOL-CALL and :TOOL-RESULT events carry it (#527).
 CONFIRM is NIL, T, a function of the arguments returning an estimate plist, or :AFTER-UNTRUSTED.
 With T or a function, every call is held until the user decides (#531, see RUN-TURN's :ON-HOLD).
@@ -330,8 +340,20 @@ Returns NAME."
                                                     (and confirm
                                                          (not (eq confirm :after-untrusted))
                                                          t))
-                          :allow allow :max-per-turn max-per-turn))
+                          :allow allow :max-per-turn max-per-turn
+                          :check-arguments (and check-arguments t)))
   name)
+
+(defun replace-means-schema (agent name schema)
+  "Give AGENT's means NAME the argument schema SCHEMA, and leave the rest of its registration as it
+is. For a schema that changes while a conversation goes on, such as one made from a database after
+a migration (#987). The next request to the model carries it, and calls are checked against it from
+then on, also a call that was held for the user before. Returns NAME."
+  (let ((entry (copy-means-entry (or (gethash name (agent-means agent))
+                                     (error "REPLACE-MEANS-SCHEMA: the agent has no means ~S." name)))))
+    (setf (means-entry-schema entry) schema
+          (gethash name (agent-means agent)) entry)
+    name))
 
 ;;; --- untrusted content in a turn (#827) --------------------------------------------------
 ;;; A turn's guard records whether untrusted content has entered the turn, how many calls of

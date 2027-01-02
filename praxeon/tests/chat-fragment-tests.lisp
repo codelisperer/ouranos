@@ -658,7 +658,10 @@ RAN is a function that returns how often buy has run."
                                  (let ((agent (actor:make-agent :name key :provider (make-instance '%scripted))))
                                    (actor:register-means agent "buy" "Buys"
                                                          (lambda (args) (declare (ignore args)) (incf count) "bought")
-                                                         :schema (%json-of "{\"type\":\"object\"}") :confirm t)
+                                                         ;; The card must show any arguments, also ones
+                                                         ;; the schema check would refuse first (#987).
+                                                         :schema (%json-of "{\"type\":\"object\"}") :confirm t
+                                                         :check-arguments nil)
                                    agent))))
              (html (format nil "<!doctype html><html><head><meta charset=\"utf-8\"><style>~A
 body{margin:0}#box{height:~Dpx;width:420px}</style></head><body><div id=\"box\">~A</div><script>~A</script></body></html>"

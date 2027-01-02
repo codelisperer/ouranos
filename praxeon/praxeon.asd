@@ -772,7 +772,9 @@
                              ;; #1171: where an Ollama model runs
                              (:file "ollama-location-tests")
                              ;; #1546: which models a provider offers
-                             (:file "model-list-tests"))))
+                             (:file "model-list-tests")
+                             ;; #987: a call's arguments against the means's schema
+                             (:file "means-arguments-tests"))))
   :perform (test-op (op c)
              (uiop:symbol-call :fiveam :run! (uiop:find-symbol* :praxeon :praxeon/tests))))
 

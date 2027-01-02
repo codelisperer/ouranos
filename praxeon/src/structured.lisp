@@ -30,90 +30,202 @@ metered API is a bill rather than a retry.")
 (defun %schema-get (schema key)
   (and (hash-table-p schema) (gethash key schema)))
 
-(defun %json-type-matches-p (value type)
-  "Does VALUE satisfy the JSON-schema TYPE name?
+(defun %json-array-p (value)
+  "Whether VALUE is a JSON array: a vector, as the parser makes, or a list in a schema or arguments
+written in Lisp. NIL is JSON false, and a string is a vector in Lisp, so neither counts."
+  (or (consp value) (and (vectorp value) (not (stringp value)))))
 
-Only the types a tool's arguments actually use. An unknown type name returns T rather than
-refusing: this validates what it understands and does not pretend to be a JSON-schema
-implementation, which would fail in a way a caller could not predict."
+(defun %json-type-matches-p (value type)
+  "Does VALUE satisfy the JSON-schema TYPE, a name or an array of names?
+
+An unknown type name returns T rather than refusing: this validates what it understands and does
+not pretend to be a JSON-schema implementation, which would fail in a way a caller could not
+predict."
   (cond
+    ((%json-array-p type) (some (lambda (name) (%json-type-matches-p value name)) type))
+    ((not (stringp type)) t)
     ((string= type "string") (stringp value))
     ((string= type "integer") (integerp value))
     ((string= type "number") (realp value))
-    ((string= type "boolean") (or (eq value t) (eq value :false) (null value)))
-    ((string= type "array") (or (listp value) (vectorp value)))
+    ((string= type "boolean") (member value '(t nil :false)))
+    ((string= type "array") (%json-array-p value))
     ((string= type "object") (hash-table-p value))
+    ((string= type "null") (eq value 'null))
     (t t)))
+
+(defun %same-json-p (a b)
+  "Whether A and B are the same JSON value. 1 and 1.0 are, and strings are compared by case."
+  (cond ((and (stringp a) (stringp b)) (string= a b))
+        ((and (realp a) (realp b)) (= a b))
+        ((and (hash-table-p a) (hash-table-p b))
+         (and (= (hash-table-count a) (hash-table-count b))
+              (loop for key being the hash-keys of a using (hash-value value)
+                    always (multiple-value-bind (other present) (gethash key b)
+                             (and present (%same-json-p value other))))))
+        ((and (%json-array-p a) (%json-array-p b))
+         (and (= (length a) (length b)) (every #'%same-json-p a b)))
+        (t (or (eql a b) (and (member a '(nil :false)) (member b '(nil :false)))))))
+
+(defun %closed-object-p (schema)
+  "Whether SCHEMA allows no property beyond the ones it names. With patternProperties, which is not
+read here, it may allow more, so it does not count as closed."
+  (multiple-value-bind (additional present) (gethash "additionalProperties" schema)
+    (and present (member additional '(nil :false))
+         (not (nth-value 1 (gethash "patternProperties" schema))))))
+
+(defparameter +schema-limits+
+  (flet ((size (value) (and (%json-array-p value) (length value)))
+         (text (value) (and (stringp value) (length value)))
+         (size-of-number (value) (and (realp value) value)))
+    (list (list "minLength" #'text #'>= "should have at least ~A character~:P")
+          (list "maxLength" #'text #'<= "should have at most ~A character~:P")
+          (list "minItems" #'size #'>= "should have at least ~A item~:P")
+          (list "maxItems" #'size #'<= "should have at most ~A item~:P")
+          (list "minimum" #'size-of-number #'>= "should be at least ~A")
+          (list "maximum" #'size-of-number #'<= "should be at most ~A")
+          (list "exclusiveMinimum" #'size-of-number #'> "should be more than ~A")
+          (list "exclusiveMaximum" #'size-of-number #'< "should be less than ~A")))
+  "The keywords that limit a value by a number: the keyword; a function from a value to what is
+compared, NIL for a value the keyword does not apply to; the comparison; and the problem's text.")
+
+(defun %place (path)
+  (if (string= path "") "the argument object" (format nil "property ~S" path)))
+
+(defun %inside (path name)
+  (if (string= path "") name (format nil "~A.~A" path name)))
+
+(defun %top-level-schema (schema)
+  "SCHEMA with only its required properties and the types of its properties, for a tool-spec whose
+CHECK is :TOP-LEVEL."
+  (let ((top (make-hash-table :test #'equal)) (types (make-hash-table :test #'equal))
+        (properties (%schema-get schema "properties")) (required (%schema-get schema "required")))
+    (when (hash-table-p properties)
+      (loop for name being the hash-keys of properties using (hash-value spec)
+            for type = (%schema-get spec "type")
+            when type do (setf (gethash name types) (make-hash-table :test #'equal)
+                               (gethash "type" (gethash name types)) type)))
+    (setf (gethash "properties" top) types)
+    (when required (setf (gethash "required" top) required))
+    top))
+
+(defun %schema-problems (schema value path)
+  "The problems with VALUE, which is at PATH in the arguments, against SCHEMA, in order. Nothing
+below a value of the wrong type is looked at. A schema with a $ref is not read, because what it
+refers to, and what its other keys then mean, is not known here."
+  (when (and (hash-table-p schema) (not (nth-value 1 (gethash "$ref" schema))))
+    (let ((type (gethash "type" schema)) (problems '()))
+      (flet ((problem (control &rest arguments)
+               (push (format nil "~A ~?" (%place path) control arguments) problems)))
+        (cond
+          ((and (eq value 'null) (eq t (gethash "nullable" schema))))
+          ((and type (not (%json-type-matches-p value type)))
+           (problem "should be of type ~:[~A~;~{~A~^ or ~}~]" (%json-array-p type)
+                    (if (%json-array-p type) (coerce type 'list) type)))
+          (t
+           (let ((enum (gethash "enum" schema)))
+             (when (and (%json-array-p enum) (notany (lambda (one) (%same-json-p one value)) enum))
+               (problem "should be one of ~{~A~^, ~}"
+                        (map 'list #'com.inuoe.jzon:stringify enum))))
+           (loop for (key measure test text) in +schema-limits+
+                 for limit = (gethash key schema)
+                 for size = (funcall measure value)
+                 when (and (realp limit) size (not (funcall test size limit)))
+                   do (problem text limit))
+           (when (hash-table-p value)
+             (let ((properties (gethash "properties" schema)) (required (gethash "required" schema)))
+               (when (%json-array-p required)
+                 (map nil (lambda (name)
+                            (unless (nth-value 1 (gethash name value))
+                              (push (format nil "required property ~S is missing" (%inside path name))
+                                    problems)))
+                      required))
+               (loop for name being the hash-keys of value using (hash-value one)
+                     do (multiple-value-bind (spec named)
+                            (if (hash-table-p properties) (gethash name properties) (values nil nil))
+                          (cond (named
+                                 (setf problems (revappend (%schema-problems spec one (%inside path name))
+                                                           problems)))
+                                ((%closed-object-p schema)
+                                 (push (format nil "property ~S is not one the schema names"
+                                               (%inside path name))
+                                       problems)))))))
+           (let ((items (gethash "items" schema)))
+             (when (and (hash-table-p items) (%json-array-p value))
+               (let ((index -1))
+                 (map nil (lambda (one)
+                            (setf problems
+                                  (revappend (%schema-problems items one
+                                                               (format nil "~A[~D]" path (incf index)))
+                                             problems)))
+                      value)))))))
+      (nreverse problems))))
 
 (defun validate-against-schema (schema arguments)
   "Problems with ARGUMENTS against SCHEMA, as a list of strings. Empty means acceptable.
 
-Checks the two things that actually go wrong: a required property missing, and a property
-present with the wrong type. It reports EVERY problem rather than the first, because the
+Reads, at every level of nested objects and arrays: type, required, properties, items,
+additionalProperties false, enum, nullable, and the limits in +SCHEMA-LIMITS+. What it does not
+read, UNENFORCED-DECLARATIONS lists. It reports EVERY problem rather than the first, because the
 repair prompt built from this is what the model has to act on -- handing it one problem at a
-time turns one re-ask into four."
-  (let ((problems '())
-        (properties (%schema-get schema "properties"))
-        (required (%schema-get schema "required")))
-    (when (hash-table-p arguments)
-      (when required
-        (map nil (lambda (name)
-                   (multiple-value-bind (value present) (gethash name arguments)
-                     (declare (ignore value))
-                     (unless present
-                       (push (format nil "required property ~S is missing" name) problems))))
-             required))
+time turns one re-ask into four. A nested property is named by its path, such as rows[2].name."
+  (if (hash-table-p arguments)
+      (%schema-problems schema arguments "")
+      (list "the tool was called with no argument object")))
+
+(defparameter +enforced-schema-keys+
+  (append '("type" "properties" "required" "items" "enum" "nullable" "additionalProperties"
+            "description" "title")
+          (mapcar #'first +schema-limits+))
+  "The schema keys `validate-against-schema' reads, at every level. Everything else is decoration
+to it. `description' and `title' are never read and are here because they carry no constraint, so
+declaring one promises nothing.")
+
+(defun %key-enforced-p (key value schema)
+  "Whether `validate-against-schema' checks KEY with VALUE in SCHEMA. Some keys have a form it
+does not read."
+  (and (member key +enforced-schema-keys+ :test #'string=)
+       (cond ((string= key "items") (hash-table-p value))
+             ((string= key "additionalProperties")
+              (or (eq value t) (and (%closed-object-p schema) t)))
+             ;; Draft 4 wrote true here, to change what minimum means.
+             ((member key '("exclusiveMinimum" "exclusiveMaximum") :test #'string=) (realp value))
+             (t t))))
+
+(defun %beyond-top-level (schema)
+  "Declarations in SCHEMA that a tool-spec whose CHECK is :TOP-LEVEL does not have checked."
+  (let ((found '()) (properties (%schema-get schema "properties")))
+    (flet ((note (table path read)
+             (loop for key being the hash-keys of table
+                   unless (member key read :test #'string=)
+                     do (push (format nil "~A.~A" path key) found))))
+      (when (hash-table-p schema)
+        (note schema "(root)" '("type" "properties" "required" "description" "title")))
       (when (hash-table-p properties)
-        (maphash (lambda (name value)
-                   (let* ((spec (gethash name properties))
-                          (type (and (hash-table-p spec) (gethash "type" spec))))
-                     (when (and type (not (%json-type-matches-p value type)))
-                       (push (format nil "property ~S should be of type ~A" name type)
-                             problems))))
-                 arguments)))
-    (unless (hash-table-p arguments)
-      (push "the tool was called with no argument object" problems))
-    (nreverse problems)))
-
-(defparameter +enforced-schema-keys+ '("type" "properties" "required" "description" "title")
-  "The schema keys `validate-against-schema' reads. Everything else is decoration to it.
-
-`type' and `description' are read per property; `properties' and `required' at the top level
-only. `title' is never read and is here because it carries no constraint, so declaring it
-promises nothing.")
+        (loop for name being the hash-keys of properties using (hash-value spec)
+              when (hash-table-p spec) do (note spec name '("type" "description" "title")))))
+    (sort found #'string<)))
 
 (defun %unenforced-in (schema path)
   "Declarations in SCHEMA that `validate-against-schema' will not check, as strings."
   (let ((found '()))
     (when (hash-table-p schema)
-      (maphash
-       (lambda (key value)
-         (cond
-           ;; A nested object or array carries declarations one level down, and the
-           ;; validator never goes there.
-           ((and (string= key "properties") (string/= path ""))
-            (push (format nil "~a.properties" path) found))
-           ((string= key "items")
-            (push (format nil "~a.items" path) found))
-           ((member key +enforced-schema-keys+ :test #'string=)
-            (when (and (string= key "properties") (hash-table-p value))
-              (maphash (lambda (prop spec)
-                         (setf found (append (%unenforced-in
-                                              spec (if (string= path "")
-                                                       prop
-                                                       (format nil "~a.~a" path prop)))
-                                             found)))
-                       value)))
-           (t (push (format nil "~a.~a" (if (string= path "") "(root)" path) key) found))))
-       schema))
+      (loop for key being the hash-keys of schema using (hash-value value)
+            do (cond ((not (%key-enforced-p key value schema))
+                      (push (format nil "~A.~A" (if (string= path "") "(root)" path) key) found))
+                     ((and (string= key "properties") (hash-table-p value))
+                      (loop for name being the hash-keys of value using (hash-value spec)
+                            do (setf found (append (%unenforced-in spec (%inside path name)) found))))
+                     ((string= key "items")
+                      (setf found (append (%unenforced-in value (format nil "~A[]" path)) found))))))
     found))
 
 (defun unenforced-declarations (schema)
   "What SCHEMA declares that `validate-against-schema' does not check.
 
-A list of dotted paths, empty when everything declared is also enforced. `enum', `minLength',
-`pattern', an `items' schema and any nested `properties' all reach the provider -- the model
-is shown them and may well comply -- and none of them is read when the reply comes back."
+A list of dotted paths, empty when everything declared is also enforced; rows[].code is the
+property code of each item of rows. `pattern', `format', `anyOf', `$ref' and others all reach the
+provider -- the model is shown them and may well comply -- and none of them is read when the reply
+comes back."
   (sort (remove-duplicates (%unenforced-in schema "") :test #'string=) #'string<))
 
 (define-condition unenforceable-schema (praxeon/conditions:praxeon-error)
@@ -124,11 +236,11 @@ is shown them and may well comply -- and none of them is read when the reply com
      (format s "~S declares constraints that nothing checks, and carries no validator:~%~{  - ~A~%~}~%~A"
              (unenforceable-schema-tool c)
              (unenforceable-schema-declarations c)
-             "These reach the provider, so the model is shown them and may comply -- which is why the gap is invisible until it is not. VALIDATE-AGAINST-SCHEMA reads required properties and top-level types and nothing else. Either drop them from the schema, or add a function to the spec's TOOL-SPEC-VALIDATORS that checks what they promise.")))
+             "These reach the provider, so the model is shown them and may comply -- which is why the gap is invisible until it is not. VALIDATE-AGAINST-SCHEMA's documentation says which keys it reads. Either drop them from the schema, or add a function to the spec's TOOL-SPEC-VALIDATORS that checks what they promise.")))
   (:documentation "A tool-spec declares what it cannot enforce and supplies no validator.
 
 REFUSING RATHER THAN DOCUMENTING. A schema declaration is not inert: it is sent to the
-provider, so a model shown `enum: [a, b]' usually returns a or b, and a caller watching that
+provider, so a model shown a `pattern' usually returns text that matches it, and a caller watching that
 work concludes the constraint is enforced. It is the model's compliance doing the work, and
 it holds until the day it does not. Silence was the defect (pre-publication issue 454), and a validator that
 ignores half its input is not made safe by saying so in a docstring.
@@ -140,7 +252,9 @@ claimed."))
 
 (defun check-schema-enforceable (spec)
   "Signal `unenforceable-schema' when SPEC declares what nothing will check."
-  (let ((declarations (unenforced-declarations (tool-spec-schema spec))))
+  (let ((declarations (if (eq (tool-spec-check spec) :top-level)
+                          (%beyond-top-level (tool-spec-schema spec))
+                          (unenforced-declarations (tool-spec-schema spec)))))
     (when (and declarations (null (tool-spec-validators spec)))
       (error 'unenforceable-schema
              :tool (tool-spec-name spec)
@@ -152,7 +266,10 @@ claimed."))
 Schema first, then the caller's own validators. The order matters: a length validator that
 runs against a missing field reports a confusing second problem, so the structural checks go
 first and the caller's checks see arguments that are at least the right shape."
-  (let ((problems (validate-against-schema (tool-spec-schema spec) arguments)))
+  (let ((problems (validate-against-schema (if (eq (tool-spec-check spec) :top-level)
+                                               (%top-level-schema (tool-spec-schema spec))
+                                               (tool-spec-schema spec))
+                                           arguments)))
     (if problems
         problems
         (loop for validator in (tool-spec-validators spec)
