@@ -59,6 +59,7 @@
   ;; backend's package can import them.
   (:intern #:%none-ready-detail #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
            #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process
+           #:%start-cli #:%cli-pid #:%cli-alive-p #:%cli-input #:%cli-output #:%cli-close
            #:%kept-models #:%check-server #:%server-client))
 
 (cl:defpackage #:praxeon/agent-backend/claude
@@ -71,7 +72,8 @@
                 #:backend-usage-limit #:backend-auth-mismatch #:backend-option-unsupported
                 #:backend-error #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%private-directory #:%end-process-tree #:%run-briefly
-                #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process #:%kept-models)
+                #:%object #:%get #:%signal-group #:%ended-within-p #:%stop-process #:%kept-models
+                #:%start-cli #:%cli-pid #:%cli-alive-p #:%cli-input #:%cli-output #:%cli-close)
   (:import-from #:praxeon/llm #:list-models #:make-model-choice)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)
@@ -95,7 +97,8 @@
                 #:backend-mcp-servers-not-started
                 #:backend-turn-failed #:*status-seconds* #:*kill-seconds*
                 #:%cannot-start #:%run-briefly #:%object #:%get #:%signal-group
-                #:%ended-within-p #:%stop-process #:%kept-models #:%check-server #:%server-client)
+                #:%ended-within-p #:%stop-process #:%kept-models #:%check-server #:%server-client
+                #:%start-cli #:%cli-pid #:%cli-alive-p #:%cli-input #:%cli-output #:%cli-close)
   (:import-from #:praxeon/llm #:list-models #:make-model-choice)
   (:local-nicknames (#:jzon #:com.inuoe.jzon)
                     (#:log #:aion/log)

@@ -389,6 +389,7 @@
                "aion/http-client"  ; the local model server's health check
                "praxeon/mcp"       ; the app's MCP servers, for Codex and a local model
                "com.inuoe.jzon"    ; stream-json messages
+               (:feature :win32 "aion/windows")  ; starts a session's CLI in a job (#1683)
                (:feature :unix (:require "sb-posix")))  ; a status check's 0700 directory, killpg
   :serial t
   :components ((:module "src/agent-backend"
@@ -421,6 +422,7 @@
                "aion/test-http" ; the stand-in for llama-server
                "praxeon/mcp"    ; what a session's servers are started with
                "praxeon/examples/any-backend"
+               (:feature :win32 "aion/windows")   ; inheritable pipe ends, in the inheritance tests
                (:feature (:not :win32) "sb-posix"))
   :serial t
   :components ((:file "tests/agent-backend-tests")
@@ -430,6 +432,7 @@
                (:file "tests/any-backend-tests")
                (:file "tests/backend-model-list-tests")   ; after them, whose helpers it uses (#1546)
                (:file "tests/backend-offline-tests")   ; after them, whose helpers it uses (#1459)
+               (:file "tests/backend-inheritance-tests")   ; after them, whose helpers it uses (#1683)
                (:static-file "tests/fake-claude.lisp")
                (:static-file "tests/fake-codex.lisp"))
   :perform (test-op (o c) (uiop:symbol-call :praxeon/agent-backend/tests :run-tests)))

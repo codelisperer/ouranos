@@ -217,7 +217,7 @@ A thread of its own reads app-server's output into the session's inbox."))
   ;; app-server's output is read on a thread of its own, and a reader waits on the inbox with a
   ;; timeout. On Windows SBCL cannot interrupt a read from a pipe, so a deadline around READ-LINE
   ;; never fires there and a silent app-server would hold the caller for good.
-  (let ((out (sb-ext:process-output (%session-process session))))
+  (let ((out (%cli-output (%session-process session))))
     ;; THREAD-LIFETIME: independent. It lasts as long as the process, ending when the output
     ;; ends, which stopping the process causes, and it reads no caller's context.
     (sb-thread:make-thread (lambda ()
@@ -253,7 +253,7 @@ cannot be read. A line that is not a JSON object is skipped."
 (defun %send (session object)
   "Write OBJECT as one line to app-server. Safe from any thread."
   (sb-thread:with-mutex ((%session-write-lock session))
-    (let ((in (sb-ext:process-input (%session-process session))))
+    (let ((in (%cli-input (%session-process session))))
       (write-line (jzon:stringify object) in)
       (finish-output in))))
 
@@ -266,7 +266,7 @@ cannot be read. A line that is not a JSON object is skipped."
     (%session-closed session)))
 
 (defmethod session-open-p ((session codex-session))
-  (and (not (%closed-p session)) (sb-ext:process-alive-p (%session-process session))))
+  (and (not (%closed-p session)) (%cli-alive-p (%session-process session))))
 
 (defun %end-session (session)
   "Stop SESSION's process and then the app's MCP servers, and mark the session closed. Returns within
@@ -275,9 +275,9 @@ twice *KILL-SECONDS*, and for each server the time PRAXEON/MCP:CLOSE-CLIENT give
     (setf (%session-closed session) t))
   (let ((process (%session-process session)))
     (if (%stop-process process)
-        (ignore-errors (sb-ext:process-close process))
+        (ignore-errors (%cli-close process))
         (log:warn "praxeon/agent-backend: app-server did not exit when killed"
-                  :backend (%name session) :pid (sb-ext:process-pid process)))
+                  :backend (%name session) :pid (%cli-pid process)))
     (dolist (client (sb-thread:with-mutex ((%session-state-lock session))
                       (shiftf (%session-clients session) '())))
       (ignore-errors (mcp:close-client client)))
@@ -652,26 +652,21 @@ session, to which nothing has been sent. Signals BACKEND-NOT-INSTALLED when it c
                                                   (random (expt 36 10) (make-random-state t)))
                                           (uiop:temporary-directory)))))
          (directory (truename directory))
-         (process (handler-case
-                      (sb-ext:run-program (first command) arguments
-                                          :search t :wait nil :directory directory
-                                          :environment (%child-environment)
-                                          :input :stream :output :stream :error nil
-                                          :external-format :utf-8)
-                    (error ()
-                      (when made (ignore-errors (uiop:delete-empty-directory directory)))
-                      (error 'backend-not-installed :backend (backend-name backend)
-                                                    :detail "the Codex CLI could not be started"))))
+         (process (handler-bind ((error (lambda (e)
+                                          (declare (ignore e))
+                                          (when made (ignore-errors (uiop:delete-empty-directory directory))))))
+                    (%start-cli (backend-name backend) "the Codex CLI" command arguments
+                                directory (%child-environment))))
          (session (handler-bind ((error (lambda (e)
                                           (declare (ignore e))
                                           (%stop-process process)
-                                          (ignore-errors (sb-ext:process-close process))
+                                          (ignore-errors (%cli-close process))
                                           (when made (ignore-errors (uiop:delete-empty-directory directory))))))
                     (make-instance 'codex-session :backend backend :process process
                                                   :directory directory :made-directory made
                                                   :json-schema json-schema))))
     (log:info "praxeon/agent-backend: session started" :backend (backend-name backend)
-                                                        :pid (sb-ext:process-pid process))
+                                                        :pid (%cli-pid process))
     session))
 
 (defmethod open-session ((backend codex-backend)
@@ -1045,12 +1040,12 @@ exited before the close, its pid may since have been given to another process, s
 signalled."
   (unless (%closed-p session)
     (let* ((process (%session-process session))
-           (running (sb-ext:process-alive-p process)))
-      (ignore-errors (close (sb-ext:process-input process)))
+           (running (%cli-alive-p process)))
+      (ignore-errors (close (%cli-input process)))
       (cond ((not running))
             ((%ended-within-p process *close-seconds*)
              ;; A process that outlives app-server is still in its process group.
-             (%stop-exited-group (sb-ext:process-pid process)))
+             (%stop-exited-group (%cli-pid process)))
             (t (log:info "praxeon/agent-backend: app-server did not exit at the end of its input"
                          :backend (%name session))))
       (%end-session session)))

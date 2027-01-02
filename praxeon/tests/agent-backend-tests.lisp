@@ -343,7 +343,7 @@ the next turn, which no late cancel reaches, though its handle is bound too."
         (actor:cancel-turn actor:*turn-cancel*))
       (is (equal "answer 3: more" (%turn-outcome session "more")))
       (is (eq process (cb::%session-process session)))
-      (is (sb-ext:process-alive-p process)))))
+      (is (ab::%cli-alive-p process)))))
 
 (test cancel-session-turn-on-its-own-interrupts-the-turn-as-well
   "With no handle bound: the turn fails as cancelled, not with the CLI's error_during_execution."
@@ -376,7 +376,7 @@ the next turn, which no late cancel reaches, though its handle is bound too."
       ;; Well before the stand-in's 60 seconds.
       (is (< (/ (- (get-internal-real-time) started) internal-time-units-per-second) 30))
       (is (not (ab:session-open-p session)))
-      (is (not (sb-ext:process-alive-p process))))))
+      (is (not (ab::%cli-alive-p process))))))
 
 (test a-turn-whose-handle-is-already-cancelled-is-not-sent
   (with-session (session "long-turn" record)
