@@ -515,3 +515,30 @@ second is not sent."
                    (ch:detection-summary found :setting :auto)))
         (is (equal "Codex is not installed. Set it up, or choose an API key instead."
                    (ch:detection-summary found :setting "subscription:codex")))))))
+
+(test the-stages-around-a-local-session-s-turn-see-its-answer-first
+  "#1667: the session runs an agent of its own, whose :ANSWER and :TEXT-DELTA events have the reply."
+  (flet ((seen (&rest stages)
+           (with-llama (backend server :replies (list (%says "MARK")))
+             (with-local-session (session backend)
+               (let ((events '()))
+                 (values (evt:with-observer ((lambda (e) (push e events)))
+                           (multiple-value-list
+                            (actor:run-with-stages (actor:make-agent :name "outer" :stages stages) "hi"
+                                                   (lambda (input)
+                                                     (ab:turn-result-text (ab:send-turn session input))))))
+                         (loop for e in (reverse events)
+                               when (member (evt:event-type e) '(:text-delta :answer :turn-ended))
+                                 collect (list (evt:event-type e)
+                                               (or (evt:event-get e :text) (evt:event-get e :message))))))))))
+    (multiple-value-bind (values events) (seen)
+      (is (equal '("MARK") values))
+      (is (equal '((:text-delta "MARK") (:answer "MARK")) events) "control: ~S" events))
+    (multiple-value-bind (values events)
+        (seen (turn:leave-stage "check" (lambda (tn) (turn:with-reply tn "checked"))))
+      (is (equal '("checked") values))
+      (is (equal '((:answer "checked")) events) "~S" events))
+    (multiple-value-bind (values events)
+        (seen (turn:leave-stage "check" (lambda (tn) (turn:halt-with tn "the reason"))))
+      (is (equal '(nil :halted "the reason") values))
+      (is (equal '((:turn-ended "the reason")) events) "~S" events))))

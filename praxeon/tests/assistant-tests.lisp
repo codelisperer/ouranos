@@ -10,6 +10,7 @@
   (:local-nicknames (#:as #:praxeon/assistant)
                     (#:actor #:praxeon/actor)
                     (#:llm #:praxeon/llm)
+                    (#:turn #:praxeon/turn)
                     (#:ab #:praxeon/agent-backend)
                     (#:cb #:praxeon/agent-backend/claude)
                     (#:choice #:praxeon/agent-backend/choice)
@@ -817,6 +818,37 @@ open-session options an app may set."
     ;; With a responder, turns stay the responder's, as before #1546.
     (let ((app (as:assistant-app (%assistant :backend backend))))
       (is (equal '("hi" "echo: hi") (%texts (%say app "lead" "u1" "hi")))))))
+
+(test a-persona-s-own-stages-check-the-replies-of-the-claude-cli
+  "#1667: the agent's own stages run around a turn on a backend session, and no draft is shown when one
+of them may change the reply. The CLI gets the message as an enter stage left it, and none at all when the
+stage halts the turn."
+  (flet ((ask (&rest stages)
+           (let* ((record (%record-file))
+                  (a (as:make-assistant
+                      :personas +personas+ :conversation-key #'%key
+                      :agent-for (lambda (id) (actor:make-agent :name id :system-prompt "s" :stages stages))
+                      :backend (%claude "slow-text" record)))
+                  (app (as:assistant-app a)))
+             (unwind-protect
+                  (multiple-value-bind (events cursor) (%post-message app "lead" "u1" "hello")
+                    (multiple-value-bind (ended drafts) (%turn-end app events "u1" cursor)
+                      (list (gethash "outcome" ended) (gethash "message" ended) drafts
+                            (rest (%texts (nth-value 1 (%json-call app :get events :query "after=0" :user "u1"))))
+                            (count-if (lambda (l) (uiop:string-prefix-p "turn " l)) (%lines record)))))
+               (as:close-backend-sessions a)
+               (ignore-errors (delete-file record))))))
+    (is (equal '("ok" nil ("Drafting") ("slow answer 1: hello") 1) (ask)) "control")
+    (is (equal '("ok" nil () ("SLOW ANSWER 1: HELLO") 1)
+               (ask (turn:leave-stage "up" (lambda (tn) (turn:with-reply tn (string-upcase (turn:turn-reply tn))))))))
+    (is (equal '("halted" "not that" () () 1)
+               (ask (turn:leave-stage "no" (lambda (tn) (turn:halt-with tn "not that"))))))
+    (is (equal '("halted" "not now" () () 0)
+               (ask (turn:guard-stage "closed" (lambda (tn) (turn:halt-with tn "not now"))))))
+    (destructuring-bind (outcome message drafts texts turns)
+        (ask (turn:leave-stage "broken" (lambda (tn) (error "cannot judge ~A" (turn:turn-reply tn)))))
+      (is (equal '("error" () () 1) (list outcome drafts texts turns)))
+      (is (null (search "slow answer" message)) "~S" message))))
 
 ;;; --- what the review of #1578 asked for ---------------------------------------------------
 

@@ -356,6 +356,9 @@ draft with the Stop button hidden."
 ;;;   (:kind :turn-ended :turn N :outcome :cancelled)           the viewer stopped the turn
 ;;;                                                             (POST /api/cancel), and no reply
 ;;;                                                             item was published for it
+;;;   (:kind :turn-ended :turn N :outcome :halted :message TEXT) a stage of the agent's halted the
+;;;                                                             turn, TEXT is its reason, and no
+;;;                                                             reply item was published for it
 ;;;   (:kind :approval :turn N :id ID ...)                      a tool call waits for the viewer's
 ;;;                                                             answer (praxeon/approvals, #1618)
 ;;;   (:kind :approval-answered :turn N :id ID :allowed BOOLEAN :choice C :reason R)
@@ -583,8 +586,7 @@ lowercase letters, digits, dots and hyphens, then an optional port, and nothing 
   (format nil "frame-ancestors ~{~A~^ ~}; base-uri 'self'; object-src 'none'" origins))
 
 (defun %text-of (content)
-  "The plain text of a neutral message CONTENT -- a string, or the text parts of a
-parts list (tool-use/tool-result parts are skipped)."
+  "The text of a neutral message CONTENT, a string or a parts list."
   (if (stringp content)
       content
       (with-output-to-string (s)
@@ -594,7 +596,9 @@ parts list (tool-use/tool-result parts are skipped)."
 
 (defun %history-items (agent)
   "AGENT's conversation as transcript items: the user's messages and the assistant's replies,
-without the tool calls and results between them. A new conversation starts its channel with
+without the tool calls and results between them, or what the model wrote beside a call, which the page
+did not show as a reply when the turn ran (#1667). A reply that was shown as something other than what
+the history has (`praxeon/actor:note-shown-reply') is given as it was shown. A new conversation starts its channel with
 these, so an agent that arrives with a history shows it. Each user message starts a turn,
 numbered from 1; a reply before the first user message is turn 0."
   (when agent
@@ -606,7 +610,11 @@ numbered from 1; a reply before the first user message is turn 0."
             append (cond ((and (string= role "user") (stringp content))
                           (list (list :kind :user :turn (incf turn) :text content)))
                          ((string= role "assistant")
-                          (let ((text (%text-of content)))
+                          (let ((text (cond ((getf m :shown))
+                                            ((and (listp content)
+                                                  (some (lambda (p) (eq :tool-use (getf p :type))) content))
+                                             "")
+                                            (t (%text-of content)))))
                             (when (plusp (length text))
                               (list (list :kind :assistant :turn turn :text text))))))))))
 
@@ -630,6 +638,7 @@ bubble, as the page did before items existed."
     (:assistant (%assistant-html conv (getf item :text)))
     (:turn-ended (case (getf item :outcome)
                    (:error (%assistant-html conv (format nil "error: ~A" (getf item :message))))
+                   (:halted (%assistant-html conv (getf item :message)))
                    (:cancelled (%stopped-html))
                    (t "")))))
 
@@ -737,7 +746,9 @@ post-processing (Elise's crisis guardrail) is reflected."
                                "thinking…")))
         (:tool-call
          (let ((name (evt:event-get event :name))
-               (detail (%arg-summary (evt:event-get event :arguments))))
+               ;; The model wrote the arguments, and the agent's stages have not seen them (#1667).
+               (detail (and (not (actor:reply-held-back-p))
+                            (%arg-summary (evt:event-get event :arguments)))))
            (setf last-tool name)
            (%set-status conv (if detail
                                  (format nil "→ ~A: ~A" name detail)
@@ -835,8 +846,12 @@ back here. For that one :DELEGATED does not: it says only that an agent of CONV 
 :TURN-ENDED item. TURN is the id %PUBLISH-MESSAGE gave MESSAGE when the caller published it;
 without it, MESSAGE is published here. GRANT is the grant of the session that sent MESSAGE, when
 the app takes grants; the turn runs on an agent made from it (%APPLY-GRANT). Returns
-(values REPLY NIL), (values NIL ERROR) when the responder signalled ERROR, or (values NIL NIL
-:CANCELLED) when the turn was stopped.
+(values REPLY NIL), (values NIL ERROR) when the responder signalled ERROR, (values NIL NIL
+:CANCELLED) when the turn was stopped, or (values NIL NIL :HALTED REASON) when a stage halted it, which
+the responder says with RUN-TURN's values, NIL, :HALTED and the reason.
+
+When the reader is shown something other than what the agent's history then says, the history records
+what was shown (`praxeon/actor:note-shown-reply'), for a conversation opened from it later.
 
 Turns are serialized by CONV's turn lock, which is held until the turn's last item is published
 and its status line cleared, so a turn queued behind this one neither has its status cleared by
@@ -858,7 +873,9 @@ is not running yet, so a cancel does not reach it."
         ;; thread, so it is bound here as well as around the session exchange.
         (ceiling:*clock* (conversation-clock conv))
         (cancel (actor:make-turn-cancel))
-        (desk (conversation-desk conv)))
+        (desk (conversation-desk conv))
+        (agent nil)
+        (before 0))
     (sb-thread:with-mutex ((conversation-turn-lock conv))
       (sb-thread:with-mutex ((conversation-state-lock conv))
         (setf (conversation-running conv) turn
@@ -872,11 +889,16 @@ is not running yet, so a cancel does not reach it."
                (sb-thread:with-mutex ((conversation-state-lock conv))
                  (setf (conversation-draft conv) nil
                        (conversation-draft-step conv) nil))
-               (when item (%publish conv item))))
+               (when item (%publish conv item)))
+             (shown (text)
+               (when agent (actor:note-shown-reply agent before text))))
         (unwind-protect
              (handler-case
-                 (let ((reply (evt:with-observer ((%progress-observer conv))
+                 (multiple-value-bind (reply status reason)
+                     (evt:with-observer ((%progress-observer conv))
                                 (%apply-grant conv grant)
+                                (setf agent (conversation-agent conv)
+                                      before (length (and agent (actor:agent-history agent))))
                                 (let ((actor:*turn-cancel* cancel))
                                   (flet ((respond ()
                                            (funcall (conversation-responder conv)
@@ -890,17 +912,28 @@ is not running yet, so a cancel does not reach it."
                                                  :untrusted
                                                  (lambda () (%conversation-untrusted-p conv)))))
                                           (respond))
-                                        (respond)))))))
-                   (if (and (null reply) (actor:turn-cancelled-p cancel))
-                       (progn
-                         (end nil)
-                         (%publish conv (list :kind :turn-ended :turn turn :outcome :cancelled))
-                         (values nil nil :cancelled))
-                       (progn
-                         (end (list :kind :assistant :turn turn :text (%shown-reply reply)))
-                         (%publish conv (list :kind :turn-ended :turn turn :outcome :ok))
-                         (values reply nil))))
+                                        (respond)))))
+                   (cond ((and (null reply) (actor:turn-cancelled-p cancel))
+                          (shown nil)
+                          (end nil)
+                          (%publish conv (list :kind :turn-ended :turn turn :outcome :cancelled))
+                          (values nil nil :cancelled))
+                         ((and (null reply) (eq status :halted))
+                          (let ((reason (if (and (stringp reason) (plusp (length reason)))
+                                            reason
+                                            actor:+withheld-reply+)))
+                            (shown reason)
+                            (end nil)
+                            (%publish conv (list :kind :turn-ended :turn turn :outcome :halted
+                                                 :message reason))
+                            (values nil nil :halted reason)))
+                         (t
+                          (shown (and (stringp reply) reply))
+                          (end (list :kind :assistant :turn turn :text (%shown-reply reply)))
+                          (%publish conv (list :kind :turn-ended :turn turn :outcome :ok))
+                          (values reply nil))))
                (error (e)
+                 (shown nil)
                  (end nil)
                  (if (actor:turn-cancelled-p cancel)
                      (progn
@@ -1199,7 +1232,7 @@ that counts."
       ;; REST client: synchronous JSON (blocks this request for the turn). The turn is
       ;; published like any other, so a page open on the same conversation shows it.
       ((http:wants-json env)
-       (multiple-value-bind (reply e) (%turn conv message locale :grant grant)
+       (multiple-value-bind (reply e ended reason) (%turn conv message locale :grant grant)
          (cond ((typep e 'ceiling:grant-invalid)
                 ;; The grant expired while the turn waited: a 401, so the client mints a new
                 ;; grant rather than taking it for a fault of the server.
@@ -1209,7 +1242,8 @@ that counts."
                       (list (http:json (list "error" (format nil "~A" e))))))
                (t
                 (list 200 '(:content-type "application/json")
-                      (list (http:json (list "reply" reply))))))))
+                      (list (http:json (list* "reply" reply
+                                              (when (eq ended :halted) (list "halted" reason))))))))))
       ;; HTMX client: run the turn in the background, and ask the page to poll now. The
       ;; user's message reaches the page through that poll, so every tab gets it the same way.
       (t
@@ -1459,7 +1493,7 @@ POST /api/cancel are served on every surface.
 AN APP'S OWN BUBBLES (#1340). RENDER-ITEM, a function or a function's name, is called with the
 agent's name and a copy of each transcript item, a plist: (:KIND :USER :TURN N :TEXT T),
 (:KIND :ASSISTANT :TURN N :TEXT T), or (:KIND :TURN-ENDED :TURN N :OUTCOME O), with :MESSAGE when
-O is :ERROR. It returns the item's HTML as a string, or NIL to use the default, which is what the
+O is :ERROR or :HALTED. It returns the item's HTML as a string, or NIL to use the default, which is what the
 page shows with no renderer. The page, a poll and an event stream all render items through it.
 `praxeon/chat-ui:user-bubble' and `assistant-bubble' are there for a renderer to call. ITS OUTPUT
 GOES INTO THE PAGE AS IT IS: a renderer that puts a message's text into its HTML itself escapes
@@ -1475,6 +1509,8 @@ replaces it. STREAM-TEXT is :AUTO by default, which is T when RESPONDER is the d
 agent loop, and NIL for any other responder. A responder can change the reply after
 the model wrote it, for example a guardrail that replaces it, or a translator that runs a second
 agent, and the page would then show text the responder did not return. Pass T to show it anyway.
+An agent that checks its replies with a stage of its own (`praxeon/actor:agent-checks-replies-p') shows
+none whatever STREAM-TEXT is (#1667).
 A provider that does not stream shows nothing until the reply.
 
 While a turn runs, the composer has a Stop button, which posts to POST /api/cancel. That route

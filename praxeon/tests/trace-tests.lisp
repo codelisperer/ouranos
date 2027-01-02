@@ -189,6 +189,19 @@ the span keeps the event's :MS. Events are sent to the tracer's observer directl
             "it keeps the event's :ms, larger than the span: ~S"
             (trace:span-attribute tool trace:+tool-duration-ms+))))))
 
+(test a-turn-a-stage-halted-is-recorded-as-halted
+  "#1667. Its model call finished, so that span's finish reason is not one of a cancel."
+  (flet ((outcome (&rest ended)
+           (let* ((exporter (trace:make-memory-exporter))
+                  (observe (trace:tracer-observer (trace:make-tracer :exporter exporter))))
+             (funcall observe (list :type :turn-started :agent "a"))
+             (funcall observe (list :type :deliberating :step 0))
+             (funcall observe (list* :type :turn-ended ended))
+             (remove nil (mapcar (lambda (s) (trace:span-attribute s trace:+turn-outcome+))
+                                 (trace:exported-spans exporter))))))
+    (is (equal '("halted") (outcome :reason :halted :message "no")))
+    (is (equal '("cancelled") (outcome :reason :cancelled)))))
+
 (defmacro %with-wall-clock ((variable start-ns) &body body)
   "Run BODY with the tracer reading its wall clock from VARIABLE, a place BODY can set, which
 starts at START-NS."

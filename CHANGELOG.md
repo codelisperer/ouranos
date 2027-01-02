@@ -27,6 +27,27 @@ its tag.
   halted the turn, with the reason in `turn-note`. To keep that, run the turn inside
   `(handler-bind ((praxeon/ceiling:budget-exhausted #'praxeon/conditions:refuse-turn)) ...)`.
   `budget-exhausted-limit` says which cap was reached, `:tokens` or `:calls`.
+- **A reply is shown to nobody before the agent's own stages have checked it** (#1667). This is for an agent with
+  `:stages` of which one may act after the model, which is every stage but those of `turn:enter-stage` and
+  `turn:guard-stage`. Its turns emit no `:text-delta`, so a chat page shows no draft even with `:stream-text t`.
+  `:answer` comes after the stages and has their text, and so does the output in a trace. The history has the
+  checked reply, and the next request sends it. What the model wrote is kept only under `:written` on the
+  message, so an app that reads the original from `:answer` or the history reads `:written` instead. The
+  `:answer` of another agent it calls during its turn has `:withheld` as its `:text`. An error a
+  stage signals after the model replied arrives as `praxeon/conditions:reply-check-failed`, with the error in
+  `reply-check-failed-cause`.
+- **`praxeon/assistant` runs an agent's own stages around a turn on an agent backend** (#1667). Before, with
+  `:backend` and no `:responder`, `:stages` were not run at all: a guard did not stop a message, and a check did
+  not see the reply. The backend's own conversation still has the reply as the model wrote it.
+- **A halted turn ends with the outcome `:halted`** in `praxeon/web`'s transcript (#1667), with the stage's reason as
+  `:message`, and has no reply item. Before, the page said that the model returned no text. A `:render-item`
+  function, or a front end that reads `/api/conversations/ID/events`, should show it. `POST /api/message` answers
+  a JSON client with `"halted"` and the reason.
+- **A reopened conversation does not show text the model wrote beside a tool call** (#1667), for any agent. The page
+  did not show it as a reply when the turn ran.
+- **A conversation reopened after a custom `:responder` shows what the responder returned** (#1667), not the
+  model's text. `praxeon/web` records it under `:shown` on the message in `agent-history`, so an app that stores
+  the history must keep that key.
 
 ### Added
 
@@ -87,6 +108,9 @@ its tag.
   Before, a ledger needed a signed grant.
 - **`praxeon/examples/persona-editor` ships a team of three personas in files** (part of #1547), which
   `load-persona-directory` reads, and `ask` talks to one of them.
+- **`praxeon/actor:agent-checks-replies-p`, `reply-held-back-p`, `run-with-stages` and `note-shown-reply`** (#1667), for
+  an app that shows an agent's events itself, runs something else as its turn, or has its own responder. A trace
+  records a halted turn with `praxeon.turn.outcome` `halted`.
 
 ### Changed
 
